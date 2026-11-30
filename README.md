@@ -4,6 +4,11 @@
 ELF/DSO binaries are parsed, lifted to LLVM IR, and then compiled by LLVM for
 a target such as native x86_64, wasm32, ARM64 or RISC-V.
 
+**Product goal:** x64lang is meant to become a migration product — a verifiable
+frontend/runtime for moving licensed x86_64 Linux binaries to wasm, ARM64 or
+RISC-V, not a research demo and not a license bypass. See
+[`docs/product.md`](docs/product.md) for the product definition and gates.
+
 This is an independent C6 project. The first bounded milestone (M0) is a
 static, single-module frontend:
 
@@ -16,7 +21,8 @@ static, single-module frontend:
 Dynamic libraries are designed as **multiple source modules**: each ELF/DSO
 will become an LLVM module with imports/exports, relocations and a runtime
 loader. That is a later milestone, not an M0 claim. See `docs/design.md` and
-`docs/roadmap.md` when they land.
+`docs/roadmap.md` when they land; coding rules are in
+[`docs/coding-style.md`](docs/coding-style.md).
 
 ## Status
 

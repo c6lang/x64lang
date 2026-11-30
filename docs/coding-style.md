@@ -1,0 +1,288 @@
+# x64lang 编码规范（C6）
+
+> 状态：强制规范；M0 起执行。
+> 适用：`x64lang` 所有 `.c6` 源文件、测试、构建脚本和 LLVM IR 生成器。
+> 目标不是“像 C 一样能跑”，而是**可审计、可测试、边界明确、充分发挥 C6**。
+> 本文与 `docs/design.md`、`docs/semantics.md` 冲突时，语义/设计优先；发现规范本身有问题，
+> 先改本文再改代码。
+
+## 0. 三条底线
+
+1. **不伪造语义**：未实现的指令、寻址、重定位、动态加载必须返回带地址/字节的硬错误，
+   不允许“跳过继续”、静默 NOP、或输出看起来能跑的假 IR。
+2. **不越界读 guest**：ELF、段、指令、重定位都来自不可信输入；每次读取前校验
+   `offset + size <= len`，整数运算防溢出。
+3. **不泄漏、不吞错**：资源用 `defer`/`errdefer`；错误用 `T!error` 传播；库代码不
+   `printf`、不 `exit()`、不依赖全局可变状态。
+
+## 1. 文件、模块与目录
+
+### 1.1 一个文件一个模块
+
+```c
+/* SPDX-License-Identifier: MIT */
+/* x64/elf.c6 — ELF64 reader; no guest code execution. */
+module x64.elf;
+
+import x64.diag;
+```
+
+- `module` 必须是文件第一个声明（SPDX/注释可在前），模块名必须等于路径：
+  `src/x64/elf.c6` -> `module x64.elf;`。
+- `import` 只放在文件顶部；禁止循环 import；禁止巨型单文件。
+- `main.c6` 是唯一不带 `module` 的文件；只做 CLI 参数/文件 I/O/调用库。
+- 不复制 c6os、McSema、RetDec、Remill 的代码；只参考公开语义/文档，保留出处。
+
+建议布局：
+
+```text
+src/main.c6
+src/x64/elf.c6        # ELF64 header/program/section/symbol reader
+src/x64/decode.c6     # x86_64 instruction decoder
+src/x64/lift.c6       # instruction -> IR builder
+src/x64/ir.c6         # textual LLVM IR writer
+src/x64/diag.c6       # error codes, address/bytes formatting
+src/x64/arena.c6      # bounded arena allocator
+src/x64/types.c6      # shared structs/slices, no logic
+```
+
+### 1.2 文件头
+
+每个 `.c6` 文件必须有：
+
+```c
+/* SPDX-License-Identifier: MIT */
+/* <relative path> — <one-line purpose>. */
+```
+
+第三方来源/算法参考写在文件头 `Reference:` 行；不允许把第三方代码直接粘进来。
+
+## 2. 命名
+
+| 对象 | 规则 | 示例 |
+|---|---|---|
+| 模块 | 小写点分路径 | `x64.elf` |
+| 类型/结构体/枚举 | `CamelCase` | `X64Insn`, `Elf64Header` |
+| 函数/变量/字段 | `snake_case` | `decode_one`, `guest_addr` |
+| 常量/错误码 | `UPPER_SNAKE`，带模块前缀 | `X64_ERR_TRUNC` |
+| 内部函数/全局 | `static`；必要时 `g_` 前缀 | `static u32 read_u32(...)` |
+| 测试块 | 描述行为，不写“test1” | `test "decoder rejects truncated REX"` |
+
+禁止：`data`, `tmp`, `foo`, `handle`, `buf2` 这类无语义名；禁止用拼音缩写。
+`X64`/`ELF`/`IR` 等缩写保持大写。
+
+## 3. 格式化
+
+- 4 空格缩进，禁止 Tab；行宽 ≤ 100 列；文件末尾一个换行。
+- K&R 花括号：函数/控制语句左花括号不换行；`else` 与右花括号同行。
+- 一元运算符紧贴；二元运算符两侧空格；逗号后空格。
+- 每个变量单独一行并初始化（C6 要求初始化，`static`/VLA 除外）。
+- 指针星号靠类型：`u8 *p`；函数指针/切片按 C6 习惯保持可读。
+- 不写多重赋值、隐藏副作用、`a++ + ++a` 这类未定义/难读表达式。
+- 超过 3 个参数的结果优先用结构体/元组，不用 out-param 堆叠。
+
+```c
+static u32 read_u32le(u8[:] bytes, u32 off)
+{
+    if (off > bytes.len || bytes.len - off < 4)
+        return 0; /* caller checks err */
+    return (u32)bytes[off]
+        | ((u32)bytes[off + 1] << 8)
+        | ((u32)bytes[off + 2] << 16)
+        | ((u32)bytes[off + 3] << 24);
+}
+```
+
+## 4. 类型与整数
+
+- 机器码/ELF 字段用显式宽度：`u8/u16/u32/u64/i64/bool`；禁止用 `int` 表示地址/长度。
+- guest 地址、文件偏移、长度用 `u64`/`u32` 中能表达范围的最小类型；跨界转换必须显式
+  检查，不用隐式截断。
+- 小端读取集中实现（`read_u16le/read_u32le/read_u64le`），禁止在各处手写移位。
+- 有符号/无符号混合运算必须显式转换；所有可能溢出的加法/乘法先检查：
+  `if (a > max - b) return err(...)`。
+- 位域只用于**外部格式**，且加 `static_assert` 或运行时布局测试；内部状态用普通字段。
+- `bool` 只表达真假；错误不要用 `bool` + 全局 errno，统一 `T!error`。
+
+## 5. 错误处理：C6 的 `T!error` / `err` / `try` / `catch`
+
+### 5.1 规则
+
+- 所有可能失败的库函数返回 `T!error`（`T` 可为 `void`）；禁止返回 `-1` 让调用方猜。
+- 错误码来自模块号段；在 `src/x64/diag.c6` 集中定义，禁止散落魔法数字。
+- `err(id, "message")` 的消息必须包含**足够定位信息**：阶段、偏移、期望/实际；
+  例如 `err(X64_ERR_BAD_MODRM, "modrm reg out of range at 0x4010a3")`。
+- 调用方用 `try` 原样传播，或用 `catch e { ... }` 就地处理并清空错误槽；
+  不允许“catch 后继续用未初始化结果”。
+- 公共 API 不打印；CLI (`main.c6`) 统一打印 `x64lang: <message>` 到 stderr。
+- 不允许 `assert` 代替运行时校验；`assert` 只用于内部不变量，且不能依赖 guest 输入。
+
+```c
+X64Insn!error decode_one(u8[:] code, u32 pc)
+{
+    if (pc >= code.len)
+        return err(X64_ERR_TRUNC, "instruction starts past end");
+    ...
+    return insn;
+}
+
+void lift(...)
+{
+    X64Insn insn = try decode_one(code, pc);
+    ...
+}
+```
+
+### 5.2 错误码号段
+
+在 `diag.c6` 定义（示例，实际以项目 `errbase.def` 为准）：
+
+```c
+enum X64Err {
+    X64_ERR_TRUNC       = (1 << 27) | (1 << 12) | 1,
+    X64_ERR_BAD_ELF     = (1 << 27) | (1 << 12) | 2,
+    X64_ERR_BAD_MODRM   = (1 << 27) | (1 << 12) | 3,
+    X64_ERR_UNSUPPORTED = (1 << 27) | (1 << 12) | 4,
+};
+```
+
+新增错误码必须同时加测试（至少覆盖触发路径）。
+
+## 6. 资源管理：`defer` / `errdefer`
+
+- 拿到资源后**下一行**登记清理：
+  ```c
+  u8 *buf = malloc(n);
+  if (!buf) return err(X64_ERR_NOMEM, "malloc");
+  defer free(buf);
+  ```
+- 失败路径的撤销用 `errdefer`：
+  ```c
+  File *f = open(...);
+  if (!f) return err(...);
+  errdefer remove(tmp_path);
+  defer close(f);
+  ```
+- `defer` 是**函数帧**语义，LIFO；**不要在循环里登记 per-iteration 资源**（会累积到
+  函数退出）。循环内资源用显式 `free` 或每轮独立 helper 函数。
+- 不允许 `goto cleanup` 与 `defer` 混用两套清理；统一 `defer`。
+- 分配失败必须检查；禁止 `malloc` 后直接解引用。
+- 核心路径优先 arena（一次性释放），但 arena 也必须有界；单文件输入上限显式定义。
+
+## 7. 切片、边界与 guest 内存
+
+- 字节序列用 `u8[:]`，不要 `u8*` + 长度两参数（除非是 C 互操作边界）。
+- 读取前检查；封装：
+  ```c
+  bool slice_has(u8[:] s, u64 off, u64 n)
+  {
+      return off <= s.len && n <= (u64)s.len - off;
+  }
+  ```
+- `foreach` 遍历字节/数组；需要索引时用显式 `u32 i`，不要在循环体里改切片长度。
+- guest 线性内存是**不可信、外部可变**的：LLVM IR 中每次 guest load/store 用
+  `volatile`；不能在 frontend 里假设 guest 内存内容不变。
+- 禁止把 guest 指针直接当宿主指针；所有地址是 guest 地址，经显式映射/边界检查。
+- 字符串/命令输出不拼进 shell；路径不拼 `..`；CLI 只接受显式文件。
+
+## 8. 结构体、方法、元组、接口、泛型
+
+- 公共结果用命名结构体；多返回值优先元组，但**超过 2 个字段用结构体**，避免
+  `(a,b,c,d)` 难读。
+- 方法接收者放第一个参数，类型明确：
+  ```c
+  u32 X64Insn_len(X64Insn *self) { return self->len; }
+  ```
+- 需要替换后端/输出（IR 文本、调试 dump、未来二进制）时用 `interface`；
+  接口方法保持窄（emit/name/len），不要把所有逻辑塞进 vtable。
+- 泛型只在**至少两种实例**且逻辑完全相同时使用；不要为单一类型造模板。
+  M0 的 decoder/ELF 不需要泛型。
+- `@T` 托管引用仅用于 CLI/工具层；核心 decoder/lifter 用显式所有权，禁止环。
+- 禁止在核心路径使用 `spawn`/`async`/`task`；解码/提升必须确定性、可重放。
+  如果未来并行 lift 多个函数，先在设计中定义顺序/错误聚合，再实现。
+
+## 9. 风格：注释与文档
+
+- 注释解释“**为什么/语义**”，不逐行翻译代码。
+- 每个非显然的指令语义（flags、零扩展、异常）写一行出处/规则。
+- 公共函数用简短注释说明：输入、输出、错误、是否分配、是否读 guest。
+- 不写“TODO: implement”长期占位；未实现直接返回 `X64_ERR_UNSUPPORTED` 并列在
+  `docs/semantics.md` 的覆盖表。
+- 代码注释用英文；设计/用户文档用中文（与项目文档一致）。
+
+## 10. LLVM IR 生成规范
+
+- 输出必须是**确定性**文本：同输入 -> 同字节；符号、全局、函数顺序排序。
+- 每个 guest 函数一个 `define`；外部符号用 `declare`；命名：
+  `x64_<addr>_<sanitized_name>`；`__x64_syscall` 等运行时符号集中在 runtime shim。
+- CPU 状态显式：GPR、RIP、RFLAGS、guest 内存基址/长度；不允许把 guest 寄存器
+  直接映射成宿主 LLVM 局部变量后丢失跨指令状态。
+- flags 显式建模；至少 ZF/SF/CF/OF；每条影响 flags 的指令更新；`adc/sbb/cmov/setcc/jcc`
+  必须读取同一个 flags 模型。
+- 32 位写零扩展、8/16 位写保留高位；移位计数掩码、符号扩展逐条实现。
+- guest 内存访问 emit `load volatile`/`store volatile`；不要把 guest 数据当 LLVM 常量，
+  除非已证明只读且不会被运行时改写。
+- 不使用“未定义行为”换取优化；LLVM 优化器不得改变 guest 可观察行为。发现优化器
+  闭式化/删除循环时，先修 IR（volatile/opaque），不是改测试。
+- 不支持的控制流（间接跳转、跳转表、自修改、动态代码）必须**硬错误**并写地址；
+  不允许猜测目标。
+- IR 生成器不依赖 LLVM 库；只输出文本；兼容目标由 `clang`/`llvm-as` 验证。
+
+## 11. 测试规范
+
+- 每个模块至少一个 `test "..." { ... }` 块，覆盖正常 + 边界 + 错误。
+- 测试断言**具体值/字节/错误码**，不只断言“非空/不崩”。
+- 解码器：每个 opcode 的正常/截断/非法 ModRM 用例；随机 fuzz 输入只用于崩溃/越界，
+  不能作为唯一正确性证据。
+- Lifter：fixture 的 native/qemu/wasm 差分；输出 IR 必须能被 `clang` 编译；
+  退出码/标准输出逐字节比较。
+- 每个新增 `X64_ERR_*` 都有触发测试；每个不支持指令都有“带地址的硬错误”测试。
+- 测试必须可离线复现，不依赖网络；fixture 由脚本用 `gcc -nostdlib -static -no-pie`
+  生成，或提交小型二进制并附 sha256/生成命令。
+- 运行：
+  ```sh
+  ./build.sh
+  ./tests/run.sh
+  /path/to/c6c -test <module tests>
+  ```
+  末行必须是 `PASS: ...`；失败不能吞。
+
+## 12. 安全与法律边界
+
+- frontend 只读输入文件，**不执行** guest 代码；不映射 guest 为可执行宿主内存。
+- 输入大小/段数/符号数/重定位数设上限；拒绝循环/超大表。
+- 不实现“绕过授权/反调试/解密”的功能；翻译不改变版权，输出仍受输入许可证约束。
+- 第三方代码/许可证必须记录在 `NOTICE`；AGPL 代码（如 McSema）不得复制进本项目。
+- 用户必须有权翻译/分发输入二进制；README/CLI 不得暗示“翻译即获得授权”。
+
+## 13. 评审清单（PR/提交前）
+
+- [ ] 新文件有 SPDX + module 路径正确；无循环 import。
+- [ ] 所有输入读取有边界检查；无隐式截断/溢出。
+- [ ] 所有失败路径返回 `X64_ERR_*`，无 `printf`/`exit`/静默跳过。
+- [ ] 资源有 `defer`/`errdefer`；循环内无累积 defer。
+- [ ] 新增指令有解码 + lift + 差分测试；不支持的有硬错误测试。
+- [ ] IR 确定性、guest 内存 volatile、flags 显式。
+- [ ] `c6c -test`、`./tests/run.sh`、`clang` 编译 IR 全部通过。
+- [ ] 文档/覆盖表更新；没有把“未实现”写成“已支持”。
+
+## 14. 反例（直接拒绝）
+
+```c
+/* 反例 1：越界读 + 隐式截断 */
+u32 len = *(u32 *)(buf + off);          /* 未检查 off/对齐/长度 */
+
+/* 反例 2：吞错 */
+if (!parse()) { /* ignore */ }          /* 调用方不知道失败 */
+
+/* 反例 3：循环里累积 defer */
+for (u32 i = 0; i < n; i++) {
+    u8 *p = malloc(16);
+    defer free(p);                       /* 全部拖到函数退出，峰值泄漏 */
+}
+
+/* 反例 4：伪语义 */
+if (op == 0x0f) return 0;                /* 未知 opcode 静默当 NOP */
+```
+
+违反以上规范不是风格问题，而是正确性/安全问题；评审应直接打回。
