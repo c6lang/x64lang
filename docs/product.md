@@ -6,10 +6,11 @@
 
 ## 1. 一句话
 
-**x64lang 把 x86_64 Linux 二进制变成可重编译的 LLVM IR，让同一份程序在
-wasm / ARM64 / RISC-V / x86_64 上重新生成，而不是逐条模拟。**
+**x64lang 把 x86_64 Linux 二进制变成可重编译的 LLVM IR；首个产品垂直是
+wasm-linux：让同一份受控程序在 wasm32 上重新生成，而不是逐条模拟。**
 
-卖点是**迁移工具链 + 可验证的正确性**，不是“破解/运行任意闭源软件”。
+后续目标才包括 ARM64 / RISC-V / x86_64。卖点是**迁移工具链 + 可验证的
+正确性**，不是“破解/运行任意闭源软件”。
 
 ## 2. 问题与客户
 
@@ -22,14 +23,36 @@ wasm / ARM64 / RISC-V / x86_64 上重新生成，而不是逐条模拟。**
 - 现有 lifter（McSema/RetDec/Remill）偏研究/反编译，不提供产品化的
   DSO 多模块、运行时 ABI、差分验证、支持与许可流程。
 
-### 2.2 首批目标客户（假设，按优先级）
+### 2.2 首批目标客户（按优先级）
 
-1. **有 x86_64 Linux 自研二进制的 ISV/企业**：源码在但构建链老旧，或部分
-   第三方 DSO 只有二进制；需要迁 ARM64 或 wasm。
-2. **浏览器/边缘沙箱产品**：需要把受控的 x86 工具链跑进 wasm，要求确定性、
-   内存隔离、无 JIT。
+1. **浏览器/边缘 wasm 沙箱产品**：需要把受控的 x86_64 Linux 工具链/CLI
+   跑进 wasm，要求确定性、内存隔离、无 JIT、无 x86 模拟器主循环。
+2. **有 x86_64 Linux 自研二进制的 ISV/企业**：源码在但构建链老旧，或部分
+   第三方 DSO 只有二进制；先迁 wasm，后续再评估 ARM64。
 3. **遗留软件维护/迁移服务商**：按项目交付，愿意为“能验证的迁移”付费。
 4. **需要可审计 IR 的安全/合规团队**：不是运行恶意软件，而是分析自有二进制。
+
+### 2.3 第一个垂直：wasm-linux（已决策）
+
+**先做 wasm32-linux，不先做 ARM64。** 目标是让 x64lang 产出的 LLVM IR
+经 LLVM wasm32 后端编译后，能在 wasm-linux 运行时（Node/浏览器 Worker）里
+执行真实的 x86_64 Linux 程序子集。
+
+首个垂直的边界：
+
+- 输入：客户**有权使用**的 x86_64 Linux ELF/DSO；先静态、非 PIE，再动态。
+- 输出：wasm32 模块 + `__x64_syscall`/内存/运行时 shim；不是 x86 ELF 解释器。
+- 运行环境：Node 宿主（开发/CI）和浏览器 Worker（COI + SharedArrayBuffer）。
+- 首个可演示对象：自有/开源许可的小型 CLI（hello、coreutils/BusyBox 子集），
+  不是“任意闭源软件”。
+- 先解决：4 GiB 地址空间、guest 内存映射、syscall（write/exit/brk/mmap）、
+  确定性、差分测试；线程/信号/TLS 放后续。
+- 验收必须包含：LLVM IR 可编译为 wasm32；在 wasm-linux 宿主真实输出；
+  与 native/qemu 的 stdout/exit code 差分；未支持指令硬错误。
+
+**为什么先 wasm-linux**：浏览器/边缘沙箱对“无模拟器、可审计、可移植”的需求
+最直接；现有 wasm-linux 宿主和 wasm Alpine 资产可以复用；ARM64 作为第二个
+后端，等 wasm 前端/运行时稳定后再做，避免同时背两套 ABI。
 
 **不服务**：没有输入授权的闭源软件分发、破解/绕过授权、DRM/反作弊、恶意软件。
 
@@ -42,7 +65,8 @@ x64lang CLI
   x64lang inspect app            # ELF/DSO/symbols/unsupported 报告
   x64lang lift app -o app.ll     # 确定性 LLVM IR
   x64lang verify app --native    # 差分/覆盖/性能报告
-  x64lang build app --target wasm32|aarch64|riscv64|x86_64
+  x64lang build app --target wasm32        # 首个垂直
+  x64lang build app --target aarch64|riscv64|x86_64  # 后续
 ```
 
 产品由四层组成：
@@ -82,23 +106,30 @@ x64lang CLI
 - 验收：native/wasm 输出一致；未知指令硬错误；`./tests/run.sh` PASS。
 - **这不是可售产品**，只证明管线。
 
-### M1（可演示 alpha）
+### M1（wasm-linux 可演示 alpha）
 
-- 静态多函数、基本 libc 子集、syscall runtime；x86_64 + wasm32 双目标。
-- 验收：3 个真实 CLI 工具（自有/开源许可）差分通过；`x64lang inspect` 报告。
-- 产品动作：CLI 打包、错误 UX、LICENSE/NOTICE、性能基线。
+- 静态多函数、基本 libc 子集、wasm-linux syscall runtime（write/exit/brk/
+  mmap 优先），输出 wasm32；native 仅作差分参考，不是产品目标。
+- 验收：3 个真实 CLI 工具（自有/开源许可）在 wasm-linux 宿主差分通过；
+  `x64lang inspect` 报告覆盖/未支持指令。
+- 产品动作：CLI 打包、错误 UX、LICENSE/NOTICE、wasm 性能基线（对比
+  qemu-wasm/原生）。
 
-### M2（可 PoC beta）
+### M2（wasm-linux 可 PoC beta）
 
-- 动态 ELF/DSO 多模块、GOT/PLT/重定位、最小 ld.so、TLS/线程/信号子集。
-- 验收：1 个客户自有的多 DSO 程序在 ARM64 或 wasm 跑通；差分/覆盖报告。
+- 动态 ELF/DSO 多模块、GOT/PLT/重定位、最小 ld.so、TLS/线程/信号子集；
+  wasm32 地址空间映射（4 GiB/内存增长）。
+- 验收：1 个客户自有的多 DSO 程序在 wasm-linux 跑通；差分/覆盖/性能报告。
 - 产品动作：私有 beta、支持合同模板、输入授权确认、安全审查。
+- ARM64/RISC-V 在此之后作为第二后端，复用同一 IR/语义契约。
 
-### M3（可售 v1，需真实客户验证）
+### M3（wasm-linux 可售 v1，需真实客户验证）
 
-- 明确支持的 ABI/发行版/指令集矩阵；CI 插件；失败回退策略。
-- 验收：客户签收的迁移项目；性能/成本对比；维护/SLA。
+- 明确支持的 x86_64 ABI/发行版/指令集矩阵、wasm-linux 运行时版本、
+  浏览器/Node 环境矩阵；CI 插件；失败回退策略。
+- 验收：客户签收的 wasm 迁移项目；性能/成本对比；维护/SLA。
 - 产品动作：定价、交付手册、许可证选项、案例（需客户同意）。
+- 第二垂直（ARM64）必须等 wasm v1 的语义/验证/支持流程跑通后再启动。
 
 ## 6. 商业模式（候选，未定）
 
@@ -121,12 +152,12 @@ x64lang CLI
 
 ## 8. 成功指标
 
-| 指标 | M1 | M2 | 产品意义 |
+| 指标 | M1（wasm-linux） | M2（wasm-linux） | 产品意义 |
 |---|---|---|---|
 | 指令/函数覆盖 | 受控 fixture 100% | 真实程序 ≥95% | 可报价的边界 |
 | 未知指令 | 硬错误 100% | 硬错误 + 报告 | 不静默错译 |
-| 差分通过 | 3/3 CLI | 客户程序 | 正确性证据 |
-| 性能 | 记录基线 | 对比 qemu/原生 | 是否值得迁移 |
+| wasm 差分通过 | 3/3 CLI | 客户程序 | 正确性证据 |
+| 性能 | 记录 wasm 基线 | 对比 qemu-wasm/原生 | 是否值得迁 wasm |
 | 首次 PoC 周期 | — | ≤2 周 | 销售可行性 |
 | 客户签收 | — | 1 个 | 产品验证 |
 
@@ -139,12 +170,18 @@ x64lang CLI
 5. **竞争**：大厂/开源替代多；差异化必须在验证/支持/垂直场景。
 6. **期望管理**：M0 不是产品；对外只承诺已验证矩阵。
 
-## 10. 待用户决策（产品起点）
+## 10. 已决策与待决策
 
-- 首个垂直：ARM64 云迁移 / wasm 沙箱 / 浏览器旧工具，选一个。
+已决策：
+
+- **首个垂直：wasm-linux**（wasm32 + Node/浏览器 Worker）；ARM64/RISC-V 后置。
+- 产品名/仓库名：**x64lang**；本地仓库 `/media/winger/_dde_data/x64lang`。
+
+仍需决策：
+
 - 首个客户/输入：自有程序？开源程序？第三方 DSO？
 - 许可证：Apache-2.0 / MIT / 双许可 / 闭源？
 - 交付：CLI 本地 / 私有云 / OEM SDK？
-- 是否允许把“x64lang”作为公开品牌与仓库名（当前本地仓库已用此名）。
+- 是否把 wasm-linux 运行时作为独立开源组件，还是产品内嵌？
 
-在这些决策前，工程继续按 M0 推进；不把研究结果包装成已可售产品。
+在这些决策前，工程继续按 M0/M1 推进；不把研究结果包装成已可售产品。

@@ -4,9 +4,10 @@
 ELF/DSO binaries are parsed, lifted to LLVM IR, and then compiled by LLVM for
 a target such as native x86_64, wasm32, ARM64 or RISC-V.
 
-**Product goal:** x64lang is meant to become a migration product — a verifiable
-frontend/runtime for moving licensed x86_64 Linux binaries to wasm, ARM64 or
-RISC-V, not a research demo and not a license bypass. See
+**Product goal:** the first vertical is **wasm-linux** — a verifiable
+frontend/runtime for moving licensed x86_64 Linux binaries to wasm32 (Node and
+browser Worker), not a research demo and not a license bypass. ARM64/RISC-V are
+later backends after the wasm path is stable. See
 [`docs/product.md`](docs/product.md) for the product definition and gates.
 
 This is an independent C6 project. The first bounded milestone (M0) is a
