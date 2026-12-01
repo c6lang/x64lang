@@ -5,8 +5,8 @@
 > 与 `docs/design.md`/`docs/semantics.md` 冲突时，以可验证的语义和真实客户 PoC 为准。
 > 实现进度以 `README.md` 与 `docs/roadmap.md` 为准：M2 已按闭集多 DSO 落地
 > （`0.3.0-m2`），M3 的产品表面（ESM 包、ABI 3、Worker、流式、诊断、缓存）
-> 已按 `0.4.0-m3` 落地；M3 的总门禁 `PASS: x64lang M3` 仍由 M3-A 接入
-> `tests/run.sh`，尚未落地。本文 §5 的 M2/M3 条目已改写为 as-built，其余仍是
+> 已按 `0.4.0-m3` 落地；M3 的总门禁 `PASS: x64lang M3` 已由 M3-A
+> （`0fc0105`）接入 `tests/run.sh`。本文 §5 的 M2/M3 条目已改写为 as-built，其余仍是
 > 产品假设。
 
 ## 1. 一句话
@@ -169,9 +169,10 @@ x64lang CLI（目标形态）
     选项 + 版本）与 Node wasm 缓存（显式 `cacheDir`）；
   - 离线窄测：`tests/m3_*.sh`，Chromium 缺失时 skip，存在但 CDP 失败是
     FAIL。
+- 总门禁：`tests/run.sh` L20–L36 + 末行 `PASS: x64lang M3`（M3-A
+  `0fc0105`）；本机 225 ok / 1 个有说明的 skip（M1/M2 172 ok，M3 53 ok /
+  0 skip），650 个 C6 单元测试 0 失败。
 - 仍需完成/不承诺：
-  - M3 总门禁 `PASS: x64lang M3`（`tests/run.sh` L20–L36）由 M3-A 接入，
-    尚未落地；当前 `tests/run.sh` 仍以 `PASS: x64lang M2` 结束。
   - 浏览器 Cache API 未实现（只有进程内 Map）；Node-worker 冷启动预算
     尚未断言（`tests/budget.mjs` 只对 wasm 体积与主线程冷启动做硬闸）。
   - `S-1` 文件规模拆分未做；M4 的 aarch64/riscv64 交叉工具链在本环境不可用。

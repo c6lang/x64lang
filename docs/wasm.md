@@ -1,9 +1,9 @@
 # wasm 运行时与宿主层（M1-4 / M1-5 / M2-7 / M3）
 
 > 状态：M1 的 wasm 路径、M2 的 dlopen/SMC runtime 与 M3 的 ABI 3/宿主层都已
-> 实现并通过各自的窄测。M3 的总门禁（`PASS: x64lang M3`）由 M3-A 接入
-> `tests/run.sh`，**尚未落地**；在那之前 `tests/run.sh` 的末行仍是
-> `PASS: x64lang M2`。上位文档：`docs/m1-design.md` §2/§5/§6/§7、
+> 实现并通过各自的窄测。M3 的总门禁（`PASS: x64lang M3`）已由 M3-A
+> （`0fc0105`）接入 `tests/run.sh`，本机末行即 `PASS: x64lang M3`。上位文档：
+> `docs/m1-design.md` §2/§5/§6/§7、
 > `docs/m2-design.md` §3.6/§6.5/§8/§9、`docs/m3-design.md` §1–§7（M3 的冻结
 > 契约）；逐条语义基线：`docs/semantics.md`；编码规范：`docs/coding-style.md`。
 > 本文描述 wasm 侧的运行时契约、宿主 ABI、Worker/流式语义、构建方式和已知限制。
@@ -636,7 +636,7 @@ sha256  1ae4bbe75cce9780d66cd7dad42c92f1cef41b7f20491b7369656c6d1e4cc494
 M1/M2 的 wasm 相关测试与 M3 的窄测全部是真实执行、离线可跑：
 
 ```sh
-flock /tmp/x64lang-verify.lock ./tests/run.sh           # 今天末行 PASS: x64lang M2
+flock /tmp/x64lang-verify.lock ./tests/run.sh           # 末行 PASS: x64lang M3
 flock /tmp/x64lang-verify.lock ./tests/insns.sh         # PASS: insns differential
 flock /tmp/x64lang-verify.lock ./tests/wasm_runtime.sh  # PASS: wasm runtime M1
 flock /tmp/x64lang-verify.lock ./tests/m2_runtime.sh    # PASS: m2 runtime
@@ -655,8 +655,7 @@ done
   `x64lang: bad guest address 0x0000000000001000 width 8`、`reachable` 的不可达
   SSE 不进 IR。M2 腿覆盖 `main_add`、`indirect`、`smc_ok`、`dlopen`、`badcall`、
   `smc_trap`，以及缺 `DT_NEEDED`、未定义 `GLOB_DAT`、TLS/`DT_RELR`、重复
-  SONAME 负向腿。M3 的 L20–L36 由 M3-A 接入；在那之前这条命令的末行仍是
-  `PASS: x64lang M2`。
+  SONAME 负向腿。M3 的 L20–L36 已由 M3-A 接入，末行是 `PASS: x64lang M3`。
 - `tests/insns.sh`：`insns.c` 的 59 条记录在 native 与提升后逐字节比较
   stdout/退出码；`divzero`/`divzero32`/`idivovf`/`idivovf32` 对齐 #DE 路径，
   `ud2`/`int3` 对齐未定义指令路径（native 退出状态 136/132/133，提升后 132）。

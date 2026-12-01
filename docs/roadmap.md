@@ -135,9 +135,9 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - 不做惰性绑定，`JUMP_SLOT` 在装载期写死；不提升 PLT；
 - `dlopen` 是闭集，`dlclose` 不卸载；没有 TLS/线程/信号，因此也没有 `errno`。
 
-下一阶段是 M3（产品化）。
+下一阶段是 M3（产品化），已完成，见下。
 
-## M3 — 浏览器/Node 产品化（工程表面已完成，总门禁待 M3-A）
+## M3 — 浏览器/Node 产品化（已完成，总门禁 `0fc0105`）
 
 范围：从“能跑”到“能交付”。工程表面已按 `0.4.0-m3` 落地；冻结契约是
 `docs/m3-design.md`，逐卡提交与测试证据见 `TODO.md` 的 M3 段。
@@ -172,9 +172,10 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - M3 的窄测（`tests/m3_args.sh`、`m3_panel.sh`、`m3_api.sh`、`m3_stream.sh`、
   `m3_worker.sh`、`m3_chromium.sh`、`m3_cache.sh`、`m3_wasm_cache.sh`、
   `m3_notice.sh`、`m3_docs.sh`）离线可跑，均以各自的 `PASS:` 行结束。
-- **总门禁尚未落地**：M3-A 负责把 L20–L36 接进 `tests/run.sh` 并让末行变成
-  `PASS: x64lang M3`。在那之前 `./tests/run.sh` 仍是 `PASS: x64lang M2`
-  （172 ok / 0 FAIL / 1 个有说明的 skip）；本文不把窄测绿当成总门禁绿。
+- **总门禁已落地**（M3-A，`0fc0105`）：L20–L36 已接进 `tests/run.sh`，末行是
+  `PASS: x64lang M3`；本机为 225 ok / 1 个有说明的 `dlopen` skip
+  （M1/M2 172 ok，M3 53 ok / 0 skip），650 个 C6 单元测试 0 失败，
+  L25 是真实 Chromium parity。
 - 仍不在 M3 验收内（详见 `TODO.md` 的“M3 剩余/限制”）：浏览器 Cache API、
   Node-worker 冷启动预算断言、S-1 文件规模拆分、M4 交叉工具链。
 - 已知限制与 M2 相同并加上 M3 的取舍：没有解释器/JIT/运行时重提升，SMC 是

@@ -129,9 +129,8 @@ syscall 与 M2 的多模块/重定位/闭集 `dlopen`/SMC 全部保留。冻结�
   的声明；`X64TrapError` 把 `where`/`reason`/`bytes`/`symbol`/`module`/
   `offset` 暴露给 JS，同时 stderr 的 M1/M2 稳定行逐字节不变。
 - **验收**：M3 的窄测（`tests/m3_*.sh`）覆盖 ABI 3、API、流式、Worker、
-  Chromium 一致性、两级缓存和 `--notice`；`tests/run.sh` 的 L20–L36 与末行
-  `PASS: x64lang M3` 由 M3-A 接入，**尚未落地**，在那之前门禁仍是
-  `PASS: x64lang M2`。
+  Chromium 一致性、两级缓存和 `--notice`；`tests/run.sh` 的 L20–L36 已接入，
+  末行是 `PASS: x64lang M3`（M3-A `0fc0105`；本机 225 ok / 1 skip）。
 
 ## 3. 状态模型
 

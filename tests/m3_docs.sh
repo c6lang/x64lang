@@ -20,8 +20,8 @@
 #              names, cache flags and the three stable diagnostic lines appear
 #              in the docs and in the source that owns them;
 #   truth      the docs state the honest limits (browser Cache API, Node-worker
-#              budget, SMC, closed dlopen, no threads/signals) and TODO keeps
-#              M3-A unchecked with no invented card hash;
+#              budget, SMC, closed dlopen, no threads/signals) and TODO records
+#              the landed M3-A gate hash;
 #   stale      forbidden old claims fail the test: "M3 not started", "M2 only",
 #              "argv/env not implemented", "Cache API is implemented", and a
 #              current-version 0.3.0-m2 claim.
@@ -480,19 +480,14 @@ require_text TODO.md 'S-1' "TODO.md lists the S-1 split"
 require_text TODO.md 'M4' "TODO.md lists the M4 toolchain blocker"
 
 CARD_HASHES="a80527e:a3586d7:97b692e:2fac0b8:c229025:2a52ad8:2184fcd"
-CARD_HASHES="$CARD_HASHES:3334618:feee48d:68bf86f:f4454bd"
-for card in M3-0 M3-1 M3-2 M3-3 M3-4 M3-5a M3-5b M3-6a M3-6b M3-6c M3-7; do
+CARD_HASHES="$CARD_HASHES:3334618:feee48d:68bf86f:f4454bd:0fc0105"
+for card in M3-0 M3-1 M3-2 M3-3 M3-4 M3-5a M3-5b M3-6a M3-6b M3-6c M3-7 M3-A; do
     if grep -Fq -- "- [x] **$card" TODO.md; then
         ok "TODO.md marks $card done"
     else
         bad "TODO.md does not mark $card done"
     fi
 done
-if grep -Fq -- '- [ ] **M3-A' TODO.md; then
-    ok "TODO.md keeps M3-A unchecked (the M3 gate has not landed)"
-else
-    bad "TODO.md marks M3-A done before its commit exists"
-fi
 old_ifs=$IFS
 IFS=:
 if git rev-parse --git-dir >/dev/null 2>&1; then
@@ -538,15 +533,28 @@ done
 forbid README.md 'not implemented' 'README must state limits as limits'
 forbid docs/wasm.md 'M3 不增加宿主 import' 'ten imports claim'
 
-# The M3 gate state must stay explicit in both the README and the roadmap.
-require_text README.md 'M3 acceptance gate has not landed yet' \
-    "README.md states the M3 gate has not landed"
-require_text README.md 'PASS: x64lang M3' "README.md names the M3 gate target"
-require_text docs/roadmap.md '总门禁尚未落地' \
-    "docs/roadmap.md states the M3 gate has not landed"
+# The landed M3 gate must stay explicit in both the README and the roadmap.
+require_text README.md 'M3 acceptance gate has landed' \
+    "README.md states the M3 gate has landed"
+require_text README.md '0fc0105' "README.md names the M3-A commit"
+require_text README.md 'PASS: x64lang M3' "README.md names the M3 gate result"
+require_text README.md '225 ok' "README.md records the gate count"
+require_text docs/roadmap.md '总门禁已落地' \
+    "docs/roadmap.md states the M3 gate has landed"
+require_text docs/roadmap.md '0fc0105' "docs/roadmap.md names the M3-A commit"
 require_text docs/roadmap.md 'PASS: x64lang M3' \
-    "docs/roadmap.md names the M3 gate target"
+    "docs/roadmap.md names the M3 gate result"
+require_text docs/design.md '0fc0105' "docs/design.md names the M3-A commit"
+require_text docs/product.md '0fc0105' "docs/product.md names the M3-A commit"
+require_text docs/wasm.md '0fc0105' "docs/wasm.md names the M3-A commit"
 require_text docs/m3-design.md 'PASS: x64lang M3' \
     "docs/m3-design.md keeps the frozen M3 gate target"
+forbid README.md 'M3 acceptance gate has not landed' 'stale pre-M3-A README'
+forbid docs/roadmap.md '总门禁尚未落地' 'stale pre-M3-A roadmap'
+forbid TODO.md '总门禁待 M3-A' 'stale pre-M3-A TODO'
+forbid TODO.md 'M3-A 总门禁未落地' 'stale pre-M3-A TODO'
+forbid docs/design.md '尚未落地' 'stale pre-M3-A design'
+forbid docs/product.md '尚未落地' 'stale pre-M3-A product'
+forbid docs/wasm.md '尚未落地' 'stale pre-M3-A wasm'
 
 finish

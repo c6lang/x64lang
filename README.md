@@ -25,11 +25,10 @@ ESM package, a DOM-free core, a Worker protocol for Node and the browser, the
 Linux-shaped initial stack (ABI 3), structured traps with a diagnostic table,
 streaming capture/budgets/cancellation, `--notice`, and the lift/wasm caches.
 
-The **M3 acceptance gate has not landed yet**: card M3-A owns the
-`L20`–`L36` legs in `tests/run.sh` and the final `PASS: x64lang M3` line.
-Until that commit exists, `./tests/run.sh` still ends `PASS: x64lang M2`
-(172 ok, 0 FAIL, one explained skip). The narrow M3 tests listed below are the
-M3 evidence that exists today; no fake green log is published here.
+The **M3 acceptance gate has landed** (M3-A, `0fc0105`): `tests/run.sh`
+includes the `L20`–`L36` M3 legs and ends `PASS: x64lang M3` — 225 ok with one
+explained `dlopen` skip (M1/M2 172 ok, M3 53 ok / 0 skip), plus 650 C6 unit
+tests with 0 failures. The narrow M3 tests below remain the per-card evidence.
 
 ### What M3 adds
 
@@ -154,7 +153,7 @@ Each limit is an error or a trap, never a silent guess:
 ./build/x64lang app --lib dist/libplug.so --lift-all -o app.ll
 ./scripts/build-wasm.sh app app.wasm --lib dist/libdep.so
 node tests/run_host.mjs app.wasm --expect-exit N
-./tests/run.sh                              # M1 + M2 gate today; M3 gate after M3-A
+./tests/run.sh                              # the M1+M2+M3 acceptance gate
 ./tests/insns.sh                            # instruction differential (59 records)
 ./tests/m2_runtime.sh                       # dlopen/SMC runtime self-check (29)
 for m in types diag elf link decode ir machine lower lift; do
@@ -403,7 +402,7 @@ types/*.d.ts         public TypeScript declarations
 wasm/host-node.mjs   compatibility shim -> ../js/api.mjs
 wasm/host-worker.mjs compatibility shim -> ../js/worker-host.mjs
 scripts/build-wasm.sh  lift -> clang -> wasm-ld -> .wasm (+ sha256)
-tests/run.sh         the M1 + M2 acceptance gate (M3 gate after M3-A)
+tests/run.sh         the M1+M2+M3 acceptance gate
 tests/m3_*.sh        narrow M3 card tests
 docs/                product, design, semantics, wasm, m1/m2/m3-design, roadmap, ...
 ```
