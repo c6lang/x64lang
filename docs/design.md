@@ -71,7 +71,7 @@ M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全�
   用法错误退出 2；地址越界是运行期 trap（退出 134）；guest trap 退出 132。
   失败不留下半截 `.ll`；
 - **测试策略**：`tests/run.sh` 跑夹具的 native 参考、wasm32/Node 真实运行和
-  逐字节比较；`tests/insns.sh` 用 `tests/fixtures/insns.c` 做 57 条记录的指令
+  逐字节比较；`tests/insns.sh` 用 `tests/fixtures/insns.c` 做 58 条记录的指令
   语义差分（并覆盖 #DE、`ud2`/`int3` 的 trap 路径）；`tests/wasm_runtime.sh`
   用 mock 模块自测 runtime 和宿主；`tests/host_worker_smoke.mjs` 自测 Worker
   消息协议。所有比较都是真实执行结果，不检查“期望文本”。

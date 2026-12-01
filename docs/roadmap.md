@@ -60,7 +60,7 @@
   width 8`，native 与 wasm32 都是退出 134，不是静默失败；
 - `reachable`：不可达函数里的 SSE（`66 0f 6f c0`）不阻塞提升，IR 里没有
   `dead_sse`，活路径退出 7；
-- `insns`：新增指令的 native 差分，57 条记录 stdout 逐字节一致、退出码一致；
+- `insns`：新增指令的 native 差分，58 条记录 stdout 逐字节一致、退出码一致；
   `divzero`/`idivovf`（32/64 位）走 reason 2，`ud2`/`int3` 走 reason 3，
   提升后一律退出 132；
 - 同一输入两次构建 `.wasm` 的 sha256 相同；`--dump-ir`/`--stats` 行为有测试；

@@ -49,7 +49,7 @@ Implemented and tested today:
   run through the real runtime natively and on **wasm32 in Node**, with
   byte-identical stdout and matching exit codes; `badaddr` proves the
   address+width trap (exit 134), `badop` the lift-time hard error, and
-  `tests/insns.sh` compares 57 instruction-semantics records plus the
+  `tests/insns.sh` compares 58 instruction-semantics records plus the
   divide-error and ud2/int3 trap paths.
 - `./tests/run.sh` ends `PASS: x64lang M1` (93 checks, 0 failures); the
   8-file `c6c -test` command runs 484 tests with 0 failures.

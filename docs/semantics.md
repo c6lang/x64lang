@@ -120,10 +120,12 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
 
 - `MUL`/`IMUL` 在 Intel 上只定义 `CF`/`OF`；实现也计算 `SF/ZF/PF`（由低 W 位
   结果推出）以便输出确定，但这些位**不是架构契约**，客户机不应依赖；
-- **已知偏差**：`inc/dec` 的 `OF` 当前实现不是 Intel 的溢出公式（`inc` 用
-  “结果 == -1”、`dec` 用 “源 == 0”），依赖 `jo/jno` 的组合在修复前不可用。
-  `ZF/SF/PF` 与“保留 CF”是对的；该组合不在 M1 夹具覆盖范围内，记为后续
-  代码轮次的修复项；
+- `inc/dec`：`OF` 按 Intel 定义计算——`inc` 当且仅当 W 位结果等于该宽度的有符号
+  最小值（操作数原本是 `INT_MAX`，加一回绕到 `INT_MIN`）时为 1；`dec` 当且仅当
+  W 位源等于有符号最小值（`INT_MIN` 减一回绕到 `INT_MAX`）时为 1。`ZF/SF/PF`
+  按结果计算，`CF` 保持不变。`tests/fixtures/insns.c` 的 `incdec` 差分记录在
+  真实 `inc/dec` 之后用 `seto` 取 `OF`，钉住 32/64 位的 `INT_MAX`/`INT_MIN`
+  环绕和 `dec 0` 反例（旧近似会在 `inc INT_MAX`、`dec 0` 上给出相反的 `OF`）；
 - `AF` 不建模。
 
 ### 3.2 移位

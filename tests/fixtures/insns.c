@@ -260,6 +260,69 @@ static unsigned long t_not(unsigned long v)
     return r ^ ((unsigned long)z << 8) ^ ((unsigned long)c << 16) ^ ((unsigned long)o << 24);
 }
 
+/* ---- inc / dec overflow -------------------------------------------------- */
+
+/* Hardware reference for the INC/DEC signed wrap. Intel sets OF on INC only
+ * when the W-bit result is the signed minimum (the operand was INT_MAX) and on
+ * DEC only when the W-bit source is the signed minimum (INT_MIN wraps to
+ * INT_MAX). The old approximation (INC: result == -1, DEC: source == 0)
+ * disagrees on `inc INT_MAX` (OF=1) and on `dec 0` (OF=0), so every boundary
+ * below executes the real instruction and reads OF with seto. The 8-bit 0xFE
+ * form is not in the M1 decoder yet, so this record pins the 32- and 64-bit
+ * wraps; field 1 is an FNV-style mix of the W-bit results and field 2 packs
+ * the six OF bits, the first case in the highest used bit. */
+static unsigned long t_incdec(unsigned long *ofs)
+{
+    unsigned long acc = 0xcbf29ce484222325UL;
+    unsigned long bits = 0;
+    unsigned int r32 = 0;
+    unsigned long r64 = 0;
+    unsigned long o32 = 0, o64 = 0;
+
+    /* 32-bit: inc 0x7fffffff -> 0x80000000 OF=1;
+     *         dec 0x80000000 -> 0x7fffffff OF=1; dec 0 -> 0xffffffff OF=0. */
+    r32 = 0x7fffffffU;
+    __asm__ volatile ("incl %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+r"(r32), "=&r"(o32) : : "cc");
+    acc = (acc ^ (unsigned long)r32) * 0x100000001b3UL;
+    bits = (bits << 1) | (unsigned long)o32;
+
+    r32 = 0x80000000U;
+    __asm__ volatile ("decl %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+r"(r32), "=&r"(o32) : : "cc");
+    acc = (acc ^ (unsigned long)r32) * 0x100000001b3UL;
+    bits = (bits << 1) | (unsigned long)o32;
+
+    r32 = 0;
+    __asm__ volatile ("decl %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+r"(r32), "=&r"(o32) : : "cc");
+    acc = (acc ^ (unsigned long)r32) * 0x100000001b3UL;
+    bits = (bits << 1) | (unsigned long)o32;
+
+    /* 64-bit: inc INT64_MAX -> INT64_MIN OF=1;
+     *         dec INT64_MIN -> INT64_MAX OF=1; dec 0 -> -1 OF=0. */
+    r64 = 0x7fffffffffffffffUL;
+    __asm__ volatile ("incq %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+r"(r64), "=&r"(o64) : : "cc");
+    acc = (acc ^ r64) * 0x100000001b3UL;
+    bits = (bits << 1) | o64;
+
+    r64 = 0x8000000000000000UL;
+    __asm__ volatile ("decq %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+r"(r64), "=&r"(o64) : : "cc");
+    acc = (acc ^ r64) * 0x100000001b3UL;
+    bits = (bits << 1) | o64;
+
+    r64 = 0;
+    __asm__ volatile ("decq %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+r"(r64), "=&r"(o64) : : "cc");
+    acc = (acc ^ r64) * 0x100000001b3UL;
+    bits = (bits << 1) | o64;
+
+    *ofs = bits;
+    return acc;
+}
+
 /* ---- imul: two and three operand ---------------------------------------- */
 
 /* IMUL defines only CF and OF; SF, ZF, AF and PF are architecturally
@@ -757,6 +820,12 @@ void _start(void)
     orec("neg32", t_neg32(-2147483647 - 1), 0, 1);
     orec("neg8", t_neg8(0x80), 0, 1);
     orec("not", t_not(0x0123456789abcdefUL), 0, 1);
+
+    {
+        unsigned long incdec_of = 0;
+        r = t_incdec(&incdec_of);
+        orec("incdec", r, incdec_of, 2);
+    }
 
     r = t_imul2(-123456789, 987654321, fl);
     f = pack5(fl);

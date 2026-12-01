@@ -277,7 +277,7 @@ node tests/host_worker_smoke.mjs                          # PASS: host worker sm
   比较 stdout 逐字节和退出码（0/55/45/26），`badaddr` 比较 134 与
   `x64lang: bad guest address 0x0000000000001000 width 8`，`reachable` 断言
   不可达 SSE 不进入 IR 且退出 7。脚本末尾还做两次构建的字节比较与 sha256 比较。
-- `tests/insns.sh`：`insns.c` 的 57 条记录在 native 与提升后逐字节比较
+- `tests/insns.sh`：`insns.c` 的 58 条记录在 native 与提升后逐字节比较
   stdout/退出码；`divzero`/`divzero32`/`idivovf`/`idivovf32` 对齐 #DE 路径，
   `ud2`/`int3` 对齐未定义指令路径（native 退出状态 136/132/133，提升后 132）。
 - `tests/wasm_runtime.sh`：覆盖 write / read（注入 stdin 回显）/ writev（含零长度

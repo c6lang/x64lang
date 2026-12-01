@@ -31,7 +31,7 @@ M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 FAIL）�
   width 8`，退出码 134；
 - `reachable`：不可达函数里的 SSE 指令不阻塞提升（证明按可达集提升），IR 里
   没有 `dead_sse`，活路径退出 7；
-- `insns`：新增指令子集的 native 差分，57 条记录 stdout 逐字节一致、退出码
+- `insns`：新增指令子集的 native 差分，58 条记录 stdout 逐字节一致、退出码
   一致；`divzero`/`idivovf` 与 `ud2`/`int3` 的 trap 路径也覆盖；
 - 构建两次 `.wasm` 的 sha256 相同；`--dump-ir` / `--stats` 行为有测试；
 - C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）484 test(s)，0 失败。
@@ -259,7 +259,12 @@ c6c -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
    `divzero.c`（#DE：64/32 位 × 除零/商溢出）、`ud2.c`（`ud2`/`int3`）。
    `tests/insns.sh` 负责指令与 trap 差分，`tests/run.sh` 负责其余夹具的
    native/wasm32 一致性。
-6. **已知语义缺口**：`inc/dec` 的 `OF` 仍用近似公式（`inc` 用“结果 == -1”、
-   `dec` 用“源 == 0”），与 Intel 的溢出规则不一致；依赖 `jo/jno` 的组合在
-   修复前不可用。M1 夹具没有覆盖该组合，记录在这里和 `docs/semantics.md`
-   §3.1，等后续代码轮次补差分后修复。
+6. **M1-8 之后修复的语义缺口**：`inc/dec` 的 `OF` 过去按“结果/源是否等于 -1/0”
+   判断，与 Intel 的溢出规则不一致。现在 `src/x64/lower.c6` 的 `emit_incdec`
+   把 `size_sign(size)` 截断到 W 位，`inc` 用 W 位结果、`dec` 用 W 位源与它做
+   `icmp eq`（形状与 `neg` 的 `INT_MIN` 检查一致），`ZF/SF/PF` 与保留 `CF` 的
+   行为不变。`tests/fixtures/insns.c` 新增 `incdec` 差分记录：32/64 位的
+   `INT_MAX`/`INT_MIN` 环绕与 `dec 0` 反例（旧的 -1/0 判断在这两处给出相反的
+   `OF`），native 与提升后 stdout 逐字节一致，记录数 57→58。8 位 `inc/dec` 的
+   `0xFE` 形式尚未进入 M1 解码器，因此该记录覆盖 32/64 位，解码器补齐后可把
+   8 位用例并入。

@@ -97,14 +97,18 @@ void!error emit_incdec(Lifter *l, Insn *ins, bool inc)
     try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
     u32 sf = x64.machine.tnew(l);
     try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+    /* Intel: INC sets OF when the W-bit result wraps to the signed minimum
+     * (the operand was INT_MAX); DEC sets OF when the W-bit source is the
+     * signed minimum (INT_MIN wraps to INT_MAX). */
+    u32 min = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(min)} = add i64 0,");
+    try x64.machine.line(l, f" {ir.ref_u64(x64.types.size_sign(size))}");
+    u32 minw = try x64.machine.to_w(l, min, size);
     u32 of = x64.machine.tnew(l);
-    if (inc) {
-        try ir.put(l->out, f"  {ir.ref_tmp(of)} = icmp eq {ir.ref_ty(size)} ");
-        try x64.machine.line(l, f"{ir.ref_tmp(rw)}, {(i64)-1}");
-    } else {
-        try ir.put(l->out, f"  {ir.ref_tmp(of)} = icmp eq {ir.ref_ty(size)} ");
-        try x64.machine.line(l, f"{ir.ref_tmp(aw)}, 0");
-    }
+    if (inc)
+        try x64.machine.emit_icmp(l, "eq", size, of, rw, minw);
+    else
+        try x64.machine.emit_icmp(l, "eq", size, of, aw, minw);
     u32 cf = try x64.machine.flag_false(l);
     u32 pf = try x64.machine.parity_of(l, rw, size);
     /* inc/dec leave CF alone. */
