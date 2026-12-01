@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# tests/run.sh -- the acceptance test for M3 (browser / Node productisation).
+# tests/run.sh -- the acceptance test for M4 (M1-M4, cross-backend evidence).
 #
 # It builds the M1 x86-64 fixtures and the M2 DSO/main fixtures, builds the
 # front end, runs the c6 unit tests, lifts the fixtures, links the lifted IR
@@ -10,12 +10,16 @@
 # cross-module calls, indirect control flow, dlopen/dlsym/dlclose, the SMC
 # diagnostics and the linker's negative cases; the M3 legs L20-L36 then wire
 # in the package surface, the public/worker APIs, Chromium parity, the caches,
-# the budgets and the legacy rsp contract (docs/m3-design.md §8.1-§8.6).
+# the budgets and the legacy rsp contract (docs/m3-design.md §8.1-§8.6); the
+# M4 legs L37-L38 finally require the cross-backend evidence: tests/m4_cross.sh
+# compares hello/sumloop on x86-64, aarch64 (qemu), riscv64 (qemu) and wasm32,
+# and tests/m4_atomics.sh does the same for LOCK/xchg/mfence. A missing cross
+# toolchain fails M4, it never turns into a silent skip.
 # Unsupported reachable input is refused with an address; unsupported dead
 # code does not block a lift. Every step is a real command on real files:
 # nothing here inspects expected text that the front end did not produce.
 #
-#   ./tests/run.sh          # exit 0 and last line "PASS: x64lang M3"
+#   ./tests/run.sh          # exit 0 and last line "PASS: x64lang M4"
 #
 # tools can be overridden: C6C=... CLANG=... GCC=... NODE=... LOCK=...
 #                            X64LANG_CHROMIUM=...
@@ -1890,6 +1894,55 @@ output $(cat "$M3LOG/L36-native.out" 2>/dev/null)"
     fi
 fi
 
+# ===========================================================================
+# M4 legs (M4-1/M4-2). The cross-backend evidence is required: unlike the M3
+# legs, a skip here is a failure, because a PASS: x64lang M4 must mean that
+# the aarch64 and riscv64 binaries really ran under qemu.
+#
+#   L37  tests/m4_cross.sh: hello/sumloop agree on x86-64 + aarch64 + riscv64
+#        (qemu) + wasm32, with reproducible links and the documented exits
+#   L38  tests/m4_atomics.sh: LOCK/xchg/mfence agree on the same four backends
+# ===========================================================================
+M4_SKIPS=0
+
+# m4_narrow <leg> <script> <pass-line>: the M4 evidence is mandatory. Run the
+# narrow script under the inherited flock, require its exact PASS line, count
+# its ok lines, and turn any skip into a failure: qemu/clang are requirements
+# of this gate, not optional tools. A log stays under build/m3-gate and a
+# failure dumps its tail.
+m4_narrow() {
+    local leg=$1 script=$2 pass=$3
+    local log="$M3LOG/L$leg-$(basename "$script" .sh).log"
+    local nskips
+    if lock ./"$script" >"$log" 2>&1; then
+        if ! grep -qx "$pass" "$log"; then
+            bad "L$leg $script exited 0 without '$pass' (log: $log)"
+            return 1
+        fi
+        nskips=$(grep -c '^skip:' "$log" || true)
+        if [ "${nskips:-0}" -gt 0 ]; then
+            grep '^skip:' "$log"
+            skips=$((skips + nskips))
+            M4_SKIPS=$((M4_SKIPS + nskips))
+            bad "L$leg $script skipped $nskips required M4 leg(s) (log: $log)"
+            return 1
+        fi
+        ok "L$leg $script: $pass ($(grep -c '^ok:' "$log") ok lines)"
+        return 0
+    fi
+    tail -40 "$log"
+    bad "L$leg $script failed; the M4 evidence is required (log: $log)"
+    return 1
+}
+
+# --- M4 L37: the cross-backend differential --------------------------------
+say "M4 L37: hello/sumloop agree on x86-64, aarch64 (qemu), riscv64 (qemu) and wasm32"
+m4_narrow 37 tests/m4_cross.sh 'PASS: m4 cross'
+
+# --- M4 L38: the atomic subset on every backend ----------------------------
+say "M4 L38: LOCK/xchg/mfence agree on x86-64, aarch64 (qemu), riscv64 (qemu) and wasm32"
+m4_narrow 38 tests/m4_atomics.sh 'PASS: m4 atomics'
+
 # --- verdict ---------------------------------------------------------------
 # Close the transcript pipe first: after `wait` every ok: line above has been
 # written both to the caller and to $GATE_LOG, so the counts below are exact.
@@ -1898,7 +1951,10 @@ wait
 rm -f "$GATE_FIFO"
 total_ok=$(grep -c '^ok:' "$GATE_LOG")
 m12_ok=$(awk '/^== M3 L20:/{exit} /^ok:/{n++} END{print n+0}' "$GATE_LOG")
-m3_ok=$((total_ok - m12_ok))
+# M4 starts at its first say() marker, so its ok lines cannot be folded into
+# M3 and a missing M4 section cannot pass as the M3 count.
+m4_ok=$(awk '/^== M4 L37:/{m4=1} m4 && /^ok:/{n++} END{print n+0}' "$GATE_LOG")
+m3_ok=$((total_ok - m12_ok - m4_ok))
 # Every ok() call must leave exactly one ok: line in the transcript; the
 # child harnesses may add more (that is the M1/M2 baseline), never fewer.
 if [ "$total_ok" -lt "$OKS" ]; then
@@ -1912,10 +1968,11 @@ else
 fi
 echo
 printf 'M1/M2: %d ok, %d skip\n' "$m12_ok" "$M12_SKIPS"
-printf 'M3: %d ok, %d skip\n' "$m3_ok" "$((skips - M12_SKIPS))"
+printf 'M3: %d ok, %d skip\n' "$m3_ok" "$((skips - M12_SKIPS - M4_SKIPS))"
+printf 'M4: %d ok, %d skip\n' "$m4_ok" "$M4_SKIPS"
 printf '%d ok, %d skip\n' "$total_ok" "$skips"
 if [ "$FAILED" -ne 0 ]; then
-    echo "FAIL: x64lang M3"
+    echo "FAIL: x64lang M4"
     exit 1
 fi
-echo "PASS: x64lang M3"
+echo "PASS: x64lang M4"

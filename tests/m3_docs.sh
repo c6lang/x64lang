@@ -20,11 +20,13 @@
 #              names, cache flags and the three stable diagnostic lines appear
 #              in the docs and in the source that owns them;
 #   truth      the docs state the honest limits (browser Cache API, Node-worker
-#              budget, SMC, closed dlopen, no threads/signals) and TODO records
-#              the landed M3-A gate hash;
+#              budget, SMC, closed dlopen, no threads/signals), TODO records
+#              the landed M3-A and M4 gate hashes, and no doc still calls the
+#              M4 cross toolchains unavailable now that the gate is a PASS;
 #   stale      forbidden old claims fail the test: "M3 not started", "M2 only",
-#              "argv/env not implemented", "Cache API is implemented", and a
-#              current-version 0.3.0-m2 claim.
+#              "argv/env not implemented", "Cache API is implemented", a
+#              current-version 0.3.0-m2 claim, and M3 presented as the current
+#              final gate after the M4 marker landed.
 #
 # The 100-column rule is checked with Node (character count, not bytes) over
 # the owned docs, skipping fenced code and URL lines. Node is also used for
@@ -477,11 +479,33 @@ require_text docs/wasm.md 'Node-worker 冷启动预算未断言' \
 require_text TODO.md '浏览器 Cache API' "TODO.md lists the browser Cache API"
 require_text TODO.md 'Node-worker' "TODO.md lists the Node-worker budget"
 require_text TODO.md 'S-1' "TODO.md lists the S-1 split"
-require_text TODO.md 'M4' "TODO.md lists the M4 toolchain blocker"
+require_text TODO.md 'M4' "TODO.md still lists the M4 work"
+require_text TODO.md 'PASS: x64lang M4' "TODO.md records the M4 gate result"
+
+# No false M4 toolchain claim: PASS: x64lang M4 means the aarch64/riscv64
+# binaries really ran under qemu, so a doc that still calls those toolchains
+# unavailable (or records M4 as environment-blocked) is a false claim.
+for file in $DOCS; do
+    forbid "$file" 'No aarch64/riscv64 cross toolchains' \
+        'false M4 toolchain claim'
+    forbid "$file" 'M4 stays gated on toolchain availability' \
+        'false M4 toolchain claim'
+    forbid "$file" 'recorded as an environment blocker' \
+        'false M4 toolchain claim'
+    forbid "$file" '交叉工具链不可用' 'false M4 toolchain claim'
+    forbid "$file" '交叉工具链在本环境不可用' 'false M4 toolchain claim'
+    forbid "$file" '没有 aarch64/riscv64 交叉工具链' 'false M4 toolchain claim'
+    forbid "$file" '本环境没有 aarch64/' 'false M4 toolchain claim'
+    forbid "$file" 'native 参考只支持 x86-64' 'false M4 toolchain claim'
+    forbid "$file" 'M4 只能记录为环境阻塞' 'false M4 toolchain claim'
+    forbid "$file" '无交叉工具链时记录为环境阻塞' 'false M4 toolchain claim'
+done
 
 CARD_HASHES="a80527e:a3586d7:97b692e:2fac0b8:c229025:2a52ad8:2184fcd"
 CARD_HASHES="$CARD_HASHES:3334618:feee48d:68bf86f:f4454bd:0fc0105"
-for card in M3-0 M3-1 M3-2 M3-3 M3-4 M3-5a M3-5b M3-6a M3-6b M3-6c M3-7 M3-A; do
+CARD_HASHES="$CARD_HASHES:1c0d21d:5f9af23"
+for card in M3-0 M3-1 M3-2 M3-3 M3-4 M3-5a M3-5b M3-6a M3-6b M3-6c M3-7 \
+        M3-A M4-1 M4-2; do
     if grep -Fq -- "- [x] **$card" TODO.md; then
         ok "TODO.md marks $card done"
     else
@@ -533,22 +557,35 @@ done
 forbid README.md 'not implemented' 'README must state limits as limits'
 forbid docs/wasm.md 'M3 不增加宿主 import' 'ten imports claim'
 
-# The landed M3 gate must stay explicit in both the README and the roadmap.
-require_text README.md 'M3 acceptance gate has landed' \
-    "README.md states the M3 gate has landed"
+# The landed M4 gate must stay explicit in both the README and the roadmap;
+# the M3-A history (0fc0105) and the frozen M3 design target stay checked too.
+require_text README.md 'M4 cross-backend gate has landed' \
+    "README.md states the M4 gate has landed"
+require_text README.md 'PASS: x64lang M4' "README.md names the M4 gate result"
+require_text README.md '1c0d21d' "README.md names the M4-1 commit"
+require_text README.md '5f9af23' "README.md names the M4-2 commit"
 require_text README.md '0fc0105' "README.md names the M3-A commit"
-require_text README.md 'PASS: x64lang M3' "README.md names the M3 gate result"
-require_text README.md '225 ok' "README.md records the gate count"
-require_text docs/roadmap.md '总门禁已落地' \
-    "docs/roadmap.md states the M3 gate has landed"
+require_text docs/roadmap.md 'M4 门禁已落地' \
+    "docs/roadmap.md states the M4 gate has landed"
+require_text docs/roadmap.md 'PASS: x64lang M4' \
+    "docs/roadmap.md names the M4 gate result"
+require_text docs/roadmap.md '1c0d21d' "docs/roadmap.md names the M4-1 commit"
+require_text docs/roadmap.md '5f9af23' "docs/roadmap.md names the M4-2 commit"
 require_text docs/roadmap.md '0fc0105' "docs/roadmap.md names the M3-A commit"
-require_text docs/roadmap.md 'PASS: x64lang M3' \
-    "docs/roadmap.md names the M3 gate result"
 require_text docs/design.md '0fc0105' "docs/design.md names the M3-A commit"
 require_text docs/product.md '0fc0105' "docs/product.md names the M3-A commit"
 require_text docs/wasm.md '0fc0105' "docs/wasm.md names the M3-A commit"
 require_text docs/m3-design.md 'PASS: x64lang M3' \
     "docs/m3-design.md keeps the frozen M3 gate target"
+# M3 stays history: `PASS: x64lang M3` may appear in the frozen design and in
+# dated M3 notes, but no doc may present it as the current final gate now that
+# tests/run.sh ends `PASS: x64lang M4`.
+forbid README.md 'still ends `PASS: x64lang M3`' 'stale M3 final gate'
+forbid README.md 'still ends PASS: x64lang M3' 'stale M3 final gate'
+forbid README.md 'final gate is `PASS: x64lang M3`' 'stale M3 final gate'
+forbid docs/roadmap.md '末行仍是 `PASS: x64lang M3`' 'stale M3 final gate'
+forbid docs/roadmap.md '总门禁仍是 `PASS: x64lang M3`' 'stale M3 final gate'
+forbid docs/roadmap.md '最终仍是 `PASS: x64lang M3`' 'stale M3 final gate'
 forbid README.md 'M3 acceptance gate has not landed' 'stale pre-M3-A README'
 forbid docs/roadmap.md '总门禁尚未落地' 'stale pre-M3-A roadmap'
 forbid TODO.md '总门禁待 M3-A' 'stale pre-M3-A TODO'
