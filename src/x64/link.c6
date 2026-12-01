@@ -1184,8 +1184,17 @@ static void!error lk_gotpcrel(Module *m, Reloc *r, u64 place, u64 *value)
  * RK_DATA entries are table rows for @x64_apply_relocs; RK_CODE_FIXUP entries
  * are consumed by the lifter's fixup pre-scan; RK_COPY entries belong to
  * link_copy_plan; RK_NONE writes nothing. Errors carry module, type, offset and
- * symbol as required by 5.6. */
-void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width, u8 *kind)
+ * symbol as required by 5.6.
+ *
+ * `view` is optional (NULL keeps the old shape). When non-NULL it receives the
+ * definition the value came from, for Fixup.kind/mod/value/name: the same
+ * lk_symbol() result used for the arithmetic, so the driver does not resolve
+ * twice. R_X86_64_NONE and R_X86_64_RELATIVE have no symbol and leave it
+ * zeroed; R_X86_64_COPY fills the source definition the COPY plan copies from.
+ * An unresolved weak undefined reference has no definition, so its view is
+ * cleared (sym == NULL, addr == 0) even though the computed value is 0. */
+void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
+                       u8 *kind, SymbolView *view)
 {
     SymbolView v = {0};
     u64 S = 0;
@@ -1193,6 +1202,11 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width, 
     u64 addend = 0;
     u32 type = 0;
 
+    if (view != 0) {
+        view->mod = 0;
+        view->sym = 0;
+        view->addr = 0;
+    }
     if (value == 0 || width == 0 || kind == 0)
         return err(RELOC, "reloc_value: null output pointer");
     *value = 0;
@@ -1234,6 +1248,11 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width, 
         *value = g.addr;
         *width = 0;
         *kind = (u8)RK_COPY;
+        if (view != 0) {
+            view->mod = g.mod;
+            view->sym = g.sym;
+            view->addr = g.addr;
+        }
         return;
     }
     lk_symbol(lk, mod_id, r, &v, &S) catch ex {
@@ -1242,6 +1261,18 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width, 
     if (v.sym == 0) {
         lk_undef_msg(m, r, "(none)");
         return err(UNDEF, g_msg);
+    }
+    if (view != 0) {
+        if (v.sym->shndx == (u16)SHN_UNDEF) {
+            /* Unresolved weak reference: no definition to report. */
+            view->mod = 0;
+            view->sym = 0;
+            view->addr = 0;
+        } else {
+            view->mod = v.mod;
+            view->sym = v.sym;
+            view->addr = v.addr;
+        }
     }
     addend = (u64)r->addend;
     switch (type) {
@@ -1520,7 +1551,7 @@ static bool t_fail_add(Linker *lk, Elf *e, const char *path, int want,
 
 static bool t_reloc_ok(Linker *lk, u32 mod, Reloc *r, u64 *v, u8 *w, u8 *k)
 {
-    reloc_value(lk, mod, r, v, w, k) catch ex {
+    reloc_value(lk, mod, r, v, w, k, 0) catch ex {
         return 0;
     };
     return 1;
@@ -1532,7 +1563,7 @@ static bool t_fail_reloc(Linker *lk, u32 mod, Reloc *r, int want,
     u64 v = 0;
     u8 w = 0;
     u8 k = 0;
-    reloc_value(lk, mod, r, &v, &w, &k) catch ex {
+    reloc_value(lk, mod, r, &v, &w, &k, 0) catch ex {
         if (ex.id != want)
             return 0;
         if (n1 != 0 && (ex.msg == 0 || strstr(ex.msg, n1) == 0))
@@ -2201,11 +2232,14 @@ test "link COPY 计划" {
     u64 cv = 0;
     u8 cw = 9;
     u8 ck = 9;
-    reloc_value(&lk, 0, &cr, &cv, &cw, &ck) catch ex {
+    SymbolView cview = {0};
+    reloc_value(&lk, 0, &cr, &cv, &cw, &ck, &cview) catch ex {
         return err(60, "reloc_value on a COPY must resolve the source definition");
     };
     if (cv != 0x11000200 || cw != 0 || ck != (u8)RK_COPY)
         return err(61, "the COPY value is the defining module's S, width 0, kind COPY");
+    if (cview.mod != 1 || cview.sym != &ls[1] || cview.addr != 0x11000200)
+        return err(62, "the COPY view is the source definition");
     if (!t_fail_copy(&lk, 0, (int)TOO_MANY, "more than 0 COPY relocations"))
         return err(6, "a too-small plan is an error, not truncation");
     ls[1].size = 0;
@@ -2975,7 +3009,7 @@ test "link 预载模块的自绑定优先" {
     u64 v = 0;
     u8 w = 0;
     u8 k = 0;
-    reloc_value(&lk, 1, &r, &v, &w, &k) catch ex {
+    reloc_value(&lk, 1, &r, &v, &w, &k, 0) catch ex {
         return err(2, "a preloaded DSO resolves its own relocation");
     };
     if (v != 0x11000200 || w != 8 || k != (u8)RK_DATA)
@@ -2987,4 +3021,127 @@ test "link 预载模块的自绑定优先" {
     };
     if (!found || g.addr != 0x401000)
         return err(5, "find_global still sees main's definition");
+}
+
+test "link 重定位视图：FUNC、OBJECT 与弱未定义" {
+    Linker lk = {0};
+    Elf es[2] = {0};
+    Symbol ms[4] = {0};
+    Symbol ls[3] = {0};
+    Symbol dummy = {0};
+    link_init(&lk);
+    t_elf(&es[0], (u16)ET_EXEC, 0x400000, 0x10000);
+    t_elf(&es[1], (u16)ET_DYN, 0x1000, 0x1000);
+    ms[1].name = (char *)"fun";
+    ms[1].bind = (u8)STB_GLOBAL;
+    ms[1].type = (u8)STT_FUNC;
+    ms[1].shndx = (u16)SHN_UNDEF;
+    ms[2].name = (char *)"dat";
+    ms[2].bind = (u8)STB_GLOBAL;
+    ms[2].type = (u8)STT_OBJECT;
+    ms[2].shndx = (u16)SHN_UNDEF;
+    ms[3].name = (char *)"weakref";
+    ms[3].bind = (u8)STB_WEAK;
+    ms[3].type = (u8)STT_NOTYPE;
+    ms[3].shndx = (u16)SHN_UNDEF;
+    ls[1].name = (char *)"fun";
+    ls[1].bind = (u8)STB_GLOBAL;
+    ls[1].type = (u8)STT_FUNC;
+    ls[1].shndx = 1;
+    ls[1].value = 0x1200;
+    ls[1].size = 8;
+    ls[2].name = (char *)"dat";
+    ls[2].bind = (u8)STB_GLOBAL;
+    ls[2].type = (u8)STT_OBJECT;
+    ls[2].shndx = 1;
+    ls[2].value = 0x1300;
+    ls[2].size = 8;
+    es[0].dynsyms = ms;
+    es[0].ndynsym = 4;
+    es[1].dynsyms = ls;
+    es[1].ndynsym = 3;
+    try t_add(&lk, &es[0], "/x/main_view", 0);
+    try t_add(&lk, &es[1], "/x/libview.so", 0);
+    lk.mods[0].needed[0] = 1;
+    lk.mods[0].nneeded = 1;
+    try link_assign_bases(&lk);
+    try link_build_scope(&lk);
+    if (lk.nscope != 2)
+        return err(1, "main plus the DSO are in scope");
+
+    Reloc r = {0};
+    r.type = (u32)LR_GLOB_DAT;
+    r.offset = 0x403000;
+    r.sym = 1;
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    SymbolView fv = {0};
+    reloc_value(&lk, 0, &r, &v, &w, &k, &fv) catch ex {
+        return err(2, "a function relocation resolves");
+    };
+    if (v != 0x11000200 || w != 8 || k != (u8)RK_DATA)
+        return err(3, "the function value is S");
+    if (fv.mod != 1 || fv.sym != &ls[1] || fv.addr != 0x11000200)
+        return err(4, "the view is the DSO function definition");
+    if (fv.sym->type != (u8)STT_FUNC || fv.sym->size != 8)
+        return err(5, "the FUNC view keeps the definition's type and size");
+
+    r.sym = 2;
+    SymbolView ov = {0};
+    reloc_value(&lk, 0, &r, &v, &w, &k, &ov) catch ex {
+        return err(6, "an object relocation resolves");
+    };
+    if (v != 0x11000300 || ov.mod != 1 || ov.sym != &ls[2] || ov.addr != 0x11000300)
+        return err(7, "the view is the DSO object definition");
+    if (ov.sym->type != (u8)STT_OBJECT || ov.sym->size != 8)
+        return err(8, "the OBJECT view keeps the definition's type and size");
+
+    r.sym = 3;
+    r.type = (u32)LR_64;
+    r.offset = 0x403008;
+    r.addend = 0;
+    SymbolView wv = {0};
+    wv.mod = 99;
+    wv.sym = &dummy;
+    wv.addr = 99;
+    reloc_value(&lk, 0, &r, &v, &w, &k, &wv) catch ex {
+        return err(9, "an undefined weak reference resolves to zero");
+    };
+    if (v != 0 || w != 8 || k != (u8)RK_DATA)
+        return err(10, "an undefined weak reference has value 0");
+    if (wv.mod != 0 || wv.sym != 0 || wv.addr != 0)
+        return err(11, "an undefined weak reference has no definition view");
+
+    r.type = (u32)LR_NONE;
+    r.sym = 0;
+    wv.mod = 7;
+    wv.sym = &dummy;
+    wv.addr = 7;
+    reloc_value(&lk, 0, &r, &v, &w, &k, &wv) catch ex {
+        return err(12, "R_X86_64_NONE is ignored");
+    };
+    if (wv.mod != 0 || wv.sym != 0 || wv.addr != 0)
+        return err(13, "R_X86_64_NONE leaves the view zeroed");
+
+    r.type = (u32)LR_RELATIVE;
+    r.offset = 0x403010;
+    r.addend = 0x10;
+    wv.mod = 7;
+    wv.sym = &dummy;
+    wv.addr = 7;
+    reloc_value(&lk, 0, &r, &v, &w, &k, &wv) catch ex {
+        return err(14, "R_X86_64_RELATIVE resolves");
+    };
+    if (v != 0x400010 || w != 8 || wv.sym != 0 || wv.addr != 0)
+        return err(15, "R_X86_64_RELATIVE has no definition view");
+
+    /* NULL view keeps the pre-extension behaviour. */
+    r.type = (u32)LR_GLOB_DAT;
+    r.sym = 1;
+    reloc_value(&lk, 0, &r, &v, &w, &k, 0) catch ex {
+        return err(16, "a NULL view is accepted");
+    };
+    if (v != 0x11000200)
+        return err(17, "the value is unchanged without a view");
 }
