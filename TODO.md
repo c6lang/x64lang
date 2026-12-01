@@ -140,15 +140,18 @@
   `LICENSE`/`NOTICE`、`types/*`、DOM-free `js/core.mjs`、`js/api.mjs`、
   惰性 `js/node-api.mjs`、`wasm/host-node.mjs` shim；`tests/m3_api.sh`
   19 ok / 68 项检查。
-- [ ] **M3-4 流式、上限与取消**：sink 类型、捕获/截断、`maxOutputBytes`、
-  `AbortSignal`/`timeoutMs`、结果字段；`bash tests/m3_api.sh` 的流式与负例。
-- [ ] **M3-5 Worker**：统一协议、`js/worker-api.mjs`、`js/worker-host.mjs`、
-  Node/浏览器工厂、`tests/serve.mjs`、CDP 脚本；`bash tests/m3_worker.sh`，
-  Chromium 可用时 `bash tests/m3_chromium.sh`。
+- [x] **M3-4 流式、上限与取消**（`2a52ad8`）：一次写入一次 sink、异步
+  sink 按序等待、捕获/截断、`maxOutputBytes` 硬闸、`AbortSignal`/`timeoutMs`
+  协作取消；`tests/m3_stream.sh` 49 项检查。
+- [ ] **M3-5a Worker 协议与 Node**：`js/worker-api.mjs`、`js/worker-host.mjs`、
+  Node 工厂与 `tests/m3_worker.sh`；旧 `wasm/host-worker.mjs` 变 shim。
+- [ ] **M3-5b 浏览器/CDP**：`tests/serve.mjs`、`tests/browser-runner.*`、
+  `tests/m3_chromium*`、Chromium/Node 一致性。
 - [x] **M3-6a CLI `--notice`/版本**（`feee48d`）：`--notice` 精确文案、
   `--help`、`0.4.0-m3`；`tests/m3_notice.sh`。缓存半见 M3-6b。
-- [ ] **M3-6b lift 缓存**：`--cache-dir`/`--no-cache`、build-id 键、
-  manifest/原子写/损坏处理、stats `cache=`；`bash tests/m3_cache.sh`。
+- [x] **M3-6b lift 缓存**（`68bf86f`）：`--cache-dir`/`--no-cache`、
+  build-id/SHA 键、manifest/原子写/损坏处理、stats `cache=`；
+  `tests/m3_cache.sh` 61 ok。
 - [ ] **M3-6c Node wasm 缓存**：`js/cache.mjs`、`cacheDir` 下的 wasm
   条目与 `cache='hit|miss|corrupt'`；预算/冷启动测量。
 - [ ] **M3-7 文档同步**：README、`docs/wasm.md`（十个 import、ABI 3、
