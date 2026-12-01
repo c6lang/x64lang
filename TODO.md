@@ -78,8 +78,9 @@
 - [x] **M2-1 ELF 动态段**（`01631ae`）：`PT_DYNAMIC`/`DT_*`、`.dynsym`、
   `.rela.dyn`、`.rela.plt`、SONAME；合成 ET_DYN + 27 个坏输入单测，真实 `.so`
   冒烟通过。
-- [ ] **M2-2 链接器 `x64.link`**：输入/`DT_NEEDED` 解析、基址分配、作用域、
-  重定位值、COPY、`init_array` 顺序；缺失符号带模块+符号+类型+偏移。
+- [x] **M2-2 链接器 `x64.link`**（`8c12da4`）：输入/`DT_NEEDED` 解析、基址分配、
+  作用域、重定位值、COPY、`init_array` 顺序；缺失符号带模块+符号+类型+偏移；
+  41 个单测。
 - [x] **M2-3 lifter 状态与 fixup**（`abc4cd7`、`7b4f952`）：`machine.c6` 的
   `Fixup`（含符号名）、`Func.mod`/`Lifter.mod/nmod/fixups`、`func_ir_name`、
   dispatcher/store 辅助、错误码 13–16。
@@ -94,8 +95,9 @@
 - [x] **M2-7 runtime**（`094108b`）：`dlopen`/`dlsym`/`dlclose`/`dlerror`、
   `__x64_smc`、模块元数据外部声明；`tests/m2_runtime.sh`（29 ok）与 M1 wasm
   runtime 全绿。
-- [ ] **M2-8 夹具 + `tests/run.sh`**：`libadd.so`+ET_DYN、间接调用、`dlopen`、
-  `smc_ok`/`smc_trap`、未知间接目标、重定位错误；末行 `PASS: x64lang M2`。
+- [x] **M2-8 夹具 + `tests/run.sh`**（`1b89180`、`fabcffd`）：十个夹具 + L2–L14
+  验收腿，620 单测 / 9 模块，末行 `PASS: x64lang M2`（172 ok、0 FAIL、1 个
+  dlopen 原生参考 skip）；`insns.sh`、`m2_runtime.sh` 同步全绿。
 - [ ] **M2-9 文档收尾**：semantics/wasm/design/roadmap/TODO/README 与实现一致。
 - [ ] **M2-A 总验收**：两条独立命令复跑 §11.5，`git status` 干净后提交。
 
