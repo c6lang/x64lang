@@ -147,7 +147,7 @@ if [ "$unit_failed" -eq 0 ]; then
 fi
 
 say "CLI surface"
-if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.2\.0-m1$'; then
+if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.3\.0-m2$'; then
     ok "--version prints the version"
 else
     bad "--version is wrong"
@@ -169,8 +169,9 @@ else
 fi
 if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/hello.ll" --stats \
         2>"$BUILD/stats.log"; then
-    if grep -qE '^x64lang: stats functions=[0-9]+ instructions=[0-9]+ syscalls=2 traps=0$' \
-            "$BUILD/stats.log"; then
+    stats_pat='^x64lang: stats functions=[0-9]+ instructions=[0-9]+ syscalls=2 traps=0'
+    stats_pat="$stats_pat( modules=[0-9]+ relocs=[0-9]+ exports=[0-9]+ dispatcher=[0-9]+)?$"
+    if grep -qE "$stats_pat" "$BUILD/stats.log"; then
         ok "--stats reports hello's counters: $(grep -E '^x64lang: stats ' "$BUILD/stats.log")"
     else
         bad "--stats line is wrong: $(cat "$BUILD/stats.log")"
@@ -191,7 +192,7 @@ else
     ok "an input without -o or --dump-ir is a usage error"
 fi
 if [ -e "$BUILD/x64lift" ] \
-        && lock ./"$BUILD/x64lift" --version | grep -q '^x64lang 0\.2\.0-m1$'; then
+        && lock ./"$BUILD/x64lift" --version | grep -q '^x64lang 0\.3\.0-m2$'; then
     ok "the x64lift compatibility alias runs the same binary"
 else
     bad "build/x64lift is missing or does not behave like build/x64lang"
