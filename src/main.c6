@@ -1,93 +1,376 @@
 /* SPDX-License-Identifier: MIT */
-/* src/main.c6 — CLI driver: parse flags, load an ELF, lift it, write LLVM IR. */
+/* src/main.c6 — CLI driver: parse flags, link the program, lift it, write IR. */
 /* x64lang: an x86-64 machine code front end for LLVM.
  *
- *   x64lang <elf> -o out.ll [--dump-symbols]
+ *   x64lang <exe> [-o out.ll] [--lib path]... [--lib-path dir]... [--lift-all]
+ *           [--dump-ir] [--stats] [--dump-symbols]
  *
- * The program is a driver: read the ELF, lift to LLVM IR text, write it. All
- * the interesting work lives in the x64.* modules, so this file stays a thin
- * command-line shell that reports structured errors and never leaves a
- * half-written .ll behind (the buffer is written only after a full lift).
+ * The program is a driver: read the main ELF, hand it and every --lib DSO to
+ * x64.link, then lift the linked program to LLVM IR text. All the interesting
+ * work lives in the x64.* modules, so this file stays a thin command-line
+ * shell that reports structured errors and never leaves a half-written .ll
+ * behind (the buffer is written only after a full lift).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+import hash;
 
 import x64.types;
 import x64.diag;
 import x64.elf;
 import x64.decode;
 import x64.ir;
+import x64.machine;
+import x64.link;
 import x64.lift;
 
-#define X64LANG_VERSION "0.1.0-m0"
+#define X64LANG_VERSION "0.4.0-m3"
+
+/* Parsed command line. The arrays use the linker's own limits, so a longer
+ * option list fails with a usage error instead of overflowing a buffer. */
+struct Cli {
+    const char *input;
+    const char *output;
+    const char *libs[MODULE_MAX];
+    const char *lib_paths[LIB_PATH_MAX];
+    const char *cache_dir;
+    u32 nlibs;
+    u32 nlib_paths;
+    bool dump;
+    bool dump_ir;
+    bool stats;
+    bool lift_all;
+    bool no_cache;
+    bool done;      /* --version, --help or --notice already produced output */
+};
 
 static void usage(void)
 {
-    printf("x64lang %s -- x86-64 machine code as an LLVM source language\n", X64LANG_VERSION);
+    printf("x64lang %s -- x86-64 machine code as an LLVM source language\n",
+           X64LANG_VERSION);
     printf("\n");
-    printf("usage: x64lang <elf> -o <out.ll> [options]\n");
+    printf("usage: x64lang <exe> [-o <out.ll>] [--lib <path>]... [--lib-path <dir>]...\n");
+    printf("               [--lift-all] [--dump-ir] [--stats] [--dump-symbols]\n");
+    printf("               [--cache-dir <dir>] [--no-cache]\n");
     printf("\n");
     printf("options:\n");
-    printf("  -o <path>        write the lifted LLVM IR to <path>\n");
-    printf("  --dump-symbols   print the symbol table and stop (or keep going)\n");
+    printf("  -o <path>        write the lifted LLVM IR to <path> (optional with --dump-ir)\n");
+    printf("  --lib <path>     add a DSO to the program model (repeatable, 16 modules total)\n");
+    printf("  --lib-path <dir> add a DT_NEEDED search directory (repeatable, in order)\n");
+    printf("  --lift-all       lift every symbol-table function, not only the reachable ones\n");
+    printf("  --dump-ir        print the lifted LLVM IR to stdout in addition to -o\n");
+    printf("  --stats          print one lift-statistics line to stderr\n");
+    printf("  --dump-symbols   print each module's header, sections and symbols\n");
+    printf("  --cache-dir <dir> enable the on-disk lift cache under <dir> (off by default)\n");
+    printf("  --no-cache       never read, write or delete lift-cache entries\n");
     printf("  --version        print the version and exit\n");
+    printf("  --notice         print license/limits and exit\n");
     printf("  -h, --help       print this text and exit\n");
     printf("\n");
-    printf("M0 scope: static ET_EXEC/ET_DYN ELF64, little endian, direct calls,\n");
-    printf("the integer subset described in docs/semantics.md. Anything outside\n");
-    printf("that subset is a hard error naming the guest address.\n");
+    printf("M2 scope: exactly one main program (the positional argument) plus the closed\n");
+    printf("set of DSOs given with --lib and resolved through --lib, --lib-path and\n");
+    printf("$ORIGIN. Inputs are static ET_EXEC or ET_DYN ELF64, little endian. The CLI\n");
+    printf("does not resolve dynamic loader paths itself, does not dlopen files it was\n");
+    printf("not given, and does not support argv/env, TLS or SSE. Anything outside that\n");
+    printf("subset is a hard error naming the guest address.\n");
 }
 
-static void dump_symbols(Elf *e)
+/* --notice states the licence stance (docs/m3-design.md 6.7). The frontend
+ * licence id comes from LICENSE, never from this file: a hardcoded id would be
+ * a claim the repository does not make. License files are prose, so match the
+ * title (or MIT's grant line) against the ids this project could plausibly
+ * ship; an unrecognised text reports "unknown" instead of a guess. */
+#define LICENSE_TEXT_MAX 4096
+#define LICENSE_PATH_MAX 1024
+#define LICENSE_MARK_COUNT 7
+
+static const char *const LICENSE_MARKS[LICENSE_MARK_COUNT] = {
+    "MIT License",
+    "Permission is hereby granted, free of charge",
+    "Apache License",
+    "BSD 3-Clause",
+    "BSD 2-Clause",
+    "Mozilla Public License",
+    "ISC License",
+};
+
+static const char *const LICENSE_IDS[LICENSE_MARK_COUNT] = {
+    "MIT", "MIT", "Apache-2.0", "BSD-3-Clause",
+    "BSD-2-Clause", "MPL-2.0", "ISC",
+};
+
+/* Read at most cap - 1 bytes of `path` into `text` and NUL-terminate it. False
+ * when the file cannot be opened or is empty, so the caller tries the next
+ * candidate. A prefix is enough for the identifying title lines. */
+static bool read_license_text(const char *path, char *text, usize cap)
 {
-    printf("image base=0x%016llx size=0x%llx entry=0x%016llx type=%s\n",
-           e->image_base, e->image_size, e->entry, e->type == 3 ? "ET_DYN" : "ET_EXEC");
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return 0;
+    usize n = (usize)fread(text, 1, cap - 1, f);
+    fclose(f);
+    text[n] = 0;
+    return n != 0;
+}
+
+/* Locate LICENSE: the caller's directory first (the documented use is from the
+ * repository root), then the directory holding the binary and its parent, so
+ * `cd build && ./x64lang --notice` still reads the repository copy. A binary
+ * installed without a LICENSE therefore says "unknown", not "MIT". */
+static bool find_license(const char *argv0, char *text, usize cap)
+{
+    if (read_license_text("LICENSE", text, cap))
+        return 1;
+    if (argv0 == 0)
+        return 0;
+    usize i = 0;
+    usize dir_len = 0;
+    while (argv0[i] != 0) {
+        if (argv0[i] == '/')
+            dir_len = i;
+        i++;
+    }
+    /* The longest candidate appends "/../LICENSE" (11 bytes) to the directory. */
+    if (dir_len == 0 || dir_len + 12 > (usize)LICENSE_PATH_MAX)
+        return 0;
+    char dir[LICENSE_PATH_MAX] = {0};
+    memcpy(dir, argv0, dir_len);
+    char path[LICENSE_PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/LICENSE", dir);
+    if (read_license_text(path, text, cap))
+        return 1;
+    snprintf(path, sizeof(path), "%s/../LICENSE", dir);
+    return read_license_text(path, text, cap);
+}
+
+/* The SPDX id the LICENSE text names. Order matters only for texts carrying
+ * several marks; the table is checked top to bottom. */
+static const char *license_id(const char *text)
+{
+    u32 i = 0;
+    while (i < (u32)LICENSE_MARK_COUNT) {
+        if (strstr(text, LICENSE_MARKS[i]) != 0)
+            return LICENSE_IDS[i];
+        i++;
+    }
+    return "unknown";
+}
+
+/* `x64lang --notice`: the source/licence/limits statement of
+ * docs/m3-design.md 6.7, written to stdout with no `x64lang:` prefix because it
+ * is text, not a diagnostic. argv0 only locates LICENSE; nothing is lifted and
+ * so there is no input file to require. The lines are kept in sync with the
+ * "Runtime `--notice` text" section of NOTICE, which tests/m3_notice.sh checks. */
+static void print_notice(const char *argv0)
+{
+    char text[LICENSE_TEXT_MAX] = {0};
+    const char *id = "unknown";
+    if (find_license(argv0, text, sizeof(text)))
+        id = license_id(text);
+    printf("x64lang %s -- x86-64 machine code as an LLVM source language\n",
+           X64LANG_VERSION);
+    printf("\n");
+    printf("Frontend license: %s (see LICENSE).\n", id);
+    printf("Translation is not relicensing. The output is another representation of\n");
+    printf("the input program and remains subject to the input's license. You must\n");
+    printf("have the right to translate, run and distribute the input.\n");
+    printf("\n");
+    printf("Limits (M3):\n");
+    printf("  - static ELF64 inputs with a closed set of DSOs; no TLS, threads,\n");
+    printf("    signals, fork/exec, arbitrary dlopen, interpreter or JIT\n");
+    printf("  - self-modifying code is a diagnosed trap; unknown instructions are\n");
+    printf("    hard errors with the guest address\n");
+    printf("  - no real libc userland and no kernel fidelity\n");
+    printf("\n");
+    printf("No authorization bypass: this tool does not defeat DRM, license checks,\n");
+    printf("anti-debugging or access controls, and must not be used to do so.\n");
+    printf("\n");
+    printf("The runtime and the lifted output are provided \"as is\", without warranty.\n");
+    printf("See NOTICE for third-party notices.\n");
+}
+
+/* One module's dump. `prefix` is "" for the M1-compatible single-module output
+ * and "[<module name>] " once the program has more than one module. */
+static void dump_module(Elf *e, const char *prefix)
+{
+    printf("%simage base=0x%016llx size=0x%llx entry=0x%016llx type=%s\n",
+           prefix, e->image_base, e->image_size, e->entry,
+           e->type == 3 ? "ET_DYN" : "ET_EXEC");
     u32 i = 0;
     while (i < e->nsec) {
         Section *s = &e->secs[i];
-        printf("section %-18s type=%-2u flags=0x%03llx addr=0x%016llx off=0x%06llx size=0x%llx\n",
-               s->name == 0 ? "(none)" : s->name, (unsigned)s->type, s->flags,
+        printf("%ssection %-18s type=%-2u flags=0x%03llx addr=0x%016llx "
+               "off=0x%06llx size=0x%llx\n",
+               prefix, s->name == 0 ? "(none)" : s->name, (unsigned)s->type, s->flags,
                s->addr, s->off, s->size);
         i++;
     }
     i = 0;
     while (i < e->nsym) {
         Symbol *s = &e->syms[i];
-        printf("symbol  0x%016llx size=%-6llu %s\n", s->value, s->size,
+        printf("%ssymbol  0x%016llx size=%-6llu %s\n", prefix, s->value, s->size,
                s->name == 0 ? "(none)" : s->name);
         i++;
     }
 }
 
-int main(int argc, char **argv)
+/* Print the linked program in module-id order. With a single module this is
+ * byte-for-byte the M1 dump; with more, every line carries the module name so
+ * two modules' sections cannot be mistaken for one list. */
+static void dump_program(Linker *lk)
 {
-    const char *input = 0;
-    const char *output = 0;
-    bool dump = 0;
+    if (lk->nmod == 0)
+        return;
+    if (lk->nmod == 1) {
+        dump_module(lk->mods[0].elf, "");
+        return;
+    }
+    u32 i = 0;
+    while (i < lk->nmod) {
+        char prefix[LINK_NAME_MAX + 8] = {0};
+        snprintf(prefix, sizeof(prefix), "[%s] ", lk->mods[i].name);
+        dump_module(lk->mods[i].elf, prefix);
+        i++;
+    }
+}
+
+/* Close a command-line error line; the caller returns the code. */
+static int cli_error(const char *msg)
+{
+    fprintf(stderr, "x64lang: %s\n", msg);
+    return 2;
+}
+
+/* Load one ELF, reporting under the file's own name (the M1 ELF prefix). */
+static int load_elf(Elf *e, const char *path)
+{
+    x64.elf.load(e, path) catch ex {
+        fprintf(stderr, "x64lang: %s: %s\n", path, ex.msg == 0 ? "cannot read ELF" : ex.msg);
+        return 1;
+    };
+    return 0;
+}
+
+/* M2 errors name the main input, not the module: the linker's message already
+ * says which module or symbol it is about, so the two do not repeat. */
+static int fail_input(const char *input, const char *fallback, const char *msg)
+{
+    fprintf(stderr, "x64lang: %s: %s\n", input, msg == 0 ? fallback : msg);
+    return 1;
+}
+
+/* Options with a separate argument reject a missing one with a usage error. */
+static int need_arg(int argc, int i, const char *what, const char *kind)
+{
+    if (i + 1 < argc)
+        return 0;
+    fprintf(stderr, "x64lang: %s needs %s\n", what, kind);
+    return 2;
+}
+
+/* Parse argv. Returns 0 to continue, or the process exit code for a usage
+ * error and for --version/--help (which set done). */
+static int parse_args(int argc, char **argv, Cli *c)
+{
+    memset(c, 0, sizeof(Cli));
     int i = 1;
     while (i < argc) {
         const char *arg = argv[i];
         if (strcmp(arg, "--version") == 0) {
             printf("x64lang %s\n", X64LANG_VERSION);
+            c->done = 1;
             return 0;
         }
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             usage();
+            c->done = 1;
+            return 0;
+        }
+        if (strcmp(arg, "--notice") == 0) {
+            /* Informational like --version/--help: the first one wins, so the
+             * rest of the command line is not parsed and cannot become an
+             * input file, a lift or a diagnostic. */
+            print_notice(argv[0]);
+            c->done = 1;
             return 0;
         }
         if (strcmp(arg, "--dump-symbols") == 0) {
-            dump = 1;
+            c->dump = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--dump-ir") == 0) {
+            c->dump_ir = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--stats") == 0) {
+            c->stats = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--lift-all") == 0) {
+            c->lift_all = 1;
             i++;
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
-            i++;
-            if (i >= argc) {
-                fprintf(stderr, "x64lang: -o needs a path\n");
+            int rc = need_arg(argc, i, "-o", "a path");
+            if (rc != 0)
+                return rc;
+            c->output = argv[i + 1];
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--lib") == 0) {
+            int rc = need_arg(argc, i, "--lib", "a path");
+            if (rc != 0)
+                return rc;
+            if (c->nlibs >= (u32)MODULE_MAX) {
+                fprintf(stderr,
+                        "x64lang: --lib: the program is limited to %u modules (MODULE_MAX)\n",
+                        (unsigned)MODULE_MAX);
                 return 2;
             }
-            output = argv[i];
+            c->libs[c->nlibs] = argv[i + 1];
+            c->nlibs++;
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--lib-path") == 0) {
+            int rc = need_arg(argc, i, "--lib-path", "a directory");
+            if (rc != 0)
+                return rc;
+            if (c->nlib_paths >= (u32)LIB_PATH_MAX) {
+                fprintf(stderr, "x64lang: --lib-path: at most %u directories (LIB_PATH_MAX)\n",
+                        (unsigned)LIB_PATH_MAX);
+                return 2;
+            }
+            c->lib_paths[c->nlib_paths] = argv[i + 1];
+            c->nlib_paths++;
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--cache-dir") == 0) {
+            int rc = need_arg(argc, i, "--cache-dir", "a directory");
+            if (rc != 0)
+                return rc;
+            if (c->cache_dir != 0) {
+                fprintf(stderr,
+                        "x64lang: --cache-dir given more than once ('%s' and '%s')\n",
+                        c->cache_dir, argv[i + 1]);
+                return 2;
+            }
+            c->cache_dir = argv[i + 1];
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--no-cache") == 0) {
+            c->no_cache = 1;
             i++;
             continue;
         }
@@ -95,45 +378,739 @@ int main(int argc, char **argv)
             fprintf(stderr, "x64lang: unknown option '%s' (try --help)\n", arg);
             return 2;
         }
-        if (input != 0) {
-            fprintf(stderr, "x64lang: more than one input file ('%s' and '%s')\n", input, arg);
+        if (c->input != 0) {
+            fprintf(stderr, "x64lang: more than one input file ('%s' and '%s')\n",
+                    c->input, arg);
             return 2;
         }
-        input = arg;
+        c->input = arg;
         i++;
     }
-    if (input == 0) {
+    if (c->input == 0) {
         usage();
         return 2;
     }
-    Elf e = {0};
-    x64.elf.load(&e, input) catch ex {
-        fprintf(stderr, "x64lang: %s: %s\n", input, ex.msg == 0 ? "cannot read ELF" : ex.msg);
-        return 1;
-    };
-    defer x64.elf.release(&e);
-    if (dump)
-        dump_symbols(&e);
-    if (output == 0) {
-        if (dump)
-            return 0;
-        fprintf(stderr, "x64lang: -o <out.ll> is required (try --help)\n");
-        return 2;
+    return 0;
+}
+
+/* Load and register every --lib DSO in command-line order. The Elf structs
+ * stay alive until after the lift because the linker's modules point into
+ * them; the caller's defer releases them on every path. */
+static int load_libs(Cli *c, Linker *lk, Elf *libs, u32 *nlib)
+{
+    u32 i = 0;
+    while (i < c->nlibs) {
+        if (load_elf(&libs[*nlib], c->libs[i]) != 0)
+            return 1;
+        *nlib = *nlib + 1;
+        x64.link.link_add_input(lk, &libs[*nlib - 1], c->libs[i], 1) catch ex {
+            return fail_input(c->input, "cannot add a DSO", ex.msg);
+        };
+        i++;
     }
+    return 0;
+}
+
+/* Release the --lib ELFs. Registered once with `defer`, so `n` is read at
+ * function exit, after every load that succeeded. */
+static void release_libs(Elf *libs, u32 n)
+{
+    u32 i = 0;
+    while (i < n) {
+        x64.elf.release(&libs[i]);
+        i++;
+    }
+}
+
+/* ---- lift cache (docs/m3-design.md 7.2-7.7) ----------------------------- */
+
+/* The on-disk lift cache only ever saves time. Its key is the canonical text
+ * of 7.4 (tool, ABI, one digest per linked module and --lift-all); a hit is
+ * re-validated against ir_sha256/ir_size before use; anything missing or
+ * mismatched counts as corrupt and falls back to a normal lift; and a write
+ * failure is one warning line, never a failed build. `--no-cache` turns all
+ * of it off, reads included. */
+enum CacheConst {
+    CACHE_HEX = 64,
+    CACHE_PATH_MAX = 4096,
+    CACHE_TEXT_MAX = 8192,
+    CACHE_MANIFEST_MAX = 16384,
+    CACHE_IR_MAX = 64 * 1024 * 1024,
+    CACHE_LINE_MAX = 192,
+};
+
+enum CacheState {
+    CACHE_OFF = 0,
+    CACHE_MISS = 1,
+    CACHE_HIT = 2,
+    CACHE_CORRUPT = 3,
+};
+
+/* One module's identity in the key and the manifest. `kind` is a string
+ * literal, so the struct stays plain data. */
+struct CacheInput {
+    const char *kind;               /* "build-id" or "sha256" */
+    char hex[CACHE_HEX + 1];
+};
+
+struct Cache {
+    char dir[CACHE_PATH_MAX];
+    char lift_dir[CACHE_PATH_MAX];
+    char ll_path[CACHE_PATH_MAX];
+    char man_path[CACHE_PATH_MAX];
+    char key[CACHE_HEX + 1];
+    struct CacheInput inputs[MODULE_MAX];
+    u32 nmod;
+    const char *main_kind;
+    char main_hex[CACHE_HEX + 1];
+    u8 *ll;                         /* cached IR bytes, owned until release */
+    u64 ll_size;
+    u64 stats[8];                   /* manifest stats, in --stats order */
+};
+
+/* Lowercase hex of a byte slice, at most 64 bytes (the build-id cap). */
+static void cache_hex(u8[:] bytes, char *out)
+{
+    static const char DIGITS[17] = "0123456789abcdef";
+    u64 i = 0;
+    while (i < bytes.len && i < (u64)CACHE_HEX) {
+        out[i * 2] = DIGITS[bytes[i] >> 4];
+        out[i * 2 + 1] = DIGITS[bytes[i] & 0x0f];
+        i++;
+    }
+    out[i * 2] = 0;
+}
+
+static void cache_sha256(u8[:] data, char out[CACHE_HEX + 1])
+{
+    Sha256 s = {0};
+    u8 digest[SHA256_SIZE] = {0};
+    sha256_init(&s);
+    sha256_update(&s, data);
+    sha256_final(&s, digest);
+    sha256_hex(digest, out);
+}
+
+/* The module's `<kind>:<hex>` half of a key line: its GNU build-id when it
+ * has one, else SHA-256 of the whole input file (already in Elf->raw). */
+static void cache_module_input(Elf *e, struct CacheInput *in)
+{
+    if (x64.elf.has_build_id(e)) {
+        in->kind = "build-id";
+        cache_hex(x64.elf.build_id(e), in->hex);
+        return;
+    }
+    in->kind = "sha256";
+    u8[:] raw = {e->raw, e->raw_len};
+    cache_sha256(raw, in->hex);
+}
+
+/* Append one NUL-terminated piece to a bounded text buffer. */
+static bool cache_add(char *out, usize cap, usize *at, const char *text)
+{
+    usize n = strlen(text);
+    if (*at >= cap || n >= cap - *at)
+        return 0;
+    memcpy(out + *at, text, n + 1);
+    *at += n;
+    return 1;
+}
+
+static bool cache_join(char *out, usize cap, const char *dir, const char *leaf)
+{
+    int n = snprintf(out, cap, "%s/lift/%s", dir, leaf);
+    return n > 0 && (usize)n < cap;
+}
+
+/* Build the lift key and the fixed entry paths. No user input ever becomes a
+ * file name: only cc->key (64 lowercase hex digits) does. */
+static bool cache_prepare(struct Cache *cc, const char *dir, Linker *lk,
+                          bool lift_all)
+{
+    usize dlen = strlen(dir);
+    if (dlen == 0 || dlen >= sizeof(cc->dir))
+        return 0;
+    if (lk->nmod == 0 || lk->nmod > (u32)MODULE_MAX)
+        return 0;
+    memcpy(cc->dir, dir, dlen + 1);
+
+    char text[CACHE_TEXT_MAX] = {0};
+    usize at = 0;
+    if (!cache_add(text, sizeof(text), &at, "x64lang-cache-v1\n"))
+        return 0;
+    if (!cache_add(text, sizeof(text), &at, "tool=0.4.0-m3\n"))
+        return 0;
+    if (!cache_add(text, sizeof(text), &at, "abi=3\n"))
+        return 0;
+    cc->nmod = lk->nmod;
+    u32 i = 0;
+    while (i < lk->nmod) {
+        cache_module_input(lk->mods[i].elf, &cc->inputs[i]);
+        char line[CACHE_LINE_MAX] = {0};
+        if (i == 0)
+            snprintf(line, sizeof(line), "main=%s:%s\n",
+                     cc->inputs[i].kind, cc->inputs[i].hex);
+        else
+            snprintf(line, sizeof(line), "lib=%s:%s\n",
+                     cc->inputs[i].kind, cc->inputs[i].hex);
+        if (!cache_add(text, sizeof(text), &at, line))
+            return 0;
+        i++;
+    }
+    char opt[CACHE_LINE_MAX] = {0};
+    snprintf(opt, sizeof(opt), "opt=lift_all=%d\n", lift_all ? 1 : 0);
+    if (!cache_add(text, sizeof(text), &at, opt))
+        return 0;
+
+    u8[:] canonical = {(u8 *)text, (u64)at};
+    cache_sha256(canonical, cc->key);
+    cc->main_kind = cc->inputs[0].kind;
+    memcpy(cc->main_hex, cc->inputs[0].hex, sizeof(cc->main_hex));
+
+    int n = snprintf(cc->lift_dir, sizeof(cc->lift_dir), "%s/lift", cc->dir);
+    if (n <= 0 || (usize)n >= sizeof(cc->lift_dir))
+        return 0;
+    char leaf[CACHE_HEX + 16] = {0};
+    snprintf(leaf, sizeof(leaf), "%s.ll", cc->key);
+    if (!cache_join(cc->ll_path, sizeof(cc->ll_path), cc->dir, leaf))
+        return 0;
+    snprintf(leaf, sizeof(leaf), "%s.manifest", cc->key);
+    if (!cache_join(cc->man_path, sizeof(cc->man_path), cc->dir, leaf))
+        return 0;
+    /* 0700 per 7.7; a failure here only turns the reads into misses and the
+     * writes into the usual warning, so it is not fatal. */
+    mkdir(cc->dir, 0700);
+    mkdir(cc->lift_dir, 0700);
+    return 1;
+}
+
+/* Read a regular file and NUL-terminate it. Symlinks and directories are
+ * rejected outright: the cache never trusts a path shape it did not create
+ * (7.7), and both the manifest and the .ll have non-zero sizes. */
+static bool cache_read_regular(const char *path, u8 **out, u64 *out_len, u64 max)
+{
+    struct stat st = {0};
+    if (lstat(path, &st) != 0)
+        return 0;
+    if (!S_ISREG(st.st_mode))
+        return 0;
+    if (st.st_size <= 0 || (u64)st.st_size > max)
+        return 0;
+    u64 n = (u64)st.st_size;
+    u8 *buf = malloc((usize)n + 1);
+    if (buf == 0)
+        return 0;
+    FILE *f = fopen(path, "rb");
+    if (f == 0) {
+        free(buf);
+        return 0;
+    }
+    usize got = (usize)fread(buf, 1, (usize)n, f);
+    int closed = fclose(f);
+    if (got != (usize)n || closed != 0) {
+        free(buf);
+        return 0;
+    }
+    buf[n] = 0;
+    *out = buf;
+    *out_len = n;
+    return 1;
+}
+
+/* A line iterator over the NUL-terminated manifest. Every line must end in
+ * '\n'; a short last line is corrupt rather than "close enough". */
+struct CacheLines {
+    char *text;
+    usize len;
+    usize at;
+};
+
+static bool cache_line(struct CacheLines *l, char **out)
+{
+    if (l->at >= l->len)
+        return 0;
+    char *start = l->text + l->at;
+    char *nl = strchr(start, '\n');
+    if (nl == 0)
+        return 0;
+    *nl = 0;
+    *out = start;
+    l->at = (usize)(nl - start) + l->at + 1;
+    return 1;
+}
+
+static bool cache_value(const char *line, const char *name, const char **out)
+{
+    usize n = strlen(name);
+    if (strncmp(line, name, n) != 0 || line[n] != ' ')
+        return 0;
+    *out = line + n + 1;
+    return 1;
+}
+
+static bool cache_dec(const char *s, u64 *out)
+{
+    if (s[0] == 0)
+        return 0;
+    u64 v = 0;
+    u32 i = 0;
+    while (s[i] != 0) {
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+        u64 d = (u64)(s[i] - '0');
+        if (v > (18446744073709551615 - d) / 10)
+            return 0;
+        v = v * 10 + d;
+        i++;
+    }
+    *out = v;
+    return 1;
+}
+
+static bool cache_hex64(const char *s)
+{
+    u32 i = 0;
+    while (i < (u32)CACHE_HEX) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return 0;
+        i++;
+    }
+    return s[CACHE_HEX] == 0;
+}
+
+static const char *const CACHE_STAT_NAMES[8] = {
+    "functions", "instructions", "syscalls", "traps",
+    "modules", "relocs", "exports", "dispatcher",
+};
+
+/* Parse one exact `stats a=<n> b=<n> c=<n> d=<n>` line. The field order is
+ * part of the format, so nothing else is accepted. */
+static bool cache_stats_line(const char *line, u32 row, u64 *out)
+{
+    if (strncmp(line, "stats ", 6) != 0)
+        return 0;
+    const char *p = line + 6;
+    u32 k = 0;
+    while (k < 4) {
+        const char *name = CACHE_STAT_NAMES[row * 4 + k];
+        usize n = strlen(name);
+        if (strncmp(p, name, n) != 0 || p[n] != '=')
+            return 0;
+        p += n + 1;
+        if (*p < '0' || *p > '9')
+            return 0;
+        u64 v = 0;
+        while (*p >= '0' && *p <= '9') {
+            u64 d = (u64)(*p - '0');
+            if (v > (18446744073709551615 - d) / 10)
+                return 0;
+            v = v * 10 + d;
+            p++;
+        }
+        out[k] = v;
+        if (k < 3) {
+            if (*p != ' ')
+                return 0;
+            p++;
+        }
+        k++;
+    }
+    return *p == 0;
+}
+
+/* Validate the whole manifest against this run: key, tool, ABI, lift_all,
+ * one input line per module in id order, then the two stats lines. */
+static bool cache_parse_manifest(struct Cache *cc, bool lift_all,
+                                 char ir_hex[CACHE_HEX + 1], u64 *ir_size)
+{
+    u8 *raw = 0;
+    u64 n = 0;
+    if (!cache_read_regular(cc->man_path, &raw, &n, CACHE_MANIFEST_MAX))
+        return 0;
+    defer free(raw);
+    struct CacheLines l = {(char *)raw, (usize)n, 0};
+    char *line = 0;
+    const char *value = 0;
+    if (!cache_line(&l, &line) || strcmp(line, "x64lang-lift-cache 1") != 0)
+        return 0;
+    if (!cache_line(&l, &line) || !cache_value(line, "key", &value)
+            || strcmp(value, cc->key) != 0)
+        return 0;
+    if (!cache_line(&l, &line) || strcmp(line, "tool 0.4.0-m3") != 0)
+        return 0;
+    if (!cache_line(&l, &line) || strcmp(line, "abi 3") != 0)
+        return 0;
+    if (!cache_line(&l, &line) || !cache_value(line, "ir_sha256", &value)
+            || !cache_hex64(value))
+        return 0;
+    memcpy(ir_hex, value, CACHE_HEX + 1);
+    if (!cache_line(&l, &line) || !cache_value(line, "ir_size", &value)
+            || !cache_dec(value, ir_size))
+        return 0;
+    if (!cache_line(&l, &line) || !cache_value(line, "lift_all", &value)
+            || strcmp(value, lift_all ? "1" : "0") != 0)
+        return 0;
+    u32 i = 0;
+    while (i < cc->nmod) {
+        char want[CACHE_LINE_MAX] = {0};
+        snprintf(want, sizeof(want), "input %u %s %s", (unsigned)i,
+                 cc->inputs[i].kind, cc->inputs[i].hex);
+        if (!cache_line(&l, &line) || strcmp(line, want) != 0)
+            return 0;
+        i++;
+    }
+    if (!cache_line(&l, &line) || !cache_stats_line(line, 0, &cc->stats[0]))
+        return 0;
+    if (!cache_line(&l, &line) || !cache_stats_line(line, 1, &cc->stats[4]))
+        return 0;
+    if (cache_line(&l, &line))
+        return 0;                   /* extra lines are not this format */
+    return 1;
+}
+
+/* Miss / hit / corrupt. An entry with neither file is a plain miss; any
+ * half-entry, unreadable file, wrong size or wrong SHA is corrupt. */
+static int cache_lookup(struct Cache *cc, bool lift_all)
+{
+    struct stat st = {0};
+    bool have_ll = lstat(cc->ll_path, &st) == 0;
+    bool have_man = lstat(cc->man_path, &st) == 0;
+    if (!have_ll && !have_man)
+        return CACHE_MISS;
+    if (!have_ll || !have_man)
+        return CACHE_CORRUPT;
+    char ir_hex[CACHE_HEX + 1] = {0};
+    u64 ir_size = 0;
+    if (!cache_parse_manifest(cc, lift_all, ir_hex, &ir_size))
+        return CACHE_CORRUPT;
+    u8 *ll = 0;
+    u64 ll_size = 0;
+    if (!cache_read_regular(cc->ll_path, &ll, &ll_size, CACHE_IR_MAX))
+        return CACHE_CORRUPT;
+    if (ll_size != ir_size) {
+        free(ll);
+        return CACHE_CORRUPT;
+    }
+    u8[:] view = {ll, ll_size};
+    char got[CACHE_HEX + 1] = {0};
+    cache_sha256(view, got);
+    if (strcmp(got, ir_hex) != 0) {
+        free(ll);
+        return CACHE_CORRUPT;
+    }
+    cc->ll = ll;
+    cc->ll_size = ll_size;
+    return CACHE_HIT;
+}
+
+static void cache_discard(struct Cache *cc)
+{
+    remove(cc->ll_path);
+    remove(cc->man_path);
+    if (cc->ll != 0)
+        free(cc->ll);
+    cc->ll = 0;
+    cc->ll_size = 0;
+}
+
+static void cache_release(struct Cache *cc)
+{
+    if (cc->ll != 0)
+        free(cc->ll);
+    cc->ll = 0;
+    cc->ll_size = 0;
+}
+
+static bool cache_write_bytes(const char *path, const char *p, u64 n)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == 0)
+        return 0;
+    bool ok = 1;
+    if (n != 0 && fwrite(p, 1, (usize)n, f) != (usize)n)
+        ok = 0;
+    if (fflush(f) != 0)
+        ok = 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    return ok;
+}
+
+static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
+                                u64 ir_size, u64 *stats, bool lift_all,
+                                char *out, usize cap)
+{
+    usize at = 0;
+    if (!cache_add(out, cap, &at, "x64lang-lift-cache 1\n"))
+        return 0;
+    char line[CACHE_LINE_MAX] = {0};
+    snprintf(line, sizeof(line), "key %s\n", cc->key);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    if (!cache_add(out, cap, &at, "tool 0.4.0-m3\n"))
+        return 0;
+    if (!cache_add(out, cap, &at, "abi 3\n"))
+        return 0;
+    snprintf(line, sizeof(line), "ir_sha256 %s\n", ir_hex);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    snprintf(line, sizeof(line), "ir_size %llu\n", (unsigned long long)ir_size);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    snprintf(line, sizeof(line), "lift_all %d\n", lift_all ? 1 : 0);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    u32 i = 0;
+    while (i < cc->nmod) {
+        snprintf(line, sizeof(line), "input %u %s %s\n", (unsigned)i,
+                 cc->inputs[i].kind, cc->inputs[i].hex);
+        if (!cache_add(out, cap, &at, line))
+            return 0;
+        i++;
+    }
+    snprintf(line, sizeof(line),
+             "stats functions=%llu instructions=%llu syscalls=%llu traps=%llu\n",
+             (unsigned long long)stats[0], (unsigned long long)stats[1],
+             (unsigned long long)stats[2], (unsigned long long)stats[3]);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    snprintf(line, sizeof(line),
+             "stats modules=%llu relocs=%llu exports=%llu dispatcher=%llu\n",
+             (unsigned long long)stats[4], (unsigned long long)stats[5],
+             (unsigned long long)stats[6], (unsigned long long)stats[7]);
+    return cache_add(out, cap, &at, line);
+}
+
+/* Write the .ll first and the manifest last, both through a pid-suffixed
+ * temporary and rename. Any failure removes the temporary and returns false;
+ * the caller warns once and keeps the in-memory IR. */
+static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
+                        Stats *st, bool lift_all)
+{
+    char ir_hex[CACHE_HEX + 1] = {0};
+    u8[:] view = {(u8 *)ir, ir_len};
+    cache_sha256(view, ir_hex);
+    u64 stats[8] = {0};
+    stats[0] = st->functions;
+    stats[1] = st->instructions;
+    stats[2] = st->syscalls;
+    stats[3] = st->traps;
+    stats[4] = st->modules;
+    stats[5] = st->relocs;
+    stats[6] = st->exports;
+    stats[7] = st->dispatcher;
+    char man[CACHE_TEXT_MAX] = {0};
+    if (!cache_manifest_text(cc, ir_hex, ir_len, stats, lift_all, man, sizeof(man)))
+        return 0;
+    char ll_tmp[CACHE_PATH_MAX] = {0};
+    char man_tmp[CACHE_PATH_MAX] = {0};
+    int n = snprintf(ll_tmp, sizeof(ll_tmp), "%s.tmp.%u", cc->ll_path,
+                     (unsigned)getpid());
+    if (n <= 0 || (usize)n >= sizeof(ll_tmp))
+        return 0;
+    n = snprintf(man_tmp, sizeof(man_tmp), "%s.tmp.%u", cc->man_path,
+                 (unsigned)getpid());
+    if (n <= 0 || (usize)n >= sizeof(man_tmp))
+        return 0;
+    if (!cache_write_bytes(ll_tmp, ir, ir_len)) {
+        remove(ll_tmp);
+        return 0;
+    }
+    if (rename(ll_tmp, cc->ll_path) != 0) {
+        remove(ll_tmp);
+        return 0;
+    }
+    if (!cache_write_bytes(man_tmp, man, (u64)strlen(man))) {
+        remove(man_tmp);
+        return 0;
+    }
+    if (rename(man_tmp, cc->man_path) != 0) {
+        remove(man_tmp);
+        return 0;
+    }
+    return 1;
+}
+
+/* The M2 stats line, with cache=/build_id= appended only when the cache was
+ * enabled (7.2/11.2). Without --cache-dir the line is byte-for-byte M2. */
+static void print_stats(u64 *v, int state, struct Cache *cc)
+{
+    fprintf(stderr,
+            "x64lang: stats functions=%llu instructions=%llu syscalls=%llu "
+            "traps=%llu modules=%llu relocs=%llu exports=%llu dispatcher=%llu",
+            (unsigned long long)v[0], (unsigned long long)v[1],
+            (unsigned long long)v[2], (unsigned long long)v[3],
+            (unsigned long long)v[4], (unsigned long long)v[5],
+            (unsigned long long)v[6], (unsigned long long)v[7]);
+    if (state != CACHE_OFF) {
+        const char *name = "miss";
+        if (state == CACHE_HIT)
+            name = "hit";
+        else if (state == CACHE_CORRUPT)
+            name = "corrupt";
+        char id[CACHE_HEX + 16] = {0};
+        if (strcmp(cc->main_kind, "sha256") == 0)
+            snprintf(id, sizeof(id), "sha256:%s", cc->main_hex);
+        else
+            snprintf(id, sizeof(id), "%s", cc->main_hex);
+        fprintf(stderr, " cache=%s build_id=%s", name, id);
+    }
+    fprintf(stderr, "\n");
+}
+
+/* -o for both the lifted and the cached path: same messages either way. */
+static int write_ir_path(const char *path, const char *p, u64 len)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == 0) {
+        fprintf(stderr, "x64lang: cannot open the output file: %s\n", path);
+        return 1;
+    }
+    bool ok = 1;
+    if (len != 0 && fwrite(p, 1, (usize)len, f) != (usize)len)
+        ok = 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok) {
+        fprintf(stderr, "x64lang: short write on the output file: %s\n", path);
+        return 1;
+    }
+    return 0;
+}
+
+static int run(Cli *c)
+{
+    Elf e = {0};
+    if (load_elf(&e, c->input) != 0)
+        return 1;
+    defer x64.elf.release(&e);
+
+    Linker lk = {0};
+    x64.link.link_init(&lk);
+    defer x64.link.link_release(&lk);
+    u32 i = 0;
+    while (i < c->nlib_paths) {
+        lk.lib_paths[i] = c->lib_paths[i];
+        i++;
+    }
+    lk.nlib_paths = c->nlib_paths;
+
+    x64.link.link_add_input(&lk, &e, c->input, 0) catch ex {
+        return fail_input(c->input, "cannot add the main module", ex.msg);
+    };
+
+    Elf libs[MODULE_MAX] = {0};
+    u32 nlib = 0;
+    defer release_libs(libs, nlib);
+    if (load_libs(c, &lk, libs, &nlib) != 0)
+        return 1;
+
+    if (c->output == 0 && !c->dump_ir && !c->dump)
+        return cli_error("-o <out.ll> is required (try --help)");
+
+    x64.link.link_resolve_needed(&lk) catch ex {
+        return fail_input(c->input, "cannot resolve DT_NEEDED", ex.msg);
+    };
+    x64.link.link_assign_bases(&lk) catch ex {
+        return fail_input(c->input, "cannot assign module bases", ex.msg);
+    };
+    x64.link.link_build_scope(&lk) catch ex {
+        return fail_input(c->input, "cannot build the global scope", ex.msg);
+    };
+    if (c->dump)
+        dump_program(&lk);
+    if (c->output == 0 && !c->dump_ir)
+        return 0;
+
     ir.Buf buf = {0};
     x64.ir.init(&buf, 65536) catch ex {
         fprintf(stderr, "x64lang: %s\n", ex.msg == 0 ? "out of memory" : ex.msg);
         return 1;
     };
     defer x64.ir.release(&buf);
-    x64.lift.lift(&e, &buf, input) catch ex {
-        fprintf(stderr, "x64lang: %s: %s\n", input, ex.msg == 0 ? "cannot lift" : ex.msg);
-        return 1;
-    };
-    x64.ir.write_file(&buf, output) catch ex {
-        fprintf(stderr, "x64lang: %s\n", ex.msg == 0 ? "cannot write output" : ex.msg);
-        return 1;
-    };
-    fprintf(stderr, "x64lang: wrote %s (%llu bytes of LLVM IR)\n", output, buf.len);
+    Stats st = {0};
+
+    /* The cache is opt-in and every failure degrades to a normal lift. The
+     * key is built after linking, from the modules themselves, so the same
+     * (program, --lib, contents, --lift-all) always addresses one entry. */
+    struct Cache cc = {0};
+    defer cache_release(&cc);
+    bool cache_on = c->cache_dir != 0 && !c->no_cache;
+    int state = CACHE_OFF;
+    if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all)) {
+        fprintf(stderr,
+                "x64lang: cache: cannot prepare a cache directory under %s; "
+                "continuing without it\n", c->cache_dir);
+        cache_on = 0;
+    }
+    if (cache_on) {
+        state = cache_lookup(&cc, c->lift_all);
+        if (state == CACHE_CORRUPT)
+            cache_discard(&cc);
+    }
+
+    const char *ir_text = 0;
+    u64 ir_len = 0;
+    if (state == CACHE_HIT) {
+        ir_text = (const char *)cc.ll;
+        ir_len = cc.ll_size;
+    } else {
+        x64.lift.lift_program(&lk, &buf, c->input, c->lift_all, &st) catch ex {
+            return fail_input(c->input, "cannot lift", ex.msg);
+        };
+        ir_text = buf.p;
+        ir_len = buf.len;
+    }
+    if (c->dump_ir) {
+        usize n = (usize)ir_len;
+        if (n != 0 && fwrite(ir_text, 1, n, stdout) != n) {
+            fprintf(stderr, "x64lang: short write on the IR dump\n");
+            return 1;
+        }
+    }
+    if (c->output != 0) {
+        if (write_ir_path(c->output, ir_text, ir_len) != 0)
+            return 1;
+        fprintf(stderr, "x64lang: wrote %s (%llu bytes of LLVM IR)\n",
+                c->output, ir_len);
+    }
+    if (cache_on && state != CACHE_HIT) {
+        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all))
+            fprintf(stderr,
+                    "x64lang: cache: cannot write an entry under %s; "
+                    "continuing without it\n", cc.dir);
+    }
+    if (c->stats) {
+        u64 stats[8] = {0};
+        if (state == CACHE_HIT) {
+            u32 k = 0;
+            while (k < 8) {
+                stats[k] = cc.stats[k];
+                k++;
+            }
+        } else {
+            stats[0] = st.functions;
+            stats[1] = st.instructions;
+            stats[2] = st.syscalls;
+            stats[3] = st.traps;
+            stats[4] = st.modules;
+            stats[5] = st.relocs;
+            stats[6] = st.exports;
+            stats[7] = st.dispatcher;
+        }
+        print_stats(stats, state, &cc);
+    }
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    Cli c = {0};
+    int rc = parse_args(argc, argv, &c);
+    if (rc != 0)
+        return rc;
+    if (c.done)
+        return 0;
+    return run(&c);
 }

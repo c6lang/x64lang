@@ -24,6 +24,7 @@ mkdir -p "$ROOT/build"
 # shellcheck disable=SC2086
 "$C6C" -I "$ROOT/src" -o "$ROOT/build/x64lang" \
     "$ROOT/src/main.c6" \
+    "$ROOT/src/hash.c6" \
     "$ROOT"/src/x64/*.c6
 
 # x64lift was this binary's name before the project moved into this repository.

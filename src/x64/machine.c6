@@ -1,0 +1,856 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/machine.c6 — lifter state and shared guest CPU-state IR helpers. */
+/* x64.machine: the state the lifter carries around, plus the IR helpers that
+ * read and write guest CPU state.
+ *
+ * `Lifter`, `Frame` and `Func` live here instead of in x64.lift so that the
+ * driver (x64.lift) and the per-instruction lowering (x64.lower) share one
+ * definition; the import graph is x64.lift -> x64.lower -> x64.machine and
+ * never cycles.
+ *
+ * Everything here is public on purpose: the other two modules call it as
+ * `x64.machine.<name>`. These helpers only append IR text; deciding what an
+ * instruction means is x64.lower's job.
+ */
+module x64.machine;
+
+#include <string.h>
+
+import x64.types;
+import x64.diag;
+import x64.elf;
+import x64.decode;
+import x64.ir;
+
+enum Const {
+    STACK_SIZE = 65536,
+    MAX_FUNCS = 128,
+    MAX_INSNS = 4096,
+    MAX_NAME = 96,
+    MAX_BLOB = 4 * 1024 * 1024,
+    /* Guest address windows appended by M1-2. Existing values never move:
+     * tests/run.sh pins the error-code segment, and these limits are part of
+     * the emitted layout constants. c6c enums are 32-bit, so the stack base
+     * (which needs 47 bits) is a function below instead of a member here. */
+    HEAP_BASE = 67108864,
+    HEAP_SIZE = 4194304,
+    MMAP_BASE = 83886080,
+    MMAP_SIZE = 16777216,
+};
+
+/* Base of the emulated guest stack. Kept out of `enum Const` because it does
+ * not fit in 32 bits; the lifter emits it as @x64_stack_base and runtime code
+ * reads that constant instead of repeating the number. */
+u64 stack_base(void)
+{
+    return 140737479966720;
+}
+
+enum Error {
+    OK = 0,
+    OOM = 1,
+    NO_TEXT = 2,
+    ENTRY = 3,
+    FUNC_RANGE = 4,
+    INSNS = 5,
+    CFG = 6,
+    TARGET = 7,
+    CALL = 8,
+    OVERLAP = 9,
+    TOO_MANY = 10,
+    TOO_BIG = 11,
+    BAD_SYM = 12,
+    /* M2 appends here and never renumbers: x64.lift's test pins the segment
+     * up to BAD_SYM, and every stage maps its own ids to diagnostics. */
+    PROGRAM = 13,
+    MODULE = 14,
+    FIXUP = 15,
+    DISPATCH = 16,
+};
+
+/* ---- code fixups ---------------------------------------------------------
+ *
+ * One Fixup per instruction that a code relocation (PC32/PLT32) patches. The
+ * lift driver's fixup pre-scan fills the array (calling x64.link.reloc_value
+ * for the value); x64.link itself never touches a Lifter. x64.lower and
+ * x64.machine only consume the result. This module deliberately does not
+ * import x64.link, which keeps the import graph acyclic and lets the linker
+ * and lifter tasks proceed in parallel (m2-design.md 5.3).
+ */
+enum FixupKind {
+    FX_NONE = 0,    /* no fixup: keep the decoded displacement/operand */
+    FX_ABS = 1,     /* value = absolute guest address (data/address constant) */
+    FX_FUNC = 2,    /* value = target function address, mod = defining module */
+    FX_RT = 3,      /* runtime symbol: value = trampoline ordinal */
+};
+
+struct Fixup {
+    u8 kind;        /* one of enum FixupKind */
+    u32 mod;        /* target module id for FX_FUNC; 0 for every other kind */
+    u64 value;      /* guest address (FX_ABS/FX_FUNC) or ordinal (FX_RT) */
+    /* Target symbol for FX_FUNC/FX_RT, copied by the driver's fixup pre-scan:
+     * sanitized, NUL-terminated and truncated to MAX_NAME - 1 bytes. Empty for
+     * FX_NONE/FX_ABS. x64.lower has no Linker and must not import x64.link, so
+     * it cannot look a cross-module target up in its Func table; the name
+     * travels here for func_ir_name instead. */
+    char name[MAX_NAME];
+};
+
+struct Func {
+    u64 addr;
+    u64 size;
+    char name[MAX_NAME];
+    /* Defining module id; 0 is the main program. Appended after the M1 fields
+     * so existing zero and positional initialisers keep their meaning. */
+    u32 mod;
+};
+
+/* Per-function emission state. SSA names are numbered per function, which
+ * keeps the output stable across runs (same input -> same bytes). */
+struct Frame {
+    u32 rip_p;
+    u32 flg_p;
+    u32 tmp;
+};
+
+/* Lift statistics, filled by the discovery pass and copied out through
+ * x64.lift.lift's out-parameter only after a successful lift. Counts cover the
+ * reachable functions only: exactly the code that ends up in the module. A
+ * trap is an instruction (ud2/int3), not the synthetic fell-off-end trap. */
+struct Stats {
+    u64 functions;
+    u64 instructions;
+    u64 syscalls;
+    u64 traps;
+    /* M2 program-level counters, appended so the M1 four never move. x64.lift
+     * fills them; main.c6 keeps printing only the M1 four until M2-6. */
+    u64 modules;
+    u64 relocs;
+    u64 exports;
+    u64 dispatcher;
+    u64 init_null;
+};
+
+struct Lifter {
+    Elf *elf;
+    ir.Buf *out;
+    Func *funcs;
+    u32 nfunc;
+    Insn *insns;
+    bool *leaders;
+    u32 ninsn;
+    u64 fn_addr;
+    u64 fn_end;
+    u64 entry;
+    Func *entry_func;
+    Frame fr;
+    Stats stats;
+    /* M2 state, appended so x64.lift's `Lifter l = {0}` keeps compiling.
+     * `mod` is the module being lifted; `fixups` is the driver's
+     * per-instruction fixup table for that module and `nfixup == 0` means
+     * "no table" (every consumer goes through fixup_at, which bounds-checks).
+     * `nmod` is the program's module count: 1 keeps the M1-compatible IR name
+     * shape, >= 2 selects the multi-module one (M2-4 sets it and M2-5 passes
+     * it to func_ir_name). There is no Linker* here on purpose: x64.machine
+     * must not import x64.link. */
+    u32 mod;
+    Fixup *fixups;
+    u32 nfixup;
+    u32 nmod;
+};
+
+/* ---- small helpers ------------------------------------------------------- */
+
+void!error line(Lifter *l, const char *s)
+{
+    try ir.line(l->out, s);
+}
+
+u32 tnew(Lifter *l)
+{
+    l->fr.tmp++;
+    return l->fr.tmp;
+}
+
+/* LLVM identifiers keep [A-Za-z0-9_.$-]; everything else becomes '_'. Guest
+ * symbols are attacker-controlled input, so this is a sanitizer, not a
+ * cosmetic step. */
+void sanitize(char *dst, const char *src, u32 cap)
+{
+    u32 i = 0;
+    u32 o = 0;
+    if (src == 0) {
+        dst[0] = 0;
+        return;
+    }
+    while (src[i] != 0 && o + 1 < cap) {
+        char c = src[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                  || c == '_' || c == '.' || c == '$' || c == '-';
+        dst[o] = ok ? c : '_';
+        o++;
+        i++;
+    }
+    if (o == 0) {
+        dst[0] = 'f';
+        o = 1;
+    }
+    dst[o] = 0;
+}
+
+/* ---- IR naming ----------------------------------------------------------- */
+
+/* Append `s` to an identifier under construction, stopping at cap - 1 bytes so
+ * the NUL always fits. Returns the new length; `out` is always terminated.
+ * `cap` must be at least 2, which func_ir_name enforces. */
+static u32 name_put(char *out, u32 cap, u32 n, const char *s)
+{
+    u32 i = 0;
+    while (s[i] != 0 && n + 1 < cap) {
+        out[n] = s[i];
+        n++;
+        i++;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* LLVM identifier for a lifted function (m2-design.md 4.4):
+ *
+ *   nmod == 1: x64_<16 lowercase hex>_<sanitized symbol>
+ *   nmod >= 2: x64_m<decimal mod>_<16 lowercase hex>_<sanitized symbol>
+ *
+ * The single-module spelling is byte-for-byte what x64.lift.emit_function
+ * produced in M1, so existing IR and its name assertions do not change. The
+ * result is truncated to cap - 1 bytes plus NUL and never fails: a guest
+ * symbol is attacker-controlled and may be arbitrarily long, but a shorter
+ * identifier stays valid and unique because the (module, address) prefix is.
+ * Requires cap >= 2; a smaller buffer is left empty and never written past. */
+void func_ir_name(char *out, u32 cap, u32 mod, u32 nmod, u64 addr, const char *symbol)
+{
+    if (out == 0)
+        return;
+    if (cap < 2) {
+        if (cap == 1)
+            out[0] = 0;
+        return;
+    }
+    /* sanitize() bounds the symbol to MAX_NAME; a NULL symbol would only leave
+     * the buffer empty there, so give it the same "f" fallback as "". */
+    char sym[MAX_NAME] = {0};
+    if (symbol == 0)
+        symbol = "f";
+    sanitize(sym, symbol, MAX_NAME);
+    u32 n = 0;
+    n = name_put(out, cap, n, "x64_");
+    if (nmod >= 2) {
+        n = name_put(out, cap, n, "m");
+        n = name_put(out, cap, n, ir.ref_u64((u64)mod));
+        n = name_put(out, cap, n, "_");
+    }
+    n = name_put(out, cap, n, ir.ref_hex(addr, 16));
+    n = name_put(out, cap, n, "_");
+    name_put(out, cap, n, sym);
+}
+
+Func *find_func_at(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->nfunc) {
+        if (l->funcs[i].addr == addr)
+            return &l->funcs[i];
+        i++;
+    }
+    return 0;
+}
+
+/* Instruction index whose address is exactly `addr`, or -1. Instructions are
+ * decoded in ascending order, so binary search is valid. */
+isize find_insn(Lifter *l, u64 addr)
+{
+    isize lo = 0;
+    isize hi = (isize)l->ninsn - 1;
+    while (lo <= hi) {
+        isize mid = lo + (hi - lo) / 2;
+        u64 a = l->insns[mid].addr;
+        if (a == addr)
+            return mid;
+        if (a < addr)
+            lo = mid + 1;
+        else
+            hi = mid - 1;
+    }
+    return -1;
+}
+
+/* ---- fixup access -------------------------------------------------------- */
+
+/* Insn.fixup's "no fixup" sentinel. A function for the same reason as
+ * stack_base: c6c enum members are 32-bit signed, so 0xffffffff cannot be an
+ * enum Const member. */
+u32 fixup_none(void)
+{
+    return 4294967295;
+}
+
+/* Fixup slot at `idx`, or NULL when there is no table or the index is out of
+ * range. M2-5 must turn a NULL where it expected a slot into a FIXUP error;
+ * an index supplied through Insn.fixup must never be used to index blindly. */
+Fixup *fixup_at(Lifter *l, u32 idx)
+{
+    if (l->fixups == 0 || idx >= l->nfixup)
+        return 0;
+    return &l->fixups[idx];
+}
+
+/* Validate the fixup index an instruction carries: fixup_none() ("none") is
+ * always acceptable, every other index must be inside the current table.
+ * Returns 1 for a usable index and 0 otherwise. */
+bool fixup_index(Lifter *l, u32 idx)
+{
+    if (idx == fixup_none())
+        return 1;
+    return l->fixups != 0 && idx < l->nfixup;
+}
+
+/* ---- emitted CPU state access -------------------------------------------- */
+
+u32!error gpr_ptr(Lifter *l, u8 reg)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr %x64.state, ptr %st,");
+    try line(l, f" i32 0, i32 0, i64 {(int)reg}");
+    return t;
+}
+
+/* Register read, widened to i64. 32-bit and smaller reads model the
+ * architectural value of the sub-register, not the whole GPR. */
+u32!error load_reg(Lifter *l, u8 reg, u8 size)
+{
+    u32 p = try gpr_ptr(l, reg);
+    if (size >= 8) {
+        u32 t = tnew(l);
+        try line(l, f"  {ir.ref_tmp(t)} = load i64, ptr {ir.ref_tmp(p)}");
+        return t;
+    }
+    u32 raw = tnew(l);
+    try line(l, f"  {ir.ref_tmp(raw)} = load {ir.ref_ty(size)}, ptr {ir.ref_tmp(p)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(raw)} to i64");
+    return t;
+}
+
+/* Register write from an i64-typed SSA value. 32-bit writes zero the upper
+ * half (x86-64 semantics); 8/16-bit writes merge into the existing value. */
+void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
+{
+    u32 p = try gpr_ptr(l, reg);
+    if (size >= 8) {
+        try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
+        return;
+    }
+    if (size == 4) {
+        u32 t = tnew(l);
+        try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(val)}, 4294967295");
+        try line(l, f"  store i64 {ir.ref_tmp(t)}, ptr {ir.ref_tmp(p)}");
+        return;
+    }
+    u64 mask = size == 2 ? 65535 : 255;
+    u64 keep = ~mask;
+    ir.ref_u64(mask);
+    ir.ref_u64(keep);
+    u32 old = tnew(l);
+    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(p)}");
+    u32 lo = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lo)} = and i64 {ir.ref_tmp(val)}, {ir.ref_u64(mask)}");
+    u32 hi = tnew(l);
+    try line(l, f"  {ir.ref_tmp(hi)} = and i64 {ir.ref_tmp(old)}, {ir.ref_u64(keep)}");
+    u32 comb = tnew(l);
+    try line(l, f"  {ir.ref_tmp(comb)} = or i64 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
+    try line(l, f"  store i64 {ir.ref_tmp(comb)}, ptr {ir.ref_tmp(p)}");
+}
+
+/* Guest effective address of a memory operand, as an i64 SSA value. LEA uses
+ * this directly (no load, no x64_addr call). */
+u32!error mem_addr(Lifter *l, Insn *ins, Operand *op)
+{
+    i64 disp = op->disp;
+    if (op->rip)
+        disp += (i64)(ins->addr + (u64)ins->len);
+    bool have = 0;
+    u32 acc = 0;
+    if (op->reg != REG_NONE) {
+        acc = try load_reg(l, op->reg, 8);
+        have = 1;
+    }
+    if (op->index != REG_NONE) {
+        u32 idx = try load_reg(l, op->index, 8);
+        if (op->scale != 1) {
+            u32 s = tnew(l);
+            try line(l, f"  {ir.ref_tmp(s)} = mul i64 {ir.ref_tmp(idx)}, {(int)op->scale}");
+            idx = s;
+        }
+        if (!have) {
+            acc = idx;
+            have = 1;
+        } else {
+            u32 s = tnew(l);
+            try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_tmp(idx)}");
+            acc = s;
+        }
+    }
+    if (!have) {
+        u32 s = tnew(l);
+        try line(l, f"  {ir.ref_tmp(s)} = add i64 0, {ir.ref_i64(disp)}");
+        return s;
+    }
+    if (disp != 0) {
+        u32 s = tnew(l);
+        try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_i64(disp)}");
+        acc = s;
+    }
+    return acc;
+}
+
+/* Guest address -> host pointer through @x64_addr at a real access width.
+ * Validation needs the width as well as the base address: a 4-byte access at
+ * window_size - 1 is valid while an 8-byte access there is not. */
+u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)},");
+    try line(l, f" i64 {ir.ref_u64(width)})");
+    return t;
+}
+
+u32!error mem_ptr(Lifter *l, Insn *ins, Operand *op)
+{
+    u32 addr = try mem_addr(l, ins, op);
+    return checked_ptr(l, addr, (u64)op->size);
+}
+
+u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
+{
+    u32 p = try mem_ptr(l, ins, op);
+    u8 size = op->size;
+    if (size >= 8) {
+        u32 t = tnew(l);
+        try line(l, f"  {ir.ref_tmp(t)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
+        return t;
+    }
+    u32 raw = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(raw)} = load volatile {ir.ref_ty(size)},");
+    try line(l, f" ptr {ir.ref_tmp(p)}, align 1");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(raw)} to i64");
+    return t;
+}
+
+/* Defined below with the dispatcher/SMC helpers; store_mem routes every guest
+ * store through it, so it needs a declaration before its definition. */
+u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp);
+
+/* Host pointer for one guest write of `op->size` bytes. @x64_store_addr
+ * validates the guest window and runs the self-modifying-code check, so both
+ * the plain stores below and the M4 atomic RMWs in x64.lower resolve their
+ * destination here and never through @x64_addr: the returned pointer is the
+ * only one a guest write may use. */
+u32!error store_ptr(Lifter *l, Insn *ins, Operand *op)
+{
+    u32 addr = try mem_addr(l, ins, op);
+    u32 w = tnew(l);
+    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, {(int)op->size}");
+    return emit_store_addr_call(l, addr, w);
+}
+
+/* A guest store resolves its destination through @x64_store_addr, which runs
+ * the self-modifying-code check before anything is written (m2-design.md 3.5
+ * and 9.3). The width travels as an SSA value, not a literal, because that is
+ * what the frozen ptr(ptr %st, i64 %addr, i64 %width) signature takes. */
+void!error store_mem(Lifter *l, Insn *ins, Operand *op, u32 val)
+{
+    u8 size = op->size;
+    u32 p = try store_ptr(l, ins, op);
+    if (size >= 8) {
+        try line(l, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 1");
+        return;
+    }
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(val)} to {ir.ref_ty(size)}");
+    try ir.put(l->out, f"  store volatile {ir.ref_ty(size)} {ir.ref_tmp(t)},");
+    try line(l, f" ptr {ir.ref_tmp(p)}, align 1");
+}
+
+/* Value of a decoded operand as an i64-typed SSA value. Immediates are
+ * materialised so every consumer can treat operands uniformly. */
+u32!error operand_val(Lifter *l, Insn *ins, Operand *op)
+{
+    if (op->kind == K_REG)
+        return load_reg(l, op->reg, op->size);
+    if (op->kind == K_MEM)
+        return load_mem(l, ins, op);
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = add i64 0, {ir.ref_u64(op->imm)}");
+    return t;
+}
+
+void!error store_operand(Lifter *l, Insn *ins, Operand *op, u32 val)
+{
+    if (op->kind == K_REG) {
+        try store_reg(l, op->reg, op->size, val);
+        return;
+    }
+    try store_mem(l, ins, op, val);
+}
+
+/* Narrow an i64 value to the operand width for arithmetic and flags. */
+u32!error to_w(Lifter *l, u32 v, u8 size)
+{
+    if (size >= 8)
+        return v;
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to {ir.ref_ty(size)}");
+    return t;
+}
+
+u32!error from_w(Lifter *l, u32 v, u8 size)
+{
+    if (size >= 8)
+        return v;
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(v)} to i64");
+    return t;
+}
+
+/* ---- flags --------------------------------------------------------------- */
+
+/* i1 constant false, materialised so flag consumers can share one shape. */
+u32!error flag_false(Lifter *l)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = icmp eq i1 true, false");
+    return t;
+}
+
+u32!error flag_bit(Lifter *l, u64 mask)
+{
+    u32 f = tnew(l);
+    try line(l, f"  {ir.ref_tmp(f)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
+    u32 m = tnew(l);
+    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(f)}, {ir.ref_u64(mask)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = icmp ne i64 {ir.ref_tmp(m)}, 0");
+    return t;
+}
+
+/* Replace CF/PF/ZF/SF/OF in %rflags with the given i1 values. Other bits
+ * (DF/IF/...) are inherited from the entry value: M0 does not model them
+ * because nothing in the lifted subset reads them. */
+void!error flags_commit(Lifter *l, u32 zf, u32 sf, u32 cf, u32 of, u32 pf, bool keep_cf)
+{
+    i64 clear = keep_cf ? -2245 : -2246;   /* ~(CF|PF|ZF|SF|OF), CF optional */
+    u32 old = tnew(l);
+    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
+    u32 kept = tnew(l);
+    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(old)}, {ir.ref_i64(clear)}");
+    u32 zs = tnew(l);
+    try line(l, f"  {ir.ref_tmp(zs)} = select i1 {ir.ref_tmp(zf)}, i64 64, i64 0");
+    u32 ss = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ss)} = select i1 {ir.ref_tmp(sf)}, i64 128, i64 0");
+    u32 os = tnew(l);
+    try line(l, f"  {ir.ref_tmp(os)} = select i1 {ir.ref_tmp(of)}, i64 2048, i64 0");
+    u32 ps = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ps)} = select i1 {ir.ref_tmp(pf)}, i64 4, i64 0");
+    u32 acc = tnew(l);
+    try line(l, f"  {ir.ref_tmp(acc)} = or i64 {ir.ref_tmp(zs)}, {ir.ref_tmp(ss)}");
+    u32 acc2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(acc2)} = or i64 {ir.ref_tmp(acc)}, {ir.ref_tmp(os)}");
+    u32 acc3 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(acc3)} = or i64 {ir.ref_tmp(acc2)}, {ir.ref_tmp(ps)}");
+    if (!keep_cf) {
+        u32 cs = tnew(l);
+        try line(l, f"  {ir.ref_tmp(cs)} = select i1 {ir.ref_tmp(cf)}, i64 1, i64 0");
+        u32 acc4 = tnew(l);
+        try line(l, f"  {ir.ref_tmp(acc4)} = or i64 {ir.ref_tmp(acc3)}, {ir.ref_tmp(cs)}");
+        acc3 = acc4;
+    }
+    u32 fin = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fin)} = or i64 {ir.ref_tmp(acc3)}, {ir.ref_tmp(kept)}");
+    try line(l, f"  store i64 {ir.ref_tmp(fin)}, ptr {ir.ref_tmp(l->fr.flg_p)}");
+}
+
+/* PF counts the parity of the low byte: even parity -> PF = 1. */
+u32!error parity_of(Lifter *l, u32 rw, u8 size)
+{
+    u32 low = rw;
+    if (size != 1) {
+            u32 t = tnew(l);
+        try line(l, f"  {ir.ref_tmp(t)} = trunc {ir.ref_ty(size)} {ir.ref_tmp(rw)} to i8");
+        low = t;
+    }
+    u32 pop = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pop)} = call i8 @llvm.ctpop.i8(i8 {ir.ref_tmp(low)})");
+    u32 one = tnew(l);
+    try line(l, f"  {ir.ref_tmp(one)} = and i8 {ir.ref_tmp(pop)}, 1");
+    u32 pf = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pf)} = icmp eq i8 {ir.ref_tmp(one)}, 0");
+    return pf;
+}
+
+/* ---- ALU ---------------------------------------------------------------- */
+
+/* One binary IR operation. The statement is built from two fragments because a
+ * single source line would exceed the 100 column limit (coding-style 3); the
+ * emitted IR is still exactly one line. */
+void!error emit_bin(Lifter *l, const char *op, u8 size, u32 dst, u32 a, u32 b)
+{
+    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = {op} {ir.ref_ty(size)} {ir.ref_tmp(a)}");
+    try line(l, f", {ir.ref_tmp(b)}");
+}
+
+/* `icmp <pred> <ty> <a>, <b>` with both operands as SSA values. */
+void!error emit_icmp(Lifter *l, const char *pred, u8 size, u32 dst, u32 a, u32 b)
+{
+    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} {ir.ref_tmp(a)}");
+    try line(l, f", {ir.ref_tmp(b)}");
+}
+
+/* `icmp <pred> <ty> <a>, 0` -- the compare-against-zero shape used by flags. */
+void!error emit_icmp0(Lifter *l, const char *pred, u8 size, u32 dst, u32 a)
+{
+    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} ");
+    try line(l, f"{ir.ref_tmp(a)}, 0");
+}
+
+/* One atomic read-modify-write of guest memory, emitting
+ * `%dst = atomicrmw <op> ptr %ptr, <ty> %val seq_cst` and yielding the value
+ * the slot held before the operation. The pointer must come from store_ptr
+ * (validated and SMC-checked), %val must already be W-bit typed, and `dst` is
+ * a fresh temp the caller allocated; xchg consumes the result, the locked ALU
+ * forms only need the side effect and read the flags from their own copy of
+ * the result. seq_cst is exactly the ordering LOCK and the implicit xchg lock
+ * imply on x86-64. `align` is left implicit: LLVM then requires the natural
+ * alignment of <ty>, which is why unaligned guest atomics stay a documented
+ * limitation instead of being silently miscompiled. */
+void!error emit_atomic_rmw(Lifter *l, const char *op, u8 size, u32 dst, u32 ptr, u32 val)
+{
+    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = atomicrmw {op} ptr {ir.ref_tmp(ptr)},");
+    try line(l, f" {ir.ref_ty(size)} {ir.ref_tmp(val)} seq_cst");
+}
+
+/* ---- control-flow helpers ------------------------------------------------ */
+
+void!error branch_to(Lifter *l, u64 target)
+{
+    try line(l, f"  br label %{ir.ref_label(target)}");
+}
+
+void!error branch_cond(Lifter *l, u32 cond, u64 t, u64 f)
+{
+    try line(l, f"  br i1 {ir.ref_tmp(cond)}, label %{ir.ref_label(t)}, label %{ir.ref_label(f)}");
+}
+
+/* Trap for guest control flow that leaves the lifted code: the lifter refuses
+ * to guess what the bytes after a function would have done. */
+void!error emit_trap(Lifter *l, u64 where)
+{
+    try line(l, f"  call void @__x64_trap(i64 {ir.ref_u64(where)}, i64 1)");
+    try line(l, "  unreachable");
+}
+
+/* ---- dispatcher and SMC -------------------------------------------------- */
+
+/* Indirect call/jmp: the runtime dispatcher switches on the guest target and
+ * calls the matching lifted function with the same %st (m2-design.md 6.4).
+ * The frozen signature is @__x64_call(i64 %target, ptr %st): the target comes
+ * first, the state second. The callee never returns normally -- an unknown
+ * target traps -- so no fall-through code may follow this call and M2-5 owns
+ * the trap itself. */
+void!error emit_dispatch_call(Lifter *l, u32 target_tmp)
+{
+    try line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(target_tmp)}, ptr %st)");
+}
+
+/* Resolve a guest store address and run the self-modifying-code check that
+ * lives in @x64_store_addr (m2-design.md 3.5 and 9.3). The frozen signature is
+ * ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width): %st is the first
+ * argument because the SMC diagnostic reads rip from the guest state. The
+ * driver stores through the returned host pointer, and the returned tmp number
+ * is the fresh one used in that store; the caller decides its width. */
+u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_store_addr(ptr %st,");
+    try line(l, f" i64 {ir.ref_tmp(addr_tmp)}, i64 {ir.ref_tmp(width_tmp)})");
+    return t;
+}
+
+/* ---- tests ---------------------------------------------------------------- */
+
+test "符号名净化成合法 LLVM 标识符" {
+    char a[32] = {0};
+    char b[32] = {0};
+    char c[32] = {0};
+    x64.machine.sanitize(a, "puts@plt", 32);
+    if (strcmp(a, "puts_plt") != 0)
+        return err(1, "an '@' must become '_'");
+    x64.machine.sanitize(b, "", 32);
+    if (strcmp(b, "f") != 0)
+        return err(2, "an empty name must fall back to 'f'");
+    x64.machine.sanitize(c, "_start.1", 32);
+    if (strcmp(c, "_start.1") != 0)
+        return err(3, "'.' and digits are legal and must be kept");
+    return 0;
+}
+
+test "函数 IR 名：单模块/多模块格式、净化与截断" {
+    char a[MAX_NAME] = {0};
+    char b[MAX_NAME] = {0};
+    char c[MAX_NAME] = {0};
+    const char *none = 0;
+    x64.machine.func_ir_name(a, MAX_NAME, 0, 1, 0x401000, "add");
+    if (strcmp(a, "x64_0000000000401000_add") != 0)
+        return err(1, "single-module names must keep the M1 spelling");
+    x64.machine.func_ir_name(b, MAX_NAME, 2, 3, 0x401000, "add");
+    if (strcmp(b, "x64_m2_0000000000401000_add") != 0)
+        return err(2, "multi-module names must carry the decimal module id");
+    x64.machine.func_ir_name(c, MAX_NAME, 0, 1, 0x401000, "foo bar@baz");
+    if (strcmp(c, "x64_0000000000401000_foo_bar_baz") != 0)
+        return err(3, "illegal identifier bytes must become '_'");
+    x64.machine.func_ir_name(c, MAX_NAME, 0, 1, 0x401000, none);
+    if (strcmp(c, "x64_0000000000401000_f") != 0)
+        return err(4, "a NULL symbol must fall back to 'f'");
+    x64.machine.func_ir_name(c, MAX_NAME, 0, 1, 0x401000, "");
+    if (strcmp(c, "x64_0000000000401000_f") != 0)
+        return err(5, "an empty symbol must fall back to 'f'");
+    char sym[201] = {0};
+    u32 i = 0;
+    while (i < 200) {
+        sym[i] = 'a';
+        i++;
+    }
+    char out[MAX_NAME + 8] = {0};
+    memset(out, 'X', sizeof(out));
+    x64.machine.func_ir_name(out, MAX_NAME, 0, 1, 0x401000, sym);
+    if (strlen(out) != (usize)(MAX_NAME - 1))
+        return err(6, "a long symbol must be truncated to cap - 1 bytes");
+    if (out[MAX_NAME - 1] != 0)
+        return err(7, "the truncated name must end in a NUL");
+    if (out[MAX_NAME] != 'X')
+        return err(8, "bytes past the cap must not be touched");
+    return 0;
+}
+
+test "fixup_at/fixup_index 拒绝空表与越界索引" {
+    Lifter l = {0};
+    if (x64.machine.fixup_at(&l, 0) != 0)
+        return err(1, "a NULL table must yield NULL for index 0");
+    if (!x64.machine.fixup_index(&l, x64.machine.fixup_none()))
+        return err(2, "0xffffffff means 'no fixup' and must be accepted");
+    if (x64.machine.fixup_index(&l, 0))
+        return err(3, "a NULL table must reject index 0");
+    Fixup fx[2] = {0};
+    fx[0].kind = x64.machine.FX_ABS;
+    fx[0].value = 0x401000;
+    fx[1].kind = x64.machine.FX_FUNC;
+    fx[1].mod = 3;
+    fx[1].value = 0x10000000;
+    x64.machine.sanitize(fx[1].name, "add", MAX_NAME);
+    l.fixups = &fx[0];
+    l.nfixup = 2;
+    Fixup *got = x64.machine.fixup_at(&l, 1);
+    if (got == 0)
+        return err(4, "a valid index must return the matching slot");
+    if (got->kind != (int)x64.machine.FX_FUNC || got->mod != 3)
+        return err(5, "the slot must be the one the index names");
+    if (strcmp(got->name, "add") != 0)
+        return err(6, "FX_FUNC must carry the sanitized target symbol");
+    if (x64.machine.fixup_at(&l, 2) != 0)
+        return err(7, "idx == nfixup must be rejected");
+    if (x64.machine.fixup_at(&l, x64.machine.fixup_none()) != 0)
+        return err(8, "0xffffffff must not wrap into the table");
+    if (!x64.machine.fixup_index(&l, 0) || x64.machine.fixup_index(&l, 2))
+        return err(9, "the index validator must agree with fixup_at");
+    return 0;
+}
+
+test "Fixup 名字段与 Lifter.nmod 的 M2 契约" {
+    Fixup zero = {0};
+    if (zero.name[0] != 0)
+        return err(1, "a zero-initialised Fixup must have an empty name");
+    char sym[201] = {0};
+    u32 i = 0;
+    while (i < 200) {
+        sym[i] = 'a';
+        i++;
+    }
+    Fixup named = {0};
+    x64.machine.sanitize(named.name, sym, MAX_NAME);
+    if (strlen(named.name) != (usize)(MAX_NAME - 1))
+        return err(2, "a long symbol must be truncated to MAX_NAME - 1 bytes");
+    if (named.name[MAX_NAME - 1] != 0)
+        return err(3, "the truncated name must stay NUL-terminated");
+    Lifter l = {0};
+    if (l.nmod != 0)
+        return err(4, "a zero-initialised Lifter must report nmod == 0");
+    l.nmod = 3;
+    if (l.nmod != 3)
+        return err(5, "the driver must be able to set the module count");
+    return 0;
+}
+
+test "错误码段与 dispatcher/SMC 辅助契约" {
+    int m1[13] = {
+        (int)x64.machine.OK, (int)x64.machine.OOM, (int)x64.machine.NO_TEXT,
+        (int)x64.machine.ENTRY, (int)x64.machine.FUNC_RANGE, (int)x64.machine.INSNS,
+        (int)x64.machine.CFG, (int)x64.machine.TARGET, (int)x64.machine.CALL,
+        (int)x64.machine.OVERLAP, (int)x64.machine.TOO_MANY, (int)x64.machine.TOO_BIG,
+        (int)x64.machine.BAD_SYM,
+    };
+    /* c6c gives a module's error ids a slot base (docs/modules.md M5), so the
+     * id is base + ordinal; only 0 stays exactly 0. Check the ordinals. */
+    u32 base = (u32)x64.machine.OOM - 1;
+    if (m1[0] != 0)
+        return err(1, "OK must be exactly zero, not a slotted id");
+    u32 i = 1;
+    while (i < 13) {
+        if ((u32)m1[i] - base != i)
+            return err(2, "the M1 error segment must stay 1..12");
+        i++;
+    }
+    if ((u32)x64.machine.PROGRAM - base != 13)
+        return err(3, "PROGRAM must follow BAD_SYM");
+    if ((u32)x64.machine.MODULE - base != 14)
+        return err(4, "MODULE must follow PROGRAM");
+    if ((u32)x64.machine.FIXUP - base != 15)
+        return err(5, "FIXUP must follow MODULE");
+    if ((u32)x64.machine.DISPATCH - base != 16)
+        return err(6, "DISPATCH must follow FIXUP");
+    ir.Buf b = {0};
+    x64.ir.init(&b, 256) catch ex {
+        return err(7, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    x64.machine.emit_dispatch_call(&l, 7) catch ex {
+        x64.ir.release(&b);
+        return err(8, "emit_dispatch_call must not fail on a live buffer");
+    };
+    bool dispatch_ok = strcmp(b.p, "  call void @__x64_call(i64 %t7, ptr %st)\n") == 0;
+    b.len = 0;
+    b.p[0] = 0;
+    u32 t = x64.machine.emit_store_addr_call(&l, 3, 8) catch ex {
+        x64.ir.release(&b);
+        return err(9, "emit_store_addr_call must not fail on a live buffer");
+    };
+    bool store_ok = strcmp(b.p, "  %t1 = call ptr @x64_store_addr(ptr %st, i64 %t3,"
+                                 " i64 %t8)\n") == 0;
+    x64.ir.release(&b);
+    if (!dispatch_ok)
+        return err(10, "the dispatcher call must pass the target tmp then %st");
+    if (t != 1)
+        return err(11, "the helper must return the fresh tmp number");
+    if (!store_ok)
+        return err(12, "the store helper must emit the frozen @x64_store_addr line");
+    return 0;
+}

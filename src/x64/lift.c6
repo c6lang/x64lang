@@ -1,29 +1,30 @@
 /* SPDX-License-Identifier: MIT */
 /* src/x64/lift.c6 — x86-64 machine code to LLVM IR translation. */
-/* x64.lift: x86-64 machine code -> LLVM IR.
+/* x64.lift: x86-64 machine code -> LLVM IR for a whole program.
  *
- * Model (see docs/semantics.md for the full contract):
+ * This is the M2 driver. x64.elf read the images and x64.link resolved the
+ * modules; this file seeds the reachable set, pre-scans code relocations into
+ * the x64.machine fixup table, and emits exactly one LLVM module:
  *
- *   - The guest CPU state is one explicit aggregate,
- *     %x64.state = type { [16 x i64], i64, i64 } (GPRs, rip, rflags), held in
- *     an alloca owned by @_start. Every guest register access is a real
- *     `load`/`store` against that aggregate; nothing is kept in host registers
- *     behind LLVM's back, so guest state is inspectable and optimisable.
- *   - Guest memory is two globals: @x64_mem (the ELF image, at image_base) and
- *     @x64_stack. `@x64_addr(i64)` turns a guest address into a host pointer or
- *     traps, and all guest loads/stores go through it, so an out-of-range
- *     access is a diagnosed trap instead of a host segfault.
- *   - Guest `call`/`ret` become LLVM `call`/`ret` between lifted functions:
- *     the guest's own rsp is *not* used for return addresses. This is a
- *     documented M0 deviation; code that reads its return address off the
- *     stack needs the M2 dispatcher.
- *   - Flags are computed explicitly (ZF/SF/CF/OF/PF) and committed to
- *     %rflags; `jcc` reads them back and becomes a real conditional branch.
- *   - Syscalls become calls to the runtime's @__x64_syscall, whose result is
- *     written back to rax. The runtime is the only host-specific part.
+ *   - every module image gets its own guest window (`@x64_mem` for the main
+ *     program, `@x64_mod_<id>` for each DSO) and `@x64_addr` walks them in
+ *     module-id order before stack/heap/mmap/rt;
+ *   - every guest store goes through `@x64_store_addr`, which traps before
+ *     writing a byte that belongs to a lifted instruction (`@__x64_smc`);
+ *   - `@x64_load_image` copies the PT_LOAD bytes, `@x64_apply_relocs` applies
+ *     the data relocations, and `@__x64_call` dispatches indirect guest
+ *     branches to the lifted function or runtime trampoline at the target
+ *     address -- anything else is a reason-4 trap;
+ *   - `@x64_init_module`/`@x64_fini_module` run DT_INIT/DT_FINI and the
+ *     init/fini arrays; `@_start` calls `@x64_init_program`, the main program
+ *     entry, then `@x64_fini_program`.
  *
- * Every failure is a structured error naming the guest address and the bytes,
- * so a partially supported binary fails loudly instead of producing wrong IR.
+ * The emission order is fixed (docs/m2-design.md 2.5), so the same input
+ * always produces byte-identical IR. Nothing here prints, writes a file or
+ * allocates anything the caller owns: a failed lift leaves no partial `.ll`.
+ *
+ * The one-module wrapper `lift()` keeps the M1 CLI and its tests unchanged
+ * until M2-6 switches the CLI to `lift_program`.
  */
 module x64.lift;
 
@@ -31,796 +32,2623 @@ module x64.lift;
 #include <stdlib.h>
 #include <string.h>
 
+/* x64.decode and x64.ir are inlined here through x64.machine and x64.lower.
+ * They are not imported directly because c6c textually re-inlines every
+ * import and re-registers its test blocks in a fixed 512-entry table: the
+ * redundant copies would otherwise push lift.c6's own tests out of
+ * `c6c -test`. The omitted modules still run as their own command-line files. */
 import x64.types;
 import x64.diag;
 import x64.elf;
-import x64.decode;
-import x64.ir;
+import x64.link;
+import x64.machine;
+import x64.lower;
 
-enum Const {
-    STACK_SIZE = 65536,
-    MAX_FUNCS = 128,
-    MAX_INSNS = 4096,
-    MAX_NAME = 96,
-    MAX_BLOB = 4 * 1024 * 1024,
+/* ---- driver state -------------------------------------------------------- */
+
+enum LiftConst {
+    LF_MAX_FUNCS_TOTAL = 512,       /* m2-design.md 6.4 */
+    LF_RT_TRAMP_OFF = 4096,         /* 0x1000, appendix B */
+    LF_RT_TRAMP_STRIDE = 16,
+    LF_INITFN_MAX = 128,
+    LF_KIND_FUNC = 1,               /* @x64_sym_kind values */
+    LF_KIND_OBJECT = 2,
+    /* ELF64 constants x64.elf/x64.link do not export. */
+    LF_ET_DYN = 3,
+    LF_PF_X = 1,
+    LF_SHN_UNDEF = 0,
+    LF_SHN_ABS = 65521,
+    LF_STT_OBJECT = 1,
+    LF_STT_FUNC = 2,
+    LF_STB_GLOBAL = 1,
+    LF_STB_WEAK = 2,
+    LF_STV_DEFAULT = 0,
+    LF_R_64 = 1,
+    LF_R_PC32 = 2,
+    LF_R_PLT32 = 4,
+    LF_R_COPY = 5,
+    LF_R_GLOB_DAT = 6,
+    LF_R_JUMP_SLOT = 7,
+    LF_R_RELATIVE = 8,
+    LF_R_32 = 10,
+    LF_R_32S = 11,
+    LF_R_PC64 = 24,
 };
 
-enum Error {
-    OK = 0,
-    OOM = 1,
-    NO_TEXT = 2,
-    ENTRY = 3,
-    FUNC_RANGE = 4,
-    INSNS = 5,
-    CFG = 6,
-    TARGET = 7,
-    CALL = 8,
-    OVERLAP = 9,
-    TOO_MANY = 10,
-    TOO_BIG = 11,
-    BAD_SYM = 12,
+/* dlopen family: canonical ABI order in the table below. The trampoline
+ * ordinal is the position in name order (dlclose, dlerror, dlopen, dlsym),
+ * so the guest addresses do not depend on reference order. */
+static const char *const LF_RT_NAMES[4] = {"dlopen", "dlsym", "dlclose", "dlerror"};
+
+struct LiftMod {
+    Module *mod;                    /* x64.link view (base/id/name/elf) */
+    Elf *elf;
+    Func *funcs;                    /* MAX_FUNCS slots inside the shared array */
+    u32 nfunc;
+    u32 scan_next;
+    u32 id;
+    bool has_text;
+    u64 entry_abs;
+    u64 init_target;                /* DT_INIT, 0 when absent */
+    u64 fini_target;                /* DT_FINI, 0 when absent */
+    u64 init_array[LF_INITFN_MAX];
+    u32 ninit;
+    u64 fini_array[LF_INITFN_MAX];
+    u32 nfini;
 };
 
-struct Func {
+struct DispCase {
     u64 addr;
-    u64 size;
+    bool rt;
+    u32 ord;                        /* ABI index for rt, else unused */
+    char name[MAX_NAME];            /* IR callee name */
+};
+
+struct ExportSym {
+    const char *name;
+    u64 addr;
+    u32 mod;
+    u8 kind;
+};
+
+struct PltHit {
+    bool hit;
+    const char *rt;                 /* NULL: a definition, else a runtime name */
+    u32 mod;
+    u64 addr;
     char name[MAX_NAME];
 };
 
-/* Per-function emission state. SSA names are numbered per function, which
- * keeps the output stable across runs (same input -> same bytes). */
-struct Frame {
-    u32 rip_p;
-    u32 flg_p;
-    u32 tmp;
+struct RelocRow {
+    u64 addr;
+    u64 value;
+    u8 width;
 };
 
-struct Lifter {
-    Elf *elf;
-    ir.Buf *out;
-    Func *funcs;
-    u32 nfunc;
-    Insn *insns;
-    bool *leaders;
-    u32 ninsn;
-    u64 fn_addr;
-    u64 fn_end;
-    u64 entry;
-    Func *entry_func;
-    Frame fr;
+struct Prog {
+    Lifter *l;
+    Linker *lk;
+    LiftMod mods[MODULE_MAX];
+    u32 nmod;
+    u32 total_funcs;
+    u32 init_null;
+    u32 nrows;                      /* @x64_reloc_* table entries */
+    u32 nexports;
+    u32 ndisp;
+    bool rt_used[4];
+    DispCase *disp;
+    ExportSym *exports;
+    Fixup *fixups;                  /* MAX_INSNS slots, one function's worth */
 };
 
-/* ---- small helpers ------------------------------------------------------- */
+/* Diagnostics for errors that are not about one instruction; 512 bytes is the
+ * repo convention (x64.link uses the same size). */
+static char lf_msg[512];
 
-static void!error line(Lifter *l, const char *s)
+static const char DIGITS[16] = "0123456789abcdef";
+
+/* Defined with the rest of the decoding helpers below; declared here because
+ * reachable-set discovery (which runs earlier) needs to decode each function. */
+static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f);
+
+/* ---- relocation type helpers --------------------------------------------- */
+
+static const char *lf_reloc_name(u32 type)
 {
-    try ir.line(l->out, s);
+    if (type == (u32)LF_R_64)
+        return "R_X86_64_64";
+    if (type == (u32)LF_R_PC32)
+        return "R_X86_64_PC32";
+    if (type == (u32)LF_R_PLT32)
+        return "R_X86_64_PLT32";
+    if (type == (u32)LF_R_GLOB_DAT)
+        return "R_X86_64_GLOB_DAT";
+    if (type == (u32)LF_R_JUMP_SLOT)
+        return "R_X86_64_JUMP_SLOT";
+    if (type == (u32)LF_R_RELATIVE)
+        return "R_X86_64_RELATIVE";
+    if (type == (u32)LF_R_COPY)
+        return "R_X86_64_COPY";
+    if (type == (u32)LF_R_PC64)
+        return "R_X86_64_PC64";
+    if (type == (u32)LF_R_32)
+        return "R_X86_64_32";
+    if (type == (u32)LF_R_32S)
+        return "R_X86_64_32S";
+    return "relocation";
 }
 
-static u32 tnew(Lifter *l)
+/* Relocation families M2 does not implement: TLS (every TPOFF/DTPOFF/TLSDESC
+ * spelling) and IFUNC (m2-design.md 1.5/5.2). Reloc_value owns the canonical
+ * wording for both, so the driver only classifies here. */
+static bool lf_reloc_is_unsupported(u32 type)
 {
-    l->fr.tmp++;
-    return l->fr.tmp;
+    switch (type) {
+    case LR_TLSGD:
+    case LR_TLSLD:
+    case LR_DTPMOD64:
+    case LR_DTPOFF64:
+    case LR_DTPOFF32:
+    case LR_TPOFF64:
+    case LR_TPOFF32:
+    case LR_GOTTPOFF:
+    case LR_GOTPC32_TLSDESC:
+    case LR_TLSDESC:
+    case LR_TLSDESC_CALL:
+    case LR_IRELATIVE:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
-/* LLVM identifiers keep [A-Za-z0-9_.$-]; everything else becomes '_'. Guest
- * symbols are attacker-controlled input, so this is a sanitizer, not a
- * cosmetic step. */
-static void sanitize(char *dst, const char *src, u32 cap)
+/* Discovery and decoding run before any relocation is resolved. Without this
+ * pre-scan an `fs:`-prefixed TLS instruction fails in the decoder as
+ * "unsupported legacy prefix", which hides the documented link diagnostic.
+ * Resolving only the known-unsupported types keeps every supported M1/M2
+ * relocation on its current path and error ordering. */
+static void!error lf_reject_unsupported_relocs(Linker *lk)
+{
+    u32 mid = 0;
+    while (mid < lk->nmod) {
+        Module *m = &lk->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[ri];
+            ri++;
+            if (!lf_reloc_is_unsupported(r->type))
+                continue;
+            u64 value = 0;
+            u8 width = 0;
+            u8 kind = 0;
+            SymbolView view = {0};
+            x64.link.reloc_value(lk, m->id, r, &value, &width, &kind,
+                                 &view) catch ex {
+                return err(ex.id, ex.msg == 0 ? "unsupported relocation" : ex.msg);
+            };
+        }
+        mid++;
+    }
+    return 0;
+}
+
+/* Relocation types whose 4/8 bytes can be consumed by one decoded
+ * instruction. Everything else that lands in an execute segment is a table in
+ * a code page, which M2 refuses to guess about (m2-design.md 5.1). */
+static bool lf_code_type(u32 type)
+{
+    return type == (u32)LF_R_PC32 || type == (u32)LF_R_PLT32
+           || type == (u32)LF_R_PC64 || type == (u32)LF_R_64
+           || type == (u32)LF_R_32 || type == (u32)LF_R_32S;
+}
+
+static u32 lf_rt_index(const char *name)
 {
     u32 i = 0;
-    u32 o = 0;
-    if (src == 0) {
-        dst[0] = 0;
-        return;
-    }
-    while (src[i] != 0 && o + 1 < cap) {
-        char c = src[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                  || c == '_' || c == '.' || c == '$' || c == '-';
-        dst[o] = ok ? c : '_';
-        o++;
+    while (i < 4) {
+        if (strcmp(name, LF_RT_NAMES[i]) == 0)
+            return i;
         i++;
     }
-    if (o == 0) {
-        dst[0] = 'f';
-        o = 1;
-    }
-    dst[o] = 0;
+    return 4;
 }
 
-static Func *find_func_at(Lifter *l, u64 addr)
+/* Trampoline ordinal = sorted-by-name position (m2-design.md 6.5). The four
+ * names sort as dlclose, dlerror, dlopen, dlsym, i.e. ABI 2, 3, 0, 1. */
+static u32 lf_rt_ordinal(u32 abi)
 {
+    static const u32 SORTED[4] = {2, 3, 0, 1};
     u32 i = 0;
-    while (i < l->nfunc) {
-        if (l->funcs[i].addr == addr)
-            return &l->funcs[i];
+    while (i < 4) {
+        if (SORTED[i] == abi)
+            return i;
         i++;
     }
     return 0;
 }
 
-/* Instruction index whose address is exactly `addr`, or -1. Instructions are
- * decoded in ascending order, so binary search is valid. */
-static isize find_insn(Lifter *l, u64 addr)
+static u64 lf_rt_addr(u32 abi)
 {
-    isize lo = 0;
-    isize hi = (isize)l->ninsn - 1;
-    while (lo <= hi) {
-        isize mid = lo + (hi - lo) / 2;
-        u64 a = l->insns[mid].addr;
-        if (a == addr)
-            return mid;
-        if (a < addr)
-            lo = mid + 1;
+    return (u64)RT_BASE + (u64)LF_RT_TRAMP_OFF
+           + (u64)LF_RT_TRAMP_STRIDE * (u64)lf_rt_ordinal(abi);
+}
+
+/* ---- module and address helpers ------------------------------------------ */
+
+static u64 lf_abs(LiftMod *m, u64 vaddr)
+{
+    return m->mod->base + (vaddr - m->elf->image_base);
+}
+
+static bool lf_has_abs(LiftMod *m, u64 abs)
+{
+    u64 size = m->elf->image_size;
+    return m->mod->base != 0 && size != 0 && abs >= m->mod->base
+           && abs - m->mod->base < size;
+}
+
+static LiftMod *lf_module_of(Prog *p, u64 abs)
+{
+    u32 i = 0;
+    while (i < p->nmod) {
+        if (lf_has_abs(&p->mods[i], abs))
+            return &p->mods[i];
+        i++;
+    }
+    return 0;
+}
+
+static Func *lf_func_in(Prog *p, u32 mod, u64 abs)
+{
+    LiftMod *m = &p->mods[mod];
+    u32 i = 0;
+    while (i < m->nfunc) {
+        if (m->funcs[i].addr == abs)
+            return &m->funcs[i];
+        i++;
+    }
+    return 0;
+}
+
+/* The sized STT_FUNC symbol at absolute address `abs`, when it starts inside
+ * the executable section. Size-0 symbols are not entries: nothing says where
+ * their bytes end (docs/semantics.md 1). */
+static bool lf_sym_in_text(LiftMod *m, Symbol *s)
+{
+    Section *text = x64.elf.text_section(m->elf);
+    if (text == 0 || s->size == 0)
+        return 0;
+    if (s->value < text->addr || s->value - text->addr >= text->size)
+        return 0;
+    if (s->size > text->size - (s->value - text->addr))
+        return 0;
+    return 1;
+}
+
+static Symbol *lf_sized_func(LiftMod *m, u64 abs)
+{
+    if (!lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
+    Symbol *s = x64.elf.find_func(m->elf, vaddr);
+    if (s == 0 || !lf_sym_in_text(m, s))
+        return 0;
+    return s;
+}
+
+/* Symbol visibility lives in byte 5 of the 24-byte Elf64_Sym entry; the raw
+ * dynamic table is the only place the parser keeps it (link.c6 has the same
+ * reader, but that one is static there). */
+static u8 lf_vis(Elf *e, u32 idx)
+{
+    if (e == 0 || e->raw == 0 || e->dyn.symtab == 0)
+        return (u8)LF_STV_DEFAULT;
+    u64 va = e->dyn.symtab + (u64)idx * 24;
+    u64 off = x64.elf.vaddr_to_file(e, va, 24) catch ex {
+        return (u8)LF_STV_DEFAULT;
+    };
+    return (u8)((e->raw[off + 5] >> 4) & 0x3);
+}
+
+static bool lf_reloc_abs(LiftMod *m, Reloc *r, u64 *out)
+{
+    Elf *e = m->elf;
+    if (e->image_size == 0)
+        return 0;
+    if (r->offset < e->image_base || r->offset - e->image_base >= e->image_size)
+        return 0;
+    *out = m->mod->base + (r->offset - e->image_base);
+    return 1;
+}
+
+static bool lf_in_exec(LiftMod *m, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < m->elf->nseg) {
+        Segment *s = &m->elf->segs[i];
+        if (s->type == (u32)x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+            && s->memsz != 0 && vaddr >= s->vaddr
+            && vaddr - s->vaddr < s->memsz)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* Relocation symbol that stays undefined but names a runtime service. */
+static void!error lf_runtime_sym(Prog *p, LiftMod *m, Reloc *r, u32 *rt)
+{
+    *rt = 4;
+    Symbol *s = x64.elf.dynsym_at(m->elf, r->sym);
+    if (s == 0 || s->name == 0 || s->shndx != (u16)LF_SHN_UNDEF)
+        return 0;
+    u32 idx = lf_rt_index(s->name);
+    if (idx >= 4)
+        return 0;
+    SymbolView v = {0};
+    bool found = try x64.link.find_global(p->lk, s->name, &v);
+    if (found)
+        return 0;
+    *rt = idx;
+    return 0;
+}
+
+/* ---- reachable-set discovery --------------------------------------------- */
+
+static void!error lf_add_func(Prog *p, LiftMod *m, Symbol *s, u64 abs)
+{
+    u32 i = 0;
+    while (i < m->nfunc) {
+        if (m->funcs[i].addr == abs)
+            return 0;
+        i++;
+    }
+    if (m->nfunc >= (u32)MAX_FUNCS)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more functions than MAX_FUNCS in one module"));
+    if (p->total_funcs >= (u32)LF_MAX_FUNCS_TOTAL)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more lifted functions than MAX_FUNCS_TOTAL"));
+    Func *f = &m->funcs[m->nfunc];
+    f->addr = abs;
+    f->size = s->size;
+    f->mod = m->id;
+    x64.machine.sanitize(f->name, s->name, MAX_NAME);
+    m->nfunc++;
+    p->total_funcs++;
+    return 0;
+}
+
+static void!error lf_seed_symbol(Prog *p, LiftMod *m, Symbol *s)
+{
+    try lf_add_func(p, m, s, lf_abs(m, s->value));
+    return 0;
+}
+
+/* Seed one absolute address that a constructor/destructor entry names. */
+static void!error lf_seed_abs(Prog *p, u64 abs, const char *what)
+{
+    LiftMod *m = lf_module_of(p, abs);
+    /* Already seeded (for example as an exported entry): nothing to look up. */
+    if (m != 0 && lf_func_in(p, m->id, abs) != 0)
+        return 0;
+    Symbol *s = 0;
+    if (m != 0)
+        s = lf_sized_func(m, abs);
+    if (s == 0) {
+        if (m == 0)
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s 0x%016llx is outside every module image", what, abs);
         else
-            hi = mid - 1;
+            snprintf(lf_msg, sizeof(lf_msg), "%s: %s 0x%016llx is not a lifted function",
+                     m->mod->name, what, abs);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    try lf_add_func(p, m, s, abs);
+    return 0;
+}
+
+/* Cross-module direct call target: the definition must be a sized function
+ * symbol, but it does not have to be exported (a same-module call seeds it the
+ * same way M1's discover did). */
+static void!error lf_seed_at(Prog *p, u32 mod, u64 abs)
+{
+    LiftMod *m = &p->mods[mod];
+    /* The callee may already be lifted through its affected .symtab symbol
+     * even when the call itself carries no relocation (and a stripped DSO has
+     * no .symtab at all), so the lifted set is the first place to look. */
+    if (lf_func_in(p, mod, abs) != 0)
+        return 0;
+    Symbol *s = lf_sized_func(m, abs);
+    if (s == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: call target 0x%016llx is not a lifted function entry",
+                 m->mod->name, abs);
+        return err(x64.machine.CALL, lf_msg);
+    }
+    try lf_add_func(p, m, s, abs);
+    return 0;
+}
+
+/* Seeds of m2-design.md 4.6: every defined, default-visibility exported
+ * STT_FUNC with a size, plus every sized .symtab function under --lift-all.
+ * Size-0 exports are not entries, so they are never seeded. */
+static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
+{
+    Elf *e = m->elf;
+    u32 i = 0;
+    while (i < e->ndynsym) {
+        Symbol *s = &e->dynsyms[i];
+        u8 bind = s->bind;
+        bool exported = s->name != 0 && s->type == (u8)LF_STT_FUNC
+                        && s->shndx != (u16)LF_SHN_UNDEF
+                        && (bind == (u8)LF_STB_GLOBAL || bind == (u8)LF_STB_WEAK)
+                        && lf_vis(e, i) == (u8)LF_STV_DEFAULT;
+        if (exported && lf_sym_in_text(m, s))
+            try lf_seed_symbol(p, m, s);
+        i++;
+    }
+    if (!lift_all)
+        return 0;
+    i = 0;
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        if (s->name != 0 && s->type == (u8)LF_STT_FUNC && s->size != 0
+            && s->shndx != (u16)LF_SHN_UNDEF && lf_sym_in_text(m, s))
+            try lf_seed_symbol(p, m, s);
+        i++;
+    }
+    return 0;
+}
+
+/* ---- init/fini entry resolution (m2-design.md 7.2) ----------------------- */
+
+static Reloc *lf_reloc_at(Elf *e, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < e->nreloc) {
+        Reloc *r = &e->relocs[i];
+        if (r->offset == vaddr
+            && (r->type == (u32)LF_R_64 || r->type == (u32)LF_R_RELATIVE))
+            return r;
+        i++;
+    }
+    return 0;
+}
+
+static u64!error lf_read_u64(Elf *e, u64 vaddr)
+{
+    u64 off = try x64.elf.vaddr_to_file(e, vaddr, 8);
+    u64 v = 0;
+    u32 i = 0;
+    while (i < 8) {
+        v |= ((u64)e->raw[off + (u64)i]) << (u32)(8 * i);
+        i++;
+    }
+    return v;
+}
+
+/* One pointer array. A RELATIVE/64 relocation wins over the file bytes; a
+ * zero slot is linker padding (skipped and counted); a non-zero ET_DYN slot
+ * with no relocation is a hard error because the load bias is unknowable. */
+static void!error lf_resolve_array(Prog *p, LiftMod *m, u64 vaddr, u64 bytes,
+                                   u64 *out, u32 *n, const char *what, u32 *nulls)
+{
+    Elf *e = m->elf;
+    if (vaddr == 0 || bytes == 0)
+        return 0;
+    if (bytes % 8 != 0) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: %s size 0x%llx is not a multiple of 8",
+                 m->mod->name, what, bytes);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    u64 count = bytes / 8;
+    if (count > (u64)LF_INITFN_MAX) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: more than %d %s entries",
+                 m->mod->name, (int)LF_INITFN_MAX, what);
+        return err(x64.machine.TOO_MANY, lf_msg);
+    }
+    u64 i = 0;
+    while (i < count) {
+        u64 slot = vaddr + i * 8;
+        Reloc *r = lf_reloc_at(e, slot);
+        u64 val = 0;
+        if (r != 0) {
+            u64 v = 0;
+            u8 w = 0;
+            u8 k = 0;
+            SymbolView view = {0};
+            try x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view);
+            val = v;
+        } else {
+            val = try lf_read_u64(e, slot);
+            if (val != 0 && e->type == (u16)LF_ET_DYN) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: %s at 0x%016llx has no relocation",
+                         m->mod->name, what, slot);
+                return err(x64.machine.PROGRAM, lf_msg);
+            }
+        }
+        if (val == 0) {
+            if (nulls != 0)
+                *nulls = *nulls + 1;
+        } else {
+            try lf_seed_abs(p, val, what);
+            out[*n] = val;
+            *n = *n + 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static void!error lf_resolve_init(Prog *p, LiftMod *m)
+{
+    Elf *e = m->elf;
+    if (!e->has_dyn)
+        return 0;
+    if (e->dyn.init != 0) {
+        u64 abs = lf_abs(m, e->dyn.init);
+        try lf_seed_abs(p, abs, "DT_INIT target");
+        m->init_target = abs;
+    }
+    if (e->dyn.fini != 0) {
+        u64 abs = lf_abs(m, e->dyn.fini);
+        try lf_seed_abs(p, abs, "DT_FINI target");
+        m->fini_target = abs;
+    }
+    try lf_resolve_array(p, m, e->dyn.init_array, e->dyn.init_arraysz,
+                         m->init_array, &m->ninit, "init_array entry",
+                         &p->init_null);
+    try lf_resolve_array(p, m, e->dyn.fini_array, e->dyn.fini_arraysz,
+                         m->fini_array, &m->nfini, "fini_array entry", 0);
+    return 0;
+}
+
+/* ---- PLT stubs ------------------------------------------------------------
+ *
+ * M2 does not lift .plt: a call foo@plt becomes a direct call to foo's
+ * definition. A linked ET_DYN usually keeps no code relocation for that call,
+ * so the driver recovers the target from the stub itself:
+ *
+ *   .plt stub:   ff 25 <disp32>        jmp *disp32(%rip)
+ *                GOT slot = stub + 6 + disp32
+ *
+ * The slot names a JUMP_SLOT (or GLOB_DAT) relocation whose r_offset is that
+ * absolute vaddr; the relocation's symbol is the definition. The scan looks at
+ * the first ff 25 in the first 16 bytes, which also covers ELF's 16-byte
+ * PLT entry shape and CET's endbr64-prefixed .plt.sec stubs.
+ *
+ * Limits: only calls whose target lands inside a section named ".plt*" take
+ * this path, an unrecognised stub is a hard error (never guess), and an
+ * actual code relocation always wins because the fixup pre-scan runs first.
+ */
+static Section *lf_plt_section(LiftMod *m, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < m->elf->nsec) {
+        Section *s = &m->elf->secs[i];
+        if (s->name != 0 && strncmp(s->name, ".plt", 4) == 0 && s->size != 0
+            && vaddr >= s->addr && vaddr - s->addr < s->size)
+            return s;
+        i++;
+    }
+    return 0;
+}
+
+static Reloc *lf_plt_reloc(Elf *e, u64 slot)
+{
+    u32 i = 0;
+    while (i < e->nreloc) {
+        Reloc *r = &e->relocs[i];
+        if (r->offset == slot
+            && (r->type == (u32)LF_R_JUMP_SLOT || r->type == (u32)LF_R_GLOB_DAT))
+            return r;
+        i++;
+    }
+    return 0;
+}
+
+static void!error lf_plt_lookup(Prog *p, LiftMod *m, u64 target, PltHit *out)
+{
+    out->hit = 0;
+    out->rt = 0;
+    if (!lf_has_abs(m, target))
+        return 0;
+    Elf *e = m->elf;
+    u64 vaddr = e->image_base + (target - m->mod->base);
+    Section *s = lf_plt_section(m, vaddr);
+    if (s == 0)
+        return 0;
+    u64 avail = s->addr + s->size - vaddr;
+    if (avail > 16)
+        avail = 16;
+    if (avail < 6) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: PLT stub at 0x%016llx is too short",
+                 m->mod->name, target);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    u64 off = try x64.elf.vaddr_to_file(e, vaddr, avail);
+    u64 at = 0;
+    bool found = 0;
+    while (at + 6 <= avail) {
+        if (e->raw[off + at] == 0xff && e->raw[off + at + 1] == 0x25) {
+            found = 1;
+            break;
+        }
+        at++;
+    }
+    if (!found) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: PLT stub at 0x%016llx has no ff 25 GOT jump",
+                 m->mod->name, target);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    u32 raw = (u32)e->raw[off + at + 2]
+              | ((u32)e->raw[off + at + 3] << 8)
+              | ((u32)e->raw[off + at + 4] << 16)
+              | ((u32)e->raw[off + at + 5] << 24);
+    i64 disp = (i64)(i32)raw;
+    u64 slot = vaddr + at + 6 + (u64)disp;
+    Reloc *r = lf_plt_reloc(e, slot);
+    if (r == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: PLT stub at 0x%016llx has no JUMP_SLOT relocation",
+                 m->mod->name, target);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    Symbol *sym = x64.elf.dynsym_at(e, r->sym);
+    const char *name = (sym == 0 || sym->name == 0) ? "" : sym->name;
+    u32 rt = 4;
+    if (sym != 0 && sym->shndx == (u16)LF_SHN_UNDEF) {
+        SymbolView g = {0};
+        u32 idx = lf_rt_index(name);
+        if (idx < 4) {
+            bool found_global = try x64.link.find_global(p->lk, name, &g);
+            if (!found_global)
+                rt = idx;
+        }
+    }
+    out->hit = 1;
+    if (rt < 4) {
+        out->rt = LF_RT_NAMES[rt];
+        p->rt_used[rt] = 1;
+        return 0;
+    }
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    SymbolView view = {0};
+    try x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view);
+    if (view.sym != 0) {
+        if (view.sym->type != (u8)LF_STT_FUNC) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: PLT stub at 0x%016llx names non-function '%s'",
+                     m->mod->name, target, name);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+        out->mod = view.mod;
+        out->addr = view.addr;
+        x64.machine.sanitize(out->name, name, MAX_NAME);
+    }
+    return 0;
+}
+
+static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins)
+{
+    u64 target = (u64)ins->dst.disp;
+    if (ins->mnem == M_JMP && x64.machine.find_insn(p->l, target) >= 0)
+        return 0;
+    PltHit hit = {0};
+    try lf_plt_lookup(p, m, target, &hit);
+    if (hit.hit) {
+        if (hit.rt != 0)
+            return 0;
+        if (hit.addr == 0 && hit.name[0] == 0)
+            return 0;       /* unresolved weak: dispatching address 0 traps */
+        try lf_seed_at(p, hit.mod, hit.addr);
+        return 0;
+    }
+    LiftMod *tm = lf_module_of(p, target);
+    if (tm == 0) {
+        if (ins->mnem == M_CALL)
+            return err(x64.machine.CALL,
+                       diag.at_insn("call target is not a lifted function entry",
+                                    ins->addr, ins->raw));
+        return err(x64.machine.TARGET,
+                   diag.at_insn("tail jump target is not a lifted function entry",
+                                ins->addr, ins->raw));
+    }
+    try lf_seed_at(p, tm->id, target);
+    return 0;
+}
+
+/* Decode one function exactly once and enqueue every direct branch target.
+ * This is also the only place statistics are counted: emission decodes the
+ * functions again, so counting there would double every instruction. */
+static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    try lf_decode_function(p, m, f);
+    l->stats.instructions += (u64)l->ninsn;
+    u32 k = 0;
+    while (k < l->ninsn) {
+        Insn *ins = &l->insns[k];
+        if (ins->mnem == M_SYSCALL)
+            l->stats.syscalls++;
+        else if (ins->mnem == M_UD2 || ins->mnem == M_INT3)
+            l->stats.traps++;
+        if (ins->mnem == M_CALL || ins->mnem == M_JMP)
+            try lf_follow_branch(p, m, ins);
+        k++;
+    }
+    return 0;
+}
+
+static void!error lf_discover(Prog *p, bool lift_all)
+{
+    u32 i = 0;
+    while (i < p->nmod) {
+        try lf_resolve_init(p, &p->mods[i]);
+        try lf_seed_exports(p, &p->mods[i], lift_all);
+        i++;
+    }
+    /* A call found in module j can seed a function in module i that was
+     * already scanned, so this iterates until nothing new appears. It
+     * terminates because nothing is ever seeded twice and MAX_FUNCS_TOTAL
+     * bounds the total. */
+    bool more = 1;
+    while (more) {
+        more = 0;
+        i = 0;
+        while (i < p->nmod) {
+            LiftMod *m = &p->mods[i];
+            while (m->scan_next < m->nfunc) {
+                p->l->elf = m->elf;
+                p->l->mod = m->id;
+                try lf_scan_func(p, m, &m->funcs[m->scan_next]);
+                m->scan_next++;
+                more = 1;
+            }
+            i++;
+        }
+    }
+    return 0;
+}
+
+/* ---- fixup pre-scan (m2-design.md 5.3) ----------------------------------- */
+
+static isize lf_cover_insn(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->ninsn) {
+        Insn *ins = &l->insns[i];
+        if (addr >= ins->addr && addr - ins->addr < (u64)ins->len)
+            return (isize)i;
+        i++;
     }
     return -1;
 }
 
-/* ---- emitted CPU state access -------------------------------------------- */
-
-static u32!error gpr_ptr(Lifter *l, u8 reg)
+static bool lf_rip_data(Insn *ins)
 {
-    u32 t = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr %x64.state, ptr %st,");
-    try line(l, f" i32 0, i32 0, i64 {(int)reg}");
-    return t;
+    if (ins->mnem == M_LEA)
+        return ins->src.kind == K_MEM && ins->src.rip;
+    if (ins->mnem == M_MOV)
+        return (ins->src.kind == K_MEM && ins->src.rip)
+               || (ins->dst.kind == K_MEM && ins->dst.rip);
+    return 0;
 }
 
-/* Register read, widened to i64. 32-bit and smaller reads model the
- * architectural value of the sub-register, not the whole GPR. */
-static u32!error load_reg(Lifter *l, u8 reg, u8 size)
+/* Turn one code relocation into the Fixup x64.lower consumes. `val` is
+ * reloc_value's S + A [- P]; for a RIP-relative operand the effective address
+ * is next_instruction + val, which is what FX_ABS stores. */
+static void!error lf_build_code_fixup(Prog *p, LiftMod *m, Reloc *r, Insn *ins,
+                                      Fixup *fx)
 {
-    u32 p = try gpr_ptr(l, reg);
-    if (size >= 8) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = load i64, ptr {ir.ref_tmp(p)}");
-        return t;
+    u32 rt = 4;
+    try lf_runtime_sym(p, m, r, &rt);
+    if (rt < 4) {
+        if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+            return err(x64.machine.FIXUP,
+                       diag.at_insn("runtime symbol relocation does not cover a call",
+                                    ins->addr, ins->raw));
+        fx->kind = x64.machine.FX_RT;
+        fx->mod = 0;
+        fx->value = (u64)lf_rt_ordinal(rt);
+        x64.machine.sanitize(fx->name, LF_RT_NAMES[rt], MAX_NAME);
+        p->rt_used[rt] = 1;
+        return 0;
     }
-    u32 raw = tnew(l);
-    try line(l, f"  {ir.ref_tmp(raw)} = load {ir.ref_ty(size)}, ptr {ir.ref_tmp(p)}");
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(raw)} to i64");
-    return t;
-}
-
-/* Register write from an i64-typed SSA value. 32-bit writes zero the upper
- * half (x86-64 semantics); 8/16-bit writes merge into the existing value. */
-static void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
-{
-    u32 p = try gpr_ptr(l, reg);
-    if (size >= 8) {
-        try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
-        return;
-    }
-    if (size == 4) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(val)}, 4294967295");
-        try line(l, f"  store i64 {ir.ref_tmp(t)}, ptr {ir.ref_tmp(p)}");
-        return;
-    }
-    u64 mask = size == 2 ? 65535 : 255;
-    u64 keep = ~mask;
-    ir.ref_u64(mask);
-    ir.ref_u64(keep);
-    u32 old = tnew(l);
-    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(p)}");
-    u32 lo = tnew(l);
-    try line(l, f"  {ir.ref_tmp(lo)} = and i64 {ir.ref_tmp(val)}, {ir.ref_u64(mask)}");
-    u32 hi = tnew(l);
-    try line(l, f"  {ir.ref_tmp(hi)} = and i64 {ir.ref_tmp(old)}, {ir.ref_u64(keep)}");
-    u32 comb = tnew(l);
-    try line(l, f"  {ir.ref_tmp(comb)} = or i64 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
-    try line(l, f"  store i64 {ir.ref_tmp(comb)}, ptr {ir.ref_tmp(p)}");
-}
-
-/* Guest effective address of a memory operand, as an i64 SSA value. LEA uses
- * this directly (no load, no x64_addr call). */
-static u32!error mem_addr(Lifter *l, Insn *ins, Operand *op)
-{
-    i64 disp = op->disp;
-    if (op->rip)
-        disp += (i64)(ins->addr + (u64)ins->len);
-    bool have = 0;
-    u32 acc = 0;
-    if (op->reg != REG_NONE) {
-        acc = try load_reg(l, op->reg, 8);
-        have = 1;
-    }
-    if (op->index != REG_NONE) {
-        u32 idx = try load_reg(l, op->index, 8);
-        if (op->scale != 1) {
-            u32 s = tnew(l);
-            try line(l, f"  {ir.ref_tmp(s)} = mul i64 {ir.ref_tmp(idx)}, {(int)op->scale}");
-            idx = s;
+    u64 val = 0;
+    u8 width = 0;
+    u8 kind = 0;
+    SymbolView view = {0};
+    try x64.link.reloc_value(p->lk, m->id, r, &val, &width, &kind, &view);
+    bool call = (ins->mnem == M_CALL || ins->mnem == M_JMP)
+                && ins->dst.kind == K_REL;
+    bool is_func = view.sym != 0 && view.sym->type == (u8)LF_STT_FUNC;
+    if (call) {
+        if (is_func) {
+            fx->kind = x64.machine.FX_FUNC;
+            fx->mod = view.mod;
+            fx->value = view.addr;
+            x64.machine.sanitize(fx->name, view.sym->name, MAX_NAME);
+            return 0;
         }
-        if (!have) {
-            acc = idx;
-            have = 1;
-        } else {
-            u32 s = tnew(l);
-            try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_tmp(idx)}");
-            acc = s;
+        Symbol *ref = x64.elf.dynsym_at(m->elf, r->sym);
+        if (val == 0 && view.sym == 0 && ref != 0
+            && ref->type == (u8)LF_STT_FUNC) {
+            /* Undefined weak function: the real value is 0, so dispatch on 0. */
+            fx->kind = x64.machine.FX_FUNC;
+            return 0;
         }
+        return err(x64.machine.CALL,
+                   diag.at_insn("call to a data address is not supported",
+                                ins->addr, ins->raw));
     }
-    if (!have) {
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = add i64 0, {ir.ref_i64(disp)}");
-        return s;
+    if (lf_rip_data(ins)) {
+        fx->kind = x64.machine.FX_ABS;
+        fx->mod = 0;
+        if (r->type == (u32)LF_R_64 || r->type == (u32)LF_R_32
+            || r->type == (u32)LF_R_32S)
+            fx->value = val;    /* absolute address constant */
+        else
+            fx->value = ins->addr + (u64)ins->len + val;
+        return 0;
     }
-    if (disp != 0) {
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_i64(disp)}");
-        acc = s;
-    }
-    return acc;
+    /* A code relocation the decoder found inside an instruction but whose
+     * displacement/immediate x64.lower cannot rewrite: M2 refuses to guess
+     * rather than emit the file's stale value (m2-design.md 5.1). */
+    snprintf(lf_msg, sizeof(lf_msg),
+             "%s: code relocation at 0x%016llx (%s) does not fit the lifted "
+             "instruction", m->mod->name, ins->addr, lf_reloc_name(r->type));
+    return err(x64.machine.FIXUP, lf_msg);
 }
 
-static u32!error mem_ptr(Lifter *l, Insn *ins, Operand *op)
+/* Fill the per-instruction fixup table for one function and mark consumed
+ * relocations. A relocation whose place is inside an execute segment but that
+ * no decoded instruction covers is a hard error (m2-design.md 5.1): M2 never
+ * writes such a table into a code page at run time. */
+static void!error lf_fill_fixups(Prog *p, LiftMod *m, Func *f, bool *used)
 {
-    u32 addr = try mem_addr(l, ins, op);
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)})");
-    return t;
-}
-
-static u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
-{
-    u32 p = try mem_ptr(l, ins, op);
-    u8 size = op->size;
-    if (size >= 8) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
-        return t;
+    Lifter *l = p->l;
+    Elf *e = m->elf;
+    u32 k = 0;
+    while (k < l->ninsn) {
+        l->insns[k].fixup = x64.machine.fixup_none();
+        memset(&l->fixups[k], 0, sizeof(Fixup));
+        k++;
     }
-    u32 raw = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(raw)} = load volatile {ir.ref_ty(size)},");
-    try line(l, f" ptr {ir.ref_tmp(p)}, align 1");
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(raw)} to i64");
-    return t;
+    u32 ri = 0;
+    while (ri < e->nreloc) {
+        Reloc *r = &e->relocs[ri];
+        u32 idx = ri;
+        ri++;
+        if (!lf_code_type(r->type))
+            continue;
+        u64 abs = 0;
+        if (!lf_reloc_abs(m, r, &abs))
+            continue;
+        if (abs < f->addr || abs - f->addr >= f->size)
+            continue;
+        isize at = lf_cover_insn(l, abs);
+        if (at < 0)
+            continue;
+        Insn *ins = &l->insns[(u32)at];
+        if (ins->fixup != x64.machine.fixup_none()) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: two code relocations cover one instruction at 0x%016llx",
+                     m->mod->name, ins->addr);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+        try lf_build_code_fixup(p, m, r, ins, &l->fixups[(u32)at]);
+        ins->fixup = (u32)at;
+        if (used != 0)
+            used[idx] = 1;
+    }
+    /* Prefer an actual relocation; fall back to the PLT stub for a call into
+     * .plt* (the common linked-ET_DYN case). */
+    k = 0;
+    while (k < l->ninsn) {
+        Insn *ins = &l->insns[k];
+        u32 at = k;
+        k++;
+        if (ins->fixup != x64.machine.fixup_none())
+            continue;
+        if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+            continue;
+        if (ins->dst.kind != K_REL)
+            continue;
+        PltHit hit = {0};
+        try lf_plt_lookup(p, m, (u64)ins->dst.disp, &hit);
+        if (!hit.hit)
+            continue;
+        Fixup *fx = &l->fixups[at];
+        ins->fixup = at;
+        if (hit.rt != 0) {
+            u32 rt = lf_rt_index(hit.rt);
+            fx->kind = x64.machine.FX_RT;
+            fx->value = (u64)lf_rt_ordinal(rt);
+            x64.machine.sanitize(fx->name, hit.rt, MAX_NAME);
+            p->rt_used[rt] = 1;
+            continue;
+        }
+        if (hit.addr == 0 && hit.name[0] == 0) {
+            /* Unresolved weak function: jump to address 0, which the
+             * dispatcher turns into the reason-4 trap the guest asked for. */
+            fx->kind = x64.machine.FX_FUNC;
+            continue;
+        }
+        fx->kind = x64.machine.FX_FUNC;
+        fx->mod = hit.mod;
+        fx->value = hit.addr;
+        x64.machine.sanitize(fx->name, hit.name, MAX_NAME);
+    }
+    /* A direct call/jmp to a lifted entry with no relocation at all still has
+     * to be named through func_ir_name: multi-module definitions carry the
+     * module id, which x64.lower's FX_NONE fallback does not know about. This
+     * is byte-identical to the M1 fallback in the single-module case. */
+    k = 0;
+    while (k < l->ninsn) {
+        Insn *ins = &l->insns[k];
+        u32 at = k;
+        k++;
+        if (ins->fixup != x64.machine.fixup_none())
+            continue;
+        if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+            continue;
+        if (ins->dst.kind != K_REL)
+            continue;
+        u64 target = (u64)ins->dst.disp;
+        if (ins->mnem == M_JMP && x64.machine.find_insn(l, target) >= 0)
+            continue;
+        Func *tf = lf_func_in(p, m->id, target);
+        if (tf == 0)
+            continue;
+        Fixup *fx = &l->fixups[at];
+        fx->kind = x64.machine.FX_FUNC;
+        fx->mod = tf->mod;
+        fx->value = tf->addr;
+        x64.machine.sanitize(fx->name, tf->name, MAX_NAME);
+        ins->fixup = at;
+    }
+    return 0;
 }
 
-static void!error store_mem(Lifter *l, Insn *ins, Operand *op, u32 val)
+static void!error lf_prescan_module(Prog *p, LiftMod *m)
 {
-    u32 p = try mem_ptr(l, ins, op);
-    u8 size = op->size;
-    if (size >= 8) {
-        try line(l, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 1");
+    Elf *e = m->elf;
+    bool *used = 0;
+    if (e->nreloc != 0) {
+        used = calloc(e->nreloc, sizeof(bool));
+        if (used == 0)
+            return err(x64.machine.OOM, diag.plain("out of memory for the fixup scan"));
+        defer free(used);
+    }
+    p->l->elf = e;
+    p->l->mod = m->id;
+    p->l->nmod = p->nmod;
+    p->l->fixups = p->fixups;
+    p->l->nfixup = (u32)MAX_INSNS;
+    p->l->funcs = m->funcs;
+    p->l->nfunc = m->nfunc;
+    u32 fi = 0;
+    while (fi < m->nfunc) {
+        try lf_decode_function(p, m, &m->funcs[fi]);
+        try lf_fill_fixups(p, m, &m->funcs[fi], used);
+        fi++;
+    }
+    u32 ri = 0;
+    while (ri < e->nreloc) {
+        Reloc *r = &e->relocs[ri];
+        u32 idx = ri;
+        ri++;
+        u64 abs = 0;
+        if (!lf_reloc_abs(m, r, &abs))
+            continue;
+        if (!lf_in_exec(m, r->offset))
+            continue;
+        if (used != 0 && used[idx])
+            continue;
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: code relocation at 0x%016llx (%s) is not consumed "
+                 "by a lifted instruction", m->mod->name, abs,
+                 lf_reloc_name(r->type));
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    return 0;
+}
+
+static void!error lf_prescan(Prog *p)
+{
+    u32 i = 0;
+    while (i < p->nmod) {
+        try lf_prescan_module(p, &p->mods[i]);
+        i++;
+    }
+    return 0;
+}
+
+/* Runtime symbols referenced from data (GLOB_DAT/JUMP_SLOT) need a trampoline
+ * even when no guest instruction calls them directly. */
+static void!error lf_mark_runtime(Prog *p)
+{
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[ri];
+            ri++;
+            if (r->type != (u32)LF_R_JUMP_SLOT && r->type != (u32)LF_R_GLOB_DAT)
+                continue;
+            u32 rt = 4;
+            try lf_runtime_sym(p, m, r, &rt);
+            if (rt < 4)
+                p->rt_used[rt] = 1;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+/* ---- export table (m2-design.md 4.5) ------------------------------------- */
+
+static int cmp_export(const void *pa, const void *pb)
+{
+    const ExportSym *a = (const ExportSym *)pa;
+    const ExportSym *b = (const ExportSym *)pb;
+    int c = strcmp(a->name, b->name);
+    if (c != 0)
+        return c;
+    if (a->mod < b->mod)
+        return -1;
+    if (a->mod > b->mod)
+        return 1;
+    return 0;
+}
+
+static u32!error lf_count_exports(Prog *p)
+{
+    u32 total = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->ndynsym) {
+            Symbol *s = &e->dynsyms[i];
+            bool kind = s->type == (u8)LF_STT_FUNC || s->type == (u8)LF_STT_OBJECT;
+            if (s->name != 0 && kind && s->shndx != (u16)LF_SHN_UNDEF
+                && (s->bind == (u8)LF_STB_GLOBAL || s->bind == (u8)LF_STB_WEAK)
+                && lf_vis(e, i) == (u8)LF_STV_DEFAULT)
+                total++;
+            i++;
+        }
+        mid++;
+    }
+    if (total > (u32)EXPORT_MAX)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more exported symbols than EXPORT_MAX"));
+    return total;
+}
+
+static void!error lf_collect_exports(Prog *p)
+{
+    u32 total = try lf_count_exports(p);
+    p->nexports = total;
+    if (total == 0)
+        return 0;
+    p->exports = calloc(total, sizeof(ExportSym));
+    if (p->exports == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the export table"));
+    u32 n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        Elf *e = m->elf;
+        u32 i = 0;
+        while (i < e->ndynsym) {
+            Symbol *s = &e->dynsyms[i];
+            bool kind = s->type == (u8)LF_STT_FUNC || s->type == (u8)LF_STT_OBJECT;
+            if (s->name != 0 && kind && s->shndx != (u16)LF_SHN_UNDEF
+                && (s->bind == (u8)LF_STB_GLOBAL || s->bind == (u8)LF_STB_WEAK)
+                && lf_vis(e, i) == (u8)LF_STV_DEFAULT) {
+                ExportSym *x = &p->exports[n];
+                x->name = s->name;
+                if (s->shndx == (u16)LF_SHN_ABS)
+                    x->addr = s->value;
+                else
+                    x->addr = lf_abs(m, s->value);
+                x->mod = m->id;
+                x->kind = s->type == (u8)LF_STT_FUNC ? (u8)LF_KIND_FUNC
+                                                     : (u8)LF_KIND_OBJECT;
+                n++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    if (n > 1)
+        qsort(p->exports, n, sizeof(ExportSym), cmp_export);
+    return 0;
+}
+
+/* ---- dispatcher cases ---------------------------------------------------- */
+
+static int cmp_disp(const void *pa, const void *pb)
+{
+    const DispCase *a = (const DispCase *)pa;
+    const DispCase *b = (const DispCase *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    return 0;
+}
+
+static void!error lf_build_dispatch(Prog *p)
+{
+    u32 cap = (u32)LF_MAX_FUNCS_TOTAL + 4;
+    p->disp = calloc(cap, sizeof(DispCase));
+    if (p->disp == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the dispatcher"));
+    u32 n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            Func *f = &m->funcs[fi];
+            DispCase *c = &p->disp[n];
+            c->addr = f->addr;
+            c->rt = 0;
+            c->ord = 0;
+            x64.machine.func_ir_name(c->name, MAX_NAME, m->id, p->nmod,
+                                     f->addr, f->name);
+            n++;
+            fi++;
+        }
+        mid++;
+    }
+    u32 rt = 0;
+    while (rt < 4) {
+        if (p->rt_used[rt]) {
+            DispCase *c = &p->disp[n];
+            c->addr = lf_rt_addr(rt);
+            c->rt = 1;
+            c->ord = rt;
+            snprintf(c->name, MAX_NAME, "__x64_rt_%s", LF_RT_NAMES[rt]);
+            n++;
+        }
+        rt++;
+    }
+    p->ndisp = n;
+    if (n > 1)
+        qsort(p->disp, n, sizeof(DispCase), cmp_disp);
+    u32 i = 1;
+    while (i < n) {
+        if (p->disp[i - 1].addr == p->disp[i].addr) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "two dispatcher cases claim 0x%016llx", p->disp[i].addr);
+            return err(x64.machine.DISPATCH, lf_msg);
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* ---- function discovery plumbing ----------------------------------------- */
+
+static int cmp_func(const void *pa, const void *pb)
+{
+    const Func *a = (const Func *)pa;
+    const Func *b = (const Func *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    return 0;
+}
+
+static void!error lf_finish_funcs(Prog *p)
+{
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        if (m->nfunc > 1)
+            qsort(m->funcs, m->nfunc, sizeof(Func), cmp_func);
+        u32 i = 1;
+        while (i < m->nfunc) {
+            Func *prev = &m->funcs[i - 1];
+            Func *cur = &m->funcs[i];
+            if (prev->addr + prev->size > cur->addr) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: overlapping function symbols at 0x%016llx",
+                         m->mod->name, cur->addr);
+                return err(x64.machine.OVERLAP, lf_msg);
+            }
+            i++;
+        }
+        mid++;
+    }
+    p->l->entry_func = lf_func_in(p, 0, p->l->entry);
+    if (p->l->entry_func == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: entry point is not a lifted function", p->mods[0].mod->name);
+        return err(x64.machine.ENTRY, lf_msg);
+    }
+    return 0;
+}
+
+static void!error lf_collect_entry(Prog *p)
+{
+    LiftMod *m = &p->mods[0];
+    if (!m->has_text)
+        return err(x64.machine.NO_TEXT,
+                   diag.plain("ELF has no executable section to lift"));
+    u64 abs = lf_abs(m, m->elf->entry);
+    Symbol *s = lf_sized_func(m, abs);
+    if (s == 0)
+        return err(x64.machine.ENTRY,
+                   diag.at_addr("entry point is not the start of a sized function",
+                                m->elf->entry));
+    p->l->entry = abs;
+    try lf_add_func(p, m, s, abs);
+    return 0;
+}
+
+/* ---- decoding ------------------------------------------------------------ */
+
+/* docs/m3-design.md §6.3: the name one lifted function contributes to the
+ * diagnostic table. Func.name is already sanitized when the function is
+ * seeded, but re-run the sanitizer so a hand-built Func keeps the safe
+ * [A-Za-z0-9_.$-] charset; an anonymous function gets sub_<16hex>. */
+static void lf_diag_name(char *out, u32 cap, const Func *f)
+{
+    if (f->name[0] != 0) {
+        x64.machine.sanitize(out, f->name, cap);
         return;
     }
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(val)} to {ir.ref_ty(size)}");
-    try ir.put(l->out, f"  store volatile {ir.ref_ty(size)} {ir.ref_tmp(t)},");
-    try line(l, f" ptr {ir.ref_tmp(p)}, align 1");
+    snprintf(out, (usize)cap, "sub_%016llx", (unsigned long long)f->addr);
 }
 
-/* Value of a decoded operand as an i64-typed SSA value. Immediates are
- * materialised so every consumer can treat operands uniformly. */
-static u32!error operand_val(Lifter *l, Insn *ins, Operand *op)
+static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
 {
-    if (op->kind == K_REG)
-        return load_reg(l, op->reg, op->size);
-    if (op->kind == K_MEM)
-        return load_mem(l, ins, op);
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = add i64 0, {ir.ref_u64(op->imm)}");
-    return t;
-}
-
-static void!error store_operand(Lifter *l, Insn *ins, Operand *op, u32 val)
-{
-    if (op->kind == K_REG) {
-        try store_reg(l, op->reg, op->size, val);
-        return;
-    }
-    try store_mem(l, ins, op, val);
-}
-
-/* Narrow an i64 value to the operand width for arithmetic and flags. */
-static u32!error to_w(Lifter *l, u32 v, u8 size)
-{
-    if (size >= 8)
-        return v;
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to {ir.ref_ty(size)}");
-    return t;
-}
-
-static u32!error from_w(Lifter *l, u32 v, u8 size)
-{
-    if (size >= 8)
-        return v;
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(v)} to i64");
-    return t;
-}
-
-/* ---- flags --------------------------------------------------------------- */
-
-/* i1 constant false, materialised so flag consumers can share one shape. */
-static u32!error flag_false(Lifter *l)
-{
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = icmp eq i1 true, false");
-    return t;
-}
-
-static u32!error flag_bit(Lifter *l, u64 mask)
-{
-    u32 f = tnew(l);
-    try line(l, f"  {ir.ref_tmp(f)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
-    u32 m = tnew(l);
-    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(f)}, {ir.ref_u64(mask)}");
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = icmp ne i64 {ir.ref_tmp(m)}, 0");
-    return t;
-}
-
-/* Replace CF/PF/ZF/SF/OF in %rflags with the given i1 values. Other bits
- * (DF/IF/...) are inherited from the entry value: M0 does not model them
- * because nothing in the lifted subset reads them. */
-static void!error flags_commit(Lifter *l, u32 zf, u32 sf, u32 cf, u32 of, u32 pf, bool keep_cf)
-{
-    i64 clear = keep_cf ? -2245 : -2246;   /* ~(CF|PF|ZF|SF|OF), CF optional */
-    u32 old = tnew(l);
-    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
-    u32 kept = tnew(l);
-    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(old)}, {ir.ref_i64(clear)}");
-    u32 zs = tnew(l);
-    try line(l, f"  {ir.ref_tmp(zs)} = select i1 {ir.ref_tmp(zf)}, i64 64, i64 0");
-    u32 ss = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ss)} = select i1 {ir.ref_tmp(sf)}, i64 128, i64 0");
-    u32 os = tnew(l);
-    try line(l, f"  {ir.ref_tmp(os)} = select i1 {ir.ref_tmp(of)}, i64 2048, i64 0");
-    u32 ps = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ps)} = select i1 {ir.ref_tmp(pf)}, i64 4, i64 0");
-    u32 acc = tnew(l);
-    try line(l, f"  {ir.ref_tmp(acc)} = or i64 {ir.ref_tmp(zs)}, {ir.ref_tmp(ss)}");
-    u32 acc2 = tnew(l);
-    try line(l, f"  {ir.ref_tmp(acc2)} = or i64 {ir.ref_tmp(acc)}, {ir.ref_tmp(os)}");
-    u32 acc3 = tnew(l);
-    try line(l, f"  {ir.ref_tmp(acc3)} = or i64 {ir.ref_tmp(acc2)}, {ir.ref_tmp(ps)}");
-    if (!keep_cf) {
-        u32 cs = tnew(l);
-        try line(l, f"  {ir.ref_tmp(cs)} = select i1 {ir.ref_tmp(cf)}, i64 1, i64 0");
-        u32 acc4 = tnew(l);
-        try line(l, f"  {ir.ref_tmp(acc4)} = or i64 {ir.ref_tmp(acc3)}, {ir.ref_tmp(cs)}");
-        acc3 = acc4;
-    }
-    u32 fin = tnew(l);
-    try line(l, f"  {ir.ref_tmp(fin)} = or i64 {ir.ref_tmp(acc3)}, {ir.ref_tmp(kept)}");
-    try line(l, f"  store i64 {ir.ref_tmp(fin)}, ptr {ir.ref_tmp(l->fr.flg_p)}");
-}
-
-/* PF counts the parity of the low byte: even parity -> PF = 1. */
-static u32!error parity_of(Lifter *l, u32 rw, u8 size)
-{
-    u32 low = rw;
-    if (size != 1) {
-            u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = trunc {ir.ref_ty(size)} {ir.ref_tmp(rw)} to i8");
-        low = t;
-    }
-    u32 pop = tnew(l);
-    try line(l, f"  {ir.ref_tmp(pop)} = call i8 @llvm.ctpop.i8(i8 {ir.ref_tmp(low)})");
-    u32 one = tnew(l);
-    try line(l, f"  {ir.ref_tmp(one)} = and i8 {ir.ref_tmp(pop)}, 1");
-    u32 pf = tnew(l);
-    try line(l, f"  {ir.ref_tmp(pf)} = icmp eq i8 {ir.ref_tmp(one)}, 0");
-    return pf;
-}
-
-/* ---- ALU ---------------------------------------------------------------- */
-
-/* One binary IR operation. The statement is built from two fragments because a
- * single source line would exceed the 100 column limit (coding-style 3); the
- * emitted IR is still exactly one line. */
-static void!error emit_bin(Lifter *l, const char *op, u8 size, u32 dst, u32 a, u32 b)
-{
-    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = {op} {ir.ref_ty(size)} {ir.ref_tmp(a)}");
-    try line(l, f", {ir.ref_tmp(b)}");
-}
-
-/* `icmp <pred> <ty> <a>, <b>` with both operands as SSA values. */
-static void!error emit_icmp(Lifter *l, const char *pred, u8 size, u32 dst, u32 a, u32 b)
-{
-    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} {ir.ref_tmp(a)}");
-    try line(l, f", {ir.ref_tmp(b)}");
-}
-
-/* `icmp <pred> <ty> <a>, 0` -- the compare-against-zero shape used by flags. */
-static void!error emit_icmp0(Lifter *l, const char *pred, u8 size, u32 dst, u32 a)
-{
-    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} ");
-    try line(l, f"{ir.ref_tmp(a)}, 0");
-}
-
-static void!error emit_alu(Lifter *l, Insn *ins, int mnem)
-{
-    u8 size = ins->dst.size;
-    u32 a64 = try operand_val(l, ins, &ins->dst);
-    u32 b64 = try operand_val(l, ins, &ins->src);
-    u32 aw = try to_w(l, a64, size);
-    u32 bw = try to_w(l, b64, size);
-    u32 rw = tnew(l);
-    bool is_cmp = mnem == M_CMP;
-    bool is_logic = mnem == M_AND || mnem == M_OR || mnem == M_XOR || mnem == M_TEST;
-    if (mnem == M_ADD)
-        try emit_bin(l, "add", size, rw, aw, bw);
-    else if (mnem == M_SUB || mnem == M_CMP)
-        try emit_bin(l, "sub", size, rw, aw, bw);
-    else if (mnem == M_AND || mnem == M_TEST)
-        try emit_bin(l, "and", size, rw, aw, bw);
-    else if (mnem == M_OR)
-        try emit_bin(l, "or", size, rw, aw, bw);
-    else if (mnem == M_XOR)
-        try emit_bin(l, "xor", size, rw, aw, bw);
-    else
-        return err(CFG, diag.at_insn("internal: not an ALU opcode", ins->addr, ins->raw));
-
-    u32 zf = tnew(l);
-    try emit_icmp0(l, "eq", size, zf, rw);
-    u32 sf = tnew(l);
-    try emit_icmp0(l, "slt", size, sf, rw);
-    u32 cf = 0;
-    u32 of = 0;
-    if (is_logic) {
-        cf = try flag_false(l);
-        of = try flag_false(l);
-    } else if (mnem == M_ADD) {
-        cf = tnew(l);
-        try emit_icmp(l, "ult", size, cf, rw, aw);
-        u32 x1 = tnew(l);
-        try emit_bin(l, "xor", size, x1, aw, rw);
-        u32 x2 = tnew(l);
-        try emit_bin(l, "xor", size, x2, bw, rw);
-        u32 x3 = tnew(l);
-        try emit_bin(l, "and", size, x3, x1, x2);
-        of = tnew(l);
-        try emit_icmp0(l, "slt", size, of, x3);
-    } else {
-        /* sub / cmp: CF is the borrow, OF is the sign change of a-b. */
-        cf = tnew(l);
-        try emit_icmp(l, "ult", size, cf, aw, bw);
-        u32 x1 = tnew(l);
-        try emit_bin(l, "xor", size, x1, aw, bw);
-        u32 x2 = tnew(l);
-        try emit_bin(l, "xor", size, x2, aw, rw);
-        u32 x3 = tnew(l);
-        try emit_bin(l, "and", size, x3, x1, x2);
-        of = tnew(l);
-        try emit_icmp0(l, "slt", size, of, x3);
-    }
-    u32 pf = try parity_of(l, rw, size);
-    try flags_commit(l, zf, sf, cf, of, pf, 0);
-    if (is_cmp || mnem == M_TEST)
-        return 0;
-    u32 r64 = try from_w(l, rw, size);
-    try store_operand(l, ins, &ins->dst, r64);
-}
-
-static void!error emit_incdec(Lifter *l, Insn *ins, bool inc)
-{
-    u8 size = ins->dst.size;
-    u32 a64 = try operand_val(l, ins, &ins->dst);
-    u32 aw = try to_w(l, a64, size);
-    u32 rw = tnew(l);
-    if (inc)
-        try line(l, f"  {ir.ref_tmp(rw)} = add {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 1");
-    else
-        try line(l, f"  {ir.ref_tmp(rw)} = sub {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 1");
-    u32 zf = tnew(l);
-    try emit_icmp0(l, "eq", size, zf, rw);
-    u32 sf = tnew(l);
-    try emit_icmp0(l, "slt", size, sf, rw);
-    u32 of = tnew(l);
-    if (inc)
-        try line(l, f"  {ir.ref_tmp(of)} = icmp eq {ir.ref_ty(size)} {ir.ref_tmp(rw)}, {(i64)-1}");
-    else
-        try line(l, f"  {ir.ref_tmp(of)} = icmp eq {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 0");
-    u32 cf = try flag_false(l);
-    u32 pf = try parity_of(l, rw, size);
-    /* inc/dec leave CF alone. */
-    try flags_commit(l, zf, sf, cf, of, pf, 1);
-    u32 r64 = try from_w(l, rw, size);
-    try store_operand(l, ins, &ins->dst, r64);
-}
-
-/* ---- control flow ------------------------------------------------------- */
-
-static u32!error jcc_cond(Lifter *l, u8 cc)
-{
-    u32 zf = 0;
-    u32 sf = 0;
-    u32 of = 0;
-    u32 cf = 0;
-    if (cc == 4 || cc == 5 || cc == 6 || cc == 7 || cc == 14 || cc == 15)
-        zf = try flag_bit(l, 64);
-    if (cc == 8 || cc == 9 || cc >= 12)
-        sf = try flag_bit(l, 128);
-    if (cc == 0 || cc == 1 || cc == 12 || cc == 13 || cc == 14 || cc == 15)
-        of = try flag_bit(l, 2048);
-    if (cc == 2 || cc == 3 || cc == 6 || cc == 7)
-        cf = try flag_bit(l, 1);
-    if (cc == 10 || cc == 11)
-        return flag_bit(l, 4);
-    if (cc == 0)
-        return of;
-    if (cc == 1) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(of)}, true");
-        return t;
-    }
-    if (cc == 2)
-        return cf;
-    if (cc == 3) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(cf)}, true");
-        return t;
-    }
-    if (cc == 4)
-        return zf;
-    if (cc == 5) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(zf)}, true");
-        return t;
-    }
-    if (cc == 6) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(cf)}, {ir.ref_tmp(zf)}");
-        return t;
-    }
-    if (cc == 7) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(cf)}, {ir.ref_tmp(zf)}");
-        u32 u = tnew(l);
-        try line(l, f"  {ir.ref_tmp(u)} = xor i1 {ir.ref_tmp(t)}, true");
-        return u;
-    }
-    if (cc == 8)
-        return sf;
-    if (cc == 9) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(sf)}, true");
-        return t;
-    }
-    /* 12..15: signed comparisons combine SF and OF. */
-    u32 ne = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ne)} = xor i1 {ir.ref_tmp(sf)}, {ir.ref_tmp(of)}");
-    if (cc == 12)
-        return ne;
-    if (cc == 13) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(ne)}, true");
-        return t;
-    }
-    if (cc == 14) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(zf)}, {ir.ref_tmp(ne)}");
-        return t;
-    }
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(ne)}, true");
-    u32 u = tnew(l);
-    try line(l, f"  {ir.ref_tmp(u)} = and i1 {ir.ref_tmp(t)}, {ir.ref_tmp(zf)}");
-    u32 v = tnew(l);
-    try line(l, f"  {ir.ref_tmp(v)} = xor i1 {ir.ref_tmp(u)}, true");
-    return v;
-}
-
-static void!error branch_to(Lifter *l, u64 target)
-{
-    try line(l, f"  br label %{ir.ref_label(target)}");
-}
-
-static void!error branch_cond(Lifter *l, u32 cond, u64 t, u64 f)
-{
-    try line(l, f"  br i1 {ir.ref_tmp(cond)}, label %{ir.ref_label(t)}, label %{ir.ref_label(f)}");
-}
-
-/* Trap for guest control flow that leaves the lifted code: the lifter refuses
- * to guess what the bytes after a function would have done. */
-static void!error emit_trap(Lifter *l, u64 where)
-{
-    try line(l, f"  call void @__x64_trap(i64 {ir.ref_u64(where)}, i64 1)");
-    try line(l, "  unreachable");
-}
-
-/* ---- instruction emission ------------------------------------------------ */
-
-static void!error emit_syscall(Lifter *l, Insn *ins)
-{
-    u32 nr = try load_reg(l, RAX, 8);
-    u32 a1 = try load_reg(l, RDI, 8);
-    u32 a2 = try load_reg(l, RSI, 8);
-    u32 a3 = try load_reg(l, RDX, 8);
-    u32 a4 = try load_reg(l, R10, 8);
-    u32 a5 = try load_reg(l, R8, 8);
-    u32 a6 = try load_reg(l, R9, 8);
-    u32 r = tnew(l);
-    /* One IR statement, so it is built with put() and closed by a bare line():
-     * line() always appends a newline and splitting the statement would emit
-     * seven separate lines. */
-    try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_syscall(i64 {ir.ref_tmp(nr)}");
-    try ir.put(l->out, f", i64 {ir.ref_tmp(a1)}, i64 {ir.ref_tmp(a2)}, i64 {ir.ref_tmp(a3)}");
-    try ir.put(l->out, f", i64 {ir.ref_tmp(a4)}, i64 {ir.ref_tmp(a5)}, i64 {ir.ref_tmp(a6)})");
-    try line(l, "");
-    try store_reg(l, RAX, 8, r);
-}
-
-static void!error emit_push(Lifter *l, Insn *ins)
-{
-    u32 v = try load_reg(l, ins->dst.reg, 8);
-    u32 sp = try load_reg(l, RSP, 8);
-    u32 ns = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ns)} = sub i64 {ir.ref_tmp(sp)}, 8");
-    try store_reg(l, RSP, 8, ns);
-    u32 p = tnew(l);
-    try line(l, f"  {ir.ref_tmp(p)} = call ptr @x64_addr(i64 {ir.ref_tmp(ns)})");
-    try line(l, f"  store volatile i64 {ir.ref_tmp(v)}, ptr {ir.ref_tmp(p)}, align 1");
-}
-
-static void!error emit_pop(Lifter *l, Insn *ins)
-{
-    u32 sp = try load_reg(l, RSP, 8);
-    u32 p = tnew(l);
-    try line(l, f"  {ir.ref_tmp(p)} = call ptr @x64_addr(i64 {ir.ref_tmp(sp)})");
-    u32 v = tnew(l);
-    try line(l, f"  {ir.ref_tmp(v)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
-    u32 ns = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, 8");
-    try store_reg(l, RSP, 8, ns);
-    try store_reg(l, ins->dst.reg, 8, v);
-}
-
-static void!error emit_insn(Lifter *l, Insn *ins)
-{
-    switch (ins->mnem) {
-    case M_MOV: {
-        u32 v = try operand_val(l, ins, &ins->src);
-        try store_operand(l, ins, &ins->dst, v);
-        return 0;
-    }
-    case M_LEA: {
-        u32 v = try mem_addr(l, ins, &ins->src);
-        try store_reg(l, ins->dst.reg, ins->dst.size, v);
-        return 0;
-    }
-    case M_MOVZX: {
-        u32 v = try operand_val(l, ins, &ins->src);
-        try store_reg(l, ins->dst.reg, ins->dst.size, v);
-        return 0;
-    }
-    case M_MOVSXD: {
-        u32 v = try operand_val(l, ins, &ins->src);
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to i32");
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = sext i32 {ir.ref_tmp(t)} to i64");
-        try store_reg(l, ins->dst.reg, 8, s);
-        return 0;
-    }
-    case M_CDQE: {
-        u32 v = try load_reg(l, RAX, 8);
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to i32");
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = sext i32 {ir.ref_tmp(t)} to i64");
-        try store_reg(l, RAX, 8, s);
-        return 0;
-    }
-    case M_ADD:
-    case M_SUB:
-    case M_AND:
-    case M_OR:
-    case M_XOR:
-    case M_CMP:
-    case M_TEST:
-        try emit_alu(l, ins, ins->mnem);
-        return 0;
-    case M_INC:
-        try emit_incdec(l, ins, 1);
-        return 0;
-    case M_DEC:
-        try emit_incdec(l, ins, 0);
-        return 0;
-    case M_PUSH:
-        try emit_push(l, ins);
-        return 0;
-    case M_POP:
-        try emit_pop(l, ins);
-        return 0;
-    case M_SYSCALL:
-        try emit_syscall(l, ins);
-        return 0;
-    case M_NOP:
-        return 0;
-    case M_JMP: {
-        u64 target = (u64)ins->dst.disp;
-        try branch_to(l, target);
-        return 0;
-    }
-    case M_JCC: {
-        u32 cond = try jcc_cond(l, ins->cc);
-        try branch_cond(l, cond, (u64)ins->dst.disp, ins->addr + (u64)ins->len);
-        return 0;
-    }
-    case M_CALL: {
-        u64 target = (u64)ins->dst.disp;
-        Func *f = find_func_at(l, target);
-        if (f == 0)
-            return err(CALL, diag.at_insn("call target is not a lifted function entry",
-                                          ins->addr, ins->raw));
-        try line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
-        return 0;
-    }
-    case M_RET:
-        try line(l, "  ret void");
-        return 0;
-    default:
-        return err(CFG, diag.at_insn("internal: unhandled mnemonic", ins->addr, ins->raw));
-    }
-}
-
-static bool is_term(int mnem)
-{
-    return mnem == M_JMP || mnem == M_JCC || mnem == M_RET;
-}
-
-/* ---- one function -------------------------------------------------------- */
-
-static void!error decode_function(Lifter *l, Func *f)
-{
-    Section *text = elf.text_section(l->elf);
-    u8[:] code = elf.bytes_of(l->elf, text);
-    u64 off = f->addr - text->addr;
+    Lifter *l = p->l;
+    Elf *e = m->elf;
+    Section *text = x64.elf.text_section(e);
+    if (text == 0)
+        return err(x64.machine.NO_TEXT,
+                   diag.plain("ELF has no executable section to lift"));
+    u8[:] code = x64.elf.bytes_of(e, text);
+    if (!lf_has_abs(m, f->addr))
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function starts outside its module image", f->addr));
+    u64 vaddr = e->image_base + (f->addr - m->mod->base);
+    if (vaddr < text->addr || vaddr - text->addr >= text->size)
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function starts outside its text section", f->addr));
+    u64 off = vaddr - text->addr;
+    if (f->size == 0 || f->size > text->size - off)
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function extends past its text section", f->addr));
     u64 pos = 0;
     l->ninsn = 0;
     while (pos < f->size) {
-        if (l->ninsn >= MAX_INSNS)
-            return err(TOO_MANY,
-                       diag.at_addr("function needs more instructions than MAX_INSNS", f->addr));
+        if (l->ninsn >= (u32)MAX_INSNS)
+            return err(x64.machine.TOO_MANY,
+                       diag.at_addr("function needs more instructions than MAX_INSNS",
+                                    f->addr));
         Insn *ins = &l->insns[l->ninsn];
-        try decode(code, off + pos, f->addr + pos, ins);
+        /* decode() deliberately never writes this driver-owned field. "No
+         * fixup" is 0xffffffff; the calloc zero would be read by x64.lower as
+         * fixup table index 0 (m2-design.md 5.3). */
+        ins->fixup = x64.machine.fixup_none();
+        decode(code, off + pos, f->addr + pos, ins) catch ex {
+            /* docs/m3-design.md §6.5: the decoder's prefix and byte list stay
+             * byte-identical; only " in <symbol>" is appended, the same symbol
+             * the runtime's diagnostic table would report for this address. */
+            char sym[MAX_NAME] = {0};
+            lf_diag_name(sym, MAX_NAME, f);
+            snprintf(lf_msg, sizeof(lf_msg), "%s in %s",
+                     ex.msg == 0 ? "decode failed" : ex.msg, sym);
+            return err(ex.id, lf_msg);
+        };
         if ((u64)ins->len > f->size - pos)
-            return err(FUNC_RANGE, diag.at_insn("instruction crosses the end of its function",
-                                               ins->addr, ins->raw));
+            return err(x64.machine.FUNC_RANGE,
+                       diag.at_insn("instruction crosses the end of its function",
+                                    ins->addr, ins->raw));
         l->leaders[l->ninsn] = 0;
         l->ninsn++;
         pos += (u64)ins->len;
     }
+    return 0;
 }
 
-static void!error mark_leaders(Lifter *l, Func *f)
+static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
 {
+    Lifter *l = p->l;
     if (l->ninsn == 0)
-        return err(FUNC_RANGE,
-                   diag.at_addr("function symbol has a size but no instructions", f->addr));
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function symbol has a size but no instructions",
+                                f->addr));
     l->leaders[0] = 1;
     u32 i = 0;
     while (i < l->ninsn) {
         Insn *ins = &l->insns[i];
-        if (is_term(ins->mnem) && i + 1 < l->ninsn)
+        if (x64.lower.is_term(ins->mnem) && i + 1 < l->ninsn)
             l->leaders[i + 1] = 1;
         if (ins->mnem == M_JMP || ins->mnem == M_JCC) {
             u64 target = (u64)ins->dst.disp;
-            isize idx = find_insn(l, target);
-            if (idx < 0)
-                return err(TARGET,
-                           diag.at_insn("branch target is outside this function", ins->addr,
-                                        ins->raw));
-            l->leaders[(u32)idx] = 1;
+            isize idx = x64.machine.find_insn(l, target);
+            if (idx >= 0) {
+                l->leaders[(u32)idx] = 1;
+            } else if (ins->mnem == M_JCC) {
+                return err(x64.machine.TARGET,
+                           diag.at_insn("branch target is outside this function",
+                                        ins->addr, ins->raw));
+            } else {
+                Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
+                if (fx == 0 || (fx->kind != x64.machine.FX_FUNC
+                                && fx->kind != x64.machine.FX_RT))
+                    return err(x64.machine.TARGET,
+                               diag.at_insn("tail jump target is not a lifted "
+                                            "function entry", ins->addr, ins->raw));
+            }
         }
         i++;
     }
+    return 0;
 }
 
-static void!error emit_function(Lifter *l, Func *f)
+/* ---- IR emission helpers ------------------------------------------------- */
+
+static void!error lf_put_hex_bytes(Lifter *l, const u8 *p, u64 n)
 {
-    try line(l, f"define internal void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st) {{");
+    u64 k = 0;
+    while (k < n) {
+        u8 v = p[k];
+        char hex[4] = {'\\', 0, 0, 0};
+        hex[1] = DIGITS[(v >> 4) & 0xf];
+        hex[2] = DIGITS[v & 0xf];
+        hex[3] = 0;
+        try ir.put(l->out, hex);
+        k++;
+    }
+    return 0;
+}
+
+/* One private string constant. `prefix` + index names it. */
+static void!error lf_emit_str_const(Lifter *l, const char *prefix, u32 idx,
+                                    const char *s)
+{
+    char head[160] = {0};
+    snprintf(head, sizeof(head), "@%s_%u = private unnamed_addr constant [",
+             prefix, (unsigned)idx);
+    try ir.put(l->out, head);
+    try ir.put(l->out, f"{ir.ref_u64((u64)strlen(s) + 1)} x i8] c\"");
+    try lf_put_hex_bytes(l, (const u8 *)s, (u64)strlen(s));
+    try x64.machine.line(l, "\\00\", align 1");
+    return 0;
+}
+
+static void!error lf_emit_ptr_array(Lifter *l, const char *gname,
+                                    const char *cprefix, u32 n)
+{
+    if (n == 0) {
+        try ir.put(l->out, gname);
+        try ir.put(l->out, " = global [0 x ptr] zeroinitializer, align 8\n");
+        return 0;
+    }
+    try ir.put(l->out, gname);
+    try ir.put(l->out, " = global [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x ptr] [");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "ptr @");
+        try ir.put(l->out, cprefix);
+        try ir.put(l->out, "_");
+        try ir.put(l->out, f"{ir.ref_u64((u64)i)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+static void!error lf_emit_u64_array(Lifter *l, const char *gname,
+                                    const u64 *vals, u32 n)
+{
+    if (n == 0) {
+        try ir.put(l->out, gname);
+        try ir.put(l->out, " = global [0 x i64] zeroinitializer, align 8\n");
+        return 0;
+    }
+    try ir.put(l->out, gname);
+    try ir.put(l->out, " = global [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(vals[i])}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+static void!error lf_emit_comment_hex(Lifter *l, const char *label, u64 v)
+{
+    try ir.put(l->out, label);
+    try x64.machine.line(l, f"0x{ir.ref_hex(v, 16)}");
+    return 0;
+}
+
+/* ---- globals, metadata and blobs ----------------------------------------- */
+
+static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
+{
+    Lifter *l = p->l;
+    Elf *e = mod->elf;
+    try x64.machine.line(l, "; x64lang M2 -- x86-64 machine code lifted to LLVM IR");
+    try x64.machine.line(l, f"; program: {path}");
+    u32 i = 0;
+    while (i < p->nmod) {
+        try ir.put(l->out, "; module ");
+        try ir.put(l->out, f"{ir.ref_u64((u64)i)}: ");
+        try ir.put(l->out, p->mods[i].mod->name);
+        try x64.machine.line(l, f" at 0x{ir.ref_hex(p->mods[i].mod->base, 16)}");
+        i++;
+    }
+    try x64.machine.line(l, "; the emitted module is target independent: LLVM picks the");
+    try x64.machine.line(l, "; host backend (x86-64, wasm32, arm64, ...)");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "%x64.state = type { [16 x i64], i64, i64 }");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
+    i = 1;
+    while (i < p->nmod) {
+        try ir.put(l->out, f"@x64_mod_{i} = global [");
+        try ir.put(l->out, f"{ir.ref_u64(p->mods[i].elf->image_size)} x i8]");
+        try x64.machine.line(l, " zeroinitializer, align 16");
+        i++;
+    }
+    try ir.put(l->out, f"@x64_stack = global [{(int)STACK_SIZE} x i8]");
+    try x64.machine.line(l, " zeroinitializer, align 16");
+    try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
+    try x64.machine.line(l, " zeroinitializer, align 16");
+    try ir.put(l->out, f"@x64_mmap = global [{(int)MMAP_SIZE} x i8]");
+    try x64.machine.line(l, " zeroinitializer, align 16");
+    try ir.put(l->out, f"@x64_rt = global [{(int)RT_SIZE} x i8]");
+    try x64.machine.line(l, " zeroinitializer, align 16");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest window layout; the runtime reads these, so neither side");
+    try x64.machine.line(l, "; has to repeat the numbers.");
+    try x64.machine.line(l, f"@x64_image_base = global i64 {ir.ref_u64(mod->mod->base)}, align 8");
+    try x64.machine.line(l, f"@x64_image_size = global i64 {ir.ref_u64(e->image_size)}, align 8");
+    u64 sb = x64.machine.stack_base();
+    try x64.machine.line(l, f"@x64_stack_base = global i64 {ir.ref_u64(sb)}, align 8");
+    try x64.machine.line(l, f"@x64_stack_size = global i64 {(int)STACK_SIZE}, align 8");
+    try x64.machine.line(l, f"@x64_heap_base = global i64 {(int)HEAP_BASE}, align 8");
+    try x64.machine.line(l, f"@x64_heap_size = global i64 {(int)HEAP_SIZE}, align 8");
+    try x64.machine.line(l, f"@x64_mmap_base = global i64 {(int)MMAP_BASE}, align 8");
+    try x64.machine.line(l, f"@x64_mmap_size = global i64 {(int)MMAP_SIZE}, align 8");
+    try x64.machine.line(l, f"@x64_rt_base = global i64 {(int)RT_BASE}, align 8");
+    try x64.machine.line(l, f"@x64_rt_size = global i64 {(int)RT_SIZE}, align 8");
+    return 0;
+}
+
+static void!error lf_emit_metadata(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 i = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; module metadata for the runtime (docs/m2-design.md 3.6).");
+    try x64.machine.line(l, f"@x64_mod_count = global i64 {ir.ref_u64((u64)p->nmod)}, align 8");
+    /* One scratch array feeds every table below, so it must be as large as
+     * the biggest one (the export table can hold EXPORT_MAX entries). */
+    u32 cap = (u32)MODULE_MAX;
+    if (cap < p->nmod)
+        cap = p->nmod;
+    if (cap < p->nexports)
+        cap = p->nexports;
+    u64 *tmp = calloc((usize)cap, sizeof(u64));
+    if (tmp == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for module metadata"));
+    defer free(tmp);
+    i = 0;
+    while (i < p->nmod) {
+        try lf_emit_str_const(l, "x64_mod_name", i, p->mods[i].mod->name);
+        i++;
+    }
+    try lf_emit_ptr_array(l, "@x64_mod_names", "x64_mod_name", p->nmod);
+    i = 0;
+    while (i < p->nmod) {
+        try lf_emit_str_const(l, "x64_mod_soname", i, p->mods[i].mod->soname);
+        i++;
+    }
+    try lf_emit_ptr_array(l, "@x64_mod_soname", "x64_mod_soname", p->nmod);
+    i = 0;
+    while (i < p->nmod) {
+        tmp[i] = p->mods[i].mod->base;
+        i++;
+    }
+    try lf_emit_u64_array(l, "@x64_mod_base", tmp, p->nmod);
+    i = 0;
+    while (i < p->nmod) {
+        tmp[i] = p->mods[i].elf->image_size;
+        i++;
+    }
+    try lf_emit_u64_array(l, "@x64_mod_size", tmp, p->nmod);
+    i = 0;
+    while (i < p->nmod) {
+        tmp[i] = p->mods[i].mod->preload ? 1 : 0;
+        i++;
+    }
+    try lf_emit_u64_array(l, "@x64_mod_preload", tmp, p->nmod);
+    /* Export table: sorted by (name, module id) so the runtime's first match
+     * is the ELF scope winner and the output is deterministic. */
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; exported symbols for dlsym (docs/m2-design.md 4.5).");
+    try x64.machine.line(l, f"@x64_sym_count = global i64 {ir.ref_u64((u64)p->nexports)}, align 8");
+    i = 0;
+    while (i < p->nexports) {
+        try lf_emit_str_const(l, "x64_sym_name", i, p->exports[i].name);
+        i++;
+    }
+    try lf_emit_ptr_array(l, "@x64_sym_names", "x64_sym_name", p->nexports);
+    if (p->nexports != 0) {
+        i = 0;
+        while (i < p->nexports) {
+            tmp[i] = p->exports[i].addr;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_sym_addr", tmp, p->nexports);
+        i = 0;
+        while (i < p->nexports) {
+            tmp[i] = (u64)p->exports[i].mod;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_sym_mod", tmp, p->nexports);
+        i = 0;
+        while (i < p->nexports) {
+            tmp[i] = (u64)p->exports[i].kind;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_sym_kind", tmp, p->nexports);
+    } else {
+        try lf_emit_u64_array(l, "@x64_sym_addr", tmp, 0);
+        try lf_emit_u64_array(l, "@x64_sym_mod", tmp, 0);
+        try lf_emit_u64_array(l, "@x64_sym_kind", tmp, 0);
+    }
+    return 0;
+}
+
+/* docs/m3-design.md §6.3: one diagnostic name per lifted function, ordered by
+ * module id and then function address (both are already sorted by
+ * lf_finish_funcs). The table is capped at LF_MAX_FUNCS_TOTAL; lf_add_func
+ * already refuses to seed more functions than that, so the cap here is the
+ * documented emission bound rather than a second, silently different one. */
+static u32 lf_diag_count(Prog *p)
+{
+    u32 n = p->total_funcs;
+    if (n > (u32)LF_MAX_FUNCS_TOTAL)
+        n = (u32)LF_MAX_FUNCS_TOTAL;
+    return n;
+}
+
+static void!error lf_emit_diag_table(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 n = lf_diag_count(p);
+    u32 i = 0;
+    u32 mid = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; diagnostic function table for the runtime (docs/m3-design.md 6.3).");
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc && i < n) {
+            char nm[MAX_NAME] = {0};
+            lf_diag_name(nm, MAX_NAME, &m->funcs[fi]);
+            try lf_emit_str_const(l, "x64_diag_name", i, nm);
+            i++;
+            fi++;
+        }
+        mid++;
+    }
+    if (n == 0) {
+        try x64.machine.line(l, "@x64_diag_fn_count = global i64 0, align 8");
+        try lf_emit_u64_array(l, "@x64_diag_fn_addr", 0, 0);
+        try lf_emit_u64_array(l, "@x64_diag_fn_size", 0, 0);
+        try lf_emit_ptr_array(l, "@x64_diag_fn_name", "x64_diag_name", 0);
+        return 0;
+    }
+    u64 *tmp = calloc((usize)n, sizeof(u64));
+    if (tmp == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the diagnostic function table"));
+    defer free(tmp);
+    try x64.machine.line(l, f"@x64_diag_fn_count = global i64 {ir.ref_u64((u64)n)}, align 8");
+    i = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc && i < n) {
+            tmp[i] = m->funcs[fi].addr;
+            i++;
+            fi++;
+        }
+        mid++;
+    }
+    try lf_emit_u64_array(l, "@x64_diag_fn_addr", tmp, n);
+    i = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc && i < n) {
+            tmp[i] = m->funcs[fi].size;
+            i++;
+            fi++;
+        }
+        mid++;
+    }
+    try lf_emit_u64_array(l, "@x64_diag_fn_size", tmp, n);
+    try lf_emit_ptr_array(l, "@x64_diag_fn_name", "x64_diag_name", n);
+    return 0;
+}
+
+/* docs/m3-design.md §1.2: the program half of the ABI probe, emitted once per
+ * program. Both the single-module wrapper and lift_program reach this through
+ * lift_program, so the symbol is never duplicated and never missing. */
+static void!error lf_emit_program_abi(Prog *p)
+{
+    Lifter *l = p->l;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; M3 ABI 3: the program half of the version probe.");
+    try x64.machine.line(l, "define i64 @x64_program_abi() {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  ret i64 3");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_blobs(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u64 total = 0;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && s->filesz != 0)
+                total += s->filesz;
+            i++;
+        }
+        if (total > (u64)MAX_BLOB) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: loadable file bytes exceed MAX_BLOB", p->mods[mid].mod->name);
+            return err(x64.machine.TOO_BIG, lf_msg);
+        }
+        i = 0;
+        u32 idx = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
+                try ir.put(l->out, f"@x64_img_{mid}_{idx} = private unnamed_addr constant [");
+                try ir.put(l->out, f"{ir.ref_u64(s->filesz)} x i8] c\"");
+                try lf_put_hex_bytes(l, e->raw + s->off, s->filesz);
+                try ir.put(l->out, "\", align 1\n");
+                idx++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+static void!error lf_emit_declares(Prog *p)
+{
+    Lifter *l = p->l;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "declare i64 @__x64_syscall(i64, i64, i64, i64, i64, i64, i64)");
+    try x64.machine.line(l, "declare void @__x64_bad_addr(i64, i64)");
+    try x64.machine.line(l, "declare void @__x64_trap(i64, i64)");
+    try x64.machine.line(l, "declare void @__x64_smc(i64, i64, i64)");
+    try x64.machine.line(l, "declare i64 @__x64_dlopen(i64, i64)");
+    try x64.machine.line(l, "declare i64 @__x64_dlsym(i64, i64)");
+    try x64.machine.line(l, "declare i64 @__x64_dlclose(i64)");
+    try x64.machine.line(l, "declare i64 @__x64_dlerror()");
+    /* M3 ABI 3: @_start asks the runtime for the Linux-shaped initial stack
+     * instead of storing the M2 constant itself (docs/m3-design.md §2.2).
+     * Declared exactly once per program, after the M1/M2 runtime symbols. */
+    try x64.machine.line(l, "declare i64 @x64_init_stack()");
+    try x64.machine.line(l, "declare i8 @llvm.ctpop.i8(i8)");
+    try ir.put(l->out, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly,");
+    try x64.machine.line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
+    return 0;
+}
+
+/* ---- @x64_addr and @x64_store_addr --------------------------------------- */
+
+/* One window of @x64_addr: `off = addr - base` wraps on purpose, so the
+ * unsigned bounds test below is exactly "the whole access fits in the window".
+ * `ok` is the in-window block and `next` is where a miss continues. */
+static void!error lf_emit_window(Lifter *l, const char *mem, u64 base, u64 size,
+                                 const char *ok, const char *next)
+{
+    u32 off = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(base)}");
+    u32 nz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(nz)} = icmp ugt i64 %width, 0");
+    u32 wok = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 %width, {ir.ref_u64(size)}");
+    u32 both = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(both)} = and i1 {ir.ref_tmp(nz)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(wok)}");
+    u32 lim = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(lim)} = sub i64 {ir.ref_u64(size)}, %width");
+    u32 offok = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(lim)}");
+    u32 valid = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(valid)} = and i1 {ir.ref_tmp(both)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(offok)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(valid)}, label %{ok}, label %{next}");
+    try x64.machine.line(l, f"{ok}:");
+    u32 ptr = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ptr)} = getelementptr [{ir.ref_u64(size)} x i8],");
+    try x64.machine.line(l, f" ptr @{mem}, i64 0, i64 {ir.ref_tmp(off)}");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(ptr)}");
+    return 0;
+}
+
+static void!error lf_emit_addr(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest address -> host pointer, or a diagnosed trap.");
+    try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt.");
+    try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
+    try x64.machine.line(l, "entry:");
+    u32 k = 0;
+    u32 total = p->nmod + 4;
+    while (k < total) {
+        char glob[24] = {0};
+        u64 base = 0;
+        u64 size = 0;
+        if (k < p->nmod) {
+            if (k == 0)
+                snprintf(glob, sizeof(glob), "x64_mem");
+            else
+                snprintf(glob, sizeof(glob), "x64_mod_%u", (unsigned)k);
+            base = p->mods[k].mod->base;
+            size = p->mods[k].elf->image_size;
+        } else if (k == p->nmod) {
+            snprintf(glob, sizeof(glob), "x64_stack");
+            base = x64.machine.stack_base();
+            size = (u64)STACK_SIZE;
+        } else if (k == p->nmod + 1) {
+            snprintf(glob, sizeof(glob), "x64_heap");
+            base = (u64)HEAP_BASE;
+            size = (u64)HEAP_SIZE;
+        } else if (k == p->nmod + 2) {
+            snprintf(glob, sizeof(glob), "x64_mmap");
+            base = (u64)MMAP_BASE;
+            size = (u64)MMAP_SIZE;
+        } else {
+            snprintf(glob, sizeof(glob), "x64_rt");
+            base = (u64)RT_BASE;
+            size = (u64)RT_SIZE;
+        }
+        char ok[16] = {0};
+        char next[16] = {0};
+        snprintf(ok, sizeof(ok), "ok%u", k);
+        if (k + 1 < total)
+            snprintf(next, sizeof(next), "w%u", k + 1);
+        else
+            snprintf(next, sizeof(next), "bad");
+        try lf_emit_window(l, glob, base, size, ok, next);
+        if (k + 1 < total)
+            try x64.machine.line(l, f"w{(int)k + 1}:");
+        k++;
+    }
+    try x64.machine.line(l, "bad:");
+    try x64.machine.line(l, "  call void @__x64_bad_addr(i64 %addr, i64 %width)");
+    try x64.machine.line(l, "  unreachable");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* One executable-byte window of @x64_store_addr. A hit jumps to `smc`, a miss
+ * continues at `next`; the range is the segment's memory extent, so a write
+ * into the zero tail of an executable segment traps too. */
+static void!error lf_emit_smc_check(Lifter *l, u64 base, u64 size, const char *smc,
+                                    const char *next)
+{
+    u32 off = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(base)}");
+    u32 nz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(nz)} = icmp ugt i64 %width, 0");
+    u32 wok = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 %width, {ir.ref_u64(size)}");
+    u32 both = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(both)} = and i1 {ir.ref_tmp(nz)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(wok)}");
+    u32 lim = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(lim)} = sub i64 {ir.ref_u64(size)}, %width");
+    u32 offok = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(lim)}");
+    u32 hit = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(hit)} = and i1 {ir.ref_tmp(both)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(offok)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(hit)}, label %{smc}, label %{next}");
+    return 0;
+}
+
+/* Every guest store goes through here first, so a write into a lifted
+ * instruction's bytes is a diagnosed trap instead of silently stale code
+ * (m2-design.md 3.5 and 9.3). The chain covers every PF_X segment of every
+ * module, then forwards to @x64_addr exactly like a load. */
+static void!error lf_emit_store_addr(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest store -> host pointer, but an executable-byte write");
+    try x64.machine.line(l, "; traps first: the lifted code for those bytes is already fixed.");
+    try x64.machine.line(l, "define ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width) {");
+    try x64.machine.line(l, "entry:");
+    u32 count = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+                && s->filesz != 0)
+                count++;
+            i++;
+        }
+        mid++;
+    }
+    if (count == 0)
+        try x64.machine.line(l, "  br label %via");
+    u32 k = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+                && s->filesz != 0) {
+                char smc[16] = {0};
+                char next[16] = {0};
+                snprintf(smc, sizeof(smc), "smc%u", k);
+                if (k + 1 < count) {
+                    snprintf(next, sizeof(next), "c%u", k + 1);
+                    try lf_emit_smc_check(l, p->mods[mid].mod->base
+                                          + (s->vaddr - e->image_base),
+                                          s->filesz, smc, next);
+                    try x64.machine.line(l, f"{next}:");
+                } else {
+                    try lf_emit_smc_check(l, p->mods[mid].mod->base
+                                          + (s->vaddr - e->image_base),
+                                          s->filesz, smc, "via");
+                }
+                k++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    k = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+                && s->filesz != 0) {
+                char smc[16] = {0};
+                snprintf(smc, sizeof(smc), "smc%u", k);
+                try x64.machine.line(l, f"{smc}:");
+                u32 rp = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state,");
+                try x64.machine.line(l, " ptr %st, i32 0, i32 1");
+                u32 rv = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {ir.ref_tmp(rv)} = load i64, ptr {ir.ref_tmp(rp)}");
+                try ir.put(l->out, f"  call void @__x64_smc(i64 {ir.ref_tmp(rv)},");
+                try x64.machine.line(l, " i64 %addr, i64 %width)");
+                try x64.machine.line(l, "  unreachable");
+                k++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    try x64.machine.line(l, "via:");
+    u32 ptr = x64.machine.tnew(l);
+    try x64.machine.line(l,
+                         f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 %addr, i64 %width)");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(ptr)}");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_check_range(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; validate a whole guest range (syscall buffers) in one call.");
+    try x64.machine.line(l, "define void @x64_check_range(i64 %addr, i64 %len) {");
+    try x64.machine.line(l, "entry:");
+    u32 zero = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(zero)} = icmp eq i64 %len, 0");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(zero)}, label %done, label %chk");
+    try x64.machine.line(l, "chk:");
+    u32 ptr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 %addr, i64 %len)");
+    try x64.machine.line(l, "  br label %done");
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* ---- image load and data relocations ------------------------------------- */
+
+static void!error lf_emit_load_image(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; copy every module's PT_LOAD bytes into its guest window.");
+    try x64.machine.line(l, "define void @x64_load_image() {");
+    try x64.machine.line(l, "entry:");
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 idx = 0;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
+                u64 dst = s->vaddr - e->image_base;
+                char glob[24] = {0};
+                if (mid == 0)
+                    snprintf(glob, sizeof(glob), "x64_mem");
+                else
+                    snprintf(glob, sizeof(glob), "x64_mod_%u", (unsigned)mid);
+                u32 t = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr ");
+                try ir.put(l->out, f"[{ir.ref_u64(e->image_size)} x i8],");
+                try x64.machine.line(l, f" ptr @{glob}, i64 0, i64 {ir.ref_u64(dst)}");
+                try ir.put(l->out, f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 ");
+                try ir.put(l->out, f"{ir.ref_tmp(t)},");
+                try ir.put(l->out, f" ptr align 1 @x64_img_{mid}_{idx}, ");
+                try x64.machine.line(l, f"i64 {ir.ref_u64(s->filesz)}, i1 false)");
+                idx++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* One data relocation table row, or emit = 0 for a code relocation (it was
+ * eaten by the pre-scan) and for relocations that write nothing. */
+static void!error lf_reloc_row(Prog *p, u32 mid, Reloc *r, bool *emit,
+                               u64 *addr, u64 *value, u8 *width)
+{
+    LiftMod *m = &p->mods[mid];
+    *emit = 0;
+    u32 rt = 4;
+    if (r->type == (u32)LF_R_GLOB_DAT || r->type == (u32)LF_R_JUMP_SLOT)
+        try lf_runtime_sym(p, m, r, &rt);
+    if (rt < 4) {
+        p->rt_used[rt] = 1;
+        *addr = m->mod->base + (r->offset - m->elf->image_base);
+        *value = lf_rt_addr(rt);
+        *width = 8;
+        *emit = 1;
+        return 0;
+    }
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    try x64.link.reloc_value(p->lk, mid, r, &v, &w, &k, 0);
+    if (k != (u8)x64.link.RK_DATA)
+        return 0;
+    if (w != 4 && w != 8) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: relocation at 0x%016llx has width %u",
+                 m->mod->name, r->offset, (unsigned)w);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    *addr = m->mod->base + (r->offset - m->elf->image_base);
+    *value = v;
+    *width = w;
+    *emit = 1;
+    return 0;
+}
+
+static void!error lf_count_rows(Prog *p, u32 *n)
+{
+    *n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            bool emit = 0;
+            u64 addr = 0;
+            u64 value = 0;
+            u8 width = 0;
+            try lf_reloc_row(p, mid, &e->relocs[ri], &emit, &addr, &value, &width);
+            if (emit)
+                *n = *n + 1;
+            ri++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+static void!error lf_collect_rows(Prog *p, RelocRow *rows, u32 cap, u32 *n)
+{
+    *n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            bool emit = 0;
+            u64 addr = 0;
+            u64 value = 0;
+            u8 width = 0;
+            try lf_reloc_row(p, mid, &e->relocs[ri], &emit, &addr, &value, &width);
+            if (emit) {
+                if (*n >= cap) {
+                    snprintf(lf_msg, sizeof(lf_msg),
+                             "%s: more data relocations than the table can hold",
+                             p->mods[mid].mod->name);
+                    return err(x64.machine.TOO_MANY, lf_msg);
+                }
+                rows[*n].addr = addr;
+                rows[*n].value = value;
+                rows[*n].width = width;
+                *n = *n + 1;
+            }
+            ri++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+static void!error lf_emit_reloc_tables(Lifter *l, RelocRow *rows, u32 n)
+{
+    u32 i = 0;
+    try ir.put(l->out, "@x64_reloc_addr = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(rows[i].addr)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    try ir.put(l->out, "@x64_reloc_value = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(rows[i].value)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    try ir.put(l->out, "@x64_reloc_width = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i32] [");
+    i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i32 ");
+        try ir.put(l->out, f"{ir.ref_u64((u64)rows[i].width)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 4");
+    return 0;
+}
+
+static u32 lf_copy_count(Prog *p)
+{
+    u32 n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            if (e->relocs[ri].type == (u32)LF_R_COPY)
+                n++;
+            ri++;
+        }
+        mid++;
+    }
+    return n;
+}
+
+/* COPY relocations are the second pass (m2-design.md 5.5): the definition
+ * module's bytes are copied into the referencing module's placeholder after
+ * every first-pass value has been applied. */
+static void!error lf_emit_copies(Prog *p, Lifter *l)
+{
+    u32 n = lf_copy_count(p);
+    if (n == 0)
+        return 0;
+    Copy *copies = calloc(n, sizeof(Copy));
+    if (copies == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the COPY plan"));
+    defer free(copies);
+    u32 got = 0;
+    try x64.link.link_copy_plan(p->lk, copies, n, &got);
+    u32 i = 0;
+    while (i < got) {
+        Copy *c = &copies[i];
+        u32 d = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(d)} = call ptr @x64_addr(i64 ");
+        try x64.machine.line(l, f"{ir.ref_u64(c->dst)}, i64 {ir.ref_u64(c->size)})");
+        u32 s = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(s)} = call ptr @x64_addr(i64 ");
+        try x64.machine.line(l, f"{ir.ref_u64(c->src)}, i64 {ir.ref_u64(c->size)})");
+        try ir.put(l->out, f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 {ir.ref_tmp(d)},");
+        try ir.put(l->out, f" ptr align 1 {ir.ref_tmp(s)}, i64 {ir.ref_u64(c->size)}, ");
+        try x64.machine.line(l, "i1 false)");
+        i++;
+    }
+    return 0;
+}
+
+static void!error lf_emit_apply_relocs(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; apply the data relocations the dynamic loader would have applied.");
+    /* The three tables are module-scope constants, so they have to be emitted
+     * before the function that indexes them: an LLVM global is not allowed
+     * inside a function body. */
+    u32 n = 0;
+    try lf_count_rows(p, &n);
+    p->nrows = n;
+    RelocRow *rows = calloc(n == 0 ? 1 : n, sizeof(RelocRow));
+    if (rows == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for relocation rows"));
+    defer free(rows);
+    u32 got = 0;
+    if (n != 0) {
+        try lf_collect_rows(p, rows, n, &got);
+        try lf_emit_reloc_tables(l, rows, got);
+    }
+    try x64.machine.line(l, "define void @x64_apply_relocs() {");
+    try x64.machine.line(l, "entry:");
+    if (got == 0) {
+        try x64.machine.line(l, "  br label %copies");
+    } else {
+        try x64.machine.line(l, "  br label %loop");
+        try x64.machine.line(l, "loop:");
+        u32 iv = x64.machine.tnew(l);
+        u32 inext = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(iv)} = phi i64 [ 0, %entry ],");
+        try x64.machine.line(l, f" [ {ir.ref_tmp(inext)}, %body ]");
+        u32 ap = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(ap)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)got)} x i64], ptr @x64_reloc_addr,");
+        try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+        u32 av = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(av)} = load i64, ptr {ir.ref_tmp(ap)}, align 8");
+        u32 vp = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(vp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)got)} x i64], ptr @x64_reloc_value,");
+        try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+        u32 vv = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(vv)} = load i64, ptr {ir.ref_tmp(vp)}, align 8");
+        u32 wp = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(wp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)got)} x i32], ptr @x64_reloc_width,");
+        try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+        u32 w32 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(w32)} = load i32, ptr {ir.ref_tmp(wp)}, align 4");
+        u32 w64 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(w64)} = zext i32 {ir.ref_tmp(w32)} to i64");
+        u32 ptr = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 {ir.ref_tmp(av)},");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(w64)})");
+        u32 is8 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(is8)} = icmp eq i32 {ir.ref_tmp(w32)}, 8");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(is8)}, label %body8, label %body4");
+        try x64.machine.line(l, "body8:");
+        try ir.put(l->out, f"  store volatile i64 {ir.ref_tmp(vv)}, ptr {ir.ref_tmp(ptr)}, ");
+        try x64.machine.line(l, "align 1");
+        try x64.machine.line(l, "  br label %body");
+        try x64.machine.line(l, "body4:");
+        u32 v4 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(v4)} = trunc i64 {ir.ref_tmp(vv)} to i32");
+        try ir.put(l->out, f"  store volatile i32 {ir.ref_tmp(v4)}, ptr {ir.ref_tmp(ptr)}, ");
+        try x64.machine.line(l, "align 1");
+        try x64.machine.line(l, "  br label %body");
+        try x64.machine.line(l, "body:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(inext)} = add i64 {ir.ref_tmp(iv)}, 1");
+        u32 done = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(done)} = icmp eq i64 {ir.ref_tmp(inext)}, ");
+        try x64.machine.line(l, f"{ir.ref_u64((u64)got)}");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(done)}, label %copies, label %loop");
+    }
+    try x64.machine.line(l, "copies:");
+    try lf_emit_copies(p, l);
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* ---- init/fini ----------------------------------------------------------- */
+
+static void!error lf_emit_state_init(Lifter *l)
+{
+    try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
+    try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
+    u32 sp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 0, i64 4");
+    u64 sp0 = x64.machine.stack_base() + (u64)STACK_SIZE;
+    try x64.machine.line(l, f"  store i64 {ir.ref_u64(sp0)}, ptr {ir.ref_tmp(sp)}");
+    u32 fl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 2");
+    try x64.machine.line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
+    return 0;
+}
+
+static void!error lf_emit_call_func(Prog *p, Lifter *l, u32 mod, u64 addr)
+{
+    Func *f = lf_func_in(p, mod, addr);
+    if (f == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "internal: 0x%016llx is not a lifted function", addr);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, mod, p->nmod, addr, f->name);
+    try ir.put(l->out, "  call void @");
+    try ir.put(l->out, name);
+    try x64.machine.line(l, "(ptr %st)");
+    return 0;
+}
+
+static u32 lf_init_cases(Prog *p)
+{
+    u32 n = 0;
+    u32 i = 0;
+    while (i < p->nmod) {
+        if (p->mods[i].init_target != 0 || p->mods[i].ninit != 0)
+            n++;
+        i++;
+    }
+    return n;
+}
+
+static u32 lf_fini_cases(Prog *p)
+{
+    u32 n = 0;
+    u32 i = 0;
+    while (i < p->nmod) {
+        if (p->mods[i].fini_target != 0 || p->mods[i].nfini != 0)
+            n++;
+        i++;
+    }
+    return n;
+}
+
+static void!error lf_emit_init_module(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; run one module's constructors: DT_INIT, then init_array.");
+    try x64.machine.line(l, "define void @x64_init_module(i64 %mod) {");
+    try x64.machine.line(l, "entry:");
+    try lf_emit_state_init(l);
+    u32 n = lf_init_cases(p);
+    if (n == 0) {
+        try x64.machine.line(l, "  br label %done");
+    } else {
+        try x64.machine.line(l, "  switch i64 %mod, label %done [");
+        u32 i = 0;
+        while (i < p->nmod) {
+            if (p->mods[i].init_target != 0 || p->mods[i].ninit != 0)
+                try x64.machine.line(l, f"    i64 {ir.ref_u64((u64)i)}, label %init{i}");
+            i++;
+        }
+        try x64.machine.line(l, "  ]");
+        i = 0;
+        while (i < p->nmod) {
+            LiftMod *m = &p->mods[i];
+            if (m->init_target != 0 || m->ninit != 0) {
+                try x64.machine.line(l, f"init{i}:");
+                if (m->init_target != 0)
+                    try lf_emit_call_func(p, l, i, m->init_target);
+                u32 k = 0;
+                while (k < m->ninit) {
+                    try lf_emit_call_func(p, l, i, m->init_array[k]);
+                    k++;
+                }
+                try x64.machine.line(l, "  br label %done");
+            }
+            i++;
+        }
+    }
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_fini_module(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; run one module's destructors: fini_array reversed, then DT_FINI.");
+    try x64.machine.line(l, "define void @x64_fini_module(i64 %mod) {");
+    try x64.machine.line(l, "entry:");
+    try lf_emit_state_init(l);
+    u32 n = lf_fini_cases(p);
+    if (n == 0) {
+        try x64.machine.line(l, "  br label %done");
+    } else {
+        try x64.machine.line(l, "  switch i64 %mod, label %done [");
+        u32 i = 0;
+        while (i < p->nmod) {
+            if (p->mods[i].fini_target != 0 || p->mods[i].nfini != 0)
+                try x64.machine.line(l, f"    i64 {ir.ref_u64((u64)i)}, label %fini{i}");
+            i++;
+        }
+        try x64.machine.line(l, "  ]");
+        i = 0;
+        while (i < p->nmod) {
+            LiftMod *m = &p->mods[i];
+            if (m->fini_target != 0 || m->nfini != 0) {
+                try x64.machine.line(l, f"fini{i}:");
+                u32 k = m->nfini;
+                while (k > 0) {
+                    k--;
+                    try lf_emit_call_func(p, l, i, m->fini_array[k]);
+                }
+                if (m->fini_target != 0)
+                    try lf_emit_call_func(p, l, i, m->fini_target);
+                try x64.machine.line(l, "  br label %done");
+            }
+            i++;
+        }
+    }
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_init_program(Prog *p, bool fini)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    if (fini) {
+        try x64.machine.line(l, "; walk module init order backwards over active modules.");
+        try x64.machine.line(l, "define void @x64_fini_program() {");
+    } else {
+        try x64.machine.line(l, "; walk module init order (dependencies first).");
+        try x64.machine.line(l, "define void @x64_init_program() {");
+    }
+    try x64.machine.line(l, "entry:");
+    u32 order[MODULE_MAX] = {0};
+    u32 n = 0;
+    try x64.link.link_init_order(p->lk, order, (u32)MODULE_MAX, &n);
+    const char *callee = fini ? "x64_fini_module" : "x64_init_module";
+    if (fini) {
+        u32 k = n;
+        while (k > 0) {
+            k--;
+            u32 mid = order[k];
+            if (mid < p->nmod && p->mods[mid].mod->active) {
+                try ir.put(l->out, f"  call void @{callee}(i64 ");
+                try x64.machine.line(l, f"{ir.ref_u64((u64)mid)})");
+            }
+        }
+    } else {
+        u32 k = 0;
+        while (k < n) {
+            u32 mid = order[k];
+            if (mid < p->nmod && p->mods[mid].mod->active) {
+                try ir.put(l->out, f"  call void @{callee}(i64 ");
+                try x64.machine.line(l, f"{ir.ref_u64((u64)mid)})");
+            }
+            k++;
+        }
+    }
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* ---- dispatcher, trampolines and _start ---------------------------------- */
+
+static void!error lf_emit_dispatcher(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest indirect branch -> the lifted function or runtime");
+    try x64.machine.line(l, "; trampoline at that address; anything else is a reason-4 trap.");
+    try x64.machine.line(l, "define void @__x64_call(i64 %target, ptr %st) {");
+    try x64.machine.line(l, "entry:");
+    if (p->ndisp == 0) {
+        try x64.machine.line(l, "  br label %unknown");
+    } else {
+        try x64.machine.line(l, "  switch i64 %target, label %unknown [");
+        u32 i = 0;
+        while (i < p->ndisp) {
+            try x64.machine.line(l,
+                                 f"    i64 {ir.ref_u64(p->disp[i].addr)}, label %c{i}");
+            i++;
+        }
+        try x64.machine.line(l, "  ]");
+        i = 0;
+        while (i < p->ndisp) {
+            try x64.machine.line(l, f"c{i}:");
+            try ir.put(l->out, "  call void @");
+            try ir.put(l->out, p->disp[i].name);
+            try x64.machine.line(l, "(ptr %st)");
+            try x64.machine.line(l, "  ret void");
+            i++;
+        }
+    }
+    try x64.machine.line(l, "unknown:");
+    try x64.machine.line(l, "  call void @__x64_trap(i64 %target, i64 4)");
+    try x64.machine.line(l, "  unreachable");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_rt_call(Lifter *l, u32 abi, u32 argc, u32 a1, u32 a2, u32 rax)
+{
+    u32 r = x64.machine.tnew(l);
+    if (argc == 2) {
+        try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_{LF_RT_NAMES[abi]}");
+        try x64.machine.line(l, f"(i64 {ir.ref_tmp(a1)}, i64 {ir.ref_tmp(a2)})");
+    } else if (argc == 1) {
+        try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_{LF_RT_NAMES[abi]}");
+        try x64.machine.line(l, f"(i64 {ir.ref_tmp(a1)})");
+    } else {
+        try x64.machine.line(l, f"  {ir.ref_tmp(r)} = call i64 @__x64_{LF_RT_NAMES[abi]}()");
+    }
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(r)}, ptr {ir.ref_tmp(rax)}");
+    return 0;
+}
+
+/* A runtime trampoline has the same `(ptr %st)` shape as a lifted function, so
+ * the dispatcher handles both identically. SysV: rdi is arg 1, rsi arg 2, rax
+ * is the i64 return value (docs/m2-design.md 6.5). */
+static void!error lf_emit_trampoline(Prog *p, u32 abi)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try ir.put(l->out, "define internal void @__x64_rt_");
+    try ir.put(l->out, LF_RT_NAMES[abi]);
+    try x64.machine.line(l, "(ptr %st) {");
+    try x64.machine.line(l, "entry:");
+    u32 argc = (abi == 0 || abi == 1) ? 2 : (abi == 2 ? 1 : 0);
+    u32 rax = try x64.machine.gpr_ptr(l, 0);
+    u32 a1 = 0;
+    u32 a2 = 0;
+    if (argc >= 1) {
+        u32 dp = try x64.machine.gpr_ptr(l, 7);
+        a1 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(a1)} = load i64, ptr {ir.ref_tmp(dp)}");
+    }
+    if (argc >= 2) {
+        u32 sp = try x64.machine.gpr_ptr(l, 6);
+        a2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(a2)} = load i64, ptr {ir.ref_tmp(sp)}");
+    }
+    try lf_emit_rt_call(l, abi, argc, a1, a2, rax);
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_start(Prog *p)
+{
+    Lifter *l = p->l;
+    Func *f = l->entry_func;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; exported entry: load, relocate, construct, run the guest entry,");
+    try x64.machine.line(l, "; destruct, and report rax (where the SysV exit status lives).");
+    /* The host may enter @_start without a call, so rsp is not in the SysV
+     * 8-mod-16 state a call frame leaves behind and clang's aligned spills can
+     * fault. stackrealign makes the entry realign the frame first; wasm32 has
+     * no such entry convention, so the attribute is harmless there. */
+    try x64.machine.line(l, "define i64 @_start() #0 {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
+    try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
+    try x64.machine.line(l, "  call void @x64_load_image()");
+    try x64.machine.line(l, "  call void @x64_apply_relocs()");
+    /* M3 ABI 3: the runtime builds argc/argv/envp/auxv before the constructors
+     * run, so @x64_init_stack sits between the relocations and the rflags
+     * store. With no process interface it hands back the M2 constant and
+     * writes nothing (docs/m3-design.md §2.2, §2.8). */
+    u32 sp0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(sp0)} = call i64 @x64_init_stack()");
+    u32 sp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 0, i64 4");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(sp0)}, ptr {ir.ref_tmp(sp)}");
+    u32 fl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 2");
+    try x64.machine.line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
+    try x64.machine.line(l, "  call void @x64_init_program()");
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, 0, p->nmod, f->addr, f->name);
+    try ir.put(l->out, "  call void @");
+    try ir.put(l->out, name);
+    try x64.machine.line(l, "(ptr %st)");
+    u32 rax = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state,");
+    try x64.machine.line(l, " ptr %st, i32 0, i32 0, i64 0");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(rv)} = load i64, ptr {ir.ref_tmp(rax)}");
+    try x64.machine.line(l, "  call void @x64_fini_program()");
+    try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(rv)}");
+    try x64.machine.line(l, "}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "attributes #0 = { \"stackrealign\" }");
+    return 0;
+}
+
+/* ---- lifted functions ---------------------------------------------------- */
+
+static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, m->id, p->nmod, f->addr, f->name);
+    try ir.put(l->out, "define internal void @");
+    try ir.put(l->out, name);
+    try x64.machine.line(l, "(ptr %st) {");
     l->fr.tmp = 0;
     bool open = 0;
     u32 i = 0;
@@ -828,302 +2656,201 @@ static void!error emit_function(Lifter *l, Func *f)
         Insn *ins = &l->insns[i];
         if (l->leaders[i]) {
             if (open)
-                try branch_to(l, ins->addr);
-            try line(l, f"{ir.ref_label(ins->addr)}:");
+                try x64.machine.branch_to(l, ins->addr);
+            try x64.machine.line(l, f"{ir.ref_label(ins->addr)}:");
             if (i == 0) {
-                l->fr.rip_p = tnew(l);
+                l->fr.rip_p = x64.machine.tnew(l);
                 try ir.put(l->out, f"  {ir.ref_tmp(l->fr.rip_p)} = getelementptr %x64.state,");
-                try line(l, " ptr %st, i32 0, i32 1");
-                l->fr.flg_p = tnew(l);
+                try x64.machine.line(l, " ptr %st, i32 0, i32 1");
+                l->fr.flg_p = x64.machine.tnew(l);
                 try ir.put(l->out, f"  {ir.ref_tmp(l->fr.flg_p)} = getelementptr %x64.state,");
-                try line(l, " ptr %st, i32 0, i32 2");
+                try x64.machine.line(l, " ptr %st, i32 0, i32 2");
             }
-            try line(l, f"  store i64 {ir.ref_u64(ins->addr)}, ptr {ir.ref_tmp(l->fr.rip_p)}");
+            try ir.put(l->out, f"  store i64 {ir.ref_u64(ins->addr)},");
+            try x64.machine.line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
             open = 1;
         }
-        try emit_insn(l, ins);
-        if (is_term(ins->mnem))
+        try x64.lower.emit_insn(l, ins);
+        if (x64.lower.is_term(ins->mnem))
             open = 0;
         i++;
     }
     if (open)
-        try emit_trap(l, f->addr + f->size);
-    try line(l, "}");
+        try x64.machine.emit_trap(l, f->addr + f->size);
+    try x64.machine.line(l, "}");
+    return 0;
 }
 
-/* ---- module-level emission ----------------------------------------------- */
-
-static void!error collect(Lifter *l)
+static void!error lf_emit_functions(Prog *p)
 {
-    Section *text = elf.text_section(l->elf);
-    if (text == 0)
-        return err(NO_TEXT, diag.plain("ELF has no executable section to lift"));
-    u64 lo = text->addr;
-    u64 hi = text->addr + text->size;
-    l->nfunc = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        p->l->elf = m->elf;
+        p->l->mod = m->id;
+        p->l->funcs = m->funcs;
+        p->l->nfunc = m->nfunc;
+        p->l->fixups = p->fixups;
+        p->l->nfixup = (u32)MAX_INSNS;
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            try lf_decode_function(p, m, &m->funcs[fi]);
+            try lf_fill_fixups(p, m, &m->funcs[fi], 0);
+            try lf_mark_leaders(p, m, &m->funcs[fi]);
+            try lf_emit_function(p, m, &m->funcs[fi]);
+            fi++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+/* ---- entry points -------------------------------------------------------- */
+
+/* Shared setup: everything the one-module wrapper and lift_program have in
+ * common. Does not allocate anything the caller must free. */
+static void!error lf_init_prog(Prog *p, Linker *lk, ir.Buf *out, Lifter *l,
+                               Func *all, Insn *insns, bool *leaders,
+                               Fixup *fixups)
+{
+    memset(p, 0, sizeof(Prog));
+    memset(l, 0, sizeof(Lifter));
+    p->l = l;
+    p->lk = lk;
+    p->nmod = lk->nmod;
+    p->fixups = fixups;
+    l->out = out;
+    l->insns = insns;
+    l->leaders = leaders;
+    l->nmod = p->nmod;
     u32 i = 0;
-    while (i < l->elf->nsym) {
-        Symbol *s = &l->elf->syms[i];
-        bool usable = s->type == x64.elf.STT_FUNC && s->size != 0
-                      && s->value >= lo && s->value + s->size <= hi;
-        if (usable) {
-            Func *dup = find_func_at(l, s->value);
-            if (dup == 0) {
-                if (l->nfunc >= MAX_FUNCS)
-                    return err(TOO_MANY, diag.plain("more functions than MAX_FUNCS"));
-                Func *f = &l->funcs[l->nfunc];
-                f->addr = s->value;
-                f->size = s->size;
-                sanitize(f->name, s->name, MAX_NAME);
-                l->nfunc++;
-            }
-        }
+    while (i < p->nmod) {
+        LiftMod *m = &p->mods[i];
+        m->mod = &lk->mods[i];
+        m->elf = m->mod->elf;
+        m->id = m->mod->id;
+        m->funcs = &all[(usize)i * (usize)MAX_FUNCS];
+        m->has_text = x64.elf.text_section(m->elf) != 0;
         i++;
     }
-    if (l->nfunc == 0)
-        return err(NO_TEXT, diag.plain("no sized STT_FUNC symbol inside .text"));
-    /* Sorted symbols mean a simple overlap check; overlapping functions would
-     * lift the same bytes twice with different labels. */
-    i = 1;
-    while (i < l->nfunc) {
-        Func *p = &l->funcs[i - 1];
-        Func *c = &l->funcs[i];
-        if (p->addr + p->size > c->addr)
-            return err(OVERLAP, diag.at_addr("overlapping function symbols", c->addr));
-        i++;
-    }
-    u32 j = 0;
-    while (j < l->nfunc) {
-        if (l->funcs[j].addr == l->elf->entry) {
-            l->entry_func = &l->funcs[j];
-            return 0;
-        }
-        j++;
-    }
-    return err(ENTRY,
-               diag.at_addr("entry point is not the start of a sized function", l->elf->entry));
+    return 0;
 }
 
-static void!error emit_declares(Lifter *l)
+void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
+                        bool lift_all, Stats *stats)
 {
-    try line(l, "declare i64 @__x64_syscall(i64, i64, i64, i64, i64, i64, i64)");
-    try line(l, "declare void @__x64_bad_addr(i64)");
-    try line(l, "declare void @__x64_trap(i64, i64)");
-    try line(l, "declare i8 @llvm.ctpop.i8(i8)");
-    try ir.put(l->out, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly,");
-    try line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
-}
-
-static void!error emit_globals(Lifter *l, const char *path)
-{
-    Elf *e = l->elf;
-    try line(l, f"; x64lang M0 -- x86-64 machine code lifted to LLVM IR");
-    try line(l, f"; source: {path}");
-    try ir.put(l->out, f"; guest image base 0x{ir.ref_hex(e->image_base, 8)}");
-    try line(l, f" size 0x{ir.ref_hex(e->image_size, 8)}");
-    try line(l, "; the emitted module is target independent: LLVM picks the host");
-    try line(l, "; backend (x86-64, wasm32, arm64, ...)");
-    try line(l, "");
-    try line(l, "%x64.state = type { [16 x i64], i64, i64 }");
-    try line(l, "");
-    try line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
-    try line(l, f"@x64_stack = global [{(int)STACK_SIZE} x i8] zeroinitializer, align 16");
-}
-
-static const char DIGITS[16] = "0123456789abcdef";
-
-static void!error emit_blobs(Lifter *l)
-{
-    Elf *e = l->elf;
-    u64 total = 0;
-    u32 idx = 0;
-    u32 i = 0;
-    while (i < e->nseg) {
-        Segment *s = &e->segs[i];
-        if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
-            total += s->filesz;
-            i++;
-            continue;
-        }
-        i++;
-    }
-    if (total > (u64)MAX_BLOB)
-        return err(TOO_BIG, diag.at_addr("loadable file bytes exceed MAX_BLOB for M0", total));
-    i = 0;
-    while (i < e->nseg) {
-        Segment *s = &e->segs[i];
-        if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
-            u64 off = s->off;
-            u64 n = s->filesz;
-            try ir.put(l->out, f"@x64_img_{idx} = private unnamed_addr constant [{n} x i8] c\"");
-            u64 k = 0;
-            while (k < n) {
-                u8 v = e->raw[off + k];
-                char hex[4] = {'\\', 0, 0, 0};
-                hex[1] = DIGITS[(v >> 4) & 0xf];
-                hex[2] = DIGITS[v & 0xf];
-                hex[3] = 0;
-                try ir.put(l->out, hex);
-                k++;
-            }
-            try ir.put(l->out, "\", align 1\n");
-            idx++;
-        }
-        i++;
-    }
-}
-
-static void!error emit_load_image(Lifter *l)
-{
-    Elf *e = l->elf;
-    try line(l, "");
-    try line(l, "define void @x64_load_image() {");
-    try line(l, "entry:");
-    u32 idx = 0;
-    u32 i = 0;
-    while (i < e->nseg) {
-        Segment *s = &e->segs[i];
-        if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
-            u64 dst = s->vaddr - e->image_base;
-            u32 t = tnew(l);
-            try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr [{(u64)e->image_size} x i8],");
-            try line(l, f" ptr @x64_mem, i64 0, i64 {ir.ref_u64(dst)}");
-            try ir.put(l->out, f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 {ir.ref_tmp(t)},");
-            try line(l, f" ptr align 1 @x64_img_{idx}, i64 {ir.ref_u64(s->filesz)}, i1 false)");
-            idx++;
-        }
-        i++;
-    }
-    try line(l, "  ret void");
-    try line(l, "}");
-}
-
-static void!error emit_addr(Lifter *l)
-{
-    Elf *e = l->elf;
-    try line(l, "");
-    try line(l, "; guest address -> host pointer, or a diagnosed trap.");
-    try line(l, "; Image first, then the guest stack, then __x64_bad_addr.");
-    try line(l, "define ptr @x64_addr(i64 %addr) {");
-    try line(l, "entry:");
-    u32 off = tnew(l);
-    try line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(e->image_base)}");
-    u32 inimg = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(inimg)} = icmp ult i64 {ir.ref_tmp(off)},");
-    try line(l, f" {ir.ref_u64(e->image_size)}");
-    try line(l, f"  br i1 {ir.ref_tmp(inimg)}, label %img, label %chk");
-    try line(l, "img:");
-    u32 p = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{(u64)e->image_size} x i8],");
-    try line(l, f" ptr @x64_mem, i64 0, i64 {ir.ref_tmp(off)}");
-    try line(l, f"  ret ptr {ir.ref_tmp(p)}");
-    try line(l, "chk:");
-    u32 soff = tnew(l);
-    try line(l, f"  {ir.ref_tmp(soff)} = sub i64 %addr, 140737479966720");
-    u32 inst = tnew(l);
-    try line(l, f"  {ir.ref_tmp(inst)} = icmp ult i64 {ir.ref_tmp(soff)}, {(int)STACK_SIZE}");
-    try line(l, f"  br i1 {ir.ref_tmp(inst)}, label %stk, label %bad");
-    try line(l, "stk:");
-    u32 q = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(q)} = getelementptr [{(int)STACK_SIZE} x i8],");
-    try line(l, f" ptr @x64_stack, i64 0, i64 {ir.ref_tmp(soff)}");
-    try line(l, f"  ret ptr {ir.ref_tmp(q)}");
-    try line(l, "bad:");
-    try line(l, "  call void @__x64_bad_addr(i64 %addr)");
-    try line(l, "  unreachable");
-    try line(l, "}");
-}
-
-static void!error emit_start(Lifter *l)
-{
-    Func *f = l->entry_func;
-    l->fr.tmp = 0;
-    try line(l, "");
-    try line(l, "; exported entry: run the guest image from its entry point and");
-    try line(l, "; report rax, which is where SysV exit status codes live.");
-    try line(l, "define i64 @_start() {");
-    try line(l, "entry:");
-    try line(l, "  %st = alloca %x64.state, align 8");
-    try line(l, "  store %x64.state zeroinitializer, ptr %st");
-    try line(l, "  call void @x64_load_image()");
-    u32 sp = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
-    try line(l, " i32 0, i32 0, i64 4");
-    try ir.put(l->out, f"  store i64 {ir.ref_u64(140737479966720 + (u64)STACK_SIZE)},");
-    try line(l, f" ptr {ir.ref_tmp(sp)}");
-    u32 fl = tnew(l);
-    try line(l, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st, i32 0, i32 2");
-    try line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
-    try line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
-    u32 rax = tnew(l);
-    try line(l, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 0");
-    u32 v = tnew(l);
-    try line(l, f"  {ir.ref_tmp(v)} = load i64, ptr {ir.ref_tmp(rax)}");
-    try line(l, f"  ret i64 {ir.ref_tmp(v)}");
-    try line(l, "}");
-}
-
-void!error lift(Elf *e, ir.Buf *out, const char *path)
-{
+    if (lk == 0 || out == 0)
+        return err(x64.machine.PROGRAM,
+                   diag.plain("lift_program: null linker or IR buffer"));
+    if (lk->nmod == 0)
+        return err(x64.machine.MODULE, diag.plain("the program has no modules"));
+    if (lk->nmod > (u32)MODULE_MAX)
+        return err(x64.machine.MODULE, diag.plain("more modules than MODULE_MAX"));
+    if (main_path == 0)
+        main_path = "<program>";
+    try lf_reject_unsupported_relocs(lk);
+    Func *all = calloc((usize)MODULE_MAX * (usize)MAX_FUNCS, sizeof(Func));
+    if (all == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the function tables"));
+    defer free(all);
+    Insn *insns = calloc((usize)MAX_INSNS, sizeof(Insn));
+    if (insns == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the decoded instructions"));
+    defer free(insns);
+    bool *leaders = calloc((usize)MAX_INSNS, sizeof(bool));
+    if (leaders == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the block leaders"));
+    defer free(leaders);
+    Fixup *fixups = calloc((usize)MAX_INSNS, sizeof(Fixup));
+    if (fixups == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the fixup table"));
+    defer free(fixups);
+    Prog *p = calloc(1, sizeof(Prog));
+    if (p == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the lift driver"));
+    /* defer is LIFO, so these run exports, dispatcher, then p itself. */
+    defer free(p);
+    defer free(p->disp);
+    defer free(p->exports);
     Lifter l = {0};
-    l.elf = e;
-    l.out = out;
-    l.entry = e->entry;
-    l.funcs = calloc(MAX_FUNCS, sizeof(Func));
-    l.insns = calloc(MAX_INSNS, sizeof(Insn));
-    l.leaders = calloc(MAX_INSNS, sizeof(bool));
-    if (l.funcs == 0 || l.insns == 0 || l.leaders == 0) {
-        if (l.funcs != 0)
-            free(l.funcs);
-        if (l.insns != 0)
-            free(l.insns);
-        if (l.leaders != 0)
-            free(l.leaders);
-        return err(OOM, diag.plain("out of memory for the lifter"));
+    try lf_init_prog(p, lk, out, &l, all, insns, leaders, fixups);
+    try lf_collect_entry(p);
+    try lf_discover(p, lift_all);
+    try lf_finish_funcs(p);
+    l.stats.functions = (u64)p->total_funcs;
+    try lf_prescan(p);
+    try lf_mark_runtime(p);
+    try lf_collect_exports(p);
+    try lf_build_dispatch(p);
+    try lf_emit_globals(p, &p->mods[0], main_path);
+    try lf_emit_metadata(p);
+    try lf_emit_diag_table(p);
+    try lf_emit_program_abi(p);
+    try lf_emit_blobs(p);
+    try lf_emit_declares(p);
+    try lf_emit_addr(p);
+    try lf_emit_check_range(p);
+    try lf_emit_store_addr(p);
+    try lf_emit_load_image(p);
+    try lf_emit_apply_relocs(p);
+    try lf_emit_dispatcher(p);
+    u32 rt = 0;
+    while (rt < 4) {
+        if (p->rt_used[rt])
+            try lf_emit_trampoline(p, rt);
+        rt++;
     }
-    defer free(l.funcs);
-    defer free(l.insns);
-    defer free(l.leaders);
-    try collect(&l);
-    try emit_globals(&l, path);
-    try emit_blobs(&l);
-    try emit_declares(&l);
-    try emit_addr(&l);
-    try emit_load_image(&l);
-    u32 i = 0;
-    while (i < l.nfunc) {
-        try decode_function(&l, &l.funcs[i]);
-        try mark_leaders(&l, &l.funcs[i]);
-        try emit_function(&l, &l.funcs[i]);
-        i++;
+    try lf_emit_init_module(p);
+    try lf_emit_fini_module(p);
+    try lf_emit_init_program(p, 0);
+    try lf_emit_init_program(p, 1);
+    try lf_emit_functions(p);
+    try lf_emit_start(p);
+    if (stats != 0) {
+        stats->functions = l.stats.functions;
+        stats->instructions = l.stats.instructions;
+        stats->syscalls = l.stats.syscalls;
+        stats->traps = l.stats.traps;
+        stats->modules = (u64)p->nmod;
+        stats->relocs = (u64)p->nrows;
+        stats->exports = (u64)p->nexports;
+        stats->dispatcher = (u64)p->ndisp;
+        stats->init_null = (u64)p->init_null;
     }
-    try emit_start(&l);
+    return 0;
+}
+
+/* One-module wrapper: the M1 CLI and its tests keep calling this until M2-6
+ * switches the CLI to lift_program. */
+void!error lift(Elf *e, ir.Buf *out, const char *path, Stats *stats)
+{
+    if (e == 0 || out == 0)
+        return err(x64.machine.PROGRAM, diag.plain("lift: null ELF or IR buffer"));
+    Linker lk = {0};
+    x64.link.link_init(&lk);
+    u32 id = try x64.link.link_add_input(&lk, e, path == 0 ? "<input>" : path, 0);
+    if (id != 0)
+        return err(x64.machine.MODULE,
+                   diag.plain("lift: the one-module wrapper got module id 0"));
+    try x64.link.link_assign_bases(&lk);
+    try x64.link.link_build_scope(&lk);
+    try lift_program(&lk, out, path, 0, stats);
+    return 0;
 }
 
 /* ---- tests ---------------------------------------------------------------
  *
- * The first test is a pure unit test. The second is the module's boundary
- * test: it lifts a real ELF end to end and checks the shape of the IR. It
- * needs build/fixtures/hello, which tests/run.sh builds before running the
- * module tests; without it the error message says so instead of passing
- * silently.
+ * The fixture tests are this module's boundary tests: they lift real ELFs end
+ * to end and check the shape of the IR. They need the fixtures that
+ * tests/run.sh builds first; without them the error says so instead of passing
+ * silently. The fabricated two-module test is the only place the module
+ * metadata, the m<id> naming and the dispatcher can be checked without a
+ * toolchain, so M2-4 does not depend on M2-6's CLI switch.
+ *
+ * There is deliberately no test that pins every metadata global byte for byte:
+ * the M2-6 CLI tests will do that against the whole-program lift, and a second
+ * copy here would only have to be updated twice.
  */
-
-test "符号名净化成合法 LLVM 标识符" {
-    char a[32] = {0};
-    char b[32] = {0};
-    char c[32] = {0};
-    x64.lift.sanitize(a, "puts@plt", 32);
-    if (strcmp(a, "puts_plt") != 0)
-        return err(1, "an '@' must become '_'");
-    x64.lift.sanitize(b, "", 32);
-    if (strcmp(b, "f") != 0)
-        return err(2, "an empty name must fall back to 'f'");
-    x64.lift.sanitize(c, "_start.1", 32);
-    if (strcmp(c, "_start.1") != 0)
-        return err(3, "'.' and digits are legal and must be kept");
-    return 0;
-}
 
 test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
     Elf e = {0};
@@ -1131,33 +2858,458 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
         return err(1, "cannot load build/fixtures/hello (run tests/run.sh first)");
     };
     ir.Buf b = {0};
-    x64.ir.init(&b, 4096) catch ex {
+    x64.ir.init(&b, 16384) catch ex {
         x64.elf.release(&e);
         return err(2, "out of memory");
     };
-    x64.lift.lift(&e, &b, "build/fixtures/hello") catch ex {
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/hello", &st) catch ex {
         x64.ir.release(&b);
         x64.elf.release(&e);
         return err(3, "lift failed on the hello fixture");
     };
     bool has_state = strstr(b.p, "%x64.state = type") != 0;
-    bool has_addr = strstr(b.p, "define ptr @x64_addr(i64 %addr)") != 0;
+    bool has_addr = strstr(b.p, "define ptr @x64_addr(i64 %addr, i64 %width)") != 0;
+    bool has_range = strstr(b.p, "define void @x64_check_range(i64 %addr, i64 %len)") != 0;
+    bool has_store = strstr(b.p,
+                            "define ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width)") != 0;
+    bool has_call = strstr(b.p, "define void @__x64_call(i64 %target, ptr %st)") != 0;
+    bool has_smc = strstr(b.p, "declare void @__x64_smc(i64, i64, i64)") != 0;
+    bool has_load = strstr(b.p, "define void @x64_load_image()") != 0;
+    bool has_reloc = strstr(b.p, "define void @x64_apply_relocs()") != 0;
+    bool has_init = strstr(b.p, "define void @x64_init_program()") != 0;
+    bool has_fini = strstr(b.p, "define void @x64_fini_program()") != 0;
     bool has_start = strstr(b.p, "define i64 @_start()") != 0;
     bool has_fn = strstr(b.p, "define internal void @x64_") != 0
         && strstr(b.p, "x64_0000000000401000__start(ptr %st)") != 0;
     bool has_sys = strstr(b.p, "call i64 @__x64_syscall") != 0;
+    bool has_mem = strstr(b.p, "@x64_mem = global [") != 0
+        && strstr(b.p, "@x64_stack = global [65536 x i8]") != 0
+        && strstr(b.p, "@x64_heap = global [4194304 x i8]") != 0
+        && strstr(b.p, "@x64_mmap = global [16777216 x i8]") != 0;
+    bool has_consts = strstr(b.p, "@x64_image_base = global i64 ") != 0
+        && strstr(b.p, "@x64_image_size = global i64 ") != 0
+        && strstr(b.p, "@x64_stack_base = global i64 140737479966720, align 8") != 0
+        && strstr(b.p, "@x64_stack_size = global i64 65536, align 8") != 0
+        && strstr(b.p, "@x64_heap_base = global i64 67108864, align 8") != 0
+        && strstr(b.p, "@x64_heap_size = global i64 4194304, align 8") != 0
+        && strstr(b.p, "@x64_mmap_base = global i64 83886080, align 8") != 0
+        && strstr(b.p, "@x64_mmap_size = global i64 16777216, align 8") != 0;
+    bool has_meta = strstr(b.p, "@x64_mod_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_mod_base = global [1 x i64] [i64 4194304], align 8") != 0
+        && strstr(b.p, "@x64_sym_count = global i64 0, align 8") != 0;
+    /* M3 ABI 3: one program probe and one diagnostic table entry for the only
+     * lifted function (_start at 0x401000), named with its ELF symbol. The
+     * string constant escapes every byte as hex, so the expected name is the
+     * escaped form of "_start". */
+    bool has_abi = strstr(b.p,
+                          "define i64 @x64_program_abi() {\nentry:\n  ret i64 3\n}") != 0;
+    u32 abi_defs = 0;
+    char *abi_scan = b.p;
+    while (abi_scan != 0) {
+        abi_scan = strstr(abi_scan, "define i64 @x64_program_abi()");
+        if (abi_scan == 0)
+            break;
+        abi_defs++;
+        abi_scan++;
+    }
+    bool has_diag = strstr(b.p, "@x64_diag_fn_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_diag_fn_addr = global [1 x i64] [i64 4198400], align 8") != 0
+        && strstr(b.p, "@x64_diag_fn_size = global [1 x i64] [i64 ") != 0
+        && strstr(b.p,
+                  "@x64_diag_fn_name = global [1 x ptr] [ptr @x64_diag_name_0], align 8") != 0
+        && strstr(b.p, "@x64_diag_name_0 = private unnamed_addr constant [7 x i8] "
+                       "c\"\\5f\\73\\74\\61\\72\\74\\00\"") != 0;
+    /* M3 ABI 3: exactly one declaration of the initial-stack entry point and
+     * no leftover M2 constant store inside the emitted @_start. The constant
+     * still appears in @x64_init_module / @x64_init_program, which keep their
+     * own scratch state, so the search is bounded by @_start's end. */
+    bool has_init_stack = strstr(b.p, "declare i64 @x64_init_stack()") != 0;
+    u32 init_stack_decls = 0;
+    char *decl_scan = b.p;
+    while (decl_scan != 0) {
+        decl_scan = strstr(decl_scan, "declare i64 @x64_init_stack()");
+        if (decl_scan == 0)
+            break;
+        init_stack_decls++;
+        decl_scan++;
+    }
+    /* The entry must load, relocate, construct, run the guest entry, destruct.
+     * Searching inside the @_start definition keeps the dispatcher's identical
+     * call site from matching first. */
+    bool has_order = 0;
+    bool has_sp_const = 0;
+    char *start = strstr(b.p, "define i64 @_start()");
+    if (start != 0) {
+        char *li = strstr(start, "call void @x64_load_image()");
+        char *ar = strstr(start, "call void @x64_apply_relocs()");
+        char *is = strstr(start, "call i64 @x64_init_stack()");
+        char *ip = strstr(start, "call void @x64_init_program()");
+        char *en = strstr(start, "call void @x64_0000000000401000__start(ptr %st)");
+        char *fp = strstr(start, "call void @x64_fini_program()");
+        if (li != 0 && ar != 0 && is != 0 && ip != 0 && en != 0 && fp != 0
+            && li < ar && ar < is && is < ip && ip < en && en < fp)
+            has_order = 1;
+        char *stop = strstr(start, "attributes #0");
+        char *hit = strstr(start, "store i64 140737480032256");
+        if (hit != 0 && (stop == 0 || hit < stop))
+            has_sp_const = 1;
+    }
     x64.ir.release(&b);
     x64.elf.release(&e);
     if (!has_state)
         return err(4, "the module must define %x64.state");
     if (!has_addr)
-        return err(5, "the module must define @x64_addr");
+        return err(5, "the module must define @x64_addr(i64, i64)");
+    if (!has_range)
+        return err(6, "the module must define @x64_check_range(i64, i64)");
+    if (!has_store)
+        return err(7, "the module must define the frozen @x64_store_addr signature");
+    if (!has_call)
+        return err(8, "the module must define the frozen @__x64_call signature");
+    if (!has_smc)
+        return err(9, "the module must declare @__x64_smc for @x64_store_addr");
+    if (!has_load || !has_reloc)
+        return err(10, "the module must define @x64_load_image and @x64_apply_relocs");
+    if (!has_init || !has_fini)
+        return err(11, "the module must define @x64_init_program and @x64_fini_program");
     if (!has_start)
-        return err(6, "the module must export @_start");
+        return err(12, "the module must export @_start");
     if (!has_fn)
-        return err(7, "the entry function must be lifted under its own name");
+        return err(13, "the entry function must be lifted under its own name");
     if (!has_sys)
-        return err(8, "syscalls must cross into the runtime");
+        return err(14, "syscalls must cross into the runtime");
+    if (!has_mem)
+        return err(15, "the module must define all four guest memory windows");
+    if (!has_consts)
+        return err(16, "the module must emit the eight layout constants");
+    if (!has_meta)
+        return err(17, "a single-module lift must still emit the module metadata");
+    if (!has_order)
+        return err(18, "@_start must load, relocate, construct, run, destruct in order");
+    if (st.functions < 1)
+        return err(19, "the hello fixture must lift at least one function");
+    if (st.instructions == 0)
+        return err(20, "the hello fixture must decode instructions");
+    if (st.syscalls != 2)
+        return err(21, "the hello fixture makes exactly two syscalls");
+    if (st.modules != 1)
+        return err(22, "the one-module wrapper must report one module");
+    if (!has_init_stack || init_stack_decls != 1)
+        return err(23, "the module must declare @x64_init_stack exactly once");
+    if (has_sp_const)
+        return err(24, "@_start must not store the M2 rsp constant any more");
+    if (!has_abi || abi_defs != 1)
+        return err(25, "the module must define @x64_program_abi() exactly once");
+    if (!has_diag)
+        return err(26, "the module must emit the M3 diagnostic function table");
+    return 0;
+}
+
+/* Guest accesses carry their real width into @x64_addr: aluops has 8/32/64-bit
+ * memory operands and a stack frame, so widths 1, 4 and 8 must all appear.
+ * (hello has neither a stack frame nor a memory operand, which is why this
+ * check needs a fixture that does.) Stores go through @x64_store_addr, whose
+ * width travels as an SSA value, so the literal widths come from loads and
+ * from push/pop; the store path is checked by its own prefix. */
+test "访存与 push/pop 的 x64_addr 调用携带真实宽度" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/aluops") catch ex {
+        return err(1, "cannot load build/fixtures/aluops (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 65536) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/aluops", &st) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "lift failed on the aluops fixture");
+    };
+    bool has_call = strstr(b.p, "call ptr @x64_addr(i64 ") != 0;
+    bool has_store = strstr(b.p, "call ptr @x64_store_addr(ptr %st, i64 ") != 0;
+    bool w1 = strstr(b.p, ", i64 1)") != 0;
+    bool w4 = strstr(b.p, ", i64 4)") != 0;
+    bool w8 = strstr(b.p, ", i64 8)") != 0;
+    bool smc = strstr(b.p, "call void @__x64_smc(i64 ") != 0;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!has_call)
+        return err(4, "guest memory accesses must go through @x64_addr");
+    if (!has_store)
+        return err(5, "guest stores must go through @x64_store_addr");
+    if (!smc)
+        return err(6, "a write into executable bytes must reach @__x64_smc");
+    if (!w1 || !w4 || !w8)
+        return err(7, "the access width must reach @x64_addr (1/4/8)");
+    return 0;
+}
+
+/* Synthetic ELF for the reachable-set test: `_start` calls `helper`, while
+ * `dead` starts with 0x06, an opcode the decoder rejects. Only the reachable
+ * pair may be decoded and emitted, so this lifts and emits no `dead`. The
+ * push/pop around the call also prove @x64_addr gets width 8. */
+test "可达集只提升入口可达的函数，不可达坏指令不阻塞" {
+    u8 raw[768] = {0};
+    raw[0x100] = 0x50;                 /* push rax */
+    raw[0x101] = 0xe8;                 /* call 0x401020 */
+    raw[0x102] = 0x1a;
+    raw[0x103] = 0x00;
+    raw[0x104] = 0x00;
+    raw[0x105] = 0x00;
+    raw[0x106] = 0x58;                 /* pop rax */
+    raw[0x107] = 0xc3;                 /* ret */
+    raw[0x120] = 0xc3;                 /* helper: ret */
+    raw[0x200] = 0x06;                 /* dead: unsupported opcode */
+    Section text = {0};
+    text.name = ".text";
+    text.type = 1;
+    text.flags = 6;
+    text.addr = 0x401000;
+    text.off = 0x100;
+    text.size = 0x200;
+    Segment seg = {0};
+    seg.type = 1;
+    seg.vaddr = 0x401000;
+    seg.off = 0x100;
+    seg.filesz = 0x200;
+    seg.memsz = 0x200;
+    Symbol syms[3] = {0};
+    syms[0].name = "_start";
+    syms[0].type = x64.elf.STT_FUNC;
+    syms[0].value = 0x401000;
+    syms[0].size = 8;
+    syms[1].name = "helper";
+    syms[1].type = x64.elf.STT_FUNC;
+    syms[1].value = 0x401020;
+    syms[1].size = 1;
+    syms[2].name = "dead";
+    syms[2].type = x64.elf.STT_FUNC;
+    syms[2].value = 0x401100;
+    syms[2].size = 1;
+    Elf e = {0};
+    e.raw = raw;
+    e.raw_len = sizeof(raw);
+    e.type = 2;
+    e.entry = 0x401000;
+    e.segs = &seg;
+    e.nseg = 1;
+    e.secs = &text;
+    e.nsec = 1;
+    e.syms = syms;
+    e.nsym = 3;
+    e.image_base = 0x400000;
+    e.image_size = 0x2000;
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(1, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "synthetic", &st) catch ex {
+        x64.ir.release(&b);
+        return err(2, "lift must succeed when only unreachable code is unsupported");
+    };
+    bool has_start = strstr(b.p, "@x64_0000000000401000__start") != 0;
+    bool has_helper = strstr(b.p, "@x64_0000000000401020_helper") != 0;
+    bool has_call = strstr(b.p, "call ptr @x64_addr(i64 ") != 0;
+    bool has_w8 = strstr(b.p, ", i64 8)") != 0;
+    bool has_dead = strstr(b.p, "dead") != 0;
+    bool has_dead_addr = strstr(b.p, "401100") != 0;
+    x64.ir.release(&b);
+    if (!has_start)
+        return err(3, "the reachable entry must be emitted");
+    if (!has_helper)
+        return err(4, "the directly called helper must be emitted");
+    if (!has_call || !has_w8)
+        return err(5, "push/pop must call @x64_addr with width 8");
+    if (has_dead)
+        return err(6, "an unreachable function must not be emitted by name");
+    if (has_dead_addr)
+        return err(7, "an unreachable function must not be decoded or emitted");
+    if (st.functions != 2)
+        return err(8, "discovery must count the two reachable functions once");
+    if (st.instructions != 5)
+        return err(9, "discovery must count each decoded instruction exactly once");
+    return 0;
+}
+
+/* Two fabricated ET_DYN modules: module 0 is `_start` (a bare `ret`), module 1
+ * is a preloaded DSO exporting one sized `add`. No relocation is needed to
+ * exercise the M2-4 paths: the naming, the metadata, the export table and the
+ * dispatcher all key off the module graph. */
+test "多模块：命名、元数据、导出表与 dispatcher" {
+    u8 raw0[512] = {0};
+    raw0[0x100] = 0xc3;                /* _start: ret */
+    u8 raw1[512] = {0};
+    raw1[0x100] = 0x48;                /* add: mov rax, rdi */
+    raw1[0x101] = 0x89;
+    raw1[0x102] = 0xf8;
+    raw1[0x103] = 0xc3;                /* ret */
+    Section text0 = {0};
+    text0.name = ".text";
+    text0.type = 1;
+    text0.flags = 6;
+    text0.addr = 0x1000;
+    text0.off = 0x100;
+    text0.size = 0x100;
+    Segment seg0 = {0};
+    seg0.type = 1;
+    seg0.flags = 5;
+    seg0.vaddr = 0x1000;
+    seg0.off = 0x100;
+    seg0.filesz = 0x100;
+    seg0.memsz = 0x100;
+    Symbol syms0[1] = {0};
+    syms0[0].name = "_start";
+    syms0[0].type = x64.elf.STT_FUNC;
+    syms0[0].value = 0x1000;
+    syms0[0].size = 1;
+    syms0[0].shndx = 1;
+    Elf e0 = {0};
+    e0.raw = raw0;
+    e0.raw_len = sizeof(raw0);
+    e0.type = 3;
+    e0.entry = 0x1000;
+    e0.segs = &seg0;
+    e0.nseg = 1;
+    e0.secs = &text0;
+    e0.nsec = 1;
+    e0.syms = syms0;
+    e0.nsym = 1;
+    e0.image_base = 0;
+    e0.image_size = 0x2000;
+    Section text1 = {0};
+    text1.name = ".text";
+    text1.type = 1;
+    text1.flags = 6;
+    text1.addr = 0x1000;
+    text1.off = 0x100;
+    text1.size = 0x100;
+    Segment seg1 = {0};
+    seg1.type = 1;
+    seg1.flags = 5;
+    seg1.vaddr = 0x1000;
+    seg1.off = 0x100;
+    seg1.filesz = 0x100;
+    seg1.memsz = 0x100;
+    Symbol syms1[1] = {0};
+    syms1[0].name = "add";
+    syms1[0].type = x64.elf.STT_FUNC;
+    syms1[0].bind = 1;
+    syms1[0].value = 0x1000;
+    syms1[0].size = 4;
+    syms1[0].shndx = 1;
+    Elf e1 = {0};
+    e1.raw = raw1;
+    e1.raw_len = sizeof(raw1);
+    e1.type = 3;
+    e1.entry = 0x1000;
+    e1.segs = &seg1;
+    e1.nseg = 1;
+    e1.secs = &text1;
+    e1.nsec = 1;
+    e1.syms = syms1;
+    e1.nsym = 1;
+    e1.dynsyms = syms1;
+    e1.ndynsym = 1;
+    e1.image_base = 0;
+    e1.image_size = 0x2000;
+    Linker lk = {0};
+    x64.link.link_init(&lk);
+    u32 id0 = x64.link.link_add_input(&lk, &e0, "main", 0) catch ex {
+        return err(1, "adding the main module must succeed");
+    };
+    u32 id1 = x64.link.link_add_input(&lk, &e1, "libx.so", 1) catch ex {
+        return err(2, "adding the DSO must succeed");
+    };
+    if (id0 != 0 || id1 != 1)
+        return err(3, "input order must decide the module ids");
+    x64.link.link_assign_bases(&lk) catch ex {
+        return err(4, "base assignment must succeed");
+    };
+    x64.link.link_build_scope(&lk) catch ex {
+        return err(5, "scope building must succeed");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(6, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift_program(&lk, &b, "main", 0, &st) catch ex {
+        x64.ir.release(&b);
+        return err(7, "lift_program must accept the two-module program");
+    };
+    u64 base0 = (u64)MODULE_BASE;
+    u64 base1 = (u64)MODULE_BASE + (u64)MODULE_SLOT;
+    u64 start_abs = base0 + 0x1000;
+    u64 add_abs = base1 + 0x1000;
+    char modbase[128] = {0};
+    snprintf(modbase, sizeof(modbase),
+             "@x64_mod_base = global [2 x i64] [i64 %llu, i64 %llu], align 8",
+             (unsigned long long)base0, (unsigned long long)base1);
+    char dispatch[128] = {0};
+    snprintf(dispatch, sizeof(dispatch), "i64 %llu, label %%c1",
+             (unsigned long long)add_abs);
+    char diagaddr[192] = {0};
+    snprintf(diagaddr, sizeof(diagaddr),
+             "@x64_diag_fn_addr = global [2 x i64] [i64 %llu, i64 %llu], align 8",
+             (unsigned long long)start_abs, (unsigned long long)add_abs);
+    bool has_count = strstr(b.p, "@x64_mod_count = global i64 2, align 8") != 0;
+    bool has_names = strstr(b.p,
+        "@x64_mod_names = global [2 x ptr] [ptr @x64_mod_name_0, ptr @x64_mod_name_1]") != 0;
+    bool has_bases = strstr(b.p, modbase) != 0;
+    bool has_preload = strstr(b.p,
+        "@x64_mod_preload = global [2 x i64] [i64 0, i64 1], align 8") != 0;
+    bool has_window = strstr(b.p, "ptr @x64_mod_1,") != 0;
+    bool has_syms = strstr(b.p, "@x64_sym_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_sym_kind = global [1 x i64] [i64 1], align 8") != 0;
+    bool has_m0 = strstr(b.p, "@x64_m0_0000000010001000__start(ptr %st)") != 0;
+    bool has_m1 = strstr(b.p, "@x64_m1_0000000011001000_add(ptr %st)") != 0;
+    bool has_switch = strstr(b.p, dispatch) != 0;
+    /* The M3 diagnostic table follows module id then function address, so it
+     * is _start (module 0) and then add (module 1), and the program probe is
+     * present exactly as in the single-module path. */
+    bool has_diag = strstr(b.p, "@x64_diag_fn_count = global i64 2, align 8") != 0
+        && strstr(b.p, diagaddr) != 0
+        && strstr(b.p,
+                  "@x64_diag_fn_name = global [2 x ptr] "
+                  "[ptr @x64_diag_name_0, ptr @x64_diag_name_1], align 8") != 0
+        && strstr(b.p, "@x64_diag_name_1 = private unnamed_addr constant [4 x i8] "
+                       "c\"\\61\\64\\64\\00\"") != 0
+        && strstr(b.p,
+                  "define i64 @x64_program_abi() {\nentry:\n  ret i64 3\n}") != 0;
+    x64.ir.release(&b);
+    x64.link.link_release(&lk);
+    if (!has_count)
+        return err(8, "two modules must report @x64_mod_count = 2");
+    if (!has_names)
+        return err(9, "the module-name table must have one entry per module");
+    if (!has_bases)
+        return err(10, "the module bases must follow the module-slot layout");
+    if (!has_preload)
+        return err(11, "a preloaded DSO must be marked in @x64_mod_preload");
+    if (!has_window)
+        return err(12, "@x64_addr must include the DSO window");
+    if (!has_syms)
+        return err(13, "the exported sized function must reach the export table");
+    if (!has_m0)
+        return err(14, "single-module ids must keep the M1 name spelling");
+    if (!has_m1)
+        return err(15, "a DSO function must carry its module id in the IR name");
+    if (!has_switch)
+        return err(16, "the dispatcher must switch on the DSO function address");
+    if (!has_diag)
+        return err(17, "both modules must reach the M3 diagnostic table and ABI probe");
+    if (st.modules != 2)
+        return err(18, "the stats must report two modules");
+    if (st.functions != 2)
+        return err(19, "both modules' seeded functions must be lifted");
+    if (st.exports != 1)
+        return err(20, "only the DSO's exported function is exported");
+    if (st.dispatcher != 2)
+        return err(21, "the dispatcher must have one case per lifted function");
     return 0;
 }
 
@@ -1166,18 +3318,235 @@ test "错误码段跨模块不重叠，且模块内序号连续" {
     int elf_trunc = (int)x64.elf.TRUNCATED;
     int dec_trunc = (int)x64.decode.TRUNCATED;
     int ir_oom = (int)x64.ir.OOM;
-    int lift_oom = (int)x64.lift.OOM;
-    int lift_bad = (int)x64.lift.BAD_SYM;
+    int mach_oom = (int)x64.machine.OOM;
+    int mach_bad = (int)x64.machine.BAD_SYM;
     if (elf_trunc != elf_io + 1)
         return err(1, "ordinals inside one module must stay consecutive");
-    if (lift_bad != lift_oom + 11)
-        return err(2, "x64.lift ordinals shifted: append new codes at the end");
-    if (elf_io == dec_trunc || elf_io == ir_oom || dec_trunc == lift_oom)
+    if (mach_bad != mach_oom + 11)
+        return err(2, "x64.machine ordinals shifted: append new codes at the end");
+    if (elf_io == dec_trunc || elf_io == ir_oom || dec_trunc == mach_oom)
         return err(3, "two modules must never share an error id");
     /* OK is the only id that may be zero: err(0) would look like success. */
-    if (x64.elf.OK != 0 || x64.decode.OK != 0 || x64.ir.OK != 0 || x64.lift.OK != 0)
+    if (x64.elf.OK != 0 || x64.decode.OK != 0 || x64.ir.OK != 0 || x64.machine.OK != 0)
         return err(4, "every module's OK must be zero");
-    if (elf_io == 0 || lift_oom == 0 || dec_trunc == 0)
+    if (elf_io == 0 || mach_oom == 0 || dec_trunc == 0)
         return err(5, "error ids must not be zero");
+    return 0;
+}
+
+/* A fabricated ET_DYN with DT_INIT/DT_FINI and one RELATIVE-relocated entry in
+ * each array. The constructor must run before the init_array entry and the
+ * destructor after the reversed fini_array; the driver has to seed all four
+ * targets before the reachable-set walk. */
+test "init/fini：DT_INIT 与 init_array 的展开顺序" {
+    u8 raw[0x1400] = {0};
+    raw[0x100] = 0xc3;                 /* _start: ret */
+    raw[0x110] = 0xc3;                 /* ctor: ret */
+    raw[0x120] = 0xc3;                 /* dtor: ret */
+    Section text = {0};
+    text.name = ".text";
+    text.type = 1;
+    text.flags = 6;
+    text.addr = 0x1000;
+    text.off = 0x100;
+    text.size = 0x100;
+    Section data = {0};
+    data.name = ".data";
+    data.type = 1;
+    data.flags = 3;
+    data.addr = 0x3000;
+    data.off = 0x300;
+    data.size = 0x1000;
+    Segment segs[2] = {0};
+    segs[0].type = 1;
+    segs[0].flags = 5;
+    segs[0].vaddr = 0x1000;
+    segs[0].off = 0x100;
+    segs[0].filesz = 0x100;
+    segs[0].memsz = 0x100;
+    segs[1].type = 1;
+    segs[1].flags = 6;
+    segs[1].vaddr = 0x3000;
+    segs[1].off = 0x300;
+    segs[1].filesz = 0x1000;
+    segs[1].memsz = 0x1000;
+    Symbol syms[3] = {0};
+    syms[0].name = "_start";
+    syms[0].type = x64.elf.STT_FUNC;
+    syms[0].value = 0x1000;
+    syms[0].size = 1;
+    syms[1].name = "ctor";
+    syms[1].type = x64.elf.STT_FUNC;
+    syms[1].value = 0x1010;
+    syms[1].size = 1;
+    syms[2].name = "dtor";
+    syms[2].type = x64.elf.STT_FUNC;
+    syms[2].value = 0x1020;
+    syms[2].size = 1;
+    Reloc rel[2] = {0};
+    rel[0].offset = 0x3e00;
+    rel[0].type = 8;                   /* R_X86_64_RELATIVE */
+    rel[0].addend = 0x1010;
+    rel[1].offset = 0x3e08;
+    rel[1].type = 8;
+    rel[1].addend = 0x1020;
+    Elf e = {0};
+    e.raw = raw;
+    e.raw_len = sizeof(raw);
+    e.type = 3;
+    e.entry = 0x1000;
+    e.segs = segs;
+    e.nseg = 2;
+    e.secs = &text;
+    e.nsec = 1;
+    e.syms = syms;
+    e.nsym = 3;
+    e.relocs = rel;
+    e.nreloc = 2;
+    e.has_dyn = 1;
+    e.dyn.init = 0x1010;
+    e.dyn.fini = 0x1020;
+    e.dyn.init_array = 0x3e00;
+    e.dyn.init_arraysz = 8;
+    e.dyn.fini_array = 0x3e08;
+    e.dyn.fini_arraysz = 8;
+    e.image_base = 0;
+    e.image_size = 0x4000;
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(1, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "initfini", &st) catch ex {
+        x64.ir.release(&b);
+        return err(2, "lift failed on the fabricated init/fini module");
+    };
+    bool has_init_mod = strstr(b.p, "define void @x64_init_module(i64 %mod)") != 0
+        && strstr(b.p, "i64 0, label %init0") != 0;
+    bool has_fini_mod = strstr(b.p, "define void @x64_fini_module(i64 %mod)") != 0
+        && strstr(b.p, "i64 0, label %fini0") != 0;
+    bool has_init_prog = strstr(b.p, "call void @x64_init_module(i64 0)") != 0;
+    bool has_fini_prog = strstr(b.p, "call void @x64_fini_module(i64 0)") != 0;
+    const char *ctor = "call void @x64_0000000010001010_ctor(ptr %st)";
+    const char *dtor = "call void @x64_0000000010001020_dtor(ptr %st)";
+    u32 nctor = 0;
+    u32 ndtor = 0;
+    const char *q = b.p;
+    while ((q = strstr(q, ctor)) != 0) {
+        nctor++;
+        q++;
+    }
+    q = b.p;
+    while ((q = strstr(q, dtor)) != 0) {
+        ndtor++;
+        q++;
+    }
+    char cname[MAX_NAME] = {0};
+    char dname[MAX_NAME] = {0};
+    x64.machine.func_ir_name(cname, MAX_NAME, 0, 1, 0x10001010, "ctor");
+    x64.machine.func_ir_name(dname, MAX_NAME, 0, 1, 0x10001020, "dtor");
+    char cdef[2 * MAX_NAME] = {0};
+    char ddef[2 * MAX_NAME] = {0};
+    char cpair[3 * MAX_NAME] = {0};
+    char dpair[3 * MAX_NAME] = {0};
+    snprintf(cdef, sizeof(cdef), "define internal void @%s(ptr %%st) {", cname);
+    snprintf(ddef, sizeof(ddef), "define internal void @%s(ptr %%st) {", dname);
+    snprintf(cpair, sizeof(cpair), "  call void @%s(ptr %%st)\n  call void @%s(ptr %%st)",
+             cname, cname);
+    snprintf(dpair, sizeof(dpair), "  call void @%s(ptr %%st)\n  call void @%s(ptr %%st)",
+             dname, dname);
+    bool has_defs = strstr(b.p, cdef) != 0 && strstr(b.p, ddef) != 0;
+    bool has_cpair = strstr(b.p, cpair) != 0;
+    bool has_dpair = strstr(b.p, dpair) != 0;
+    x64.ir.release(&b);
+    if (!has_defs)
+        return err(3, "the DT_INIT/DT_FINI targets must be lifted");
+    if (!has_init_mod || !has_fini_mod)
+        return err(4, "both module hooks must switch on the module id");
+    if (!has_init_prog || !has_fini_prog)
+        return err(5, "@x64_init_program/@x64_fini_program must call the right hook");
+    if (!has_cpair)
+        return err(6, "DT_INIT must run immediately before the init_array entry");
+    if (!has_dpair)
+        return err(7, "the fini_array entry must run immediately before DT_FINI");
+    if (st.functions != 3)
+        return err(8, "the entry, constructor and destructor are the three functions");
+    if (st.init_null != 0)
+        return err(9, "no init_array slot is zero here");
+    if (st.dispatcher != 3)
+        return err(10, "the dispatcher must cover the seeded init/fini entries");
+    return 0;
+}
+
+/* The classification is the only thing that brings an unsupported relocation
+ * to x64.link before decoding, so both sides are pinned: every TLS/IFUNC
+ * spelling must match, and the supported sample must fall through untouched. */
+test "解码前只拒绝 TLS 与 IFUNC 重定位" {
+    if (!lf_reloc_is_unsupported((u32)LR_TLSGD)
+        || !lf_reloc_is_unsupported((u32)LR_TLSLD)
+        || !lf_reloc_is_unsupported((u32)LR_DTPMOD64)
+        || !lf_reloc_is_unsupported((u32)LR_DTPOFF64)
+        || !lf_reloc_is_unsupported((u32)LR_DTPOFF32)
+        || !lf_reloc_is_unsupported((u32)LR_TPOFF64)
+        || !lf_reloc_is_unsupported((u32)LR_TPOFF32)
+        || !lf_reloc_is_unsupported((u32)LR_GOTTPOFF)
+        || !lf_reloc_is_unsupported((u32)LR_GOTPC32_TLSDESC)
+        || !lf_reloc_is_unsupported((u32)LR_TLSDESC)
+        || !lf_reloc_is_unsupported((u32)LR_TLSDESC_CALL))
+        return err(1, "every TLS relocation spelling must be rejected");
+    if (!lf_reloc_is_unsupported((u32)LR_IRELATIVE))
+        return err(2, "IFUNC is not supported in M2");
+    if (lf_reloc_is_unsupported((u32)LR_64)
+        || lf_reloc_is_unsupported((u32)LR_PC32)
+        || lf_reloc_is_unsupported((u32)LR_PLT32)
+        || lf_reloc_is_unsupported((u32)LR_GLOB_DAT)
+        || lf_reloc_is_unsupported((u32)LR_JUMP_SLOT)
+        || lf_reloc_is_unsupported((u32)LR_RELATIVE)
+        || lf_reloc_is_unsupported((u32)LR_32)
+        || lf_reloc_is_unsupported((u32)LR_32S))
+        return err(3, "supported relocations must not be resolved before decoding");
+    return 0;
+}
+
+/* Lift one fixture that is expected to be refused, and copy the failure text
+ * out before the module-static lf_msg buffer is reused. Returns true when the
+ * lift failed (the expected outcome). The catch blocks end in return, which is
+ * what c6c requires of a fallible helper. */
+static bool lf_lift_failure(Elf *e, const char *path, char *out, usize cap)
+{
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        snprintf(out, cap, "%s", "out of memory");
+        return 0;
+    };
+    x64.lift.lift(e, &b, path, 0) catch ex {
+        snprintf(out, cap, "%s", ex.msg == 0 ? "lift failed" : ex.msg);
+        x64.ir.release(&b);
+        return 1;
+    };
+    x64.ir.release(&b);
+    return 0;
+}
+
+/* docs/m3-design.md §6.5: a decoder error keeps its M1/M2 text byte-identical
+ * ("unsupported opcode at 0x<16hex> [..bytes..]") and only gains " in <sym>",
+ * naming the function whose instruction failed. The badop fixture puts 0x06
+ * at the very start of _start. */
+test "badop：解码错误追加函数符号，前缀与字节保持不变" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/badop") catch ex {
+        return err(1, "cannot load build/fixtures/badop (run tests/run.sh first)");
+    };
+    char msg[512] = {0};
+    bool failed = lf_lift_failure(&e, "build/fixtures/badop", msg, sizeof(msg));
+    x64.elf.release(&e);
+    if (!failed)
+        return err(2, "the badop fixture must be refused");
+    if (strstr(msg, "unsupported opcode at 0x") == 0)
+        return err(3, "the decoder prefix must stay unchanged");
+    if (strstr(msg, "[06]") == 0)
+        return err(4, "the decoder byte list must stay unchanged");
+    if (strstr(msg, " in _start") == 0)
+        return err(5, "the decode error must name the failing function symbol");
     return 0;
 }

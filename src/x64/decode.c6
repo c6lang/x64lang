@@ -2,23 +2,25 @@
 /* src/x64/decode.c6 — bounded x86-64 decoder; hard errors instead of guesses. */
 /* x64.decode: a bounded x86-64 instruction decoder.
  *
- * It decodes exactly the subset the M0 lifter can translate, and it fails
- * loudly -- with the guest address and the bytes it already consumed -- on
- * anything else. There is no "skip one byte and hope": an unknown opcode, an
- * unsupported prefix, or an indirect call/jump is a hard error, because a
- * front end that silently drops instructions produces wrong code that still
- * looks plausible.
+ * It decodes exactly the subset the front end supports, and it fails loudly
+ * -- with the guest address and the bytes it already consumed -- on anything
+ * else. There is no "skip one byte and hope": an unknown opcode or an
+ * unsupported prefix is a hard error, because a front end that silently drops
+ * instructions produces wrong code that still looks plausible.
  *
  * Decoding is separated from lifting on purpose: the decoder owns byte-level
  * facts (prefixes, REX, ModRM/SIB, displacement and immediate lengths) and the
  * lifter owns semantics (registers, flags, memory). Unit tests here can
  * therefore check lengths and operands without any LLVM in sight.
  *
- * Not modelled in M0, by design (see docs/semantics.md):
- *   - 0x66/0x67 and segment prefixes (16-bit operands, 32-bit addressing);
- *   - x87/SSE/AVX, MMX, string ops, `loop`, `int`, `hlt`, `lahf`/`sahf`;
- *   - indirect call/jump (`ff /2`, `ff /4`), which needs a dynamic
- *     dispatcher rather than a static edge.
+ * Not modelled in M0/M1, by design (see docs/semantics.md):
+ *   - 16-bit operand forms (0x66 is accepted only on the nop forms below),
+ *     0x67 and segment prefixes (32-bit addressing);
+ *   - x87/SSE/AVX, MMX, string ops, `loop`, `int`, `hlt`, `lahf`/`sahf`.
+ *
+ * M2 adds the indirect control-flow mnemonics (`ff /2` call, `ff /4` jmp) so
+ * the M2 dispatcher can consume them; lowering them is M2-5's job, not the
+ * decoder's.
  */
 module x64.decode;
 
@@ -34,6 +36,16 @@ enum Error {
     OPCODE = 3,
     MODRM = 4,
     OPERAND = 5,
+};
+
+/* Opcode bytes. The decoder keeps the rest of the one-byte opcode map as
+ * literal 0x.. comparisons in `decode`, and the unit tests spell the guest
+ * bytes out as literals too: those literals are the ISA byte map itself, so
+ * naming every byte would only rename the spec. Only a /digit family whose
+ * bytes share one meaning gets a name. */
+enum Opcode {
+    OP_INCDEC_RM8 = 0xfe,   /* FE /0,/1: inc/dec r/m8 */
+    OP_INCDEC_RM  = 0xff,   /* FF /0,/1 inc/dec, /2 call, /4 jmp, /6 push */
 };
 
 enum Mnem {
@@ -60,6 +72,97 @@ enum Mnem {
     M_MOVZX = 20,
     M_MOVSXD = 21,
     M_CDQE = 22,
+    /* M1 additions. Values are appended (never renumbered: the lifter switches
+     * on them) and spelled out so the next append cannot shift them.
+     *
+     * Operand conventions for the M1 lifter (fields of `struct Insn`):
+     *   M_LEAVE      dst = src = aux = K_NONE.
+     *   M_PUSH_IMM   dst = K_IMM, size 8; imm is the immediate sign-extended
+     *                to 64 bits (imm8 for 0x6a, imm32 for 0x68).
+     *   M_PUSH_RM    dst = r/m operand, size 8 (0xff /6 requires REX.W).
+     *   M_RET_IMM    dst = K_IMM, size 2; imm is the raw u16 (bytes to add
+     *                to rsp after the return).
+     *   M_MOVSX      src = r/m size 1 or 2, dst = K_REG size 4, or 8 with
+     *                REX.W; sign-extend src to the destination width.
+     *   M_XCHG       dst = r/m, src = K_REG, both the same size. The
+     *                rax-implicit forms (0x90 with REX.B, 0x91..0x97) keep
+     *                RAX in dst and the other register in src, size 4 or 8.
+     *   M_BSWAP      dst = K_REG, size 4, or 8 with REX.W.
+     *   M_NEG/M_NOT  dst = r/m, size 1, or 4/8 with REX.W.
+     *   M_INC/M_DEC  dst = r/m; size 1 for OP_INCDEC_RM8 (/0,/1), REX.W
+     *                never widens it; size 4, or 8 with REX.W, for
+     *                OP_INCDEC_RM (/0,/1).
+     *   M_IMUL2      dst = K_REG, src = r/m, both size 4, or 8 with REX.W.
+     *   M_IMUL3      dst = K_REG size 4/8, src = r/m the same size,
+     *                aux = K_IMM size 4/8 holding the imm8/imm32 immediate
+     *                sign-extended to 64 bits (the decoder-wide immediate
+     *                convention); consumers truncate it to aux.size.
+     *   M_IMUL1/M_MUL1/M_DIV/M_IDIV
+     *                dst = r/m size 1, or 4/8 with REX.W. The implicit
+     *                rax/rdx operands are architectural, not decoded.
+     *   M_CDQ        no operands; the lifter reads `rex & 0x08` to pick
+     *                cdq (clear) or cqo (REX.W).
+     *   M_SHL/M_SHR/M_SAR
+     *                dst = r/m with the operand size; src is K_IMM size 1
+     *                (count 1, or the raw imm8) or K_REG size 1 with
+     *                reg = RCX for the count-in-CL forms.
+     *   M_SETCC      dst = r/m size 1; cc = condition code (opcode low nibble).
+     *   M_CMOVCC     dst = K_REG size 4/8, src = r/m the same size;
+     *                cc = condition code (opcode low nibble).
+     *   M_UD2/M_INT3 no operands; the lifter emits a trap.
+     */
+    M_LEAVE = 23,
+    M_PUSH_IMM = 24,
+    M_PUSH_RM = 25,
+    M_MOVSX = 26,
+    M_XCHG = 27,
+    M_BSWAP = 28,
+    M_NEG = 29,
+    M_NOT = 30,
+    M_IMUL2 = 31,
+    M_IMUL3 = 32,
+    M_IMUL1 = 33,
+    M_MUL1 = 34,
+    M_DIV = 35,
+    M_IDIV = 36,
+    M_CDQ = 37,
+    M_SHL = 38,
+    M_SHR = 39,
+    M_SAR = 40,
+    M_SETCC = 41,
+    M_CMOVCC = 42,
+    M_UD2 = 43,
+    M_INT3 = 44,
+    M_RET_IMM = 45,
+    /* 46..59 stay reserved for future M1 follow-ups. The M2 mnemonics are
+     * appended after that range, so no existing value moves; they are
+     * appended, never renumbered (the lifter switches on these values).
+     *
+     * Operand conventions for the M2 lifter (fields of `struct Insn`):
+     *   M_CALL_IND/M_JMP_IND
+     *                dst = r/m size 8 (register or memory, including
+     *                RIP-relative and SIB); no src and no aux. The target is
+     *                the register value, or the 64-bit value loaded from the
+     *                memory operand.
+     */
+    M_CALL_IND = 60,
+    M_JMP_IND = 61,
+    /* M4 additions, appended for the same reason as the M1/M2 blocks.
+     *
+     * Operand conventions for the M4 lifter (fields of `struct Insn`):
+     *   M_MFENCE     no operands. Lowered to `fence seq_cst`; the other
+     *                0f ae forms stay hard errors instead of being mistaken
+     *                for a fence.
+     *   Insn.locked  set only when the instruction starts with the 0xf0 LOCK
+     *                prefix; the decoder accepts it only on the memory-
+     *                destination RMW forms the lifter can lower as one atomic
+     *                operation (the group-1 ALU ops add/sub/and/or/xor, the
+     *                FE/FF inc/dec group, plus xchg with a memory operand).
+     *                xchg with a memory operand is implicitly locked even
+     *                without 0xf0: the lifter keys on the operand kind, never
+     *                on this bit.
+     */
+    M_MFENCE = 62,
 };
 
 /* Operand form. `K_REL` is a control-flow target already resolved to an
@@ -90,8 +193,13 @@ struct Insn {
     int mnem;
     u8 cc;         /* M_JCC condition code (opcode & 0xf) */
     u8 rex;
+    u8 locked;     /* 1 when the 0xf0 LOCK prefix was accepted (see M_MFENCE) */
     Operand dst;
     Operand src;
+    Operand aux;   /* third operand (M_IMUL3 immediate); K_NONE otherwise */
+    u32 fixup;     /* driver-owned fixup index; 0xffffffff means "none". The
+                    * driver resets it before each decode and decode() never
+                    * writes it (M2-5 consumes it for indirect control flow). */
     u8[:] raw;     /* the instruction bytes, a view into the caller's buffer */
 };
 
@@ -109,12 +217,20 @@ static u8[:] consumed(Cur *c)
     return got;
 }
 
-static u8!error cur_byte(Cur *c)
+/* Look at the byte under the cursor without consuming it. Used to choose the
+ * operand size of a /digit group before read_rm sees the ModRM byte. Bounds
+ * are checked exactly like cur_byte, so a peek can never read past the end. */
+static u8!error cur_peek(Cur *c)
 {
     if (c->pos >= c->buf.len)
         return err(TRUNCATED, diag.at_insn("instruction runs past the end of the section",
                                           c->base + c->start, consumed(c)));
-    u8 v = c->buf[c->pos];
+    return c->buf[c->pos];
+}
+
+static u8!error cur_byte(Cur *c)
+{
+    u8 v = try cur_peek(c);
     c->pos++;
     return v;
 }
@@ -257,25 +373,48 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     out->mnem = M_BAD;
     out->cc = 0;
     out->rex = 0;
+    out->locked = 0;
     op_clear(&out->dst);
     op_clear(&out->src);
+    op_clear(&out->aux);
     u8[:] empty = {buf.data + pos, 0};
     out->raw = empty;
     Cur c = {buf, vaddr - pos, pos, pos};
     u8 rex = 0;
+    bool prefix66 = 0;
+    bool locked = 0;
     u8 op = try cur_byte(&c);
-    while (op >= 0x40 && op <= 0x4f) {
-        if (rex != 0)
-            return err(PREFIX, diag.at_insn("two REX prefixes on one instruction",
-                                            vaddr, consumed(&c)));
-        rex = op;
+    /* 0x66 is not a REX prefix: it is the operand-size override, and M1
+     * accepts it only on the nop forms handled below. Both 66 [REX] and
+     * [REX] 66 orderings are consumed here so the following dispatch sees the
+     * real opcode; two REX or two 0x66 prefixes stay hard errors. The 0xf0
+     * LOCK prefix is collected here too and validated against the decoded
+     * instruction in the dispatch epilogue, because only the memory-
+     * destination RMW forms may carry it. */
+    while ((op >= 0x40 && op <= 0x4f) || op == 0x66 || op == 0xf0) {
+        if (op == 0x66) {
+            if (prefix66)
+                return err(PREFIX, diag.at_insn("two 0x66 prefixes on one instruction",
+                                                vaddr, consumed(&c)));
+            prefix66 = 1;
+        } else if (op == 0xf0) {
+            if (locked)
+                return err(PREFIX, diag.at_insn("two 0xf0 lock prefixes on one instruction",
+                                                vaddr, consumed(&c)));
+            locked = 1;
+        } else {
+            if (rex != 0)
+                return err(PREFIX, diag.at_insn("two REX prefixes on one instruction",
+                                                vaddr, consumed(&c)));
+            rex = op;
+        }
         op = try cur_byte(&c);
     }
     out->rex = rex;
-    /* endbr64 (f3 0f 1e fa) is the only f3 form M0 accepts: gcc emits it on
+    /* endbr64 (f3 0f 1e fa) is the only f3 form we accept: gcc emits it on
      * every function entry with -fcf-protection=branch, and it is a no-op
      * for us because we never call a lifted function through its address. */
-    if (op == 0xf3) {
+    if (op == 0xf3 && !prefix66) {
         u8 b1 = try cur_byte(&c);
         u8 b2 = try cur_byte(&c);
         u8 b3 = try cur_byte(&c);
@@ -284,12 +423,59 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         out->mnem = M_NOP;
         goto finish;
     }
-    if (op == 0x66 || op == 0x67 || op == 0x2e || op == 0x36 || op == 0x3e
+    /* 0x66 selects 16-bit operands, which M1 does not model, except on the
+     * two nop forms where the prefix is architecturally ignored: `66 90` and
+     * `66 0f 1f /0`. Everything else is still a hard error. */
+    if (prefix66) {
+        if (op == 0x90 && (rex & 0x01) == 0) {
+            out->mnem = M_NOP;
+            goto finish;
+        }
+        if (op == 0x0f) {
+            u8 op2 = try cur_byte(&c);
+            if (op2 == 0x1f) {
+                u8 reg = 0;
+                Operand rm = {0};
+                try read_rm(&c, rex, 4, &rm, &reg);
+                if (reg != 0)
+                    return err(MODRM, diag.at_insn("0f 1f with a non-zero /digit",
+                                                   vaddr, consumed(&c)));
+                out->mnem = M_NOP;
+                goto finish;
+            }
+        }
+        return err(PREFIX, diag.at_insn("unsupported legacy prefix", vaddr, consumed(&c)));
+    }
+    if (op == 0x67 || op == 0x2e || op == 0x36 || op == 0x3e
         || op == 0x26 || op == 0x64 || op == 0x65 || op == 0xf2)
         return err(PREFIX, diag.at_insn("unsupported legacy prefix", vaddr, consumed(&c)));
 
     if (op == 0x90) {
+        /* 0x90 with REX.B is `xchg rax, r8`; without it this is the canonical
+         * nop (including 0x48 0x90, `xchg rax, rax`). */
+        if ((rex & 0x01) != 0) {
+            out->mnem = M_XCHG;
+            op_reg(&out->dst, RAX, rex_w(rex));
+            op_reg(&out->src, R8, rex_w(rex));
+            goto finish;
+        }
         out->mnem = M_NOP;
+        goto finish;
+    }
+    if (op >= 0x91 && op <= 0x97) {
+        /* xchg rax, r: REX.W widens the pair to 64 bits and REX.B extends rd. */
+        out->mnem = M_XCHG;
+        op_reg(&out->dst, RAX, rex_w(rex));
+        op_reg(&out->src, (u8)((op & 7) | ((rex & 1) != 0 ? 8 : 0)), rex_w(rex));
+        goto finish;
+    }
+    if (op == 0x6a || op == 0x68) {
+        /* push imm8/imm32: the value is sign-extended into the 64-bit slot. */
+        u8 ibytes = op == 0x6a ? 1 : 4;
+        u8 ibits = op == 0x6a ? 8 : 32;
+        u64 raw = try cur_imm(&c, ibytes);
+        out->mnem = M_PUSH_IMM;
+        op_imm(&out->dst, (u64)sext(raw, ibits), 8);
         goto finish;
     }
     if (op >= 0x50 && op <= 0x57) {
@@ -323,10 +509,77 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             out->mnem = M_SYSCALL;
             goto finish;
         }
+        if (op2 == 0x0b) {
+            /* ud2: the lifter turns it into a trap instead of falling through. */
+            out->mnem = M_UD2;
+            goto finish;
+        }
+        if (op2 == 0x1f) {
+            /* Multi-byte nop: parse the whole ModRM/SIB/disp so the length is
+             * exact, then insist on the architectural /0 digit. */
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, 4, &rm, &reg);
+            if (reg != 0)
+                return err(MODRM, diag.at_insn("0f 1f with a non-zero /digit",
+                                               vaddr, consumed(&c)));
+            out->mnem = M_NOP;
+            goto finish;
+        }
+        if (op2 >= 0x40 && op2 <= 0x4f) {
+            /* cmovcc r, r/m: operand size 4, or 8 with REX.W. */
+            u8 size = rex_w(rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = M_CMOVCC;
+            out->cc = (u8)(op2 & 0x0f);
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
+            goto finish;
+        }
         if (op2 >= 0x80 && op2 <= 0x8f) {
             out->mnem = M_JCC;
             out->cc = (u8)(op2 & 0x0f);
             op_rel(&out->dst, try cur_imm(&c, 4), 32);
+            goto finish;
+        }
+        if (op2 >= 0x90 && op2 <= 0x9f) {
+            /* setcc r/m8: the reg field is the /0 digit, not an operand. */
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, 1, &rm, &reg);
+            if (reg != 0)
+                return err(MODRM, diag.at_insn("setcc with a non-zero /digit",
+                                               vaddr, consumed(&c)));
+            out->mnem = M_SETCC;
+            out->cc = (u8)(op2 & 0x0f);
+            out->dst = rm;
+            goto finish;
+        }
+        if (op2 == 0xae) {
+            /* The 0f ae group holds fxsave/fxrstor/ldmxcsr/stmxcsr, the three
+             * fences and clflush. Only mfence (mod=3, /6, rm=0) is in the M4
+             * subset: accepting the whole group would turn lfence/sfence into
+             * a mis-decoded mfence. REX.W is architecturally ignored on
+             * mfence; REX.R/X/B change the operand and are rejected, as is
+             * every other ModRM byte. */
+            u8 modrm = try cur_byte(&c);
+            if (modrm != 0xf0 || (rex & 0x07) != 0)
+                return err(OPCODE, diag.at_insn("unsupported 0f ae form", vaddr,
+                                                consumed(&c)));
+            out->mnem = M_MFENCE;
+            goto finish;
+        }
+        if (op2 == 0xaf) {
+            /* imul r, r/m: the two-operand form; AUX stays K_NONE. */
+            u8 size = rex_w(rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = M_IMUL2;
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
             goto finish;
         }
         if (op2 == 0xb6 || op2 == 0xb7) {
@@ -335,6 +588,21 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             out->mnem = M_MOVZX;
             try read_rm(&c, rex, srcsize, &out->src, &reg);
             op_reg(&out->dst, reg, rex_w(rex));
+            goto finish;
+        }
+        if (op2 == 0xbe || op2 == 0xbf) {
+            /* movsx r, r/m8/16: destination size 4, or 8 with REX.W. */
+            u8 srcsize = op2 == 0xbe ? 1 : 2;
+            u8 reg = 0;
+            out->mnem = M_MOVSX;
+            try read_rm(&c, rex, srcsize, &out->src, &reg);
+            op_reg(&out->dst, reg, rex_w(rex));
+            goto finish;
+        }
+        if (op2 >= 0xc8 && op2 <= 0xcf) {
+            /* bswap r32/r64: REX.B extends rd, REX.W widens the operand. */
+            out->mnem = M_BSWAP;
+            op_reg(&out->dst, (u8)((op2 & 7) | ((rex & 1) != 0 ? 8 : 0)), rex_w(rex));
             goto finish;
         }
         if (op2 == 0x63) {
@@ -347,6 +615,33 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         return err(OPCODE, diag.at_insn("unsupported two-byte opcode 0x0f", vaddr, consumed(&c)));
     }
 
+    if (op == 0x86 || op == 0x87) {
+        /* xchg r/m, r: both operands have the same size (1 byte for 0x86). */
+        u8 size = op == 0x87 ? rex_w(rex) : 1;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        out->mnem = M_XCHG;
+        out->dst = rm;
+        op_reg(&out->src, reg, size);
+        goto finish;
+    }
+    if (op == 0x69 || op == 0x6b) {
+        /* imul r, r/m, imm: the only three-operand form in M1, so the
+         * immediate goes to AUX, sign-extended to the operand width. */
+        u8 size = rex_w(rex);
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        u8 ibytes = op == 0x6b ? 1 : 4;
+        u8 ibits = op == 0x6b ? 8 : 32;
+        u64 raw = try cur_imm(&c, ibytes);
+        out->mnem = M_IMUL3;
+        op_reg(&out->dst, reg, size);
+        out->src = rm;
+        op_imm(&out->aux, (u64)sext(raw, ibits), size);
+        goto finish;
+    }
     if (op == 0x8d) {
         u8 reg = 0;
         out->mnem = M_LEA;
@@ -399,26 +694,121 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         op_imm(&out->src, (u64)sext(raw, ibits), size);
         goto finish;
     }
-    if (op == 0xff) {
+    if (op == 0xf6 || op == 0xf7) {
+        /* Group 3: /2 not, /3 neg, /4 mul, /5 imul, /6 div, /7 idiv. /0 and /1
+         * are the immediate `test` forms, which M1 does not accept. */
+        u8 size = op == 0xf7 ? rex_w(rex) : 1;
         u8 reg = 0;
         Operand rm = {0};
-        try read_rm(&c, rex, rex_w(rex), &rm, &reg);
-        if (reg == 0) {
+        try read_rm(&c, rex, size, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 2)
+            out->mnem = M_NOT;
+        else if (digit == 3)
+            out->mnem = M_NEG;
+        else if (digit == 4)
+            out->mnem = M_MUL1;
+        else if (digit == 5)
+            out->mnem = M_IMUL1;
+        else if (digit == 6)
+            out->mnem = M_DIV;
+        else if (digit == 7)
+            out->mnem = M_IDIV;
+        else
+            return err(MODRM, diag.at_insn("unsupported f6/f7 /digit", vaddr, consumed(&c)));
+        out->dst = rm;
+        goto finish;
+    }
+    if (op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1
+        || op == 0xd2 || op == 0xd3) {
+        /* Shifts: /4 and /6 are shl/sal, /5 shr, /7 sar; /0../3 are the rotate
+         * forms, which M1 rejects. 0xc0/0xd0/0xd2 are byte operands; the other
+         * three use the REX.W width. The count operand is 8-bit in every
+         * form: K_IMM size 1 (1 or the raw imm8) or K_REG RCX size 1. */
+        bool byte = op == 0xc0 || op == 0xd0 || op == 0xd2;
+        u8 size = byte ? 1 : rex_w(rex);
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 4 || digit == 6)
+            out->mnem = M_SHL;
+        else if (digit == 5)
+            out->mnem = M_SHR;
+        else if (digit == 7)
+            out->mnem = M_SAR;
+        else
+            return err(MODRM, diag.at_insn("unsupported shift /digit", vaddr, consumed(&c)));
+        out->dst = rm;
+        if (op == 0xd2 || op == 0xd3) {
+            op_reg(&out->src, RCX, 1);
+        } else if (op == 0xc0 || op == 0xc1) {
+            op_imm(&out->src, try cur_imm(&c, 1), 1);
+        } else {
+            op_imm(&out->src, 1, 1);
+        }
+        goto finish;
+    }
+    if (op == OP_INCDEC_RM8) {
+        /* inc/dec r/m8: the byte group. REX.W never widens this form; /0 is
+         * inc, /1 is dec, and the remaining digits stay hard errors. */
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, 1, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 0)
+            out->mnem = M_INC;
+        else if (digit == 1)
+            out->mnem = M_DEC;
+        else
+            return err(MODRM, diag.at_insn("unsupported FE /digit", vaddr, consumed(&c)));
+        out->dst = rm;
+        goto finish;
+    }
+    if (op == OP_INCDEC_RM) {
+        /* FF /0 inc, /1 dec, /2 call, /4 jmp, /6 push. The r/m size must be
+         * chosen before read_rm consumes the ModRM byte: in 64-bit mode near
+         * indirect call, jmp and push all take a 64-bit r/m operand
+         * regardless of REX.W, while /0,/1 keep the REX.W width. The /digit
+         * is the top three bits of the raw ModRM byte, so REX.R never changes
+         * which group member this is (it only extends ModRM.reg). */
+        u8 modrm = try cur_peek(&c);
+        u8 digit = (u8)((modrm >> 3) & 7);
+        u8 size = (digit == 2 || digit == 4 || digit == 6) ? 8 : rex_w(rex);
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        if (digit == 0) {
             out->mnem = M_INC;
             out->dst = rm;
             goto finish;
         }
-        if (reg == 1) {
+        if (digit == 1) {
             out->mnem = M_DEC;
             out->dst = rm;
             goto finish;
         }
-        if (reg == 2)
-            return err(OPERAND, diag.at_insn("indirect call is not in the M0 subset",
-                                             vaddr, consumed(&c)));
-        if (reg == 4)
-            return err(OPERAND, diag.at_insn("indirect jump is not in the M0 subset",
-                                             vaddr, consumed(&c)));
+        if (digit == 2) {
+            out->mnem = M_CALL_IND;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 4) {
+            out->mnem = M_JMP_IND;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 6) {
+            /* push r/m64: the operand is already 64-bit wide, but REX.W is
+             * still required because ff /6 is only a valid push with a
+             * 64-bit operand. */
+            if ((rex & 0x08) == 0)
+                return err(OPERAND, diag.at_insn("push r/m without REX.W is not supported",
+                                                 vaddr, consumed(&c)));
+            out->mnem = M_PUSH_RM;
+            out->dst = rm;
+            goto finish;
+        }
         return err(MODRM, diag.at_insn("unsupported ff /digit", vaddr, consumed(&c)));
     }
     if (op == 0x85 || op == 0x84 || op == 0x01 || op == 0x03 || op == 0x00 || op == 0x02
@@ -499,6 +889,27 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         out->mnem = M_RET;
         goto finish;
     }
+    if (op == 0xc2) {
+        /* ret imm16: the immediate is the number of bytes to add to rsp. */
+        out->mnem = M_RET_IMM;
+        op_imm(&out->dst, try cur_imm(&c, 2), 2);
+        goto finish;
+    }
+    if (op == 0xc9) {
+        /* leave: mov rsp, rbp; pop rbp -- the lifter emits both. */
+        out->mnem = M_LEAVE;
+        goto finish;
+    }
+    if (op == 0x99) {
+        /* cdq/cqo: the operand size follows REX.W, which the lifter reads. */
+        out->mnem = M_CDQ;
+        goto finish;
+    }
+    if (op == 0xcc) {
+        /* int3: a trap, like ud2, not a call to any handler. */
+        out->mnem = M_INT3;
+        goto finish;
+    }
     if (op == 0x98 && (rex & 0x08) != 0) {
         /* cdqe/cltq: sign-extend eax into rax. gcc emits it for every
          * int -> long widening, so it is not optional in practice. */
@@ -515,6 +926,23 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
 finish:
     out->len = (u32)(c.pos - c.start);
     out->raw = consumed(&c);
+    /* LOCK is only architecturally valid on a read-modify-write instruction
+     * whose destination is memory. Everything else (a register destination, a
+     * plain load/mov/test/cmp, a mnemonic the lifter cannot make atomic) is a
+     * structured error naming the address and the consumed bytes, never a
+     * silently dropped prefix. xchg with a memory operand is checked by the
+     * same rule even though it is implicitly locked. */
+    if (locked) {
+        bool rmw = out->dst.kind == K_MEM
+                   && (out->mnem == M_ADD || out->mnem == M_SUB
+                       || out->mnem == M_AND || out->mnem == M_OR
+                       || out->mnem == M_XOR || out->mnem == M_INC
+                       || out->mnem == M_DEC || out->mnem == M_XCHG);
+        if (!rmw)
+            return err(PREFIX, diag.at_insn("lock prefix on a non-lockable form", vaddr,
+                                            out->raw));
+        out->locked = 1;
+    }
     /* Relative branch displacements are relative to the *next* instruction. */
     if (out->dst.kind == K_REL) {
         out->dst.disp = (i64)(vaddr + (u64)out->len) + (i64)out->dst.imm;
@@ -630,4 +1058,890 @@ test "截断的指令不会越界读" {
         return 0;
     };
     return err(2, "a truncated instruction must be rejected");
+}
+
+/* ---- M1 instruction subset ----------------------------------------------- */
+
+test "leave 与 ret imm16" {
+    u8 lbuf[1] = {0xc9};
+    u8[:] lview = {lbuf, 1};
+    Insn lins = {0};
+    x64.decode.decode(lview, 0, 0x401000, &lins) catch ex {
+        return err(1, "leave must decode");
+    };
+    if (lins.len != 1 || lins.mnem != (int)x64.decode.M_LEAVE)
+        return err(2, "leave is a one-byte instruction");
+    if (lins.dst.kind != (int)x64.decode.K_NONE || lins.src.kind != (int)x64.decode.K_NONE)
+        return err(3, "leave has no operands");
+    u8 rbuf[3] = {0xc2, 0x10, 0x00};
+    u8[:] rview = {rbuf, 3};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401001, &rins) catch ex {
+        return err(4, "ret imm16 must decode");
+    };
+    if (rins.len != 3 || rins.mnem != (int)x64.decode.M_RET_IMM)
+        return err(5, "ret imm16 is three bytes");
+    if (rins.dst.kind != (int)x64.decode.K_IMM || rins.dst.size != 2 || rins.dst.imm != 0x10)
+        return err(6, "ret imm16 carries the raw u16");
+}
+
+test "push imm8/imm32 符号扩展到 64 位" {
+    u8 b8[2] = {0x6a, 0xfe};
+    u8[:] v8 = {b8, 2};
+    Insn push8 = {0};
+    x64.decode.decode(v8, 0, 0x401000, &push8) catch ex {
+        return err(1, "push imm8 must decode");
+    };
+    if (push8.len != 2 || push8.mnem != (int)x64.decode.M_PUSH_IMM)
+        return err(2, "push imm8 is two bytes");
+    if (push8.dst.kind != (int)x64.decode.K_IMM || push8.dst.size != 8)
+        return err(3, "push imm8 pushes a 64-bit slot");
+    if (push8.dst.imm != 0xfffffffffffffffeull)
+        return err(4, "push imm8 must sign-extend to 64 bits");
+    u8 b32[5] = {0x68, 0x00, 0x00, 0x00, 0x80};
+    u8[:] v32 = {b32, 5};
+    Insn push32 = {0};
+    x64.decode.decode(v32, 0, 0x401002, &push32) catch ex {
+        return err(5, "push imm32 must decode");
+    };
+    if (push32.len != 5 || push32.mnem != (int)x64.decode.M_PUSH_IMM)
+        return err(6, "push imm32 is five bytes");
+    if (push32.dst.kind != (int)x64.decode.K_IMM || push32.dst.size != 8)
+        return err(7, "push imm32 pushes a 64-bit slot");
+    if (push32.dst.imm != 0xffffffff80000000ull)
+        return err(8, "push imm32 must sign-extend to 64 bits");
+}
+
+test "push r/m64 需要 REX.W" {
+    u8 mbuf[3] = {0x48, 0xff, 0x30};
+    u8[:] mview = {mbuf, 3};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x401000, &mins) catch ex {
+        return err(1, "push [rax] must decode");
+    };
+    if (mins.len != 3 || mins.mnem != (int)x64.decode.M_PUSH_RM)
+        return err(2, "push [rax] is three bytes");
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.size != 8 || mins.dst.reg != RAX)
+        return err(3, "push [rax] addresses a 64-bit stack slot");
+    u8 rbuf[3] = {0x48, 0xff, 0xf0};
+    u8[:] rview = {rbuf, 3};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401003, &rins) catch ex {
+        return err(4, "push rax must decode");
+    };
+    if (rins.dst.kind != (int)x64.decode.K_REG || rins.dst.reg != RAX || rins.dst.size != 8)
+        return err(5, "push rax targets the register");
+    u8 nbuf[2] = {0xff, 0x30};
+    u8[:] nview = {nbuf, 2};
+    Insn nins = {0};
+    x64.decode.decode(nview, 0, 0x401006, &nins) catch ex {
+        if (ex.id != (int)x64.decode.OPERAND)
+            return err(6, "push r/m without REX.W must fail as OPERAND");
+        return 0;
+    };
+    return err(7, "ff /6 without REX.W must be rejected");
+}
+
+test "movsx r/m8 与 r/m16" {
+    u8 b8[3] = {0x0f, 0xbe, 0xc1};
+    u8[:] v8 = {b8, 3};
+    Insn sx8 = {0};
+    x64.decode.decode(v8, 0, 0x401000, &sx8) catch ex {
+        return err(1, "movsx r/m8 must decode");
+    };
+    if (sx8.len != 3 || sx8.mnem != (int)x64.decode.M_MOVSX)
+        return err(2, "movsx r/m8 is three bytes");
+    if (sx8.dst.kind != (int)x64.decode.K_REG || sx8.dst.reg != RAX || sx8.dst.size != 4)
+        return err(3, "movsx default destination is 32-bit");
+    if (sx8.src.kind != (int)x64.decode.K_REG || sx8.src.reg != RCX || sx8.src.size != 1)
+        return err(4, "movsx reads a byte source");
+    u8 b16[4] = {0x48, 0x0f, 0xbf, 0xc1};
+    u8[:] v16 = {b16, 4};
+    Insn sx16 = {0};
+    x64.decode.decode(v16, 0, 0x401003, &sx16) catch ex {
+        return err(5, "movsx r/m16 must decode");
+    };
+    if (sx16.len != 4 || sx16.mnem != (int)x64.decode.M_MOVSX)
+        return err(6, "movsx r/m16 is four bytes");
+    if (sx16.dst.kind != (int)x64.decode.K_REG || sx16.dst.reg != RAX || sx16.dst.size != 8)
+        return err(7, "REX.W widens the movsx destination");
+    if (sx16.src.kind != (int)x64.decode.K_REG || sx16.src.reg != RCX || sx16.src.size != 2)
+        return err(8, "movsx reads a word source");
+}
+
+test "xchg r/m,r 与 rax 隐式形式" {
+    u8 bq[3] = {0x48, 0x87, 0xc8};
+    u8[:] qview = {bq, 3};
+    Insn qins = {0};
+    x64.decode.decode(qview, 0, 0x401000, &qins) catch ex {
+        return err(1, "xchg r/m64,r64 must decode");
+    };
+    if (qins.len != 3 || qins.mnem != (int)x64.decode.M_XCHG)
+        return err(2, "xchg r/m64,r64 is three bytes");
+    if (qins.dst.kind != (int)x64.decode.K_REG || qins.dst.reg != RAX || qins.dst.size != 8)
+        return err(3, "xchg dst is the r/m operand");
+    if (qins.src.kind != (int)x64.decode.K_REG || qins.src.reg != RCX || qins.src.size != 8)
+        return err(4, "xchg src is the reg operand");
+    u8 bb[2] = {0x86, 0xc8};
+    u8[:] bview = {bb, 2};
+    Insn bins = {0};
+    x64.decode.decode(bview, 0, 0x401003, &bins) catch ex {
+        return err(5, "xchg r/m8,r8 must decode");
+    };
+    if (bins.dst.size != 1 || bins.src.size != 1 || bins.dst.reg != RAX || bins.src.reg != RCX)
+        return err(6, "0x86 selects byte operands");
+    u8 brax[2] = {0x48, 0x91};
+    u8[:] raxview = {brax, 2};
+    Insn raxins = {0};
+    x64.decode.decode(raxview, 0, 0x401005, &raxins) catch ex {
+        return err(7, "48 91 must decode as xchg rax,rcx");
+    };
+    if (raxins.len != 2 || raxins.mnem != (int)x64.decode.M_XCHG)
+        return err(8, "xchg rax,rcx is two bytes");
+    if (raxins.dst.reg != RAX || raxins.src.reg != RCX || raxins.dst.size != 8)
+        return err(9, "0x91 with REX.W is xchg rax,r64");
+    u8 bext[2] = {0x41, 0x90};
+    u8[:] extview = {bext, 2};
+    Insn extins = {0};
+    x64.decode.decode(extview, 0, 0x401007, &extins) catch ex {
+        return err(10, "41 90 must decode as xchg");
+    };
+    if (extins.len != 2 || extins.mnem != (int)x64.decode.M_XCHG)
+        return err(11, "41 90 is xchg, not nop");
+    if (extins.dst.reg != RAX || extins.src.reg != R8 || extins.src.size != 4)
+        return err(12, "41 90 is xchg r8d,eax");
+    u8 b49[2] = {0x49, 0x90};
+    u8[:] v49 = {b49, 2};
+    Insn i49 = {0};
+    x64.decode.decode(v49, 0, 0x401009, &i49) catch ex {
+        return err(13, "49 90 must decode as xchg");
+    };
+    if (i49.dst.reg != RAX || i49.src.reg != R8 || i49.src.size != 8)
+        return err(14, "49 90 is xchg r8,rax");
+}
+
+test "0x90 与 0x48 0x90 仍是 nop" {
+    u8 b1[1] = {0x90};
+    u8[:] v1 = {b1, 1};
+    Insn n1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &n1) catch ex {
+        return err(1, "0x90 must decode");
+    };
+    if (n1.len != 1 || n1.mnem != (int)x64.decode.M_NOP)
+        return err(2, "plain 0x90 is a one-byte nop");
+    u8 b2[2] = {0x48, 0x90};
+    u8[:] v2 = {b2, 2};
+    Insn n2 = {0};
+    x64.decode.decode(v2, 0, 0x401001, &n2) catch ex {
+        return err(3, "0x48 0x90 must decode");
+    };
+    if (n2.len != 2 || n2.mnem != (int)x64.decode.M_NOP)
+        return err(4, "0x48 0x90 is xchg rax,rax and stays a nop for us");
+}
+
+test "bswap r32/r64 与 REX.B" {
+    u8 b32[2] = {0x0f, 0xc8};
+    u8[:] v32 = {b32, 2};
+    Insn bx32 = {0};
+    x64.decode.decode(v32, 0, 0x401000, &bx32) catch ex {
+        return err(1, "bswap r32 must decode");
+    };
+    if (bx32.len != 2 || bx32.mnem != (int)x64.decode.M_BSWAP)
+        return err(2, "0f c8 is bswap eax");
+    if (bx32.dst.kind != (int)x64.decode.K_REG || bx32.dst.reg != RAX || bx32.dst.size != 4)
+        return err(3, "bswap default operand is 32-bit");
+    u8 b64[3] = {0x48, 0x0f, 0xcf};
+    u8[:] v64 = {b64, 3};
+    Insn bx64 = {0};
+    x64.decode.decode(v64, 0, 0x401002, &bx64) catch ex {
+        return err(4, "bswap r64 must decode");
+    };
+    if (bx64.dst.reg != RDI || bx64.dst.size != 8)
+        return err(5, "REX.W selects bswap rdi");
+    u8 bext[3] = {0x41, 0x0f, 0xc8};
+    u8[:] vext = {bext, 3};
+    Insn bxext = {0};
+    x64.decode.decode(vext, 0, 0x401005, &bxext) catch ex {
+        return err(6, "bswap r8d must decode");
+    };
+    if (bxext.dst.reg != R8 || bxext.dst.size != 4)
+        return err(7, "REX.B extends the bswap register");
+}
+
+test "neg 与 not 的 f6/f7 分组" {
+    u8 bneg[3] = {0x48, 0xf7, 0xd8};
+    u8[:] nview = {bneg, 3};
+    Insn nins = {0};
+    x64.decode.decode(nview, 0, 0x401000, &nins) catch ex {
+        return err(1, "neg r64 must decode");
+    };
+    if (nins.len != 3 || nins.mnem != (int)x64.decode.M_NEG)
+        return err(2, "48 f7 d8 is neg rax");
+    if (nins.dst.kind != (int)x64.decode.K_REG || nins.dst.reg != RAX || nins.dst.size != 8)
+        return err(3, "neg dst is 64-bit rax");
+    u8 bnot[2] = {0xf7, 0xd0};
+    u8[:] tview = {bnot, 2};
+    Insn tins = {0};
+    x64.decode.decode(tview, 0, 0x401003, &tins) catch ex {
+        return err(4, "not r32 must decode");
+    };
+    if (tins.mnem != (int)x64.decode.M_NOT || tins.dst.size != 4 || tins.dst.reg != RAX)
+        return err(5, "f7 /2 is not eax");
+    u8 bbyte[2] = {0xf6, 0xd8};
+    u8[:] byview = {bbyte, 2};
+    Insn byins = {0};
+    x64.decode.decode(byview, 0, 0x401005, &byins) catch ex {
+        return err(6, "neg r/m8 must decode");
+    };
+    if (byins.mnem != (int)x64.decode.M_NEG || byins.dst.size != 1 || byins.dst.reg != RAX)
+        return err(7, "f6 /3 is neg al");
+}
+
+test "FE /0,/1 的 inc/dec r/m8" {
+    u8 abuf[2] = {0xfe, 0xc0};
+    u8[:] aview = {abuf, 2};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401000, &ains) catch ex {
+        return err(1, "fe c0 (inc al) must decode");
+    };
+    if (ains.len != 2 || ains.mnem != (int)x64.decode.M_INC)
+        return err(2, "fe /0 is a two-byte inc");
+    if (ains.dst.kind != (int)x64.decode.K_REG || ains.dst.reg != RAX || ains.dst.size != 1)
+        return err(3, "fe /0 targets an 8-bit r/m");
+
+    u8 cbuf[2] = {0xfe, 0xc8};
+    u8[:] cview = {cbuf, 2};
+    Insn cins = {0};
+    x64.decode.decode(cview, 0, 0x401002, &cins) catch ex {
+        return err(4, "fe c8 (dec al) must decode");
+    };
+    if (cins.len != 2 || cins.mnem != (int)x64.decode.M_DEC)
+        return err(5, "fe /1 is a two-byte dec");
+    if (cins.dst.kind != (int)x64.decode.K_REG || cins.dst.reg != RAX || cins.dst.size != 1)
+        return err(6, "fe /1 targets an 8-bit r/m");
+
+    u8 mbuf[2] = {0xfe, 0x00};
+    u8[:] mview = {mbuf, 2};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x401004, &mins) catch ex {
+        return err(7, "fe 00 (inc byte [rax]) must decode");
+    };
+    if (mins.len != 2 || mins.mnem != (int)x64.decode.M_INC)
+        return err(8, "fe 00 is a two-byte inc [rax]");
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.reg != RAX || mins.dst.size != 1)
+        return err(9, "inc byte [rax] is an 8-bit memory operand");
+
+    u8 rbuf[6] = {0xfe, 0x0d, 0x34, 0x12, 0x00, 0x00};
+    u8[:] rview = {rbuf, 6};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401006, &rins) catch ex {
+        return err(10, "fe 0d disp32 (dec byte [rip+0x1234]) must decode");
+    };
+    if (rins.len != 6 || rins.mnem != (int)x64.decode.M_DEC)
+        return err(11, "fe 0d disp32 is six bytes");
+    if (rins.dst.kind != (int)x64.decode.K_MEM || rins.dst.size != 1 || !rins.dst.rip)
+        return err(12, "the 0xFE form is a byte-sized RIP operand");
+    if (rins.dst.disp != 0x1234)
+        return err(13, "dec byte [rip+0x1234] must keep the displacement");
+
+    u8 nbuf[2] = {0xfe, 0xd0};
+    u8[:] nview = {nbuf, 2};
+    Insn nins = {0};
+    x64.decode.decode(nview, 0, 0x4010c0, &nins) catch ex {
+        if (ex.id != (int)x64.decode.MODRM)
+            return err(14, "fe d0 (/2) must fail as MODRM");
+        if (ex.msg == 0 || strstr(ex.msg, "0x00000000004010c0") == 0)
+            return err(15, "the error must name the address");
+        if (strstr(ex.msg, "fe d0") == 0)
+            return err(16, "the error must carry the bytes");
+        if (strstr(ex.msg, "unsupported FE /digit") == 0)
+            return err(17, "the error must name the FE group");
+        return 0;
+    };
+    return err(18, "fe /2 must be rejected");
+}
+
+test "imul r, r/m (0f af)" {
+    u8 buf[4] = {0x48, 0x0f, 0xaf, 0xc1};
+    u8[:] view = {buf, 4};
+    Insn ins = {0};
+    x64.decode.decode(view, 0, 0x401000, &ins) catch ex {
+        return err(1, "imul r,r/m must decode");
+    };
+    if (ins.len != 4 || ins.mnem != (int)x64.decode.M_IMUL2)
+        return err(2, "0f af is a four-byte imul");
+    if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != RAX || ins.dst.size != 8)
+        return err(3, "imul dst is the ModRM.reg operand");
+    if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RCX || ins.src.size != 8)
+        return err(4, "imul src is the r/m operand");
+    if (ins.aux.kind != (int)x64.decode.K_NONE)
+        return err(5, "two-operand imul leaves aux empty");
+}
+
+test "imul r, r/m, imm8/imm32" {
+    u8 b8[3] = {0x6b, 0xc1, 0x05};
+    u8[:] v8 = {b8, 3};
+    Insn t8 = {0};
+    x64.decode.decode(v8, 0, 0x401000, &t8) catch ex {
+        return err(1, "imul imm8 must decode");
+    };
+    if (t8.len != 3 || t8.mnem != (int)x64.decode.M_IMUL3)
+        return err(2, "0x6b is a three-byte imul");
+    if (t8.dst.kind != (int)x64.decode.K_REG || t8.dst.reg != RAX || t8.dst.size != 4)
+        return err(3, "imul imm8 dst is 32-bit rax");
+    if (t8.src.kind != (int)x64.decode.K_REG || t8.src.reg != RCX || t8.src.size != 4)
+        return err(4, "imul imm8 src is 32-bit rcx");
+    if (t8.aux.kind != (int)x64.decode.K_IMM || t8.aux.size != 4 || t8.aux.imm != 5)
+        return err(5, "imul imm8 keeps the immediate in aux");
+    u8 bneg[4] = {0x48, 0x6b, 0xc1, 0xfe};
+    u8[:] vneg = {bneg, 4};
+    Insn tneg = {0};
+    x64.decode.decode(vneg, 0, 0x401003, &tneg) catch ex {
+        return err(6, "imul imm8 with REX.W must decode");
+    };
+    if (tneg.len != 4 || tneg.dst.size != 8 || tneg.src.size != 8)
+        return err(7, "REX.W widens the imul imm8 form");
+    if (tneg.aux.kind != (int)x64.decode.K_IMM || tneg.aux.size != 8)
+        return err(8, "imul imm8 aux has the operand size");
+    if (tneg.aux.imm != 0xfffffffffffffffeull)
+        return err(9, "imul imm8 sign-extends to 64 bits");
+    u8 b32[6] = {0x69, 0xc1, 0x00, 0x00, 0x00, 0x80};
+    u8[:] v32 = {b32, 6};
+    Insn t32 = {0};
+    x64.decode.decode(v32, 0, 0x401007, &t32) catch ex {
+        return err(10, "imul imm32 must decode");
+    };
+    if (t32.len != 6 || t32.mnem != (int)x64.decode.M_IMUL3)
+        return err(11, "0x69 is a six-byte imul");
+    if (t32.aux.kind != (int)x64.decode.K_IMM || t32.aux.size != 4)
+        return err(12, "imul imm32 aux is 32-bit");
+    if (t32.aux.imm != 0xffffffff80000000ull)
+        return err(13, "imul imm32 sign-extends to the operand size");
+}
+
+test "单操作数 mul/imul/div/idiv 的 /digit" {
+    u8 bmul[3] = {0x48, 0xf7, 0xe1};
+    u8[:] mview = {bmul, 3};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x401000, &mins) catch ex {
+        return err(1, "mul r64 must decode");
+    };
+    if (mins.len != 3 || mins.mnem != (int)x64.decode.M_MUL1)
+        return err(2, "f7 /4 is mul r64");
+    if (mins.dst.kind != (int)x64.decode.K_REG || mins.dst.reg != RCX || mins.dst.size != 8)
+        return err(3, "mul dst is 64-bit rcx");
+    u8 bimul[2] = {0xf7, 0xe9};
+    u8[:] iview = {bimul, 2};
+    Insn iins = {0};
+    x64.decode.decode(iview, 0, 0x401003, &iins) catch ex {
+        return err(4, "imul r32 must decode");
+    };
+    if (iins.mnem != (int)x64.decode.M_IMUL1 || iins.dst.size != 4)
+        return err(5, "f7 /5 is imul ecx");
+    u8 bdiv[3] = {0x48, 0xf7, 0xf1};
+    u8[:] dview = {bdiv, 3};
+    Insn dins = {0};
+    x64.decode.decode(dview, 0, 0x401005, &dins) catch ex {
+        return err(6, "div r64 must decode");
+    };
+    if (dins.mnem != (int)x64.decode.M_DIV || dins.dst.size != 8 || dins.dst.reg != RCX)
+        return err(7, "f7 /6 is div rcx");
+    u8 bidiv[2] = {0xf7, 0xf9};
+    u8[:] ivew = {bidiv, 2};
+    Insn iins2 = {0};
+    x64.decode.decode(ivew, 0, 0x401008, &iins2) catch ex {
+        return err(8, "idiv r32 must decode");
+    };
+    if (iins2.mnem != (int)x64.decode.M_IDIV || iins2.dst.size != 4)
+        return err(9, "f7 /7 is idiv ecx");
+    u8 bbdiv[2] = {0xf6, 0xf1};
+    u8[:] bview = {bbdiv, 2};
+    Insn bins = {0};
+    x64.decode.decode(bview, 0, 0x40100a, &bins) catch ex {
+        return err(10, "div r/m8 must decode");
+    };
+    if (bins.mnem != (int)x64.decode.M_DIV || bins.dst.size != 1)
+        return err(11, "f6 /6 is a byte div");
+}
+
+test "cdq 与 cqo 靠 REX.W 区分" {
+    u8 bcdq[1] = {0x99};
+    u8[:] cdqview = {bcdq, 1};
+    Insn cdqins = {0};
+    x64.decode.decode(cdqview, 0, 0x401000, &cdqins) catch ex {
+        return err(1, "cdq must decode");
+    };
+    if (cdqins.len != 1 || cdqins.mnem != (int)x64.decode.M_CDQ || cdqins.rex != 0)
+        return err(2, "plain 0x99 is a one-byte cdq");
+    u8 bcqo[2] = {0x48, 0x99};
+    u8[:] cqoview = {bcqo, 2};
+    Insn cqoins = {0};
+    x64.decode.decode(cqoview, 0, 0x401001, &cqoins) catch ex {
+        return err(3, "cqo must decode");
+    };
+    if (cqoins.len != 2 || cqoins.mnem != (int)x64.decode.M_CDQ || cqoins.rex != 0x48)
+        return err(4, "48 0x99 is cqo (REX.W kept for the lifter)");
+}
+
+test "shl/shr/sar 的 imm8/1/CL 形式" {
+    u8 bshl[3] = {0xc1, 0xe0, 0x04};
+    u8[:] hview = {bshl, 3};
+    Insn hins = {0};
+    x64.decode.decode(hview, 0, 0x401000, &hins) catch ex {
+        return err(1, "shl imm8 must decode");
+    };
+    if (hins.len != 3 || hins.mnem != (int)x64.decode.M_SHL)
+        return err(2, "c1 /4 is a three-byte shl");
+    if (hins.dst.kind != (int)x64.decode.K_REG || hins.dst.reg != RAX || hins.dst.size != 4)
+        return err(3, "shl dst is 32-bit rax");
+    if (hins.src.kind != (int)x64.decode.K_IMM || hins.src.size != 1 || hins.src.imm != 4)
+        return err(4, "shl imm8 keeps the raw count in src");
+    u8 bshr[2] = {0xd1, 0xe8};
+    u8[:] rview = {bshr, 2};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401003, &rins) catch ex {
+        return err(5, "shr by 1 must decode");
+    };
+    if (rins.mnem != (int)x64.decode.M_SHR || rins.len != 2)
+        return err(6, "d1 /5 is a two-byte shr");
+    if (rins.src.kind != (int)x64.decode.K_IMM || rins.src.imm != 1)
+        return err(7, "d1 shifts by the literal 1");
+    u8 bsar[3] = {0x48, 0xd3, 0xf8};
+    u8[:] aview = {bsar, 3};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401005, &ains) catch ex {
+        return err(8, "sar by CL must decode");
+    };
+    if (ains.mnem != (int)x64.decode.M_SAR || ains.dst.size != 8)
+        return err(9, "d3 /7 is sar r64,cl");
+    if (ains.src.kind != (int)x64.decode.K_REG || ains.src.reg != RCX || ains.src.size != 1)
+        return err(10, "the CL form names RCX as an 8-bit count");
+    u8 bsal[3] = {0xc1, 0xf0, 0x02};
+    u8[:] sview = {bsal, 3};
+    Insn sins = {0};
+    x64.decode.decode(sview, 0, 0x401008, &sins) catch ex {
+        return err(11, "sal imm8 must decode");
+    };
+    if (sins.mnem != (int)x64.decode.M_SHL || sins.src.imm != 2)
+        return err(12, "/6 selects sal and decodes as shl");
+    u8 bbyte[3] = {0xc0, 0xe0, 0x01};
+    u8[:] byview = {bbyte, 3};
+    Insn byins = {0};
+    x64.decode.decode(byview, 0, 0x40100b, &byins) catch ex {
+        return err(13, "shl r/m8,imm8 must decode");
+    };
+    if (byins.mnem != (int)x64.decode.M_SHL || byins.dst.size != 1)
+        return err(14, "c0 selects a byte operand");
+    u8 bcl[2] = {0xd2, 0xe0};
+    u8[:] cview = {bcl, 2};
+    Insn cins = {0};
+    x64.decode.decode(cview, 0, 0x40100e, &cins) catch ex {
+        return err(15, "shl r/m8,cl must decode");
+    };
+    if (cins.src.kind != (int)x64.decode.K_REG || cins.src.reg != RCX)
+        return err(16, "d2 takes the count from CL");
+    u8 bone[2] = {0xd0, 0xf0};
+    u8[:] oview = {bone, 2};
+    Insn oins = {0};
+    x64.decode.decode(oview, 0, 0x401010, &oins) catch ex {
+        return err(17, "shl r/m8,1 must decode");
+    };
+    if (oins.mnem != (int)x64.decode.M_SHL || oins.src.imm != 1 || oins.dst.size != 1)
+        return err(18, "d0 /6 is shl r/m8,1");
+}
+
+test "setcc 与 cmovcc 的条件码" {
+    u8 bsete[3] = {0x0f, 0x94, 0xc0};
+    u8[:] eview = {bsete, 3};
+    Insn eins = {0};
+    x64.decode.decode(eview, 0, 0x401000, &eins) catch ex {
+        return err(1, "sete must decode");
+    };
+    if (eins.len != 3 || eins.mnem != (int)x64.decode.M_SETCC || eins.cc != 4)
+        return err(2, "0f 94 is sete (cc=4)");
+    if (eins.dst.kind != (int)x64.decode.K_REG || eins.dst.reg != RAX || eins.dst.size != 1)
+        return err(3, "sete writes a byte register");
+    u8 bsetg[3] = {0x0f, 0x9f, 0xc1};
+    u8[:] gview = {bsetg, 3};
+    Insn gins = {0};
+    x64.decode.decode(gview, 0, 0x401003, &gins) catch ex {
+        return err(4, "setg must decode");
+    };
+    if (gins.mnem != (int)x64.decode.M_SETCC || gins.cc != 15)
+        return err(5, "0f 9f is setg (cc=15)");
+    if (gins.dst.reg != RCX || gins.dst.size != 1)
+        return err(6, "setg targets the r/m byte");
+    u8 bcmove[4] = {0x48, 0x0f, 0x44, 0xc1};
+    u8[:] mview = {bcmove, 4};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x401005, &mins) catch ex {
+        return err(7, "cmove must decode");
+    };
+    if (mins.len != 4 || mins.mnem != (int)x64.decode.M_CMOVCC || mins.cc != 4)
+        return err(8, "48 0f 44 is cmove (cc=4)");
+    if (mins.dst.kind != (int)x64.decode.K_REG || mins.dst.reg != RAX || mins.dst.size != 8)
+        return err(9, "cmove dst is 64-bit rax");
+    if (mins.src.kind != (int)x64.decode.K_REG || mins.src.reg != RCX || mins.src.size != 8)
+        return err(10, "cmove src is the r/m operand");
+    u8 bge[3] = {0x0f, 0x4d, 0xc1};
+    u8[:] geview = {bge, 3};
+    Insn geins = {0};
+    x64.decode.decode(geview, 0, 0x401009, &geins) catch ex {
+        return err(11, "cmovge must decode");
+    };
+    if (geins.mnem != (int)x64.decode.M_CMOVCC || geins.cc != 13)
+        return err(12, "0f 4d is cmovge (cc=13)");
+    if (geins.dst.size != 4 || geins.src.size != 4)
+        return err(13, "cmovge without REX.W is 32-bit");
+}
+
+test "多字节 nop 的长度与 66 形式" {
+    u8 bnop[5] = {0x0f, 0x1f, 0x44, 0x00, 0x00};
+    u8[:] nview = {bnop, 5};
+    Insn nins = {0};
+    x64.decode.decode(nview, 0, 0x401000, &nins) catch ex {
+        return err(1, "0f 1f must decode");
+    };
+    if (nins.len != 5 || nins.mnem != (int)x64.decode.M_NOP)
+        return err(2, "0f 1f 44 00 00 is a five-byte nop");
+    u8 bnop3[3] = {0x0f, 0x1f, 0x00};
+    u8[:] n3view = {bnop3, 3};
+    Insn n3ins = {0};
+    x64.decode.decode(n3view, 0, 0x401005, &n3ins) catch ex {
+        return err(3, "0f 1f 00 must decode");
+    };
+    if (n3ins.len != 3 || n3ins.mnem != (int)x64.decode.M_NOP)
+        return err(4, "0f 1f 00 is a three-byte nop");
+    u8 bnop66[6] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
+    u8[:] n66view = {bnop66, 6};
+    Insn n66ins = {0};
+    x64.decode.decode(n66view, 0, 0x401008, &n66ins) catch ex {
+        return err(5, "66 0f 1f must decode");
+    };
+    if (n66ins.len != 6 || n66ins.mnem != (int)x64.decode.M_NOP)
+        return err(6, "66 0f 1f 44 00 00 is a six-byte nop");
+    u8 bnop90[2] = {0x66, 0x90};
+    u8[:] n90view = {bnop90, 2};
+    Insn n90ins = {0};
+    x64.decode.decode(n90view, 0, 0x40100e, &n90ins) catch ex {
+        return err(7, "66 90 must decode");
+    };
+    if (n90ins.len != 2 || n90ins.mnem != (int)x64.decode.M_NOP)
+        return err(8, "66 90 is a two-byte nop");
+}
+
+test "ud2 与 int3 解码为陷阱指令" {
+    u8 bud2[2] = {0x0f, 0x0b};
+    u8[:] uview = {bud2, 2};
+    Insn uins = {0};
+    x64.decode.decode(uview, 0, 0x401000, &uins) catch ex {
+        return err(1, "ud2 must decode");
+    };
+    if (uins.len != 2 || uins.mnem != (int)x64.decode.M_UD2)
+        return err(2, "0f 0b is a two-byte ud2");
+    u8 bint3[1] = {0xcc};
+    u8[:] iview = {bint3, 1};
+    Insn iins = {0};
+    x64.decode.decode(iview, 0, 0x401002, &iins) catch ex {
+        return err(3, "int3 must decode");
+    };
+    if (iins.len != 1 || iins.mnem != (int)x64.decode.M_INT3)
+        return err(4, "0xcc is a one-byte int3");
+}
+
+test "66 前缀出现在不支持的形式时是硬错误" {
+    u8 buf[4] = {0x66, 0x0f, 0xaf, 0xc0};
+    u8[:] view = {buf, 4};
+    Insn ins = {0};
+    x64.decode.decode(view, 0, 0x401234, &ins) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX)
+            return err(1, "66 before imul must fail as PREFIX");
+        if (ex.msg == 0 || strstr(ex.msg, "0x0000000000401234") == 0)
+            return err(2, "message must name the address");
+        return 0;
+    };
+    return err(3, "66 0f af c0 must be rejected");
+}
+
+/* ---- M2 indirect call/jmp ------------------------------------------------ */
+
+test "FF /2 与 /4 的间接 call/jmp（寄存器与内存）" {
+    /* ff d0 = call *%rax: the 64-bit target needs no REX.W. */
+    u8 cbuf[2] = {0xff, 0xd0};
+    u8[:] cview = {cbuf, 2};
+    Insn cins = {0};
+    x64.decode.decode(cview, 0, 0x401000, &cins) catch ex {
+        return err(1, "ff d0 (call rax) must decode");
+    };
+    if (cins.len != 2 || cins.mnem != (int)x64.decode.M_CALL_IND)
+        return err(2, "ff /2 is a two-byte indirect call");
+    if (cins.dst.kind != (int)x64.decode.K_REG || cins.dst.reg != RAX
+        || cins.dst.size != 8)
+        return err(3, "call rax targets a 64-bit register");
+    if (cins.src.kind != (int)x64.decode.K_NONE || cins.aux.kind != (int)x64.decode.K_NONE)
+        return err(4, "an indirect call has no src/aux");
+
+    /* ff e0 = jmp *%rax */
+    u8 jbuf[2] = {0xff, 0xe0};
+    u8[:] jview = {jbuf, 2};
+    Insn jins = {0};
+    x64.decode.decode(jview, 0, 0x401002, &jins) catch ex {
+        return err(5, "ff e0 (jmp rax) must decode");
+    };
+    if (jins.len != 2 || jins.mnem != (int)x64.decode.M_JMP_IND)
+        return err(6, "ff /4 is a two-byte indirect jmp");
+    if (jins.dst.kind != (int)x64.decode.K_REG || jins.dst.reg != RAX
+        || jins.dst.size != 8)
+        return err(7, "jmp rax targets a 64-bit register");
+    if (jins.src.kind != (int)x64.decode.K_NONE || jins.aux.kind != (int)x64.decode.K_NONE)
+        return err(8, "an indirect jmp has no src/aux");
+
+    /* ff 10 = call *(%rax) */
+    u8 abuf[2] = {0xff, 0x10};
+    u8[:] aview = {abuf, 2};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401004, &ains) catch ex {
+        return err(9, "ff 10 (call [rax]) must decode");
+    };
+    if (ains.len != 2 || ains.mnem != (int)x64.decode.M_CALL_IND)
+        return err(10, "ff 10 is a two-byte indirect call");
+    if (ains.dst.kind != (int)x64.decode.K_MEM || ains.dst.reg != RAX
+        || ains.dst.size != 8)
+        return err(11, "call [rax] is a 64-bit memory operand");
+
+    /* ff 15 34 12 00 00 = call *0x1234(%rip) */
+    u8 rbuf[6] = {0xff, 0x15, 0x34, 0x12, 0x00, 0x00};
+    u8[:] rview = {rbuf, 6};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401006, &rins) catch ex {
+        return err(12, "ff 15 disp32 (call [rip+0x1234]) must decode");
+    };
+    if (rins.len != 6 || rins.mnem != (int)x64.decode.M_CALL_IND)
+        return err(13, "the RIP form is six bytes");
+    if (rins.dst.kind != (int)x64.decode.K_MEM || !rins.dst.rip || rins.dst.size != 8
+        || rins.dst.disp != 0x1234)
+        return err(14, "call [rip+0x1234] must keep the RIP displacement");
+
+    /* ff 60 08 = jmp *0x8(%rax) */
+    u8 mbuf[3] = {0xff, 0x60, 0x08};
+    u8[:] mview = {mbuf, 3};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x40100c, &mins) catch ex {
+        return err(15, "ff 60 08 (jmp [rax+8]) must decode");
+    };
+    if (mins.len != 3 || mins.mnem != (int)x64.decode.M_JMP_IND)
+        return err(16, "ff /4 disp8 is three bytes");
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.reg != RAX
+        || mins.dst.size != 8 || mins.dst.disp != 8)
+        return err(17, "jmp [rax+8] keeps the disp8 and the 64-bit width");
+}
+
+/* Test helper: decode bytes that must fail, then check the diagnostic
+ * convention -- error id, guest address and consumed bytes. Returns 0 when
+ * all three match; 1/2/3 for the first mismatch, 4 if nothing failed. */
+static int expect_decode_error(u8[:] code, u64 addr, int want_id,
+                               const char *want_addr, const char *want_bytes)
+{
+    Insn ins = {0};
+    decode(code, 0, addr, &ins) catch ex {
+        if (ex.id != want_id)
+            return 1;
+        if (ex.msg == 0 || strstr(ex.msg, want_addr) == 0)
+            return 2;
+        if (strstr(ex.msg, want_bytes) == 0)
+            return 3;
+        return 0;
+    };
+    return 4;
+}
+
+test "FF /3、/5、/6 与截断都是带地址与字节的硬错误" {
+    /* ff d8 = ff /3: the far-call form is outside the subset. */
+    u8 farcall[2] = {0xff, 0xd8};
+    u8[:] farcall_view = {farcall, 2};
+    if (expect_decode_error(farcall_view, 0x401234, (int)x64.decode.MODRM,
+                            "0x0000000000401234", "ff d8") != 0)
+        return err(1, "ff /3 must fail as MODRM with address and bytes");
+
+    /* ff e8 = ff /5: the far-jmp form is outside the subset. */
+    u8 farjmp[2] = {0xff, 0xe8};
+    u8[:] farjmp_view = {farjmp, 2};
+    if (expect_decode_error(farjmp_view, 0x401238, (int)x64.decode.MODRM,
+                            "0x0000000000401238", "ff e8") != 0)
+        return err(2, "ff /5 must fail as MODRM with address and bytes");
+
+    /* ff 30 = push *(%rax) without REX.W: a 64-bit push needs a 64-bit r/m. */
+    u8 pushop[2] = {0xff, 0x30};
+    u8[:] push_view = {pushop, 2};
+    if (expect_decode_error(push_view, 0x40123c, (int)x64.decode.OPERAND,
+                            "0x000000000040123c", "ff 30") != 0)
+        return err(3, "ff /6 without REX.W must fail as OPERAND with address and bytes");
+
+    /* a lone ff: the ModRM byte is missing. */
+    u8 truncop[1] = {0xff};
+    u8[:] trunc_view = {truncop, 1};
+    if (expect_decode_error(trunc_view, 0x401240, (int)x64.decode.TRUNCATED,
+                            "0x0000000000401240", "[ff]") != 0)
+        return err(4, "a lone ff must fail as TRUNCATED with address and byte");
+}
+
+test "decode 不写 driver 的 Insn.fixup" {
+    u8 buf[2] = {0xff, 0xd0};
+    u8[:] view = {buf, 2};
+    Insn ins = {0};
+    ins.fixup = 0x12345678;
+    x64.decode.decode(view, 0, 0x401000, &ins) catch ex {
+        return err(1, "ff d0 must decode");
+    };
+    if (ins.fixup != 0x12345678)
+        return err(2, "decode must leave the driver-owned fixup untouched");
+}
+
+/* ---- M4 atomics and fences ------------------------------------------------ */
+
+test "lock 前缀接受内存目的地的 group-1 ALU" {
+    /* Five `f0 REX.W 83 /d disp32(rip) imm8` instructions; the /digit picks
+     * add, or, and, sub and xor in turn. */
+    u8 code[45] = {
+        0xf0, 0x48, 0x83, 0x05, 0, 0, 0, 0, 0x11,   /* lock addq imm8, [rip] */
+        0xf0, 0x48, 0x83, 0x0d, 0, 0, 0, 0, 0x22,   /* lock orq */
+        0xf0, 0x48, 0x83, 0x25, 0, 0, 0, 0, 0x33,   /* lock andq */
+        0xf0, 0x48, 0x83, 0x2d, 0, 0, 0, 0, 0x44,   /* lock subq */
+        0xf0, 0x48, 0x83, 0x35, 0, 0, 0, 0, 0x55,   /* lock xorq */
+    };
+    u8[:] view = {code, 45};
+    int want[5] = {(int)x64.decode.M_ADD, (int)x64.decode.M_OR,
+                   (int)x64.decode.M_AND, (int)x64.decode.M_SUB,
+                   (int)x64.decode.M_XOR};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401000 + pos, &ins) catch ex {
+            return err(1, "a locked group-1 instruction must decode");
+        };
+        if (ins.locked != 1)
+            return err(2, "the lock prefix must be recorded on the instruction");
+        if (ins.mnem != want[i])
+            return err(3, "the /digit must select add/or/and/sub/xor");
+        if (ins.dst.kind != K_MEM || ins.dst.size != 8 || ins.len != 9)
+            return err(4, "a locked group-1 form writes a 64-bit memory slot");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 45)
+        return err(5, "every locked instruction must consume its whole encoding");
+}
+
+test "lock 前缀接受 inc/dec 与内存 xchg" {
+    u8 code[34] = {
+        0xf0, 0x48, 0xff, 0x05, 0, 0, 0, 0,      /* lock incq [rip+disp32] */
+        0xf0, 0x48, 0xff, 0x0d, 0, 0, 0, 0,      /* lock decq [rip+disp32] */
+        0xf0, 0xfe, 0x00,                        /* lock incb [rax] */
+        0xf0, 0x48, 0x87, 0x05, 0, 0, 0, 0,      /* lock xchgq [rip],rax */
+        0x48, 0x87, 0x0d, 0, 0, 0, 0,            /* xchgq [rip],rcx */
+    };
+    u8[:] view = {code, 34};
+    int want[5] = {(int)x64.decode.M_INC, (int)x64.decode.M_DEC,
+                   (int)x64.decode.M_INC, (int)x64.decode.M_XCHG,
+                   (int)x64.decode.M_XCHG};
+    u8 want_size[5] = {8, 8, 1, 8, 8};
+    u8 want_lock[5] = {1, 1, 1, 1, 0};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401100 + pos, &ins) catch ex {
+            return err(1, "a lockable inc/dec/xchg must decode");
+        };
+        if (ins.locked != want_lock[i])
+            return err(2, "only the explicit 0xf0 forms set the lock bit");
+        if (ins.mnem != want[i])
+            return err(3, "the mnemonics must read inc/dec/inc/xchg/xchg");
+        if (ins.dst.kind != K_MEM || ins.dst.size != want_size[i])
+            return err(4, "the destination must be the memory operand");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 34)
+        return err(5, "the implicit xchg lock must not change the length");
+}
+
+test "lock 前缀在非 RMW 形式上是带地址与字节的错误" {
+    u8 addreg[4] = {0xf0, 0x48, 0x01, 0xc8};       /* lock add %rcx,%rax */
+    u8[:] addreg_view = {addreg, 4};
+    if (expect_decode_error(addreg_view, 0x401200, (int)x64.decode.PREFIX,
+                            "0x0000000000401200", "f0 48 01 c8") != 0)
+        return err(1, "lock on a register destination must fail as PREFIX");
+    u8 testreg[4] = {0xf0, 0x48, 0x85, 0xc0};      /* lock test %rax,%rax */
+    u8[:] test_view = {testreg, 4};
+    if (expect_decode_error(test_view, 0x401204, (int)x64.decode.PREFIX,
+                            "0x0000000000401204", "f0 48 85 c0") != 0)
+        return err(2, "lock on test must fail as PREFIX");
+    u8 nop[2] = {0xf0, 0x90};                      /* lock nop */
+    u8[:] nop_view = {nop, 2};
+    if (expect_decode_error(nop_view, 0x401208, (int)x64.decode.PREFIX,
+                            "0x0000000000401208", "f0 90") != 0)
+        return err(3, "lock on nop must fail as PREFIX");
+    u8 fence[4] = {0xf0, 0x0f, 0xae, 0xf0};        /* lock mfence */
+    u8[:] fence_view = {fence, 4};
+    if (expect_decode_error(fence_view, 0x40120c, (int)x64.decode.PREFIX,
+                            "0x000000000040120c", "f0 0f ae f0") != 0)
+        return err(4, "lock on mfence must fail as PREFIX");
+    u8 twolock[3] = {0xf0, 0xf0, 0x90};            /* two lock prefixes */
+    u8[:] twolock_view = {twolock, 3};
+    if (expect_decode_error(twolock_view, 0x40120e, (int)x64.decode.PREFIX,
+                            "0x000000000040120e", "f0 f0") != 0)
+        return err(5, "two lock prefixes must fail as PREFIX");
+    /* The diagnostic itself names the prefix, the address and the bytes. */
+    u8 ret[2] = {0xf0, 0xc3};
+    u8[:] ret_view = {ret, 2};
+    Insn ins = {0};
+    decode(ret_view, 0, 0x401210, &ins) catch ex {
+        if (ex.msg == 0 || strstr(ex.msg, "lock prefix") == 0)
+            return err(6, "the diagnostic must name the lock prefix");
+        return 0;
+    };
+    return err(7, "lock ret must be rejected");
+}
+
+test "mfence 只解码 0f ae f0" {
+    u8 mf[3] = {0x0f, 0xae, 0xf0};
+    u8[:] mf_view = {mf, 3};
+    Insn ins = {0};
+    decode(mf_view, 0, 0x401300, &ins) catch ex {
+        return err(1, "0f ae f0 must decode as mfence");
+    };
+    if (ins.mnem != (int)x64.decode.M_MFENCE || ins.len != 3 || ins.locked != 0)
+        return err(2, "mfence is a three-byte unlocked instruction");
+    if (ins.dst.kind != (int)x64.decode.K_NONE || ins.src.kind != (int)x64.decode.K_NONE)
+        return err(3, "mfence has no operands");
+    u8 rex[4] = {0x48, 0x0f, 0xae, 0xf0};
+    u8[:] rex_view = {rex, 4};
+    Insn rins = {0};
+    decode(rex_view, 0, 0x401303, &rins) catch ex {
+        return err(4, "REX.W 0f ae f0 must still decode as mfence");
+    };
+    if (rins.mnem != (int)x64.decode.M_MFENCE || rins.len != 4)
+        return err(5, "REX.W is architecturally ignored on mfence");
+    u8 lf[3] = {0x0f, 0xae, 0xf1};
+    u8[:] lf_view = {lf, 3};
+    if (expect_decode_error(lf_view, 0x401307, (int)x64.decode.OPCODE,
+                            "0x0000000000401307", "0f ae f1") != 0)
+        return err(6, "0f ae f1 must be rejected, not read as mfence");
+    u8 lf2[3] = {0x0f, 0xae, 0xe8};
+    u8[:] lf2_view = {lf2, 3};
+    if (expect_decode_error(lf2_view, 0x40130a, (int)x64.decode.OPCODE,
+                            "0x000000000040130a", "0f ae e8") != 0)
+        return err(7, "0f ae e8 must be rejected as an unsupported fence form");
+    u8 ext[4] = {0x41, 0x0f, 0xae, 0xf0};
+    u8[:] ext_view = {ext, 4};
+    if (expect_decode_error(ext_view, 0x40130d, (int)x64.decode.OPCODE,
+                            "0x000000000040130d", "41 0f ae f0") != 0)
+        return err(8, "REX.B must not turn another form into mfence");
+    u8 trunc[2] = {0x0f, 0xae};
+    u8[:] trunc_view = {trunc, 2};
+    if (expect_decode_error(trunc_view, 0x401311, (int)x64.decode.TRUNCATED,
+                            "0x0000000000401311", "[0f ae]") != 0)
+        return err(9, "0f ae without a ModRM byte must fail as TRUNCATED");
 }
