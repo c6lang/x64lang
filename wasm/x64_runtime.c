@@ -48,6 +48,13 @@
  * function table the M3 lifter emits as @x64_diag_fn_* (weak here, so M1/M2
  * IR still links); and the two version probes x64_runtime_abi() /
  * @x64_program_abi. The stderr bytes of M1/M2 are unchanged.
+ *
+ * M4 makes the native reference portable without touching the guest: the ten
+ * host services are still the same ten functions, but the raw host syscalls
+ * below use the build architecture's own instruction and numbering. x86-64,
+ * aarch64 and riscv64 are supported; any other native architecture is a
+ * compile-time #error, never x86 asm on a machine that cannot execute it.
+ * wasm32 is unaffected: there the services remain imports.
  */
 
 typedef unsigned long long u64;
@@ -59,15 +66,19 @@ typedef long long i64;
 typedef unsigned long x64_size;
 
 /* The native reference is linked with `-Wl,-e,_start`, i.e. a C function is
- * the ELF entry.  The kernel enters with a 16-byte aligned rsp, while the C
- * ABI expects the call-shaped 8 mod 16; without realignment an aligned SSE
- * spill in this file could fault for reasons that have nothing to do with the
- * guest.  Re-align at every boundary the lifted code can call.  wasm32 has no
- * such constraint, so the attribute is native-only. */
+ * the ELF entry.  On x86-64 the kernel enters with a 16-byte aligned rsp,
+ * while the C ABI expects the call-shaped 8 mod 16; without realignment an
+ * aligned SSE spill in this file could fault for reasons that have nothing to
+ * do with the guest.  Re-align at every boundary the lifted code can call.
+ * wasm32 has no such constraint, and aarch64/riscv64 keep sp 16-byte aligned
+ * at every call boundary, so the attribute is x86-64-only (clang warns about
+ * it elsewhere and it has nothing to do there). */
 #if defined(__wasm__)
 #define X64_ENTRY_API
-#else
+#elif defined(__x86_64__)
 #define X64_ENTRY_API __attribute__((force_align_arg_pointer))
+#else
+#define X64_ENTRY_API
 #endif
 
 /* docs/m3-design.md §1.1/§1.2: the runtime half of the ABI probe. The lifter
@@ -177,8 +188,37 @@ extern int __x64_host_arg(int index, void *dst, int cap);
 X64_HOST_IMPORT(__x64_host_env)
 extern int __x64_host_env(int index, void *dst, int cap);
 
-#else /* native x86-64 reference */
+#else /* native reference: raw host syscalls for the build architecture */
 
+/* Linux syscall numbers of the *host*, which is whatever machine this
+ * reference was compiled for. They are not the X64_NR_* values above: those
+ * are the guest's x86-64 numbers that __x64_syscall() dispatches on. x86-64
+ * happens to share the values, which is why M1 could use one set. The generic
+ * (asm-generic) numbering is identical on aarch64 and riscv64:
+ *
+ *   read 63, write 64, close 57, getpid 172, exit_group 94, clock_gettime 113.
+ */
+#if defined(__x86_64__)
+#define X64_HOST_NR_READ           0
+#define X64_HOST_NR_WRITE          1
+#define X64_HOST_NR_CLOSE          3
+#define X64_HOST_NR_GETPID        39
+#define X64_HOST_NR_CLOCK_GETTIME 228
+#define X64_HOST_NR_EXIT_GROUP   231
+#elif defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
+#define X64_HOST_NR_READ          63
+#define X64_HOST_NR_WRITE         64
+#define X64_HOST_NR_CLOSE         57
+#define X64_HOST_NR_GETPID       172
+#define X64_HOST_NR_CLOCK_GETTIME 113
+#define X64_HOST_NR_EXIT_GROUP    94
+#else
+#error "x64lang native reference supports x86-64, aarch64 and riscv64 only"
+#endif
+
+/* nr in the platform's number register, up to three arguments, result in the
+ * return register, failures as -errno. No libc anywhere. */
+#if defined(__x86_64__)
 static long raw_syscall(long nr, long a1, long a2, long a3)
 {
     long ret;
@@ -188,33 +228,59 @@ static long raw_syscall(long nr, long a1, long a2, long a3)
                       : "rcx", "r11", "memory");
     return ret;
 }
+#elif defined(__aarch64__)
+static long raw_syscall(long nr, long a1, long a2, long a3)
+{
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    register long x1 __asm__("x1") = a2;
+    register long x2 __asm__("x2") = a3;
+
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2)
+                      : "memory");
+    return x0;
+}
+#else /* riscv64 */
+static long raw_syscall(long nr, long a1, long a2, long a3)
+{
+    register long a7 __asm__("a7") = nr;
+    register long a0 __asm__("a0") = a1;
+    register long arg1 __asm__("a1") = a2;
+    register long arg2 __asm__("a2") = a3;
+
+    __asm__ volatile ("ecall" : "+r"(a0)
+                      : "r"(a7), "r"(arg1), "r"(arg2)
+                      : "memory");
+    return a0;
+}
+#endif
 
 int __x64_host_fd_write(int fd, void *ptr, int len)
 {
-    return (int)raw_syscall(X64_NR_WRITE, fd, (long)ptr, len);
+    return (int)raw_syscall(X64_HOST_NR_WRITE, fd, (long)ptr, len);
 }
 
 int __x64_host_fd_read(int fd, void *ptr, int len)
 {
-    return (int)raw_syscall(X64_NR_READ, fd, (long)ptr, len);
+    return (int)raw_syscall(X64_HOST_NR_READ, fd, (long)ptr, len);
 }
 
 int __x64_host_fd_close(int fd)
 {
-    return (int)raw_syscall(X64_NR_CLOSE, fd, 0, 0);
+    return (int)raw_syscall(X64_HOST_NR_CLOSE, fd, 0, 0);
 }
 
-/* aarch64/other hosts are out of scope for M1; the differential reference is
- * x86-64 Linux, the same architecture the guest was built for. */
+/* CLOCK_REALTIME and CLOCK_MONOTONIC are the two the sandbox exposes; a wasm
+ * host can answer both without process CPU accounting. On every supported
+ * 64-bit host the generic timespec is two 64-bit fields, the same layout the
+ * guest expects, so one call shape serves all three backends. */
 int __x64_host_clock_gettime(int clk, void *sec, void *nsec)
 {
-    /* CLOCK_REALTIME and CLOCK_MONOTONIC are the two the sandbox exposes; a
-     * wasm host can answer both without process CPU accounting. */
     long ts[2];
     long ret;
     if (clk != 0 && clk != 1)
         return X64_EINVAL;
-    ret = raw_syscall(X64_NR_CLOCK_GETTIME, clk, (long)&ts[0], 0);
+    ret = raw_syscall(X64_HOST_NR_CLOCK_GETTIME, clk, (long)&ts[0], 0);
     if (ret < 0)
         return (int)ret;
     *(i64 *)sec = (i64)ts[0];
@@ -224,12 +290,12 @@ int __x64_host_clock_gettime(int clk, void *sec, void *nsec)
 
 int __x64_host_getpid(void)
 {
-    return (int)raw_syscall(X64_NR_GETPID, 0, 0, 0);
+    return (int)raw_syscall(X64_HOST_NR_GETPID, 0, 0, 0);
 }
 
 void __x64_host_exit(int code)
 {
-    raw_syscall(X64_NR_EXIT_GROUP, code, 0, 0);
+    raw_syscall(X64_HOST_NR_EXIT_GROUP, code, 0, 0);
     /* exit_group does not return; the trap guards a broken host. */
     __builtin_trap();
 }

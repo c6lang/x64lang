@@ -5,8 +5,9 @@
 # usage:
 #   scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
 #                         [--lib-path <dir>]... [extra cc flags...]
-#   scripts/build-wasm.sh --native <input.elf> <output> [--lib <path>]...
-#                         [--lib-path <dir>]... [extra cc flags...]
+#   scripts/build-wasm.sh --native <input.elf> <output> [--target <triple>]
+#                         [--lib <path>]... [--lib-path <dir>]...
+#                         [extra cc flags...]
 #
 # The first form lifts the ELF with build/x64lang, then links the emitted IR
 # with wasm/x64_runtime.c for wasm32 and records the SHA-256 of the artifact in
@@ -17,6 +18,13 @@
 # pre-lifted IR and skips the lift step (the self-check feeds the runtime a mock
 # module that way).
 #
+# --target names the machine the native reference is linked for. It is only
+# meaningful with --native and adds `--target=<triple> -fuse-ld=lld` to the
+# clang link, which is how tests/m4_cross.sh builds and runs the aarch64 and
+# riscv64 references. It is refused without --native, and never silently
+# ignored or repeated. Without it the native link is exactly the host x86-64
+# command it has always been.
+#
 # This script never rebuilds the compiler: run ./build.sh first. Override the
 # toolchain with CLANG=/path/to/clang.
 set -eu
@@ -24,6 +32,8 @@ set -eu
 ROOT=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 CLANG=${CLANG:-clang}
 NATIVE=0
+TARGET=
+TARGET_SET=
 INPUT=
 OUTPUT=
 NPOS=0
@@ -36,11 +46,15 @@ usage() {
     cat >&2 <<'USAGE'
 usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
                              [--lib-path <dir>]... [extra cc flags...]
-       scripts/build-wasm.sh --native <input.elf> <output> [--lib <path>]...
-                             [--lib-path <dir>]... [extra cc flags...]
+       scripts/build-wasm.sh --native <input.elf> <output> [--target <triple>]
+                             [--lib <path>]... [--lib-path <dir>]...
+                             [extra cc flags...]
 
   <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file
   <output>      wasm32 module (default) or native executable (--native)
+  --target <triple>
+                cross-link the native reference (needs --native), e.g.
+                aarch64-linux-gnu or riscv64-linux-gnu
   --lib <path>  add a DSO to the program model (repeatable, ELF input only)
   --lib-path <dir>
                 add a DT_NEEDED search directory (repeatable, in order)
@@ -95,6 +109,25 @@ while [ $# -gt 0 ]; do
         NATIVE=1
         shift
         ;;
+    --target)
+        if [ $# -lt 2 ]; then
+            echo "build-wasm.sh: --target needs a triple" >&2
+            exit 2
+        fi
+        case $2 in
+        -*|'')
+            echo "build-wasm.sh: --target needs a triple, got '$2'" >&2
+            exit 2
+            ;;
+        esac
+        if [ -n "$TARGET_SET" ]; then
+            echo "build-wasm.sh: --target given more than once" >&2
+            exit 2
+        fi
+        TARGET=$2
+        TARGET_SET=1
+        shift 2
+        ;;
     -h|--help)
         usage
         exit 0
@@ -122,6 +155,14 @@ while [ $# -gt 0 ]; do
         ;;
     esac
 done
+
+# A target triple only makes sense for the native link; the wasm32 link has its
+# own fixed target. Refuse instead of building something the caller did not ask
+# for.
+if [ -n "$TARGET_SET" ] && [ "$NATIVE" -ne 1 ]; then
+    echo "build-wasm.sh: --target is only meaningful with --native" >&2
+    exit 2
+fi
 
 if [ "$NPOS" -lt 2 ]; then
     usage
@@ -172,9 +213,17 @@ esac
 rm -f "$OUTPUT"
 
 if [ "$NATIVE" -eq 1 ]; then
-    # Same IR + same runtime, host codegen: the differential reference.
-    run_clang -O2 -Wno-override-module -fno-builtin -nostdlib -static \
-        -Wl,-e,_start
+    # Same IR + same runtime, host codegen: the differential reference. A
+    # target triple turns it into the M4 cross reference; lld is used because
+    # it links a foreign triple without a cross gcc installation. The x86-64
+    # command below stays byte-for-byte the one M1..M3 used.
+    if [ -n "$TARGET" ]; then
+        run_clang --target="$TARGET" -fuse-ld=lld -O2 -Wno-override-module \
+            -fno-builtin -nostdlib -static -Wl,-e,_start
+    else
+        run_clang -O2 -Wno-override-module -fno-builtin -nostdlib -static \
+            -Wl,-e,_start
+    fi
     echo "build-wasm.sh: built native executable $OUTPUT"
     exit 0
 fi
