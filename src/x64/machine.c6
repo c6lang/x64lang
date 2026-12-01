@@ -122,6 +122,13 @@ struct Stats {
     u64 instructions;
     u64 syscalls;
     u64 traps;
+    /* M2 program-level counters, appended so the M1 four never move. x64.lift
+     * fills them; main.c6 keeps printing only the M1 four until M2-6. */
+    u64 modules;
+    u64 relocs;
+    u64 exports;
+    u64 dispatcher;
+    u64 init_null;
 };
 
 struct Lifter {
@@ -439,10 +446,21 @@ u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
     return t;
 }
 
+/* Defined below with the dispatcher/SMC helpers; store_mem routes every guest
+ * store through it, so it needs a declaration before its definition. */
+u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp);
+
+/* A guest store resolves its destination through @x64_store_addr, which runs
+ * the self-modifying-code check before anything is written (m2-design.md 3.5
+ * and 9.3). The width travels as an SSA value, not a literal, because that is
+ * what the frozen ptr(ptr %st, i64 %addr, i64 %width) signature takes. */
 void!error store_mem(Lifter *l, Insn *ins, Operand *op, u32 val)
 {
-    u32 p = try mem_ptr(l, ins, op);
+    u32 addr = try mem_addr(l, ins, op);
     u8 size = op->size;
+    u32 w = tnew(l);
+    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, {(int)size}");
+    u32 p = try emit_store_addr_call(l, addr, w);
     if (size >= 8) {
         try line(l, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 1");
         return;
