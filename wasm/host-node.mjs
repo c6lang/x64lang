@@ -3,7 +3,7 @@
 
 /*
  * The lifted module calls the runtime's __x64_syscall, which reaches the host
- * through six imports from wasm module "env":
+ * through ten imports from wasm module "env":
  *
  *   __x64_host_fd_write(fd, ptr, len)         bytes written or -errno
  *   __x64_host_fd_read(fd, ptr, len)          bytes read or -errno
@@ -11,12 +11,21 @@
  *   __x64_host_clock_gettime(clk, sec, nsec)  0 or -errno
  *   __x64_host_getpid()                       a pid, 1 in the sandbox
  *   __x64_host_exit(code)                     throws X64Exit
+ *   __x64_host_argc()                         argv count, -1 for legacy
+ *   __x64_host_envc()                         env count, 0 for legacy
+ *   __x64_host_arg(index, ptr, cap)           UTF-8 argv bytes
+ *   __x64_host_env(index, ptr, cap)           UTF-8 "KEY=VALUE" bytes
  *
  * Pointers are HOST pointers: the runtime translated the guest address with
  * x64_addr() before calling, so they index the exported linear memory.
  *
- *   const runtime = await createRuntime({ wasm, stdin, stdout, stderr });
+ *   const runtime = await createRuntime({ wasm, stdin, stdout, stderr,
+ *                                         argv, env });
  *   const { exitCode } = await runtime.run();
+ *
+ * argv/env are snapshotted and validated once, here: passing either one turns
+ * on the M3 process interface, and leaving both out keeps argc at -1 so the
+ * runtime hands @_start the M2 rsp constant (docs/m3-design.md §2.6/§2.8).
  *
  * fd 0 reads synchronously from fs.readSync(0) unless stdin bytes were
  * injected; fd 1/2 write to a Node Writable or a { write(bytes) } sink; every
@@ -35,6 +44,14 @@ const EINVAL = 22;
 /* Trap and host failure statuses: the same ones the native reference uses. */
 const TRAP_EXIT = 134;
 const HOST_ERROR_EXIT = 1;
+
+/* M3 process-interface limits (docs/m3-design.md §2.6). ARG_ONE_MAX counts
+ * the NUL, matching the runtime's X64_ARG_ONE_MAX. */
+const ARGV_MAX = 256;
+const ENVC_MAX = 256;
+const ARG_ONE_MAX = 8192;
+const ARG_BYTES_MAX = 49152;
+const ENV_KEY_MAX = 255;
 
 /* A guest exit(2) crossing the wasm stack. Host code throws it, run() turns
  * it back into a normal exit status. The low eight bits are what a POSIX
@@ -124,11 +141,124 @@ function errorText(error) {
     return String(error);
 }
 
+const utf8 = new TextEncoder();
+
+/* TextEncoder turns an unpaired surrogate into U+FFFD, so a caller typo would
+ * silently change the guest's bytes; M3 rejects it instead (§2.6). */
+function hasLoneSurrogate(text) {
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+            const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+            if (next < 0xdc00 || next > 0xdfff)
+                return true;
+            i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function encodeProcessString(text, what) {
+    if (typeof text !== 'string')
+        throw new TypeError(`x64lang: ${what} must be a string`);
+    if (text.includes('\u0000'))
+        throw new TypeError(`x64lang: ${what} must not contain a NUL byte`);
+    if (hasLoneSurrogate(text))
+        throw new TypeError(`x64lang: ${what} must not contain an unpaired surrogate`);
+    return utf8.encode(text);
+}
+
+/* Snapshot argv/env once: the caller's array/object is copied and never
+ * consulted again, and every limit is checked before instantiation, so a bad
+ * option cannot reach the guest. Returns null when neither option was given,
+ * which is the legacy path where __x64_host_argc() reports -1. */
+function snapshotProcess(options) {
+    const hasArgv = options.argv !== undefined;
+    const hasEnv = options.env !== undefined;
+    if (!hasArgv && !hasEnv)
+        return null;
+
+    let argvIn;
+    if (hasArgv) {
+        if (!Array.isArray(options.argv))
+            throw new TypeError('x64lang: argv must be an array of strings');
+        if (options.argv.length === 0)
+            throw new TypeError('x64lang: argv must contain at least argv[0]');
+        argvIn = options.argv;
+    } else {
+        /* env without argv: the documented default argv[0] (§2.9). */
+        argvIn = ['x64lang'];
+    }
+    if (argvIn.length > ARGV_MAX)
+        throw new RangeError(`x64lang: argv has ${argvIn.length} entries, limit ${ARGV_MAX}`);
+
+    let total = 0;
+    const argvBytes = [];
+    const argvText = [];
+    for (let i = 0; i < argvIn.length; i++) {
+        const bytes = encodeProcessString(argvIn[i], `argv[${i}]`);
+        if (bytes.length + 1 > ARG_ONE_MAX)
+            throw new RangeError(`x64lang: argv[${i}] exceeds ${ARG_ONE_MAX - 1} bytes`);
+        total += bytes.length + 1;
+        if (total > ARG_BYTES_MAX)
+            throw new RangeError(`x64lang: argv+env exceed ${ARG_BYTES_MAX} bytes`);
+        argvBytes.push(bytes);
+        argvText.push(argvIn[i]);
+    }
+
+    const envBytes = [];
+    const envObject = Object.create(null);
+    if (hasEnv) {
+        const envIn = options.env;
+        if (envIn === null || typeof envIn !== 'object' || Array.isArray(envIn))
+            throw new TypeError('x64lang: env must be a plain object of string values');
+        const proto = Object.getPrototypeOf(envIn);
+        if (proto !== Object.prototype && proto !== null)
+            throw new TypeError('x64lang: env must be a plain object of string values');
+        const keys = Object.keys(envIn);
+        if (keys.length > ENVC_MAX)
+            throw new RangeError(`x64lang: env has ${keys.length} entries, limit ${ENVC_MAX}`);
+        for (const key of keys) {
+            const label = JSON.stringify(key);
+            if (key.length === 0)
+                throw new TypeError('x64lang: env keys must not be empty');
+            if (key.includes('='))
+                throw new TypeError(`x64lang: env key ${label} must not contain '='`);
+            const keyBytes = encodeProcessString(key, `env key ${label}`);
+            if (keyBytes.length > ENV_KEY_MAX)
+                throw new RangeError(`x64lang: env key ${label} exceeds ${ENV_KEY_MAX} bytes`);
+            const value = envIn[key];
+            if (typeof value !== 'string')
+                throw new TypeError(`x64lang: env ${label} must have a string value`);
+            const valueBytes = encodeProcessString(value, `env ${label}`);
+            const entry = new Uint8Array(keyBytes.length + 1 + valueBytes.length);
+            entry.set(keyBytes, 0);
+            entry[keyBytes.length] = 0x3d; /* '=' */
+            entry.set(valueBytes, keyBytes.length + 1);
+            if (entry.length + 1 > ARG_ONE_MAX) {
+                throw new RangeError(
+                    `x64lang: env entry ${label} exceeds ${ARG_ONE_MAX - 1} bytes`);
+            }
+            total += entry.length + 1;
+            if (total > ARG_BYTES_MAX)
+                throw new RangeError(`x64lang: argv+env exceed ${ARG_BYTES_MAX} bytes`);
+            envBytes.push(entry);
+            envObject[key] = value;
+        }
+    }
+    return { argvBytes, argvText, envBytes, envObject };
+}
+
 export async function createRuntime(options = {}) {
-    /* argv/env are accepted for the M3 process interface; M1 has no guest
-     * entry point that receives them yet, so they are only carried here. */
-    const argv = options.argv ?? [];
-    const env = options.env ?? {};
+    /* The process interface is snapshotted and validated here, before any
+     * module is instantiated; null keeps argc at -1 (legacy, §2.8). */
+    const proc = snapshotProcess(options);
+    const argv = proc === null ? [] : proc.argvText;
+    const env = proc === null ? {} : proc.envObject;
+    const argvBytes = proc === null ? [] : proc.argvBytes;
+    const envBytes = proc === null ? [] : proc.envBytes;
     const wasmInput = options.wasm;
     const stdout = asSink(options.stdout ?? process.stdout, 'stdout');
     const stderr = asSink(options.stderr ?? process.stderr, 'stderr');
@@ -227,6 +357,43 @@ export async function createRuntime(options = {}) {
         throw new X64Exit(code);
     }
 
+    /* M3 process imports (docs/m3-design.md §2.5). The runtime asks for a
+     * length first (cap == 0 ignores dst), then hands a host pointer with room
+     * for the NUL it writes itself; the host never writes that NUL. */
+    function hostArgc() {
+        return proc === null ? -1 : argvBytes.length;
+    }
+
+    function hostEnvc() {
+        return proc === null ? 0 : envBytes.length;
+    }
+
+    function hostString(table, index, dstPtr, cap) {
+        if (!Number.isInteger(index) || index < 0 || index >= table.length)
+            return -1;
+        const bytes = table[index];
+        if (cap === 0)
+            return bytes.length;
+        if (!Number.isInteger(cap) || cap < bytes.length)
+            return -2;
+        const mem = memory;
+        if (mem === null)
+            return -2;
+        const view = viewOf(mem, dstPtr, bytes.length);
+        if (view === null)
+            return -2;
+        view.set(bytes);
+        return bytes.length;
+    }
+
+    function hostArg(index, dstPtr, cap) {
+        return hostString(argvBytes, index, dstPtr, cap);
+    }
+
+    function hostEnv(index, dstPtr, cap) {
+        return hostString(envBytes, index, dstPtr, cap);
+    }
+
     const imports = {
         env: {
             __x64_host_fd_write: writeFd,
@@ -235,6 +402,10 @@ export async function createRuntime(options = {}) {
             __x64_host_clock_gettime: clockGetTime,
             __x64_host_getpid: getPid,
             __x64_host_exit: exitGuest,
+            __x64_host_argc: hostArgc,
+            __x64_host_envc: hostEnvc,
+            __x64_host_arg: hostArg,
+            __x64_host_env: hostEnv,
         },
     };
 

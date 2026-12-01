@@ -4,10 +4,10 @@
 /*
  * One source, two builds:
  *
- *   wasm32      real execution; the six host services below are imports from
+ *   wasm32      real execution; the ten host services below are imports from
  *               wasm module "env" and are supplied by host-node.mjs or
  *               host-worker.mjs.
- *   native      differential reference; the same six host services are
+ *   native      differential reference; the same ten host services are
  *               implemented here with raw syscall instructions, no libc.
  *
  * The lifted module owns the guest address model and the layout constants:
@@ -34,6 +34,13 @@
  * diagnostic of §9. The module metadata and export table they read are
  * emitted by the multi-module lifter and declared weak here, so M1 modules
  * (which define neither) still link against this file.
+ *
+ * M3 ABI 3 adds the process interface of docs/m3-design.md §2: four host
+ * imports that expose argc/envc and the argv/env strings, and
+ * x64_init_stack(), which @_start calls instead of storing the M2 rsp
+ * constant. When the host has no process interface (__x64_host_argc() == -1)
+ * x64_init_stack returns that same constant and writes nothing, so M1/M2
+ * guests stay byte-identical.
  */
 
 typedef unsigned long long u64;
@@ -114,7 +121,7 @@ static u64 load_u64_le(const unsigned char *p)
 }
 
 /* ------------------------------------------------------------------------ *
- * Host interface: six services, no libc.
+ * Host interface: ten services, no libc.
  * wasm32 imports them from "env"; native implements them with `syscall`.
  * ------------------------------------------------------------------------ */
 
@@ -135,6 +142,17 @@ X64_HOST_IMPORT(__x64_host_getpid)
 extern int __x64_host_getpid(void);
 X64_HOST_IMPORT(__x64_host_exit)
 extern void __x64_host_exit(int code);
+
+/* M3 ABI 3 process interface (docs/m3-design.md §2.5).  -1 from argc/envc
+ * means "this host has no process interface"; cap == 0 is a size query. */
+X64_HOST_IMPORT(__x64_host_argc)
+extern int __x64_host_argc(void);
+X64_HOST_IMPORT(__x64_host_envc)
+extern int __x64_host_envc(void);
+X64_HOST_IMPORT(__x64_host_arg)
+extern int __x64_host_arg(int index, void *dst, int cap);
+X64_HOST_IMPORT(__x64_host_env)
+extern int __x64_host_env(int index, void *dst, int cap);
 
 #else /* native x86-64 reference */
 
@@ -191,6 +209,48 @@ void __x64_host_exit(int code)
     raw_syscall(X64_NR_EXIT_GROUP, code, 0, 0);
     /* exit_group does not return; the trap guards a broken host. */
     __builtin_trap();
+}
+
+/* M3 native process interface: always process mode, with the reference
+ * argv = ["x64lang"] and no environment (docs/m3-design.md §2.7). */
+static int host_copy_literal(const char *src, int len, void *dst, int cap)
+{
+    int i;
+
+    if (cap == 0)
+        return len;
+    if (cap < len)
+        return -2;
+    for (i = 0; i < len; i++)
+        ((unsigned char *)dst)[i] = (unsigned char)src[i];
+    return len;
+}
+
+int __x64_host_argc(void)
+{
+    return 1;
+}
+
+int __x64_host_envc(void)
+{
+    return 0;
+}
+
+int __x64_host_arg(int index, void *dst, int cap)
+{
+    static const char name[] = "x64lang";
+
+    if (index != 0)
+        return -1;
+    return host_copy_literal(name, 7, dst, cap);
+}
+
+int __x64_host_env(int index, void *dst, int cap)
+{
+    (void)index;
+    (void)dst;
+    (void)cap;
+    return -1;
 }
 
 #endif /* __wasm__ */
@@ -309,6 +369,210 @@ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
     diag_write(msg, off);
     __x64_host_exit(132);
     __builtin_trap();
+}
+
+/* ------------------------------------------------------------------------ *
+ * M3 ABI 3 process interface: the Linux-shaped initial stack.
+ *
+ * docs/m3-design.md §2.3: strings from the top of the stack window downwards,
+ * then the argc/argv/NULL/envp/NULL pointer block and four auxv pairs, with
+ * rsp 16-byte aligned. The host only ever hands back string lengths and bytes;
+ * the runtime owns the guest addresses and writes them through x64_addr().
+ * ------------------------------------------------------------------------ */
+
+/* Hard limits from docs/m3-design.md §2.6. Nothing here is truncated: a
+ * violation is two diagnostic lines and exit(1) before the guest entry. */
+enum ProcLimits {
+    X64_ARGV_MAX       = 256,
+    X64_ENVC_MAX       = 256,
+    X64_ARG_ONE_MAX    = 8192,  /* bytes including the NUL */
+    X64_ARG_BYTES_MAX  = 49152, /* all strings, including NULs */
+    X64_PROC_BLOCK_MAX = 4184   /* (1+256+1+256+1+8) * 8 */
+};
+
+/* The four auxv pairs §2.3 requires; AT_NULL terminates the vector. */
+#define X64_AT_PAGESZ 6
+#define X64_AT_CLKTCK 17
+#define X64_AT_SECURE 23
+#define X64_AT_NULL   0
+
+typedef struct ProcState {
+    int argc;
+    int envc;
+    u64 bytes; /* all strings so far, including NULs */
+    u64 p;     /* next free byte below the stack top */
+} ProcState;
+
+static void proc_fail_budget(int argc, int envc, i64 bytes)
+{
+    char msg[128];
+    int off = 0;
+
+    off = put_str(msg, off, "x64lang: argv/env exceed the M3 stack budget\n");
+    off = put_str(msg, off, "x64lang: argc=");
+    off = put_dec(msg, off, argc);
+    off = put_str(msg, off, " envc=");
+    off = put_dec(msg, off, envc);
+    off = put_str(msg, off, " bytes=");
+    off = put_dec(msg, off, bytes);
+    off = put_str(msg, off, " limit=");
+    off = put_dec(msg, off, (i64)X64_ARG_BYTES_MAX);
+    msg[off++] = '\n';
+    diag_write(msg, off);
+    __x64_host_exit(1);
+    __builtin_trap();
+}
+
+/* A host that answers a size query and a copy differently, or hides a NUL in
+ * the bytes it returns, is a host bug (docs/m3-design.md §2.5/§2.6). `got` is
+ * the value the host returned, or -3 when the copied bytes contained a NUL. */
+static void proc_fail_host(int index, int is_env, i64 want, i64 got)
+{
+    char msg[128];
+    int off = 0;
+
+    off = put_str(msg, off, "x64lang: host argv/env violates the process interface\n");
+    off = put_str(msg, off, "x64lang: ");
+    off = put_str(msg, off, is_env ? "env" : "arg");
+    off = put_str(msg, off, " index=");
+    off = put_dec(msg, off, index);
+    off = put_str(msg, off, " want=");
+    off = put_dec(msg, off, want);
+    off = put_str(msg, off, " got=");
+    off = put_dec(msg, off, got);
+    msg[off++] = '\n';
+    diag_write(msg, off);
+    __x64_host_exit(1);
+    __builtin_trap();
+}
+
+/* Little-endian u64 store into the guest stack, translated and bounds-checked
+ * by the lifted module's @x64_addr. */
+static void proc_store_u64(u64 guest_addr, u64 value)
+{
+    unsigned char *dst = (unsigned char *)x64_addr((i64)guest_addr, 8);
+    int shift;
+
+    for (shift = 0; shift < 64; shift += 8)
+        dst[shift >> 3] = (unsigned char)(value >> shift);
+}
+
+static int proc_has_nul(const unsigned char *bytes, int len)
+{
+    int i;
+
+    for (i = 0; i < len; i++) {
+        if (bytes[i] == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Fetch one host string, place it (NUL-terminated) just below s->p, and hand
+ * its guest address back. Both the size query and the copy are re-checked so a
+ * lying host cannot overrun the stack or smuggle a terminator inside a
+ * string. */
+static void proc_push_string(ProcState *s, int is_env, int index, u64 *addr)
+{
+    int n = is_env ? __x64_host_env(index, (void *)0, 0)
+                   : __x64_host_arg(index, (void *)0, 0);
+    unsigned char *dst;
+    int got;
+
+    if (n < 0)
+        proc_fail_host(index, is_env, 0, n);
+    if ((u64)n + 1 > (u64)X64_ARG_ONE_MAX)
+        proc_fail_budget(s->argc, s->envc, (i64)(s->bytes + (u64)n + 1));
+    s->bytes += (u64)n + 1;
+    if (s->bytes > (u64)X64_ARG_BYTES_MAX)
+        proc_fail_budget(s->argc, s->envc, (i64)s->bytes);
+    s->p = s->p - ((u64)n + 1);
+    dst = (unsigned char *)x64_addr((i64)s->p, (i64)n + 1);
+    got = is_env ? __x64_host_env(index, dst, n + 1)
+                 : __x64_host_arg(index, dst, n + 1);
+    if (got != n)
+        proc_fail_host(index, is_env, n, got);
+    if (proc_has_nul(dst, n))
+        proc_fail_host(index, is_env, n, -3);
+    dst[n] = 0; /* the host never writes the terminator (docs §2.5) */
+    *addr = s->p;
+}
+
+/* docs/m3-design.md §2.2: called by @_start between @x64_apply_relocs() and
+ * the rflags store, before @x64_init_program(). Returns the new guest rsp. */
+X64_ENTRY_API unsigned long long x64_init_stack(void)
+{
+    u64 arg_addr[X64_ARGV_MAX];
+    u64 env_addr[X64_ENVC_MAX];
+    ProcState s;
+    u64 rsp;
+    u64 block;
+    u64 words;
+    u64 envp;
+    u64 auxv;
+    int argc;
+    int envc;
+    int i;
+
+    argc = __x64_host_argc();
+    /* docs/m3-design.md §2.8: -1 means this host has no process interface.
+     * Return the M2 constant and touch no stack byte, so createRuntime({wasm})
+     * keeps M1/M2 output byte-identical. */
+    if (argc < 0)
+        return x64_stack_base + x64_stack_size;
+
+    envc = __x64_host_envc();
+    if (envc < 0 || argc > X64_ARGV_MAX || envc > X64_ENVC_MAX)
+        proc_fail_budget(argc, envc, 0);
+
+    s.argc = argc;
+    s.envc = envc;
+    s.bytes = 0;
+    s.p = x64_stack_base + x64_stack_size;
+
+    /* Last argv first: docs/m3-design.md §2.3's exact algorithm. */
+    i = argc - 1;
+    while (i >= 0) {
+        proc_push_string(&s, 0, i, &arg_addr[i]);
+        i--;
+    }
+    i = envc - 1;
+    while (i >= 0) {
+        proc_push_string(&s, 1, i, &env_addr[i]);
+        i--;
+    }
+
+    words = (u64)(1 + argc + 1 + envc + 1 + 8);
+    block = words * 8;
+    if (block > (u64)X64_PROC_BLOCK_MAX || s.p < x64_stack_base + block)
+        proc_fail_budget(argc, envc, (i64)s.bytes);
+    rsp = (s.p - block) & ~(u64)15;
+    if (rsp < x64_stack_base + 4096)
+        proc_fail_budget(argc, envc, (i64)s.bytes);
+
+    /* The 0..15-byte hole between the aligned rsp and the strings stays zero:
+     * the stack window starts zeroed and nothing else has written it. */
+
+    proc_store_u64(rsp, (u64)argc);
+    for (i = 0; i < argc; i++)
+        proc_store_u64(rsp + 8 + (u64)i * 8, arg_addr[i]);
+    proc_store_u64(rsp + 8 + (u64)argc * 8, 0);
+
+    envp = rsp + 16 + (u64)argc * 8;
+    for (i = 0; i < envc; i++)
+        proc_store_u64(envp + (u64)i * 8, env_addr[i]);
+    proc_store_u64(envp + (u64)envc * 8, 0);
+
+    auxv = envp + (u64)envc * 8 + 8;
+    proc_store_u64(auxv, X64_AT_PAGESZ);
+    proc_store_u64(auxv + 8, 4096);
+    proc_store_u64(auxv + 16, X64_AT_CLKTCK);
+    proc_store_u64(auxv + 24, 100);
+    proc_store_u64(auxv + 32, X64_AT_SECURE);
+    proc_store_u64(auxv + 40, 0);
+    proc_store_u64(auxv + 48, X64_AT_NULL);
+    proc_store_u64(auxv + 56, 0);
+    return rsp;
 }
 
 /* ------------------------------------------------------------------------ *

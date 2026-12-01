@@ -1655,6 +1655,10 @@ static void!error lf_emit_declares(Prog *p)
     try x64.machine.line(l, "declare i64 @__x64_dlsym(i64, i64)");
     try x64.machine.line(l, "declare i64 @__x64_dlclose(i64)");
     try x64.machine.line(l, "declare i64 @__x64_dlerror()");
+    /* M3 ABI 3: @_start asks the runtime for the Linux-shaped initial stack
+     * instead of storing the M2 constant itself (docs/m3-design.md §2.2).
+     * Declared exactly once per program, after the M1/M2 runtime symbols. */
+    try x64.machine.line(l, "declare i64 @x64_init_stack()");
     try x64.machine.line(l, "declare i8 @llvm.ctpop.i8(i8)");
     try ir.put(l->out, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly,");
     try x64.machine.line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
@@ -2489,11 +2493,16 @@ static void!error lf_emit_start(Prog *p)
     try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
     try x64.machine.line(l, "  call void @x64_load_image()");
     try x64.machine.line(l, "  call void @x64_apply_relocs()");
+    /* M3 ABI 3: the runtime builds argc/argv/envp/auxv before the constructors
+     * run, so @x64_init_stack sits between the relocations and the rflags
+     * store. With no process interface it hands back the M2 constant and
+     * writes nothing (docs/m3-design.md §2.2, §2.8). */
+    u32 sp0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(sp0)} = call i64 @x64_init_stack()");
     u32 sp = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
     try x64.machine.line(l, " i32 0, i32 0, i64 4");
-    u64 sp0 = x64.machine.stack_base() + (u64)STACK_SIZE;
-    try x64.machine.line(l, f"  store i64 {ir.ref_u64(sp0)}, ptr {ir.ref_tmp(sp)}");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(sp0)}, ptr {ir.ref_tmp(sp)}");
     u32 fl = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st,");
     try x64.machine.line(l, " i32 0, i32 2");
@@ -2774,20 +2783,40 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
     bool has_meta = strstr(b.p, "@x64_mod_count = global i64 1, align 8") != 0
         && strstr(b.p, "@x64_mod_base = global [1 x i64] [i64 4194304], align 8") != 0
         && strstr(b.p, "@x64_sym_count = global i64 0, align 8") != 0;
+    /* M3 ABI 3: exactly one declaration of the initial-stack entry point and
+     * no leftover M2 constant store inside the emitted @_start. The constant
+     * still appears in @x64_init_module / @x64_init_program, which keep their
+     * own scratch state, so the search is bounded by @_start's end. */
+    bool has_init_stack = strstr(b.p, "declare i64 @x64_init_stack()") != 0;
+    u32 init_stack_decls = 0;
+    char *decl_scan = b.p;
+    while (decl_scan != 0) {
+        decl_scan = strstr(decl_scan, "declare i64 @x64_init_stack()");
+        if (decl_scan == 0)
+            break;
+        init_stack_decls++;
+        decl_scan++;
+    }
     /* The entry must load, relocate, construct, run the guest entry, destruct.
      * Searching inside the @_start definition keeps the dispatcher's identical
      * call site from matching first. */
     bool has_order = 0;
+    bool has_sp_const = 0;
     char *start = strstr(b.p, "define i64 @_start()");
     if (start != 0) {
         char *li = strstr(start, "call void @x64_load_image()");
         char *ar = strstr(start, "call void @x64_apply_relocs()");
+        char *is = strstr(start, "call i64 @x64_init_stack()");
         char *ip = strstr(start, "call void @x64_init_program()");
         char *en = strstr(start, "call void @x64_0000000000401000__start(ptr %st)");
         char *fp = strstr(start, "call void @x64_fini_program()");
-        if (li != 0 && ar != 0 && ip != 0 && en != 0 && fp != 0 && li < ar && ar < ip
-            && ip < en && en < fp)
+        if (li != 0 && ar != 0 && is != 0 && ip != 0 && en != 0 && fp != 0
+            && li < ar && ar < is && is < ip && ip < en && en < fp)
             has_order = 1;
+        char *stop = strstr(start, "attributes #0");
+        char *hit = strstr(start, "store i64 140737480032256");
+        if (hit != 0 && (stop == 0 || hit < stop))
+            has_sp_const = 1;
     }
     x64.ir.release(&b);
     x64.elf.release(&e);
@@ -2829,6 +2858,10 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
         return err(21, "the hello fixture makes exactly two syscalls");
     if (st.modules != 1)
         return err(22, "the one-module wrapper must report one module");
+    if (!has_init_stack || init_stack_decls != 1)
+        return err(23, "the module must declare @x64_init_stack exactly once");
+    if (has_sp_const)
+        return err(24, "@_start must not store the M2 rsp constant any more");
     return 0;
 }
 

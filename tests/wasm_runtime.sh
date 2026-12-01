@@ -12,7 +12,7 @@
 #   - __x64_bad_addr (exit 134, address and width in the message) and
 #     __x64_trap reasons 1..4 (exit 132);
 #   - a deterministic double build of the mock .wasm (same sha256);
-#   - the six wasm import names and both host sink kinds.
+#   - the ten wasm import names and both host sink kinds.
 #
 # usage: tests/wasm_runtime.sh
 # It needs clang, node and sha256sum, but neither build/x64lang nor fixtures:
@@ -84,10 +84,13 @@ typedef long long i64;
 
 static unsigned char g_mem[GUEST_SIZE];
 
-/* Layout constants read by the runtime; it never repeats these numbers. */
+/* Layout constants read by the runtime; it never repeats these numbers.
+ * The stack window is inside this mock's addressable 64 KiB so that the
+ * native build's mandatory process-mode initial stack (M3) is writable; the
+ * wasm build has no process interface and never touches it (§2.8). */
 u64 x64_image_base = 0x400000ULL;
 u64 x64_image_size = 0x1000ULL;
-u64 x64_stack_base = 0x7fffffe00000ULL;
+u64 x64_stack_base = 0x40000000ULL;
 u64 x64_stack_size = 65536ULL;
 u64 x64_heap_base = 0x4000000ULL;
 u64 x64_heap_size = 0x400000ULL;
@@ -97,6 +100,8 @@ u64 x64_mmap_size = 0x1000000ULL;
 extern i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6);
 extern void __x64_bad_addr(i64 addr, i64 width);
 extern void __x64_trap(i64 where, i64 reason);
+/* M3 ABI 3: @_start's initial-stack entry point. */
+extern unsigned long long x64_init_stack(void);
 
 /* Same address rule as the lifter: base, size, and no overflow in addr+width. */
 void *x64_addr(i64 addr, i64 width)
@@ -438,9 +443,25 @@ static i64 scenario_errno(void)
     return 0;
 }
 
+/* M3 ABI 3: the emitted @_start calls this before the constructors. The wasm
+ * host has no process interface, so it must hand back the M2 constant and
+ * write nothing; the native reference is always process mode and returns a
+ * lower, 16-byte aligned rsp. Both are inside the stack window. */
+static i64 stack_ok(void)
+{
+    u64 rsp = x64_init_stack();
+    if ((rsp & 15ULL) != 0ULL)
+        return 0;
+    if (rsp < x64_stack_base || rsp > x64_stack_base + x64_stack_size)
+        return 0;
+    return 1;
+}
+
 i64 _start(void)
 {
     i64 selected = 0;
+    if (!stack_ok())
+        return 20;
     if (sys(0, 0, guest_addr(OFF_SEL), 1, 0, 0, 0) == 1)
         selected = (i64)g_mem[OFF_SEL];
     switch (selected) {
@@ -573,7 +594,7 @@ fi
 # ---------------------------------------------------------------------------
 # ABI and reproducibility checks.
 # ---------------------------------------------------------------------------
-say "wasm imports are exactly the six host names"
+say "wasm imports are exactly the ten host names"
 imports=$("$NODE" -e '
 const fs = require("node:fs");
 const module = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
@@ -581,8 +602,11 @@ const env = WebAssembly.Module.imports(module).filter((item) => item.module === 
 const allFunctions = env.every((item) => item.kind === "function");
 console.log(env.map((item) => item.name).sort().join(",") + " " + allFunctions);
 ' "$WORK/mock.wasm" 2> "$WORK/imports.log")
-want_imports="__x64_host_clock_gettime,__x64_host_exit,__x64_host_fd_close"
-want_imports="$want_imports,__x64_host_fd_read,__x64_host_fd_write,__x64_host_getpid true"
+# Sorted: the six M1 services plus the four M3 ABI 3 process services.
+want_imports="__x64_host_arg,__x64_host_argc,__x64_host_clock_gettime"
+want_imports="$want_imports,__x64_host_env,__x64_host_envc,__x64_host_exit"
+want_imports="$want_imports,__x64_host_fd_close,__x64_host_fd_read"
+want_imports="$want_imports,__x64_host_fd_write,__x64_host_getpid true"
 if [ "$imports" = "$want_imports" ]; then
     ok "env imports: $(echo "$imports" | awk '{print $1}')"
 else
