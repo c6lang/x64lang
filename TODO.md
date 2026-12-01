@@ -50,9 +50,11 @@
   （越界 trap：地址 + 宽度 + 退出 134）、`reachable.c`（不可达的未支持指令
   不阻塞提升）；`tests/run.sh` 用真实 runtime 跑 Node，stdout 逐字节 / 退出码
   与 native 一致；删除 `wasm_shim.c` 记录式假 runtime。
-- [ ] **M1-8 文档**（进行中，worker 同步 README/roadmap/semantics/design/wasm/m1-design；
-  本 TODO 由集成者更新）：README 状态、roadmap M1 勾选、semantics 新指令/系统调用/
-  四窗口/trap、design §M1。
+- [x] **M1-8 文档**（`5a81f03`）：README 状态、roadmap M1 勾选、semantics 新指令/
+  系统调用/四窗口/trap、design §M1、wasm.md 测试腿与 as-built 偏差。
+- [ ] **M1-9 inc/dec OF 修复**（进行中，worker）：按 Intel 规则比较操作数宽度的有符号
+  最小值，`insns.c` 新增 `incdec` 差分记录（INT_MAX/INT_MIN 环绕 + `dec 0` 反例），
+  同步 semantics §3.1 / m1-design §11.6 与记录数。
 - [ ] **M1 总验收**：`./tests/run.sh` → `PASS: x64lang M1`；`c6c -test` 0 失败；
   `git status` 干净；提交说明含验收输出摘要。
 
