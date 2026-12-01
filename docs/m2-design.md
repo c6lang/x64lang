@@ -662,8 +662,16 @@ struct Fixup {
     u8 kind;
     u32 mod;
     u64 value;
+    char name[MAX_NAME];   /* relocation symbol, sanitized; see below */
 };
 ```
+
+`name` is an M2 as-built addition to the frozen sketch above: `x64.lower` cannot
+look a cross-module target up in its own `Func` table (it has no `Linker` and
+must not import `x64.link`), so `x64.link` copies the relocation symbol into
+`name` when it fills `FX_FUNC`/`FX_RT` (truncated to `MAX_NAME - 1`, sanitized
+by `x64.machine.sanitize`), and the lifter reuses it for the IR name. The other
+fields keep their §5.3 meaning; `name` is empty for `FX_NONE`/`FX_ABS`.
 
 `x64.lower`/`x64.machine` 只消费 `Fixup`，不依赖 `x64.link`（分层干净、任务可并行）：
 
