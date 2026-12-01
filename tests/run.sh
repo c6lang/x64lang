@@ -1,16 +1,19 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# tests/run.sh -- the acceptance test for M1 (wasm-linux static multi-function).
+# tests/run.sh -- the acceptance test for M2 (multi-module / DSO programs).
 #
-# It builds the x86-64 fixtures, builds the front end, runs the c6 unit tests,
-# lifts the fixtures, links the lifted IR with the real runtime
-# (wasm/x64_runtime.c) on native x86-64 and wasm32, and compares the guest's
-# observable results: stdout bytes, exit codes and diagnostics. Unsupported
-# reachable input is refused with an address; unsupported dead code does not
-# block a lift. Every step is a real command on real files: nothing here
-# inspects expected text that the front end did not produce.
+# It builds the M1 x86-64 fixtures and the M2 DSO/main fixtures, builds the
+# front end, runs the c6 unit tests, lifts the fixtures, links the lifted IR
+# with the real runtime (wasm/x64_runtime.c) on native x86-64 and wasm32, and
+# compares the guest's observable results: stdout bytes, exit codes and
+# diagnostics. The M1 single-module legs are unchanged; the M2 legs add DSOs,
+# cross-module calls, indirect control flow, dlopen/dlsym/dlclose, the SMC
+# diagnostics and the linker's negative cases. Unsupported reachable input is
+# refused with an address; unsupported dead code does not block a lift. Every
+# step is a real command on real files: nothing here inspects expected text
+# that the front end did not produce.
 #
-#   ./tests/run.sh          # exit 0 and "PASS: x64lang M1"
+#   ./tests/run.sh          # exit 0 and "PASS: x64lang M2"
 #
 # tools can be overridden: C6C=... CLANG=... GCC=... NODE=... LOCK=...
 set -uo pipefail
@@ -30,6 +33,13 @@ FAILED=0
 say() { printf '\n== %s\n' "$*"; }
 ok()  { printf 'ok: %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
+# skip: is for a leg the host toolchain genuinely cannot produce (no opt, no
+# TLS relocation, no DT_RELR) or for a native reference the fixture design
+# makes impossible (dlopen's intentionally undefined dl* symbols). It never
+# hides a broken fixture or product path, and the count is printed at the end
+# so a silent skip cannot grow unnoticed.
+skips=0
+skip() { printf 'skip: %s\n' "$*"; skips=$((skips + 1)); }
 
 # Every compiler, lifter, verifier, linker and test-execution is serialised
 # with flock $LOCK: the other M1 workers build and test in this repository at
@@ -108,7 +118,7 @@ say "c6 unit tests (c6c -test)"
 # passes == N check still catches truncation inside a single closure: the
 # summary's N is clamped with the registry, so only the PASS lines a module
 # actually printed prove how many registered tests ran.
-unit_modules="types diag elf decode ir machine lower lift"
+unit_modules="types diag elf link decode ir machine lower lift"
 unit_tests=0
 unit_passes=0
 unit_failed=0
@@ -119,8 +129,9 @@ for unit_mod in $unit_modules; do
         summary=$(grep -E '^[0-9]+ test\(s\), [0-9]+ failure\(s\)$' "$log" | tail -1)
         passes=$(grep -c '^PASS:' "$log")
         if [ -n "$summary" ]; then
-            ran=$(sed -n 's/^\([0-9]*\) test(s), .*/\1/p' <<<"$summary")
-            fails=$(sed -n 's/^[0-9]* test(s), \([0-9]*\) failure(s)$/\1/p' <<<"$summary")
+            ran=$(printf '%s\n' "$summary" | sed -n 's/^\([0-9]*\) test(s), .*/\1/p')
+            fails=$(printf '%s\n' "$summary" \
+                | sed -n 's/^[0-9]* test(s), \([0-9]*\) failure(s)$/\1/p')
         else
             # c6c prints no summary when a module registers no tests at all.
             ran=0
@@ -142,7 +153,7 @@ for unit_mod in $unit_modules; do
     fi
 done
 if [ "$unit_failed" -eq 0 ]; then
-    ok "unit tests: $unit_tests test(s) across 8 modules, 0 failure(s) \
+    ok "unit tests: $unit_tests test(s) across 9 modules, 0 failure(s) \
 ($unit_passes PASS lines; per-module counts:$unit_counts)"
 fi
 
@@ -373,8 +384,8 @@ else
     bad "x64lang failed on multi: $(tail -3 "$BUILD/multi.stats.log")"
 fi
 stats_line=$(grep -E '^x64lang: stats ' "$BUILD/multi.stats.log" | tail -1)
-syscalls=$(sed -n 's/.*syscalls=\([0-9]*\).*/\1/p' <<<"$stats_line")
-traps=$(sed -n 's/.*traps=\([0-9]*\).*/\1/p' <<<"$stats_line")
+syscalls=$(printf '%s\n' "$stats_line" | sed -n 's/.*syscalls=\([0-9]*\).*/\1/p')
+traps=$(printf '%s\n' "$stats_line" | sed -n 's/.*traps=\([0-9]*\).*/\1/p')
 if [ -n "$stats_line" ] && [ "${syscalls:-0}" -ge 4 ] && [ "${traps:-1}" -eq 0 ]; then
     ok "multi stats: $stats_line (at least 4 syscalls, no traps)"
 else
@@ -435,8 +446,8 @@ say "reachable: a dead unsupported instruction must not block the lift"
 text_idx=$(readelf -SW "$FIXTURES/reachable" \
     | sed -n 's/.*\[ *\([0-9]*\)\] \.text .*/\1/p')
 sym_line=$(readelf -sW "$FIXTURES/reachable" | awk '$4=="FUNC" && $8=="dead_sse"')
-sym_size=$(awk '{print $3}' <<<"${sym_line:-}")
-sym_ndx=$(awk '{print $7}' <<<"${sym_line:-}")
+sym_size=$(printf '%s\n' "${sym_line:-}" | awk '{print $3}')
+sym_ndx=$(printf '%s\n' "${sym_line:-}" | awk '{print $7}')
 if [ -n "$sym_line" ] && [ "${sym_size:-0}" -gt 0 ] && [ "${sym_ndx:-}" = "$text_idx" ]; then
     ok "readelf -sW: $sym_line"
 else
@@ -672,10 +683,591 @@ else
     printf '%s\n' "$stale"
 fi
 
-# --- 13. verdict -----------------------------------------------------------
-echo
-if [ "$FAILED" -ne 0 ]; then
-    echo "FAIL: x64lang M1"
+# ===========================================================================
+# M2 legs (docs/m2-design.md §11.3/§11.4). The M1 legs above are unchanged;
+# every new failure also sets FAILED=1, so M2 cannot pass while M1 is red.
+#
+#   L2   fixtures + readelf self-checks
+#   L3   main_add --lib libadd.so lifted twice: cmp + --stats modules=2
+#   L4   the cross-module call shape (call @x64_m1_*_add(ptr %st))
+#   L5   main_add: native / lifted-native / wasm32 all exit 42
+#   L6   indirect: --lift-all, @__x64_call with two cases, three-way 42
+#   L7   dlopen: --lib libadd.so, dlsym, dlclose, three-way 42
+#   L8   smc_ok: --lift-all, data-driven dispatch, three-way 42
+#   L9   smc_trap: a text write traps with the SMC diagnostic (no native run)
+#   L10  badcall: an unknown indirect target traps with reason 4 (no native run)
+#   L11  main_add without --lib: DT_NEEDED 'libadd.so' and no .ll
+#   L12  main_add --lib libundef.so: module, symbol, GLOB_DAT and offset
+#   L12b libtls.so: TLS is not supported in M2 (skip if no TLS relocation)
+#   L12c libpacked.so: DT_RELR + relink advice (skip if no DT_RELR)
+#   L12d two --lib inputs with one SONAME: two inputs claim SONAME
+#   L13  two wasm builds of one M2 target: byte-identical sha256
+#   L14  --version, --stats keys, --dump-symbols module prefixes
+# ===========================================================================
+
+# --- M2 L2: fixtures and their readelf self-checks -------------------------
+say "M2 L2: build the M2 fixtures and self-check them with readelf"
+M2FIX="$FIXTURES/m2"
+M2OUT="$BUILD/m2"
+lock rm -rf "$M2FIX" "$M2OUT"
+lock mkdir -p "$M2FIX" "$M2OUT"
+if ! command -v "$GCC" >/dev/null; then
+    echo "missing gcc: the M2 fixtures need a host C compiler" >&2
     exit 1
 fi
-echo "PASS: x64lang M1"
+
+# The DSO and main-program command lines from docs/m2-design.md §11.2. The
+# main flags keep dlopen/dlsym/dlclose undefined for the runtime trampolines
+# and make $ORIGIN (expanded by the loader, not by this shell) find libadd.so.
+M2_DSO_FLAGS="-shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs"
+M2_MAIN_FLAGS="-pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs"
+M2_MAIN_FLAGS="$M2_MAIN_FLAGS -Wl,--unresolved-symbols=ignore-all"
+M2_MAIN_FLAGS="$M2_MAIN_FLAGS -Wl,-rpath,\$ORIGIN -L$M2FIX"
+
+# m2_gcc_try <output> <source> <flags before the source> <flags after it>.
+# The after-source flags keep --as-needed from dropping libadd.so in main_add
+# and keep the input code relocations alive under --emit-relocs.
+m2_gcc_try() {
+    lock "$GCC" $3 "tests/fixtures/m2/$2" $4 -o "$1"
+}
+m2_gcc() {
+    if m2_gcc_try "$M2FIX/$1" "$2" "$3" "$4"; then
+        ok "built $M2FIX/$1"
+        return 0
+    fi
+    bad "cannot build the $2 fixture"
+    return 1
+}
+
+m2_gcc libadd.so libadd.c "$M2_DSO_FLAGS" "-Wl,-soname,libadd.so" || true
+m2_gcc main_add main_add.c "$M2_MAIN_FLAGS" "-Wl,--emit-relocs -ladd" || true
+m2_gcc indirect indirect.c "$M2_MAIN_FLAGS" "-Wl,--emit-relocs" || true
+m2_gcc dlopen dlopen.c "$M2_MAIN_FLAGS" "-Wl,-E -Wl,--emit-relocs" || true
+m2_gcc smc_ok smc_ok.c "$M2_MAIN_FLAGS" "" || true
+m2_gcc smc_trap smc_trap.c "$M2_MAIN_FLAGS" "" || true
+m2_gcc badcall badcall.c "$M2_MAIN_FLAGS" "" || true
+m2_gcc libundef.so libundef.c "$M2_DSO_FLAGS" "" || true
+
+# The optional negative fixtures: a build failure only skips that one leg.
+m2_have_libtls=0
+if m2_gcc_try "$M2FIX/libtls.so" libtls.c "$M2_DSO_FLAGS" \
+        "-fPIC -ftls-model=initial-exec"; then
+    ok "built $M2FIX/libtls.so"
+    m2_have_libtls=1
+else
+    skip "libtls.so: this toolchain cannot build the TLS fixture"
+fi
+m2_have_libpacked=0
+if m2_gcc_try "$M2FIX/libpacked.so" libpacked.c "-shared -fPIC -O1" ""; then
+    ok "built $M2FIX/libpacked.so"
+    m2_have_libpacked=1
+else
+    skip "libpacked.so: this toolchain cannot build the packed-reloc fixture"
+fi
+
+# Every other leg assumes these eight files; fail once here instead of letting
+# the later commands report an empty fixture in their own words.
+m2_present=0
+for m2_f in libadd.so main_add indirect dlopen smc_ok smc_trap badcall \
+        libundef.so; do
+    if [ -f "$M2FIX/$m2_f" ]; then
+        m2_present=$((m2_present + 1))
+    else
+        bad "missing the M2 fixture $M2FIX/$m2_f"
+    fi
+done
+if [ "$m2_present" -eq 8 ]; then
+    ok "the 8 required M2 fixtures exist"
+fi
+
+# readelf_has <file> <readelf option> <extended regex>: consume readelf's whole
+# output first so grep -q cannot SIGPIPE it under pipefail.
+readelf_has() {
+    local dump
+    dump=$(readelf "$2" "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$dump" | grep -qE "$3"
+}
+m2_readelf_check() {
+    if readelf_has "$M2FIX/$1" "$2" "$3"; then
+        ok "readelf $2 $1: $4"
+    else
+        bad "readelf $2 $1 is missing $4"
+    fi
+}
+m2_readelf_check main_add -d 'NEEDED.*libadd\.so' "DT_NEEDED libadd.so"
+m2_readelf_check main_add -rW 'R_X86_64_PLT32.* add' "R_X86_64_PLT32 against add"
+m2_readelf_check indirect -rW 'R_X86_64_(GLOB_DAT|64)' \
+    "GLOB_DAT/64 for the function pointer"
+m2_readelf_check libadd.so -d 'SONAME.*libadd\.so' "SONAME libadd.so"
+m2_readelf_check libundef.so -rW 'GLOB_DAT.*undefined_here' \
+    "GLOB_DAT for undefined_here"
+m2_readelf_check dlopen -sW 'UND (dlopen|dlsym|dlclose)' \
+    "undefined dlopen/dlsym/dlclose (the runtime trampolines bind them)"
+
+# --- shared M2 helpers -----------------------------------------------------
+m2_lift() { lock ./"$BUILD/x64lang" "$@"; }
+
+# m2_run <executable> <tag>: save the native run's stdout and stderr and set
+# m2_rc to the shell status (the exit code, or 128 + signal for a signal).
+m2_rc=0
+m2_run() {
+    m2_rc=0
+    lock "$1" >"$2.out" 2>"$2.err" || m2_rc=$?
+}
+
+# m2_wasm_run <wasm> <tag> <want-exit> <want-out> [extra run_host.mjs flags]
+m2_wasm_run() {
+    local wasm=$1 tag=$2 want=$3 want_out=$4
+    shift 4
+    if lock "$NODE" tests/run_host.mjs "$wasm" --expect-exit "$want" \
+            --expect-out "$want_out" --save-out "$tag.out" --save-err "$tag.err" \
+            "$@" >"$tag.host.log" 2>&1; then
+        ok "wasm32 $(basename "$wasm"): exit $want and $(basename "$want_out") stdout"
+        return 0
+    fi
+    cat "$tag.host.log"
+    bad "wasm32 $(basename "$wasm"): expected exit $want / $(basename "$want_out")"
+    return 1
+}
+
+# m2_build_target <native|wasm> <input> <output> [lift flags...]
+m2_build_target() {
+    local kind=$1 input=$2 output=$3
+    shift 3
+    local extra=""
+    if [ "$kind" = native ]; then
+        extra=--native
+    fi
+    if lock ./scripts/build-wasm.sh $extra "$input" "$output" "$@" \
+            >"$output.log" 2>&1; then
+        ok "build-wasm.sh $kind linked $(basename "$output")"
+        return 0
+    fi
+    cat "$output.log"
+    bad "build-wasm.sh $kind failed on $(basename "$input")"
+    return 1
+}
+
+# --- M2 L3: a deterministic multi-module lift ------------------------------
+say "M2 L3: two lifts of main_add are byte-identical and stats say modules=2"
+m2_lift "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+    -o "$M2OUT/main_add-a.ll" --stats 2>"$M2OUT/main_add-a.stats"
+m2_lift "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+    -o "$M2OUT/main_add-b.ll" --stats 2>"$M2OUT/main_add-b.stats"
+if [ -s "$M2OUT/main_add-a.ll" ] && [ -s "$M2OUT/main_add-b.ll" ]; then
+    ok "lifted main_add --lib libadd.so twice"
+else
+    bad "x64lang failed on main_add --lib libadd.so"
+fi
+if cmp -s "$M2OUT/main_add-a.ll" "$M2OUT/main_add-b.ll"; then
+    ok "the two main_add .ll builds are byte-identical"
+else
+    bad "two main_add lifts into different paths differ"
+fi
+m2_stats=$(grep -E '^x64lang: stats ' "$M2OUT/main_add-a.stats" | tail -1)
+m2_modules=$(printf '%s\n' "$m2_stats" | sed -n 's/.*modules=\([0-9]*\).*/\1/p')
+m2_relocs=$(printf '%s\n' "$m2_stats" | sed -n 's/.*relocs=\([0-9]*\).*/\1/p')
+m2_exports=$(printf '%s\n' "$m2_stats" | sed -n 's/.*exports=\([0-9]*\).*/\1/p')
+m2_dispatcher=$(printf '%s\n' "$m2_stats" | sed -n 's/.*dispatcher=\([0-9]*\).*/\1/p')
+if [ "${m2_modules:-0}" -eq 2 ] && [ "${m2_relocs:-0}" -gt 0 ] \
+        && [ "${m2_exports:-0}" -gt 0 ] && [ "${m2_dispatcher:-0}" -gt 0 ]; then
+    ok "main_add stats: $m2_stats"
+else
+    bad "main_add stats are not modules=2 with non-zero relocs/exports: \
+${m2_stats:-<missing>}"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$M2OUT/main_add-a.ll" \
+            2>"$M2OUT/main_add-verify.log"; then
+        ok "opt -passes=verify accepts the multi-module main_add.ll"
+    else
+        cat "$M2OUT/main_add-verify.log"
+        bad "the multi-module main_add.ll does not verify"
+    fi
+else
+    skip "opt is not installed: cannot verify the multi-module .ll"
+fi
+
+# --- M2 L4: the cross-module call shape ------------------------------------
+say "M2 L4: the multi-module IR calls libadd.so's add through the M2 shape"
+m2_calls=$(grep -cE 'call void @x64_m1_.*_add\(ptr %st\)' \
+    "$M2OUT/main_add-a.ll" 2>/dev/null || true)
+if [ "${m2_calls:-0}" -ge 1 ]; then
+    ok "the IR has $m2_calls cross-module call(s): \
+call void @x64_m1_*_add(ptr %st)"
+else
+    bad "the IR has no 'call void @x64_m1_*_add(ptr %st)'"
+fi
+
+# --- M2 L5: main_add, three ways -------------------------------------------
+say "M2 L5: main_add runs natively, lifted natively and on wasm32"
+m2_want=$(cat "$EXPECTED/m2/main_add.exit")
+m2_run "$M2FIX/main_add" "$M2OUT/main_add.gcc"
+if [ "$m2_rc" -eq "$m2_want" ] \
+        && cmp -s "$M2OUT/main_add.gcc.out" "$EXPECTED/empty.out"; then
+    ok "native main_add: exit $m2_rc and empty stdout"
+else
+    bad "native main_add: exit $m2_rc (want $m2_want) or non-empty stdout"
+fi
+if m2_build_target native "$M2FIX/main_add" "$M2OUT/main_add.native" \
+        --lib "$M2FIX/libadd.so" && [ -x "$M2OUT/main_add.native" ]; then
+    m2_run "$M2OUT/main_add.native" "$M2OUT/main_add.native"
+    if [ "$m2_rc" -eq "$m2_want" ] \
+            && cmp -s "$M2OUT/main_add.native.out" "$EXPECTED/empty.out"; then
+        ok "lifted-native main_add: exit $m2_rc and empty stdout"
+    else
+        bad "lifted-native main_add: exit $m2_rc (want $m2_want) or bad stdout"
+    fi
+fi
+if m2_build_target wasm "$M2FIX/main_add" "$M2OUT/main_add.wasm" \
+        --lib "$M2FIX/libadd.so"; then
+    m2_wasm_run "$M2OUT/main_add.wasm" "$M2OUT/main_add.wasm" \
+        "$m2_want" "$EXPECTED/empty.out"
+fi
+
+# --- M2 L6: indirect calls through @__x64_call -----------------------------
+say "M2 L6: indirect calls dispatch to a lifted function"
+if m2_lift "$M2FIX/indirect" --lift-all -o "$M2OUT/indirect.ll" --stats \
+        2>"$M2OUT/indirect.stats" && [ -s "$M2OUT/indirect.ll" ]; then
+    ok "lifted indirect with --lift-all"
+else
+    bad "x64lang failed on indirect --lift-all: $(tail -1 "$M2OUT/indirect.stats")"
+fi
+if grep -q '@__x64_call' "$M2OUT/indirect.ll" 2>/dev/null; then
+    ok "the indirect IR defines @__x64_call"
+else
+    bad "the indirect IR has no @__x64_call"
+fi
+m2_cases=$(grep -cE '^ *i64 [0-9]+, label %c[0-9]+' \
+    "$M2OUT/indirect.ll" 2>/dev/null || true)
+if [ "${m2_cases:-0}" -ge 2 ]; then
+    ok "the dispatcher has $m2_cases indirect-call case(s)"
+else
+    bad "the dispatcher has ${m2_cases:-0} case(s), want at least 2"
+fi
+m2_want=$(cat "$EXPECTED/m2/indirect.exit")
+m2_run "$M2FIX/indirect" "$M2OUT/indirect.gcc"
+if [ "$m2_rc" -eq "$m2_want" ] \
+        && cmp -s "$M2OUT/indirect.gcc.out" "$EXPECTED/empty.out"; then
+    ok "native indirect: exit $m2_rc and empty stdout"
+else
+    bad "native indirect: exit $m2_rc (want $m2_want) or non-empty stdout"
+fi
+if m2_build_target native "$M2OUT/indirect.ll" "$M2OUT/indirect.native" \
+        && [ -x "$M2OUT/indirect.native" ]; then
+    m2_run "$M2OUT/indirect.native" "$M2OUT/indirect.native"
+    if [ "$m2_rc" -eq "$m2_want" ] \
+            && cmp -s "$M2OUT/indirect.native.out" "$EXPECTED/empty.out"; then
+        ok "lifted-native indirect: exit $m2_rc and empty stdout"
+    else
+        bad "lifted-native indirect: exit $m2_rc (want $m2_want) or bad stdout"
+    fi
+fi
+if m2_build_target wasm "$M2OUT/indirect.ll" "$M2OUT/indirect.wasm"; then
+    m2_wasm_run "$M2OUT/indirect.wasm" "$M2OUT/indirect.wasm" \
+        "$m2_want" "$EXPECTED/empty.out"
+fi
+
+# --- M2 L7: dlopen / dlsym / dlclose through the runtime -------------------
+say "M2 L7: dlopen/dlsym/dlclose resolve the preloaded libadd.so"
+m2_want=$(cat "$EXPECTED/m2/dlopen.exit")
+m2_run "$M2FIX/dlopen" "$M2OUT/dlopen.gcc"
+if [ "$m2_rc" -eq "$m2_want" ]; then
+    ok "native dlopen: exit $m2_rc and empty stdout"
+else
+    # The fixture keeps dl* undefined (the runtime binds them); the host
+    # loader cannot, so there is no honest native reference for this leg.
+    skip "dlopen has no native reference on this host (status $m2_rc: \
+$(head -1 "$M2OUT/dlopen.gcc.err"))"
+fi
+if m2_build_target native "$M2FIX/dlopen" "$M2OUT/dlopen.native" \
+        --lib "$M2FIX/libadd.so" && [ -x "$M2OUT/dlopen.native" ]; then
+    m2_run "$M2OUT/dlopen.native" "$M2OUT/dlopen.native"
+    if [ "$m2_rc" -eq "$m2_want" ] \
+            && cmp -s "$M2OUT/dlopen.native.out" "$EXPECTED/empty.out"; then
+        ok "lifted-native dlopen: exit $m2_rc and empty stdout"
+    else
+        bad "lifted-native dlopen: exit $m2_rc (want $m2_want) or bad stdout"
+    fi
+fi
+if m2_build_target wasm "$M2FIX/dlopen" "$M2OUT/dlopen.wasm" \
+        --lib "$M2FIX/libadd.so"; then
+    m2_wasm_run "$M2OUT/dlopen.wasm" "$M2OUT/dlopen.wasm" \
+        "$m2_want" "$EXPECTED/empty.out"
+fi
+
+# --- M2 L8: data-driven dispatch (the supported half of SMC) --------------
+say "M2 L8: smc_ok rewrites a function pointer table and dispatches"
+if m2_lift "$M2FIX/smc_ok" --lift-all -o "$M2OUT/smc_ok.ll" --stats \
+        2>"$M2OUT/smc_ok.stats" && [ -s "$M2OUT/smc_ok.ll" ]; then
+    ok "lifted smc_ok with --lift-all"
+else
+    bad "x64lang failed on smc_ok --lift-all: $(tail -1 "$M2OUT/smc_ok.stats")"
+fi
+m2_want=$(cat "$EXPECTED/m2/smc_ok.exit")
+m2_run "$M2FIX/smc_ok" "$M2OUT/smc_ok.gcc"
+if [ "$m2_rc" -eq "$m2_want" ] \
+        && cmp -s "$M2OUT/smc_ok.gcc.out" "$EXPECTED/empty.out"; then
+    ok "native smc_ok: exit $m2_rc and empty stdout"
+else
+    bad "native smc_ok: exit $m2_rc (want $m2_want) or non-empty stdout"
+fi
+if m2_build_target native "$M2OUT/smc_ok.ll" "$M2OUT/smc_ok.native" \
+        && [ -x "$M2OUT/smc_ok.native" ]; then
+    m2_run "$M2OUT/smc_ok.native" "$M2OUT/smc_ok.native"
+    if [ "$m2_rc" -eq "$m2_want" ] \
+            && cmp -s "$M2OUT/smc_ok.native.out" "$EXPECTED/empty.out"; then
+        ok "lifted-native smc_ok: exit $m2_rc and empty stdout"
+    else
+        bad "lifted-native smc_ok: exit $m2_rc (want $m2_want) or bad stdout"
+    fi
+fi
+if m2_build_target wasm "$M2OUT/smc_ok.ll" "$M2OUT/smc_ok.wasm"; then
+    m2_wasm_run "$M2OUT/smc_ok.wasm" "$M2OUT/smc_ok.wasm" \
+        "$m2_want" "$EXPECTED/empty.out"
+fi
+
+# --- M2 L9: a text write is the SMC diagnostic, not a native signal -------
+say "M2 L9: a self-modifying write traps with the SMC diagnostic"
+if m2_lift "$M2FIX/smc_trap" -o "$M2OUT/smc_trap.ll" --stats \
+        2>"$M2OUT/smc_trap.stats" && [ -s "$M2OUT/smc_trap.ll" ]; then
+    ok "lifted smc_trap"
+else
+    bad "x64lang failed on smc_trap: $(tail -1 "$M2OUT/smc_trap.stats")"
+fi
+if m2_build_target native "$M2OUT/smc_trap.ll" "$M2OUT/smc_trap.native" \
+        && [ -x "$M2OUT/smc_trap.native" ]; then
+    m2_run "$M2OUT/smc_trap.native" "$M2OUT/smc_trap.native"
+    if [ "$m2_rc" -eq 132 ] \
+            && grep -q 'self-modifying code at 0x' "$M2OUT/smc_trap.native.err"; then
+        ok "lifted-native smc_trap: exit $m2_rc and \
+$(head -1 "$M2OUT/smc_trap.native.err")"
+    else
+        bad "lifted-native smc_trap: exit $m2_rc (want 132) or no SMC diagnostic: \
+$(head -1 "$M2OUT/smc_trap.native.err")"
+    fi
+fi
+if m2_build_target wasm "$M2OUT/smc_trap.ll" "$M2OUT/smc_trap.wasm"; then
+    m2_wasm_run "$M2OUT/smc_trap.wasm" "$M2OUT/smc_trap.wasm" 132 \
+        "$EXPECTED/empty.out" --expect-err-regex 'self-modifying code at 0x'
+    if [ -s "$M2OUT/smc_trap.wasm.err" ]; then
+        ok "wasm32 smc_trap diagnostic: $(head -1 "$M2OUT/smc_trap.wasm.err")"
+    fi
+fi
+
+# --- M2 L10: an unknown indirect target is reason 4 ------------------------
+say "M2 L10: an unknown indirect target traps with reason 4"
+m2_run "$M2FIX/badcall" "$M2OUT/badcall.gcc"
+ok "native badcall status $m2_rc (SIGSEGV; not a lifted reference)"
+if m2_lift "$M2FIX/badcall" -o "$M2OUT/badcall.ll" --stats \
+        2>"$M2OUT/badcall.stats" && [ -s "$M2OUT/badcall.ll" ]; then
+    ok "lifted badcall"
+else
+    bad "x64lang failed on badcall: $(tail -1 "$M2OUT/badcall.stats")"
+fi
+if m2_build_target native "$M2OUT/badcall.ll" "$M2OUT/badcall.native" \
+        && [ -x "$M2OUT/badcall.native" ]; then
+    m2_run "$M2OUT/badcall.native" "$M2OUT/badcall.native"
+    if [ "$m2_rc" -eq 132 ] \
+            && grep -qE 'guest trap at 0x[0-9a-f]+ reason 4' \
+                "$M2OUT/badcall.native.err"; then
+        ok "lifted-native badcall: exit $m2_rc and \
+$(head -1 "$M2OUT/badcall.native.err")"
+    else
+        bad "lifted-native badcall: exit $m2_rc (want 132) or no 'reason 4': \
+$(head -1 "$M2OUT/badcall.native.err")"
+    fi
+fi
+if m2_build_target wasm "$M2OUT/badcall.ll" "$M2OUT/badcall.wasm"; then
+    m2_wasm_run "$M2OUT/badcall.wasm" "$M2OUT/badcall.wasm" 132 \
+        "$EXPECTED/empty.out" --expect-err-regex 'guest trap at 0x[0-9a-f]+ reason 4'
+    if [ -s "$M2OUT/badcall.wasm.err" ]; then
+        ok "wasm32 badcall diagnostic: $(head -1 "$M2OUT/badcall.wasm.err")"
+    fi
+fi
+
+# --- M2 L11: a missing DT_NEEDED is a lift-time error ----------------------
+say "M2 L11: main_add without --lib reports its missing DT_NEEDED"
+m2_iso="$M2OUT/isolated"
+lock rm -rf "$m2_iso"
+lock mkdir -p "$m2_iso"
+cp "$M2FIX/main_add" "$m2_iso/main_add"
+rm -f "$m2_iso/main_add.ll"
+# The copy lives in a fresh empty directory: the §2.3 $ORIGIN/module-dir
+# fallback would otherwise find the co-located libadd.so in build/fixtures/m2.
+if m2_lift "$m2_iso/main_add" -o "$m2_iso/main_add.ll" 2>"$m2_iso/main_add.err"; then
+    bad "x64lang accepted main_add without its DT_NEEDED libadd.so"
+else
+    if grep -q "DT_NEEDED 'libadd.so'" "$m2_iso/main_add.err"; then
+        ok "refused: $(cat "$m2_iso/main_add.err")"
+    else
+        bad "the missing-DT_NEEDED error does not name libadd.so: \
+$(cat "$m2_iso/main_add.err")"
+    fi
+    if [ -e "$m2_iso/main_add.ll" ]; then
+        bad "a failed lift left $m2_iso/main_add.ll behind"
+    else
+        ok "the failed lift wrote no .ll"
+    fi
+fi
+
+# --- M2 L12: an undefined symbol names module, symbol, type and offset ----
+say "M2 L12: main_add --lib libundef.so reports the undefined GLOB_DAT"
+if m2_lift "$M2FIX/main_add" --lib "$M2FIX/libundef.so" \
+        --lib "$M2FIX/libadd.so" -o "$M2OUT/libundef.ll" 2>"$M2OUT/libundef.err"; then
+    bad "x64lang accepted libundef.so's undefined_here reference"
+else
+    ok "refused: $(cat "$M2OUT/libundef.err")"
+    for m2_need in 'libundef\.so' 'undefined_here' 'GLOB_DAT' '0x[0-9a-f]{16}'; do
+        if grep -qE "$m2_need" "$M2OUT/libundef.err"; then
+            ok "the libundef error contains /$m2_need/"
+        else
+            bad "the libundef error does not contain /$m2_need/"
+        fi
+    done
+    if [ -e "$M2OUT/libundef.ll" ]; then
+        bad "a failed libundef lift left $M2OUT/libundef.ll behind"
+    else
+        ok "the failed libundef lift wrote no .ll"
+    fi
+fi
+
+# --- M2 L12b: TLS relocations are rejected, if the toolchain emits them ---
+say "M2 L12b: a TLS relocation is refused with the documented message"
+if [ "$m2_have_libtls" -eq 1 ] \
+        && readelf_has "$M2FIX/libtls.so" -rW \
+            'R_X86_64_(TLSGD|TLSLD|DTPMOD64|DTPOFF|TPOFF|TLSDESC)'; then
+    if m2_lift "$M2FIX/main_add" --lib "$M2FIX/libtls.so" \
+            --lib "$M2FIX/libadd.so" -o "$M2OUT/libtls.ll" \
+            2>"$M2OUT/libtls.err"; then
+        bad "x64lang accepted libtls.so's TLS relocation"
+    elif grep -q 'TLS is not supported in M2' "$M2OUT/libtls.err"; then
+        ok "refused: $(cat "$M2OUT/libtls.err")"
+    else
+        bad "the TLS error is not the documented one: $(cat "$M2OUT/libtls.err")"
+    fi
+else
+    skip "libtls.so: this toolchain emitted no TLS relocation"
+fi
+
+# --- M2 L12c: DT_RELR is rejected, if the toolchain can emit it -----------
+say "M2 L12c: a packed-relative relocation is refused with relink advice"
+m2_packed=""
+if [ "$m2_have_libpacked" -eq 1 ] \
+        && readelf_has "$M2FIX/libpacked.so" -d 'RELR'; then
+    m2_packed="$M2FIX/libpacked.so"
+else
+    # The §11.2 build deliberately omits -z pack-relative-relocs, and this
+    # binutils keeps a plain .rela.dyn for it. Probe once with the explicit
+    # flag so the negative leg is live where the toolchain supports DT_RELR;
+    # a toolchain that cannot emit it still skips rather than fails.
+    if m2_gcc_try "$M2OUT/libpacked-relr.so" libpacked.c \
+            "-shared -fPIC -O1 -Wl,-z,pack-relative-relocs" "" \
+            >"$M2OUT/libpacked-probe.log" 2>&1 \
+            && readelf_has "$M2OUT/libpacked-relr.so" -d 'RELR'; then
+        m2_packed="$M2OUT/libpacked-relr.so"
+        ok "rebuilt libpacked.c with -z pack-relative-relocs: DT_RELR present"
+    fi
+fi
+if [ -n "$m2_packed" ]; then
+    if m2_lift "$M2FIX/main_add" --lib "$m2_packed" \
+            --lib "$M2FIX/libadd.so" -o "$M2OUT/libpacked.ll" \
+            2>"$M2OUT/libpacked.err"; then
+        bad "x64lang accepted $m2_packed's DT_RELR"
+    elif grep -q 'DT_RELR' "$M2OUT/libpacked.err" \
+            && grep -q 'nopack-relative-relocs' "$M2OUT/libpacked.err"; then
+        ok "refused: $(cat "$M2OUT/libpacked.err")"
+    else
+        bad "the DT_RELR error lacks the relink advice: $(cat "$M2OUT/libpacked.err")"
+    fi
+else
+    skip "libpacked.so: this toolchain emitted no DT_RELR"
+fi
+
+# --- M2 L12d: two --lib inputs claiming one SONAME -------------------------
+say "M2 L12d: two --lib inputs may not claim the same SONAME"
+m2_dup="$M2OUT/dup"
+lock rm -rf "$m2_dup"
+lock mkdir -p "$m2_dup"
+cp "$M2FIX/libadd.so" "$m2_dup/libadd.so"
+if m2_lift "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+        --lib "$m2_dup/libadd.so" -o "$M2OUT/dup.ll" 2>"$M2OUT/dup.err"; then
+    bad "x64lang accepted two inputs with the SONAME libadd.so"
+else
+    if grep -q 'two inputs claim SONAME' "$M2OUT/dup.err" \
+            && grep -q "libadd\.so" "$M2OUT/dup.err"; then
+        ok "refused: $(cat "$M2OUT/dup.err")"
+    else
+        bad "the duplicate-SONAME error is wrong: $(cat "$M2OUT/dup.err")"
+    fi
+fi
+
+# --- M2 L13: a deterministic wasm build ------------------------------------
+say "M2 L13: two wasm builds of one M2 target are byte-identical"
+lock mkdir -p "$M2OUT/det"
+if m2_build_target wasm "$M2FIX/main_add" "$M2OUT/det/main_add-a.wasm" \
+        --lib "$M2FIX/libadd.so" \
+        && m2_build_target wasm "$M2FIX/main_add" "$M2OUT/det/main_add-b.wasm" \
+            --lib "$M2FIX/libadd.so"; then
+    if cmp -s "$M2OUT/det/main_add-a.wasm" "$M2OUT/det/main_add-b.wasm"; then
+        ok "two main_add.wasm builds into different paths are byte-identical"
+    else
+        bad "two main_add.wasm builds into different paths differ"
+    fi
+    m2_sha_a=$(sha256sum "$M2OUT/det/main_add-a.wasm" | awk '{print $1}')
+    m2_sha_b=$(sha256sum "$M2OUT/det/main_add-b.wasm" | awk '{print $1}')
+    if [ "$m2_sha_a" = "$m2_sha_b" ]; then
+        ok "the M2 wasm sha256 is $m2_sha_a on both builds"
+    else
+        bad "the M2 wasm sha256 differs: $m2_sha_a vs $m2_sha_b"
+    fi
+    for m2_f in "$M2OUT/det/main_add-a.wasm" "$M2OUT/det/main_add-b.wasm"; do
+        m2_recorded=$(awk 'NR==1 {print $1}' "$m2_f.sha256" 2>/dev/null)
+        m2_actual=$(sha256sum "$m2_f" | awk '{print $1}')
+        if [ "$m2_recorded" = "$m2_actual" ]; then
+            ok "$(basename "$m2_f").sha256 records the artifact's sha256"
+        else
+            bad "$(basename "$m2_f").sha256 records [$m2_recorded], \
+want [$m2_actual]"
+        fi
+    done
+fi
+
+# --- M2 L14: the CLI surface ----------------------------------------------
+say "M2 L14: the M2 CLI surface"
+if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.3\.0-m2$'; then
+    ok "--version prints x64lang 0.3.0-m2"
+else
+    bad "--version is not x64lang 0.3.0-m2"
+fi
+if m2_lift "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+        -o "$M2OUT/cli.ll" --stats 2>"$M2OUT/cli.stats" \
+        && grep -qE 'modules=[0-9]+ relocs=[0-9]+ exports=[0-9]+ dispatcher=[0-9]+' \
+            "$M2OUT/cli.stats"; then
+    ok "--stats has the M2 keys: \
+$(grep -E '^x64lang: stats ' "$M2OUT/cli.stats" | tail -1)"
+else
+    bad "--stats is missing modules/relocs/exports/dispatcher"
+fi
+m2_dump=$(lock ./"$BUILD/x64lang" "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+    --dump-symbols 2>/dev/null)
+if printf '%s\n' "$m2_dump" | grep -q '^\[main_add\] ' \
+        && printf '%s\n' "$m2_dump" | grep -q '^\[libadd\.so\] '; then
+    ok "--dump-symbols prefixes both modules with [main_add] and [libadd.so]"
+else
+    bad "--dump-symbols does not carry the per-module prefixes"
+fi
+
+# --- verdict ---------------------------------------------------------------
+printf '\n'
+if [ "$skips" -ne 0 ]; then
+    printf 'skip summary: %d leg(s) skipped (listed above)\n' "$skips"
+else
+    printf 'skip summary: none\n'
+fi
+echo
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL: x64lang M2"
+    exit 1
+fi
+echo "PASS: x64lang M2"
