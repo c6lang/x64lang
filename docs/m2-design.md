@@ -1267,10 +1267,14 @@ M2 只保证诊断信息足够支撑这条协议（`where`/`addr`/`width` 三个
 
 #### M2-4 多模块驱动 `x64.lift`
 
-- 目标：`lift_program(Linker*, ir.Buf*, const char *main_path)`；所有模块的
+- 目标：`lift_program(Linker*, ir.Buf*, const char *main_path, bool lift_all,
+  Stats*)`（`lift_all` 是 M2-6 的 `--lift-all` 在驱动里的落点）；所有模块的
   globals/blobs/`@x64_load_image`/`@x64_apply_relocs`/`@x64_init_program`/
   `@x64_init_module` dispatcher/`@_start`；种子集合（§4.6）；单模块时退化为 M1
-  形状；`Stats` 追加计数。
+  形状；`Stats` 追加 `modules/relocs/exports/dispatcher/init_null` 计数；现有
+  `lift(Elf*, const char*, ir.Buf*, Stats*)` 保留为一模块 `Linker` 的包装，直到
+  M2-6 把 CLI 切到 `lift_program`。`machine.store_mem` 的 store 路径在本任务改为
+  `@x64_store_addr`（store 统一走 SMC 检查，load 仍走 `@x64_addr`）。
 - 边界：不解析/不链接（用 `x64.link` 的结果）；不改 M1 的函数名规则；失败的提升
   不留半个 `.ll`（沿用 `main.c6` 的约定）。
 - 验收：单模块 hello/sumloop/aluops 的 IR 形状断言仍成立；`libadd + ET_DYN` 的
