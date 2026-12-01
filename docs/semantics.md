@@ -50,7 +50,7 @@ trap、四个地址窗口）以 `wasm/x64_runtime.c` 与 `src/x64/lift.c6` 为�
 | `add/sub/and/or/xor` | 在 `iW` 上运算，结果写回，按 §3 更新 flags |
 | `cmp a, b` | 计算 `a - b` 并更新 flags，不写回 |
 | `test a, b` | 计算 `a & b` 并更新 flags，不写回 |
-| `inc/dec` | `±1`、更新除 CF 以外的 flags（CF 保持原值；OF 见 §3.1） |
+| `inc/dec` | `±1`、更新除 CF 以外的 flags（CF 保持原值；OF 见 §3.1）；`0xFE /0,/1` 为 `r/m8`，`0xFF /0,/1` 为 `r/m32/64` |
 | `neg` | `0 - x`；CF = `x != 0`，OF = `x == INT_MIN`，其余 flags 按结果 |
 | `not` | 按位取反；Intel 对该形式不定义 flags，实现也不改 flags |
 | `imul r, r/m` | 有符号乘，结果低 W 位写回；CF=OF=积不能由低 W 位符号扩展回来 |
@@ -120,12 +120,15 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
 
 - `MUL`/`IMUL` 在 Intel 上只定义 `CF`/`OF`；实现也计算 `SF/ZF/PF`（由低 W 位
   结果推出）以便输出确定，但这些位**不是架构契约**，客户机不应依赖；
-- `inc/dec`：`OF` 按 Intel 定义计算——`inc` 当且仅当 W 位结果等于该宽度的有符号
-  最小值（操作数原本是 `INT_MAX`，加一回绕到 `INT_MIN`）时为 1；`dec` 当且仅当
-  W 位源等于有符号最小值（`INT_MIN` 减一回绕到 `INT_MAX`）时为 1。`ZF/SF/PF`
-  按结果计算，`CF` 保持不变。`tests/fixtures/insns.c` 的 `incdec` 差分记录在
-  真实 `inc/dec` 之后用 `seto` 取 `OF`，钉住 32/64 位的 `INT_MAX`/`INT_MIN`
-  环绕和 `dec 0` 反例（旧近似会在 `inc INT_MAX`、`dec 0` 上给出相反的 `OF`）；
+- `inc/dec`：解码器支持 `0xFE /0,/1`（`r/m8` 字节形式，`REX.W` 不会加宽）与
+  `0xFF /0,/1`（`r/m32/64`，`REX.W` 选 64 位）。`OF` 按 Intel 定义计算——`inc`
+  当且仅当 W 位结果等于该宽度的有符号最小值（操作数原本是 `INT_MAX`，加一回绕
+  到 `INT_MIN`）时为 1；`dec` 当且仅当 W 位源等于有符号最小值（`INT_MIN` 减一
+  回绕到 `INT_MAX`）时为 1。`ZF/SF/PF` 按结果计算，`CF` 保持不变。
+  `tests/fixtures/insns.c` 的 `incdec` 差分记录在真实 `inc/dec` 之后用 `seto`
+  取 `OF`，钉住 8/32/64 位的 `INT_MAX`/`INT_MIN` 环绕和 `dec 0` 反例（旧近似
+  会在 `inc 0x7f`/`inc INT_MAX`、`dec 0` 上给出相反的 `OF`）；`incdec8` 再把
+  四个字节边界的结果与 `OF` 位单独打包；
 - `AF` 不建模。
 
 ### 3.2 移位

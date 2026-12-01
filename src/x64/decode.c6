@@ -37,6 +37,16 @@ enum Error {
     OPERAND = 5,
 };
 
+/* Opcode bytes. The decoder keeps the rest of the one-byte opcode map as
+ * literal 0x.. comparisons in `decode`, and the unit tests spell the guest
+ * bytes out as literals too: those literals are the ISA byte map itself, so
+ * naming every byte would only rename the spec. Only a /digit family whose
+ * bytes share one meaning gets a name. */
+enum Opcode {
+    OP_INCDEC_RM8 = 0xfe,   /* FE /0,/1: inc/dec r/m8 */
+    OP_INCDEC_RM  = 0xff,   /* FF /0,/1: inc/dec r/m32 or r/m64 */
+};
+
 enum Mnem {
     M_BAD = 0,
     M_MOV = 1,
@@ -78,6 +88,9 @@ enum Mnem {
      *                RAX in dst and the other register in src, size 4 or 8.
      *   M_BSWAP      dst = K_REG, size 4, or 8 with REX.W.
      *   M_NEG/M_NOT  dst = r/m, size 1, or 4/8 with REX.W.
+     *   M_INC/M_DEC  dst = r/m; size 1 for OP_INCDEC_RM8 (/0,/1), REX.W
+     *                never widens it; size 4, or 8 with REX.W, for
+     *                OP_INCDEC_RM (/0,/1).
      *   M_IMUL2      dst = K_REG, src = r/m, both size 4, or 8 with REX.W.
      *   M_IMUL3      dst = K_REG size 4/8, src = r/m the same size,
      *                aux = K_IMM size 4/8 holding the imm8/imm32 immediate
@@ -670,7 +683,23 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         }
         goto finish;
     }
-    if (op == 0xff) {
+    if (op == OP_INCDEC_RM8) {
+        /* inc/dec r/m8: the byte group. REX.W never widens this form; /0 is
+         * inc, /1 is dec, and the remaining digits stay hard errors. */
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, 1, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 0)
+            out->mnem = M_INC;
+        else if (digit == 1)
+            out->mnem = M_DEC;
+        else
+            return err(MODRM, diag.at_insn("unsupported FE /digit", vaddr, consumed(&c)));
+        out->dst = rm;
+        goto finish;
+    }
+    if (op == OP_INCDEC_RM) {
         u8 reg = 0;
         Operand rm = {0};
         try read_rm(&c, rex, rex_w(rex), &rm, &reg);
@@ -1168,6 +1197,70 @@ test "neg 与 not 的 f6/f7 分组" {
     };
     if (byins.mnem != (int)x64.decode.M_NEG || byins.dst.size != 1 || byins.dst.reg != RAX)
         return err(7, "f6 /3 is neg al");
+}
+
+test "FE /0,/1 的 inc/dec r/m8" {
+    u8 abuf[2] = {0xfe, 0xc0};
+    u8[:] aview = {abuf, 2};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401000, &ains) catch ex {
+        return err(1, "fe c0 (inc al) must decode");
+    };
+    if (ains.len != 2 || ains.mnem != (int)x64.decode.M_INC)
+        return err(2, "fe /0 is a two-byte inc");
+    if (ains.dst.kind != (int)x64.decode.K_REG || ains.dst.reg != RAX || ains.dst.size != 1)
+        return err(3, "fe /0 targets an 8-bit r/m");
+
+    u8 cbuf[2] = {0xfe, 0xc8};
+    u8[:] cview = {cbuf, 2};
+    Insn cins = {0};
+    x64.decode.decode(cview, 0, 0x401002, &cins) catch ex {
+        return err(4, "fe c8 (dec al) must decode");
+    };
+    if (cins.len != 2 || cins.mnem != (int)x64.decode.M_DEC)
+        return err(5, "fe /1 is a two-byte dec");
+    if (cins.dst.kind != (int)x64.decode.K_REG || cins.dst.reg != RAX || cins.dst.size != 1)
+        return err(6, "fe /1 targets an 8-bit r/m");
+
+    u8 mbuf[2] = {0xfe, 0x00};
+    u8[:] mview = {mbuf, 2};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x401004, &mins) catch ex {
+        return err(7, "fe 00 (inc byte [rax]) must decode");
+    };
+    if (mins.len != 2 || mins.mnem != (int)x64.decode.M_INC)
+        return err(8, "fe 00 is a two-byte inc [rax]");
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.reg != RAX || mins.dst.size != 1)
+        return err(9, "inc byte [rax] is an 8-bit memory operand");
+
+    u8 rbuf[6] = {0xfe, 0x0d, 0x34, 0x12, 0x00, 0x00};
+    u8[:] rview = {rbuf, 6};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401006, &rins) catch ex {
+        return err(10, "fe 0d disp32 (dec byte [rip+0x1234]) must decode");
+    };
+    if (rins.len != 6 || rins.mnem != (int)x64.decode.M_DEC)
+        return err(11, "fe 0d disp32 is six bytes");
+    if (rins.dst.kind != (int)x64.decode.K_MEM || rins.dst.size != 1 || !rins.dst.rip)
+        return err(12, "the 0xFE form is a byte-sized RIP operand");
+    if (rins.dst.disp != 0x1234)
+        return err(13, "dec byte [rip+0x1234] must keep the displacement");
+
+    u8 nbuf[2] = {0xfe, 0xd0};
+    u8[:] nview = {nbuf, 2};
+    Insn nins = {0};
+    x64.decode.decode(nview, 0, 0x4010c0, &nins) catch ex {
+        if (ex.id != (int)x64.decode.MODRM)
+            return err(14, "fe d0 (/2) must fail as MODRM");
+        if (ex.msg == 0 || strstr(ex.msg, "0x00000000004010c0") == 0)
+            return err(15, "the error must name the address");
+        if (strstr(ex.msg, "fe d0") == 0)
+            return err(16, "the error must carry the bytes");
+        if (strstr(ex.msg, "unsupported FE /digit") == 0)
+            return err(17, "the error must name the FE group");
+        return 0;
+    };
+    return err(18, "fe /2 must be rejected");
 }
 
 test "imul r, r/m (0f af)" {

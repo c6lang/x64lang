@@ -266,18 +266,44 @@ static unsigned long t_not(unsigned long v)
  * when the W-bit result is the signed minimum (the operand was INT_MAX) and on
  * DEC only when the W-bit source is the signed minimum (INT_MIN wraps to
  * INT_MAX). The old approximation (INC: result == -1, DEC: source == 0)
- * disagrees on `inc INT_MAX` (OF=1) and on `dec 0` (OF=0), so every boundary
- * below executes the real instruction and reads OF with seto. The 8-bit 0xFE
- * form is not in the M1 decoder yet, so this record pins the 32- and 64-bit
- * wraps; field 1 is an FNV-style mix of the W-bit results and field 2 packs
- * the six OF bits, the first case in the highest used bit. */
+ * disagrees on `inc 0x7f`/`inc INT_MAX` (OF=1) and on `dec 0` (OF=0), so every
+ * boundary below executes the real instruction and reads OF with seto. Field 1
+ * is an FNV-style mix of the ten W-bit results and field 2 packs the ten OF
+ * bits, the first case in the highest used bit. */
 static unsigned long t_incdec(unsigned long *ofs)
 {
     unsigned long acc = 0xcbf29ce484222325UL;
     unsigned long bits = 0;
+    unsigned char r8 = 0;
     unsigned int r32 = 0;
     unsigned long r64 = 0;
-    unsigned long o32 = 0, o64 = 0;
+    unsigned long o8 = 0, o32 = 0, o64 = 0;
+
+    /* 8-bit: inc 0x7f -> 0x80 OF=1; inc 0xff -> 0x00 OF=0;
+     *        dec 0x80 -> 0x7f OF=1; dec 0x00 -> 0xff OF=0. */
+    r8 = 0x7f;
+    __asm__ volatile ("incb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    acc = (acc ^ (unsigned long)r8) * 0x100000001b3UL;
+    bits = (bits << 1) | o8;
+
+    r8 = 0xff;
+    __asm__ volatile ("incb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    acc = (acc ^ (unsigned long)r8) * 0x100000001b3UL;
+    bits = (bits << 1) | o8;
+
+    r8 = 0x80;
+    __asm__ volatile ("decb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    acc = (acc ^ (unsigned long)r8) * 0x100000001b3UL;
+    bits = (bits << 1) | o8;
+
+    r8 = 0x00;
+    __asm__ volatile ("decb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    acc = (acc ^ (unsigned long)r8) * 0x100000001b3UL;
+    bits = (bits << 1) | o8;
 
     /* 32-bit: inc 0x7fffffff -> 0x80000000 OF=1;
      *         dec 0x80000000 -> 0x7fffffff OF=1; dec 0 -> 0xffffffff OF=0. */
@@ -321,6 +347,46 @@ static unsigned long t_incdec(unsigned long *ofs)
 
     *ofs = bits;
     return acc;
+}
+
+/* The combined `incdec` line hashes all ten results; this dedicated record
+ * packs the four INT8 boundaries as raw bytes so a byte-lane failure is
+ * readable without reversing the FNV mix. Field 1 is
+ * r(inc 0x7f) | r(inc 0xff)<<8 | r(dec 0x80)<<16 | r(dec 0x00)<<24 and field
+ * 2 is the four OF bits. */
+static unsigned long t_incdec8(unsigned long *ofs)
+{
+    unsigned long res = 0;
+    unsigned long bits = 0;
+    unsigned char r8 = 0;
+    unsigned long o8 = 0;
+
+    r8 = 0x7f;
+    __asm__ volatile ("incb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    res = res | (unsigned long)r8;
+    bits = (bits << 1) | o8;
+
+    r8 = 0xff;
+    __asm__ volatile ("incb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    res = res | ((unsigned long)r8 << 8);
+    bits = (bits << 1) | o8;
+
+    r8 = 0x80;
+    __asm__ volatile ("decb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    res = res | ((unsigned long)r8 << 16);
+    bits = (bits << 1) | o8;
+
+    r8 = 0x00;
+    __asm__ volatile ("decb %0\n\tseto %b1\n\tmovzbl %b1, %k1"
+                      : "+q"(r8), "=&r"(o8) : : "cc");
+    res = res | ((unsigned long)r8 << 24);
+    bits = (bits << 1) | o8;
+
+    *ofs = bits;
+    return res;
 }
 
 /* ---- imul: two and three operand ---------------------------------------- */
@@ -823,8 +889,12 @@ void _start(void)
 
     {
         unsigned long incdec_of = 0;
+        unsigned long incdec8_of = 0;
+
         r = t_incdec(&incdec_of);
         orec("incdec", r, incdec_of, 2);
+        r = t_incdec8(&incdec8_of);
+        orec("incdec8", r, incdec8_of, 2);
     }
 
     r = t_imul2(-123456789, 987654321, fl);

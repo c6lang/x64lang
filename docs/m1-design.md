@@ -31,10 +31,10 @@ M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 FAIL）�
   width 8`，退出码 134；
 - `reachable`：不可达函数里的 SSE 指令不阻塞提升（证明按可达集提升），IR 里
   没有 `dead_sse`，活路径退出 7；
-- `insns`：新增指令子集的 native 差分，58 条记录 stdout 逐字节一致、退出码
+- `insns`：新增指令子集的 native 差分，59 条记录 stdout 逐字节一致、退出码
   一致；`divzero`/`idivovf` 与 `ud2`/`int3` 的 trap 路径也覆盖；
 - 构建两次 `.wasm` 的 sha256 相同；`--dump-ir` / `--stats` 行为有测试；
-- C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）484 test(s)，0 失败。
+- C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）491 test(s)，0 失败。
 
 实际验收命令见 §8；逐条偏差见 §11。
 
@@ -199,7 +199,7 @@ flock /tmp/x64lang-verify.lock ./tests/wasm_runtime.sh # PASS: wasm runtime M1
 node tests/host_worker_smoke.mjs                       # PASS: host worker smoke
 c6c -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
     src/x64/decode.c6 src/x64/ir.c6 src/x64/machine.c6 src/x64/lower.c6 \
-    src/x64/lift.c6                                    # 484 test(s), 0 failure(s)
+    src/x64/lift.c6                                    # 491 test(s), 0 failure(s)
 ```
 
 ## 9. 任务拆分与文件所有权（并行开发约束）
@@ -247,7 +247,7 @@ c6c -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
    `0c4809b`。
 3. **c6c `-test` 的 512 项注册表上限**：`import` 会文本重放依赖闭包的测试块。
    `x64.lift` 因此不直接 import `decode`/`ir`（它们经 `machine`/`lower` 间接
-   内联），8 文件命令的 484 个测试才能全部注册并执行；`tests/run.sh` 用
+   内联），8 文件命令的 491 个测试才能全部注册并执行；`tests/run.sh` 用
    `grep -c '^PASS:'` 必须等于汇总的 test 数来防止“少跑但显示通过”。
 4. **64 位除法的无 libcall 实现**：`udiv128_loop` 用 64 步 restoring 除法
    （i128 余数 + `lshr`/`sub`/`select`），避免 `udiv i128` 降成 `__udivti3`。
@@ -259,12 +259,13 @@ c6c -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
    `divzero.c`（#DE：64/32 位 × 除零/商溢出）、`ud2.c`（`ud2`/`int3`）。
    `tests/insns.sh` 负责指令与 trap 差分，`tests/run.sh` 负责其余夹具的
    native/wasm32 一致性。
-6. **M1-8 之后修复的语义缺口**：`inc/dec` 的 `OF` 过去按“结果/源是否等于 -1/0”
-   判断，与 Intel 的溢出规则不一致。现在 `src/x64/lower.c6` 的 `emit_incdec`
-   把 `size_sign(size)` 截断到 W 位，`inc` 用 W 位结果、`dec` 用 W 位源与它做
-   `icmp eq`（形状与 `neg` 的 `INT_MIN` 检查一致），`ZF/SF/PF` 与保留 `CF` 的
-   行为不变。`tests/fixtures/insns.c` 新增 `incdec` 差分记录：32/64 位的
-   `INT_MAX`/`INT_MIN` 环绕与 `dec 0` 反例（旧的 -1/0 判断在这两处给出相反的
-   `OF`），native 与提升后 stdout 逐字节一致，记录数 57→58。8 位 `inc/dec` 的
-   `0xFE` 形式尚未进入 M1 解码器，因此该记录覆盖 32/64 位，解码器补齐后可把
-   8 位用例并入。
+6. **M1-8 之后修复的语义缺口（M1-9/M1-10）**：`inc/dec` 的 `OF` 过去按“结果/源
+   是否等于 -1/0”判断，与 Intel 的溢出规则不一致。现在 `src/x64/lower.c6` 的
+   `emit_incdec` 把 `size_sign(size)` 截断到 W 位，`inc` 用 W 位结果、`dec` 用
+   W 位源与它做 `icmp eq`（形状与 `neg` 的 `INT_MIN` 检查一致），`ZF/SF/PF` 与
+   保留 `CF` 的行为不变。`src/x64/decode.c6` 补上 `0xFE /0,/1`（`r/m8`，`REX.W`
+   不会加宽）的 `inc/dec` 解码，`0xFF /0,/1`（`r/m32/64`）保持原样。
+   `tests/fixtures/insns.c` 的 `incdec` 差分记录覆盖 8/32/64 位的
+   `INT_MAX`/`INT_MIN` 环绕与 `dec 0` 反例（旧的 -1/0 判断在这些位置给出相反的
+   `OF`），`incdec8` 再把四个字节边界的结果与 `OF` 位单独打包；native 与提升后
+   stdout 逐字节一致，记录数 58→59。

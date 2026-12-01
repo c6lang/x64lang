@@ -60,13 +60,13 @@
   width 8`，native 与 wasm32 都是退出 134，不是静默失败；
 - `reachable`：不可达函数里的 SSE（`66 0f 6f c0`）不阻塞提升，IR 里没有
   `dead_sse`，活路径退出 7；
-- `insns`：新增指令的 native 差分，58 条记录 stdout 逐字节一致、退出码一致；
+- `insns`：新增指令的 native 差分，59 条记录 stdout 逐字节一致、退出码一致；
   `divzero`/`idivovf`（32/64 位）走 reason 2，`ud2`/`int3` 走 reason 3，
   提升后一律退出 132；
 - 同一输入两次构建 `.wasm` 的 sha256 相同；`--dump-ir`/`--stats` 行为有测试；
 - 仓库只提交构建脚本与参考 sha256，不提交 `.wasm`；
 - 测试只使用真实 runtime：M0 的测试专用 runtime 目录与记录式 shim 已删除；
-- C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）484 test(s)，0 失败。
+- C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）491 test(s)，0 失败。
 
 已知缺口（与 M1 实现一致，细节见 `docs/semantics.md`）：
 

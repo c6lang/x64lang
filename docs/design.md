@@ -71,7 +71,7 @@ M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全�
   用法错误退出 2；地址越界是运行期 trap（退出 134）；guest trap 退出 132。
   失败不留下半截 `.ll`；
 - **测试策略**：`tests/run.sh` 跑夹具的 native 参考、wasm32/Node 真实运行和
-  逐字节比较；`tests/insns.sh` 用 `tests/fixtures/insns.c` 做 58 条记录的指令
+  逐字节比较；`tests/insns.sh` 用 `tests/fixtures/insns.c` 做 59 条记录的指令
   语义差分（并覆盖 #DE、`ud2`/`int3` 的 trap 路径）；`tests/wasm_runtime.sh`
   用 mock 模块自测 runtime 和宿主；`tests/host_worker_smoke.mjs` 自测 Worker
   消息协议。所有比较都是真实执行结果，不检查“期望文本”。
@@ -256,7 +256,7 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
    `goto`/`return`，否则编译直接报错。
 4. **`-test` 的注册表固定为 512 项**，而 `import` 会文本重放依赖闭包的测试
    块。`x64.lift` 因此不再直接 import `decode`/`ir`（经 `machine`/`lower` 间接
-   内联），8 文件命令的 484 个测试才能全部装入并运行。完整命令与计数见
+   内联），8 文件命令的 491 个测试才能全部装入并运行。完整命令与计数见
    `docs/m1-design.md` §11。
 
 以上都写进了 `docs/coding-style.md`（§15 的“c6c 0.6.7 已知问题”），
@@ -280,7 +280,7 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 | §9 注释解释语义 | 每条 flags/零扩展规则都注明出处与边界 |
 | §10 IR 确定性、显式状态、flags | `%x64.state`、ZF/SF/CF/OF/PF 显式；符号顺序 = 地址顺序 |
 | §10 函数命名 `x64_<addr>_<name>` | 例：`@x64_0000000000401000__start` |
-| §11 每个模块至少一个测试 | 8 文件命令 484 test(s)，0 failure(s)；关键错误都有触发用例 |
+| §11 每个模块至少一个测试 | 8 文件命令 491 test(s)，0 failure(s)；关键错误都有触发用例 |
 | §12 只读输入、限制规模 | `FILE_MAX`/`PHDR_MAX`/`SHDR_MAX`/`SYM_MAX` 等上限全部显式 |
 
 仍存在的偏差只有两处，都是**有意记录**而不是遗漏：`call`/`ret` 不压客户机
