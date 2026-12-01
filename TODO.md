@@ -97,6 +97,15 @@
 - [ ] **M2-9 文档收尾**：semantics/wasm/design/roadmap/TODO/README 与实现一致。
 - [ ] **M2-A 总验收**：两条独立命令复跑 §11.5，`git status` 干净后提交。
 
+## 结构债（M2 验收后、与 M3 并行；不计入 M2 验收门）
+
+- [ ] **S-1 文件规模拆分**：按 `docs/coding-style.md` §1.3 把超过 2000 行硬上限的
+  `src/x64/lift.c6`、`src/x64/link.c6`、`src/x64/elf.c6` 按职责拆成子模块。顺序：
+  先拆无状态 helper/常量表，再拆子领域（elf 的动态段读取、link 的符号作用域、
+  lift 的发射器）；一次一个模块、一次提交只搬家，拆分前后 `./tests/run.sh` 的
+  PASS 行与 `./tests/insns.sh` 的记录数不变。`decode()` 的 541 行分发表最后评估，
+  需要单独的行为不变证明。
+
 ## M3 — 浏览器/Node 产品化（M2 完成后展开）
 
 - [ ] npm 包 + ESM API：`createRuntime({ wasm })`、`run({ argv, env, stdin })`；
