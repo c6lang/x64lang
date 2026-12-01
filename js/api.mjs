@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* js/api.mjs — public ESM entry: createRuntime, Runtime and the error classes
- * (docs/m3-design.md §3.3/§3.4). The Node capabilities are imported lazily and
- * only when this code actually runs on the Node main thread, so a browser
- * bundle never reaches js/node-api.mjs. */
+/* js/api.mjs — public ESM entry: createRuntime, createWorkerRuntime, the worker
+ * factories, workerUrl and the error classes (docs/m3-design.md §3.3/§3.4/§4).
+ * The Node capabilities are imported lazily and only when this code actually
+ * runs on the Node main thread, so a browser bundle never reaches
+ * js/node-api.mjs. */
 
 import {
     X64Exit,
@@ -16,6 +17,16 @@ import {
 } from './core.mjs';
 
 export { X64Exit, X64TrapError, X64HostError };
+
+/* The worker half of the public surface (§3.3/§4). Importing this re-export is
+ * side-effect free: js/worker-api.mjs only reaches the DOM-free core, and the
+ * default factory loads node:worker_threads when a run first needs it. */
+export {
+    createBrowserWorkerFactory,
+    createNodeWorkerFactory,
+    createWorkerRuntime,
+    workerUrl,
+} from './worker-api.mjs';
 
 /* `typeof process` is the only portable probe: a browser has no such global. */
 function isNodeMainThread() {

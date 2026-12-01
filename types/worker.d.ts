@@ -22,6 +22,17 @@ export interface RunRequest {
     readonly env?: Readonly<Record<string, string>>;
     /** Normalised stdin bytes; copied unless `transferStdin` was requested. */
     readonly stdin?: Uint8Array | null;
+    /**
+     * Worker-side safety valve: the run stops with a host error (`code:
+     * 'budget'`) once stdout plus stderr cross this many bytes. Omitted means
+     * 64 MiB, as on the main thread (§5.4).
+     */
+    readonly maxOutputBytes?: number;
+    /**
+     * Worker-side capture cap. Omitted means 0: the calling thread captures the
+     * message stream, so the worker keeps no second copy (§5.4).
+     */
+    readonly captureLimit?: number;
 }
 
 /** Sent once when a runtime is disposed; the worker replies nothing. */
@@ -158,7 +169,10 @@ export interface CreateWorkerRuntimeOptions {
     readonly stderr?: ByteSink | null;
     /** Aborting before/after `run()` hard-terminates the worker (§4.4). */
     readonly signal?: AbortSignal;
-    /** Milliseconds before the run is hard-terminated; 0/omitted means never. */
+    /**
+     * Milliseconds before the run is hard-terminated, an integer 1..3600000;
+     * omitted means never. As on the main thread, 0 is an options error (§4.4).
+     */
     readonly timeoutMs?: number;
     /** Per-stream capture cap; default 8 MiB, as on the main thread. */
     readonly captureLimit?: number;
@@ -168,7 +182,11 @@ export interface CreateWorkerRuntimeOptions {
     readonly workerFactory?: WorkerFactory;
     /** Browser module-worker URL; alternative to `workerFactory`. */
     readonly workerUrl?: string | URL;
-    /** Transfer rather than copy the stdin buffer; the caller loses it (§4.3). */
+    /**
+     * Transfer rather than structured-clone the stdin bytes when the run
+     * request is posted (§4.3). The runtime snapshots stdin at creation, so the
+     * caller's own buffer is never detached; this only avoids the post copy.
+     */
     readonly transferStdin?: boolean;
 }
 
