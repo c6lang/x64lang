@@ -18,7 +18,7 @@ import x64.machine;
 
 /* ---- ALU ---------------------------------------------------------------- */
 
-void!error emit_alu(Lifter *l, Insn *ins, int mnem)
+void!error emit_alu(Lifter *l, Insn *ins, int mnem, bool locked)
 {
     u8 size = ins->dst.size;
     u32 a64 = try x64.machine.operand_val(l, ins, &ins->dst);
@@ -28,19 +28,26 @@ void!error emit_alu(Lifter *l, Insn *ins, int mnem)
     u32 rw = x64.machine.tnew(l);
     bool is_cmp = mnem == M_CMP;
     bool is_logic = mnem == M_AND || mnem == M_OR || mnem == M_XOR || mnem == M_TEST;
+    /* Selected once so the LOCK path can reuse it for the atomicrmw. */
+    const char *op = "add";
     if (mnem == M_ADD)
-        try x64.machine.emit_bin(l, "add", size, rw, aw, bw);
-    else if (mnem == M_SUB || mnem == M_CMP)
-        try x64.machine.emit_bin(l, "sub", size, rw, aw, bw);
-    else if (mnem == M_AND || mnem == M_TEST)
-        try x64.machine.emit_bin(l, "and", size, rw, aw, bw);
-    else if (mnem == M_OR)
-        try x64.machine.emit_bin(l, "or", size, rw, aw, bw);
-    else if (mnem == M_XOR)
-        try x64.machine.emit_bin(l, "xor", size, rw, aw, bw);
-    else
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    else if (mnem == M_SUB || mnem == M_CMP) {
+        op = "sub";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else if (mnem == M_AND || mnem == M_TEST) {
+        op = "and";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else if (mnem == M_OR) {
+        op = "or";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else if (mnem == M_XOR) {
+        op = "xor";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else {
         return err(x64.machine.CFG,
                    diag.at_insn("internal: not an ALU opcode", ins->addr, ins->raw));
+    }
 
     u32 zf = x64.machine.tnew(l);
     try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
@@ -79,6 +86,15 @@ void!error emit_alu(Lifter *l, Insn *ins, int mnem)
     try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
     if (is_cmp || mnem == M_TEST)
         return 0;
+    if (locked) {
+        /* LOCK: the atomicrmw is the only write to memory, so the plain store
+         * is skipped; `bw` is the W-bit source operand it applies, and the
+         * flags committed above already describe the new value. */
+        u32 p = try x64.machine.store_ptr(l, ins, &ins->dst);
+        u32 old = x64.machine.tnew(l);
+        try x64.machine.emit_atomic_rmw(l, op, size, old, p, bw);
+        return 0;
+    }
     u32 r64 = try x64.machine.from_w(l, rw, size);
     try x64.machine.store_operand(l, ins, &ins->dst, r64);
 }
@@ -113,6 +129,16 @@ void!error emit_incdec(Lifter *l, Insn *ins, bool inc)
     u32 pf = try x64.machine.parity_of(l, rw, size);
     /* inc/dec leave CF alone. */
     try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 1);
+    if (ins->locked) {
+        /* LOCK inc/dec is one atomic add/sub of 1; the flags above already
+         * describe the new value and CF is still inherited. */
+        u32 p = try x64.machine.store_ptr(l, ins, &ins->dst);
+        u32 one = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(one)} = add {ir.ref_ty(size)} 0, 1");
+        u32 old = x64.machine.tnew(l);
+        try x64.machine.emit_atomic_rmw(l, inc ? "add" : "sub", size, old, p, one);
+        return 0;
+    }
     u32 r64 = try x64.machine.from_w(l, rw, size);
     try x64.machine.store_operand(l, ins, &ins->dst, r64);
 }
@@ -784,9 +810,22 @@ static void!error emit_movsx(Lifter *l, Insn *ins)
 }
 
 /* xchg r/m, r: load both sides first, then write each value to the other
- * side. Byte and word register writes merge, dword writes zero-extend. */
+ * side. Byte and word register writes merge, dword writes zero-extend. A
+ * memory operand makes the exchange implicitly locked, so that form is one
+ * atomicrmw xchg and the register receives the old memory word. */
 static void!error emit_xchg(Lifter *l, Insn *ins)
 {
+    u8 size = ins->dst.size;
+    if (ins->dst.kind == K_MEM) {
+        u32 val = try x64.machine.operand_val(l, ins, &ins->src);
+        u32 vw = try x64.machine.to_w(l, val, size);
+        u32 p = try x64.machine.store_ptr(l, ins, &ins->dst);
+        u32 old = x64.machine.tnew(l);
+        try x64.machine.emit_atomic_rmw(l, "xchg", size, old, p, vw);
+        u32 old64 = try x64.machine.from_w(l, old, size);
+        try x64.machine.store_operand(l, ins, &ins->src, old64);
+        return 0;
+    }
     u32 a = try x64.machine.operand_val(l, ins, &ins->dst);
     u32 b = try x64.machine.operand_val(l, ins, &ins->src);
     try x64.machine.store_operand(l, ins, &ins->dst, b);
@@ -1181,7 +1220,7 @@ void!error emit_insn(Lifter *l, Insn *ins)
     case M_XOR:
     case M_CMP:
     case M_TEST:
-        try emit_alu(l, ins, ins->mnem);
+        try emit_alu(l, ins, ins->mnem, ins->locked != 0);
         return 0;
     case M_INC:
         try emit_incdec(l, ins, 1);
@@ -1264,6 +1303,13 @@ void!error emit_insn(Lifter *l, Insn *ins)
         return 0;
     case M_SYSCALL:
         try emit_syscall(l, ins);
+        return 0;
+    case M_MFENCE:
+        /* mfence orders the guest's memory accesses for other threads, not
+         * for the single-threaded guest itself; the constraint still has to
+         * reach the backend (mfence on x86-64, dmb ish on aarch64), which is
+         * exactly what fence seq_cst expresses. */
+        try x64.machine.line(l, "  fence seq_cst");
         return 0;
     case M_NOP:
         return 0;
@@ -1674,5 +1720,170 @@ test "push 的客户机 store 走 x64_store_addr" {
         return err(3, "a guest store must ask @x64_store_addr for the host pointer");
     if (!store_ok)
         return err(4, "the pushed value must still be stored");
+    return 0;
+}
+
+/* ---- M4 atomics and fences ------------------------------------------------ */
+
+/* Number of non-overlapping occurrences of `needle` in `text`. The IR buffer
+ * is plain text, so a substring walk is enough and no regex is needed. */
+static u32 count_of(const char *text, const char *needle)
+{
+    u32 n = 0;
+    const char *p = strstr(text, needle);
+    while (p != 0) {
+        n++;
+        p = strstr(p + 1, needle);
+    }
+    return n;
+}
+
+test "LOCK add 降成唯一的 atomicrmw 且不再二次写内存" {
+    u8 code[9] = {0xf0, 0x48, 0x83, 0x05, 0x34, 0x12, 0x00, 0x00, 0x11};
+    u8[:] view = {code, 9};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "lock addq imm8 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a locked add must lower");
+    };
+    char *at = strstr(b.p, "= atomicrmw add ptr");
+    bool atomic_ok = at != 0 && strstr(at, ", i64 %t") != 0 && strstr(at, "seq_cst") != 0;
+    u32 natomic = count_of(b.p, "atomicrmw");
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    bool cf_ok = strstr(b.p, "= icmp ult i64") != 0;
+    bool flags_ok = strstr(b.p, "-2246") != 0;   /* CF/OF/PF/ZF/SF all replaced */
+    x64.ir.release(&b);
+    if (!atomic_ok)
+        return err(3, "a locked add must emit seq_cst atomicrmw add on an i64");
+    if (natomic != 1)
+        return err(4, "the RMW must be the only atomic operation emitted");
+    if (!no_store)
+        return err(5, "the atomicrmw must not be followed by a plain store");
+    if (!cf_ok || !flags_ok)
+        return err(6, "the add flags must come from the plain ALU path");
+    return 0;
+}
+
+test "LOCK incb 用 i8 宽度并保留 CF，LOCK decq 走 sub" {
+    u8 code[3] = {0xf0, 0xfe, 0x00};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "lock incb [rax] must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a locked inc must lower");
+    };
+    char *at = strstr(b.p, "= atomicrmw add ptr");
+    bool inc_ok = at != 0 && strstr(at, ", i8 %t") != 0 && strstr(at, "seq_cst") != 0;
+    bool one_ok = strstr(b.p, "= add i8 0, 1") != 0;
+    bool keep_cf = strstr(b.p, "-2245") != 0;   /* CF is inherited, not replaced */
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    if (!inc_ok || !one_ok || !keep_cf || !no_store) {
+        x64.ir.release(&b);
+        return err(3, "lock incb must be one i8 atomicrmw add of 1 keeping CF");
+    }
+    b.len = 0;
+    b.p[0] = 0;
+    u8 dec[8] = {0xf0, 0x48, 0xff, 0x0d, 0x34, 0x12, 0x00, 0x00};
+    u8[:] dec_view = {dec, 8};
+    Insn dins = {0};
+    if (lower_setup(dec_view, &dins, &l, &b) != 0) {
+        x64.ir.release(&b);
+        return err(4, "lock decq must decode into a fresh buffer");
+    };
+    x64.lower.emit_insn(&l, &dins) catch ex {
+        x64.ir.release(&b);
+        return err(5, "a locked dec must lower");
+    };
+    char *dat = strstr(b.p, "= atomicrmw sub ptr");
+    bool dec_ok = dat != 0 && strstr(dat, ", i64 %t") != 0;
+    bool dec_one = strstr(b.p, "= add i64 0, 1") != 0;
+    bool dec_keep_cf = strstr(b.p, "-2245") != 0;
+    bool dec_no_store = strstr(b.p, "store volatile") == 0;
+    x64.ir.release(&b);
+    if (!dec_ok || !dec_one)
+        return err(6, "lock decq must be one i64 atomicrmw sub of 1");
+    if (!dec_keep_cf || !dec_no_store)
+        return err(7, "lock decq must keep CF and skip the plain store");
+    return 0;
+}
+
+test "内存 xchg 是 atomicrmw xchg 且旧值写回寄存器" {
+    u8 code[7] = {0x48, 0x87, 0x05, 0x34, 0x12, 0x00, 0x00};
+    u8[:] view = {code, 7};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "xchgq %rax, disp32(%rip) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a memory xchg must lower");
+    };
+    bool atomic_ok = strstr(b.p, "= atomicrmw xchg ptr") != 0
+                     && strstr(b.p, "seq_cst") != 0;
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    bool reg_write = strstr(b.p, "store i64 %t") != 0;
+    bool no_flags = strstr(b.p, "icmp") == 0;
+    x64.ir.release(&b);
+    if (!atomic_ok)
+        return err(3, "a memory xchg must emit one seq_cst atomicrmw xchg");
+    if (!no_store)
+        return err(4, "the atomicrmw must be the only memory write");
+    if (!reg_write)
+        return err(5, "the old memory value must be stored into the register");
+    if (!no_flags)
+        return err(6, "xchg must not touch any flag");
+    return 0;
+}
+
+test "寄存器 xchg 保持普通交换" {
+    u8 code[3] = {0x48, 0x87, 0xc8};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "xchg rax, rcx must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a register xchg must lower");
+    };
+    bool no_atomic = strstr(b.p, "atomicrmw") == 0;
+    u32 stores = count_of(b.p, "store i64");
+    bool no_fence = strstr(b.p, "fence") == 0;
+    x64.ir.release(&b);
+    if (!no_atomic)
+        return err(3, "a register-register xchg must not become an atomicrmw");
+    if (stores != 2)
+        return err(4, "a register-register xchg must still swap the two slots");
+    if (!no_fence)
+        return err(5, "a register xchg must not emit a fence");
+    return 0;
+}
+
+test "mfence 降成 fence seq_cst" {
+    u8 code[3] = {0x0f, 0xae, 0xf0};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "0f ae f0 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "mfence must lower");
+    };
+    bool fence_ok = strcmp(b.p, "  fence seq_cst\n") == 0;
+    x64.ir.release(&b);
+    if (!fence_ok)
+        return err(3, "mfence must lower to exactly one seq_cst fence line");
     return 0;
 }

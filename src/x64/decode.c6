@@ -147,6 +147,22 @@ enum Mnem {
      */
     M_CALL_IND = 60,
     M_JMP_IND = 61,
+    /* M4 additions, appended for the same reason as the M1/M2 blocks.
+     *
+     * Operand conventions for the M4 lifter (fields of `struct Insn`):
+     *   M_MFENCE     no operands. Lowered to `fence seq_cst`; the other
+     *                0f ae forms stay hard errors instead of being mistaken
+     *                for a fence.
+     *   Insn.locked  set only when the instruction starts with the 0xf0 LOCK
+     *                prefix; the decoder accepts it only on the memory-
+     *                destination RMW forms the lifter can lower as one atomic
+     *                operation (the group-1 ALU ops add/sub/and/or/xor, the
+     *                FE/FF inc/dec group, plus xchg with a memory operand).
+     *                xchg with a memory operand is implicitly locked even
+     *                without 0xf0: the lifter keys on the operand kind, never
+     *                on this bit.
+     */
+    M_MFENCE = 62,
 };
 
 /* Operand form. `K_REL` is a control-flow target already resolved to an
@@ -177,6 +193,7 @@ struct Insn {
     int mnem;
     u8 cc;         /* M_JCC condition code (opcode & 0xf) */
     u8 rex;
+    u8 locked;     /* 1 when the 0xf0 LOCK prefix was accepted (see M_MFENCE) */
     Operand dst;
     Operand src;
     Operand aux;   /* third operand (M_IMUL3 immediate); K_NONE otherwise */
@@ -356,6 +373,7 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     out->mnem = M_BAD;
     out->cc = 0;
     out->rex = 0;
+    out->locked = 0;
     op_clear(&out->dst);
     op_clear(&out->src);
     op_clear(&out->aux);
@@ -364,17 +382,26 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     Cur c = {buf, vaddr - pos, pos, pos};
     u8 rex = 0;
     bool prefix66 = 0;
+    bool locked = 0;
     u8 op = try cur_byte(&c);
     /* 0x66 is not a REX prefix: it is the operand-size override, and M1
      * accepts it only on the nop forms handled below. Both 66 [REX] and
      * [REX] 66 orderings are consumed here so the following dispatch sees the
-     * real opcode; two REX or two 0x66 prefixes stay hard errors. */
-    while ((op >= 0x40 && op <= 0x4f) || op == 0x66) {
+     * real opcode; two REX or two 0x66 prefixes stay hard errors. The 0xf0
+     * LOCK prefix is collected here too and validated against the decoded
+     * instruction in the dispatch epilogue, because only the memory-
+     * destination RMW forms may carry it. */
+    while ((op >= 0x40 && op <= 0x4f) || op == 0x66 || op == 0xf0) {
         if (op == 0x66) {
             if (prefix66)
                 return err(PREFIX, diag.at_insn("two 0x66 prefixes on one instruction",
                                                 vaddr, consumed(&c)));
             prefix66 = 1;
+        } else if (op == 0xf0) {
+            if (locked)
+                return err(PREFIX, diag.at_insn("two 0xf0 lock prefixes on one instruction",
+                                                vaddr, consumed(&c)));
+            locked = 1;
         } else {
             if (rex != 0)
                 return err(PREFIX, diag.at_insn("two REX prefixes on one instruction",
@@ -528,6 +555,20 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             out->mnem = M_SETCC;
             out->cc = (u8)(op2 & 0x0f);
             out->dst = rm;
+            goto finish;
+        }
+        if (op2 == 0xae) {
+            /* The 0f ae group holds fxsave/fxrstor/ldmxcsr/stmxcsr, the three
+             * fences and clflush. Only mfence (mod=3, /6, rm=0) is in the M4
+             * subset: accepting the whole group would turn lfence/sfence into
+             * a mis-decoded mfence. REX.W is architecturally ignored on
+             * mfence; REX.R/X/B change the operand and are rejected, as is
+             * every other ModRM byte. */
+            u8 modrm = try cur_byte(&c);
+            if (modrm != 0xf0 || (rex & 0x07) != 0)
+                return err(OPCODE, diag.at_insn("unsupported 0f ae form", vaddr,
+                                                consumed(&c)));
+            out->mnem = M_MFENCE;
             goto finish;
         }
         if (op2 == 0xaf) {
@@ -885,6 +926,23 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
 finish:
     out->len = (u32)(c.pos - c.start);
     out->raw = consumed(&c);
+    /* LOCK is only architecturally valid on a read-modify-write instruction
+     * whose destination is memory. Everything else (a register destination, a
+     * plain load/mov/test/cmp, a mnemonic the lifter cannot make atomic) is a
+     * structured error naming the address and the consumed bytes, never a
+     * silently dropped prefix. xchg with a memory operand is checked by the
+     * same rule even though it is implicitly locked. */
+    if (locked) {
+        bool rmw = out->dst.kind == K_MEM
+                   && (out->mnem == M_ADD || out->mnem == M_SUB
+                       || out->mnem == M_AND || out->mnem == M_OR
+                       || out->mnem == M_XOR || out->mnem == M_INC
+                       || out->mnem == M_DEC || out->mnem == M_XCHG);
+        if (!rmw)
+            return err(PREFIX, diag.at_insn("lock prefix on a non-lockable form", vaddr,
+                                            out->raw));
+        out->locked = 1;
+    }
     /* Relative branch displacements are relative to the *next* instruction. */
     if (out->dst.kind == K_REL) {
         out->dst.disp = (i64)(vaddr + (u64)out->len) + (i64)out->dst.imm;
@@ -1737,4 +1795,153 @@ test "decode 不写 driver 的 Insn.fixup" {
     };
     if (ins.fixup != 0x12345678)
         return err(2, "decode must leave the driver-owned fixup untouched");
+}
+
+/* ---- M4 atomics and fences ------------------------------------------------ */
+
+test "lock 前缀接受内存目的地的 group-1 ALU" {
+    /* Five `f0 REX.W 83 /d disp32(rip) imm8` instructions; the /digit picks
+     * add, or, and, sub and xor in turn. */
+    u8 code[45] = {
+        0xf0, 0x48, 0x83, 0x05, 0, 0, 0, 0, 0x11,   /* lock addq imm8, [rip] */
+        0xf0, 0x48, 0x83, 0x0d, 0, 0, 0, 0, 0x22,   /* lock orq */
+        0xf0, 0x48, 0x83, 0x25, 0, 0, 0, 0, 0x33,   /* lock andq */
+        0xf0, 0x48, 0x83, 0x2d, 0, 0, 0, 0, 0x44,   /* lock subq */
+        0xf0, 0x48, 0x83, 0x35, 0, 0, 0, 0, 0x55,   /* lock xorq */
+    };
+    u8[:] view = {code, 45};
+    int want[5] = {(int)x64.decode.M_ADD, (int)x64.decode.M_OR,
+                   (int)x64.decode.M_AND, (int)x64.decode.M_SUB,
+                   (int)x64.decode.M_XOR};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401000 + pos, &ins) catch ex {
+            return err(1, "a locked group-1 instruction must decode");
+        };
+        if (ins.locked != 1)
+            return err(2, "the lock prefix must be recorded on the instruction");
+        if (ins.mnem != want[i])
+            return err(3, "the /digit must select add/or/and/sub/xor");
+        if (ins.dst.kind != K_MEM || ins.dst.size != 8 || ins.len != 9)
+            return err(4, "a locked group-1 form writes a 64-bit memory slot");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 45)
+        return err(5, "every locked instruction must consume its whole encoding");
+}
+
+test "lock 前缀接受 inc/dec 与内存 xchg" {
+    u8 code[34] = {
+        0xf0, 0x48, 0xff, 0x05, 0, 0, 0, 0,      /* lock incq [rip+disp32] */
+        0xf0, 0x48, 0xff, 0x0d, 0, 0, 0, 0,      /* lock decq [rip+disp32] */
+        0xf0, 0xfe, 0x00,                        /* lock incb [rax] */
+        0xf0, 0x48, 0x87, 0x05, 0, 0, 0, 0,      /* lock xchgq [rip],rax */
+        0x48, 0x87, 0x0d, 0, 0, 0, 0,            /* xchgq [rip],rcx */
+    };
+    u8[:] view = {code, 34};
+    int want[5] = {(int)x64.decode.M_INC, (int)x64.decode.M_DEC,
+                   (int)x64.decode.M_INC, (int)x64.decode.M_XCHG,
+                   (int)x64.decode.M_XCHG};
+    u8 want_size[5] = {8, 8, 1, 8, 8};
+    u8 want_lock[5] = {1, 1, 1, 1, 0};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401100 + pos, &ins) catch ex {
+            return err(1, "a lockable inc/dec/xchg must decode");
+        };
+        if (ins.locked != want_lock[i])
+            return err(2, "only the explicit 0xf0 forms set the lock bit");
+        if (ins.mnem != want[i])
+            return err(3, "the mnemonics must read inc/dec/inc/xchg/xchg");
+        if (ins.dst.kind != K_MEM || ins.dst.size != want_size[i])
+            return err(4, "the destination must be the memory operand");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 34)
+        return err(5, "the implicit xchg lock must not change the length");
+}
+
+test "lock 前缀在非 RMW 形式上是带地址与字节的错误" {
+    u8 addreg[4] = {0xf0, 0x48, 0x01, 0xc8};       /* lock add %rcx,%rax */
+    u8[:] addreg_view = {addreg, 4};
+    if (expect_decode_error(addreg_view, 0x401200, (int)x64.decode.PREFIX,
+                            "0x0000000000401200", "f0 48 01 c8") != 0)
+        return err(1, "lock on a register destination must fail as PREFIX");
+    u8 testreg[4] = {0xf0, 0x48, 0x85, 0xc0};      /* lock test %rax,%rax */
+    u8[:] test_view = {testreg, 4};
+    if (expect_decode_error(test_view, 0x401204, (int)x64.decode.PREFIX,
+                            "0x0000000000401204", "f0 48 85 c0") != 0)
+        return err(2, "lock on test must fail as PREFIX");
+    u8 nop[2] = {0xf0, 0x90};                      /* lock nop */
+    u8[:] nop_view = {nop, 2};
+    if (expect_decode_error(nop_view, 0x401208, (int)x64.decode.PREFIX,
+                            "0x0000000000401208", "f0 90") != 0)
+        return err(3, "lock on nop must fail as PREFIX");
+    u8 fence[4] = {0xf0, 0x0f, 0xae, 0xf0};        /* lock mfence */
+    u8[:] fence_view = {fence, 4};
+    if (expect_decode_error(fence_view, 0x40120c, (int)x64.decode.PREFIX,
+                            "0x000000000040120c", "f0 0f ae f0") != 0)
+        return err(4, "lock on mfence must fail as PREFIX");
+    u8 twolock[3] = {0xf0, 0xf0, 0x90};            /* two lock prefixes */
+    u8[:] twolock_view = {twolock, 3};
+    if (expect_decode_error(twolock_view, 0x40120e, (int)x64.decode.PREFIX,
+                            "0x000000000040120e", "f0 f0") != 0)
+        return err(5, "two lock prefixes must fail as PREFIX");
+    /* The diagnostic itself names the prefix, the address and the bytes. */
+    u8 ret[2] = {0xf0, 0xc3};
+    u8[:] ret_view = {ret, 2};
+    Insn ins = {0};
+    decode(ret_view, 0, 0x401210, &ins) catch ex {
+        if (ex.msg == 0 || strstr(ex.msg, "lock prefix") == 0)
+            return err(6, "the diagnostic must name the lock prefix");
+        return 0;
+    };
+    return err(7, "lock ret must be rejected");
+}
+
+test "mfence 只解码 0f ae f0" {
+    u8 mf[3] = {0x0f, 0xae, 0xf0};
+    u8[:] mf_view = {mf, 3};
+    Insn ins = {0};
+    decode(mf_view, 0, 0x401300, &ins) catch ex {
+        return err(1, "0f ae f0 must decode as mfence");
+    };
+    if (ins.mnem != (int)x64.decode.M_MFENCE || ins.len != 3 || ins.locked != 0)
+        return err(2, "mfence is a three-byte unlocked instruction");
+    if (ins.dst.kind != (int)x64.decode.K_NONE || ins.src.kind != (int)x64.decode.K_NONE)
+        return err(3, "mfence has no operands");
+    u8 rex[4] = {0x48, 0x0f, 0xae, 0xf0};
+    u8[:] rex_view = {rex, 4};
+    Insn rins = {0};
+    decode(rex_view, 0, 0x401303, &rins) catch ex {
+        return err(4, "REX.W 0f ae f0 must still decode as mfence");
+    };
+    if (rins.mnem != (int)x64.decode.M_MFENCE || rins.len != 4)
+        return err(5, "REX.W is architecturally ignored on mfence");
+    u8 lf[3] = {0x0f, 0xae, 0xf1};
+    u8[:] lf_view = {lf, 3};
+    if (expect_decode_error(lf_view, 0x401307, (int)x64.decode.OPCODE,
+                            "0x0000000000401307", "0f ae f1") != 0)
+        return err(6, "0f ae f1 must be rejected, not read as mfence");
+    u8 lf2[3] = {0x0f, 0xae, 0xe8};
+    u8[:] lf2_view = {lf2, 3};
+    if (expect_decode_error(lf2_view, 0x40130a, (int)x64.decode.OPCODE,
+                            "0x000000000040130a", "0f ae e8") != 0)
+        return err(7, "0f ae e8 must be rejected as an unsupported fence form");
+    u8 ext[4] = {0x41, 0x0f, 0xae, 0xf0};
+    u8[:] ext_view = {ext, 4};
+    if (expect_decode_error(ext_view, 0x40130d, (int)x64.decode.OPCODE,
+                            "0x000000000040130d", "41 0f ae f0") != 0)
+        return err(8, "REX.B must not turn another form into mfence");
+    u8 trunc[2] = {0x0f, 0xae};
+    u8[:] trunc_view = {trunc, 2};
+    if (expect_decode_error(trunc_view, 0x401311, (int)x64.decode.TRUNCATED,
+                            "0x0000000000401311", "[0f ae]") != 0)
+        return err(9, "0f ae without a ModRM byte must fail as TRUNCATED");
 }

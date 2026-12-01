@@ -450,17 +450,27 @@ u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
  * store through it, so it needs a declaration before its definition. */
 u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp);
 
+/* Host pointer for one guest write of `op->size` bytes. @x64_store_addr
+ * validates the guest window and runs the self-modifying-code check, so both
+ * the plain stores below and the M4 atomic RMWs in x64.lower resolve their
+ * destination here and never through @x64_addr: the returned pointer is the
+ * only one a guest write may use. */
+u32!error store_ptr(Lifter *l, Insn *ins, Operand *op)
+{
+    u32 addr = try mem_addr(l, ins, op);
+    u32 w = tnew(l);
+    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, {(int)op->size}");
+    return emit_store_addr_call(l, addr, w);
+}
+
 /* A guest store resolves its destination through @x64_store_addr, which runs
  * the self-modifying-code check before anything is written (m2-design.md 3.5
  * and 9.3). The width travels as an SSA value, not a literal, because that is
  * what the frozen ptr(ptr %st, i64 %addr, i64 %width) signature takes. */
 void!error store_mem(Lifter *l, Insn *ins, Operand *op, u32 val)
 {
-    u32 addr = try mem_addr(l, ins, op);
     u8 size = op->size;
-    u32 w = tnew(l);
-    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, {(int)size}");
-    u32 p = try emit_store_addr_call(l, addr, w);
+    u32 p = try store_ptr(l, ins, op);
     if (size >= 8) {
         try line(l, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 1");
         return;
@@ -610,6 +620,22 @@ void!error emit_icmp0(Lifter *l, const char *pred, u8 size, u32 dst, u32 a)
 {
     try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} ");
     try line(l, f"{ir.ref_tmp(a)}, 0");
+}
+
+/* One atomic read-modify-write of guest memory, emitting
+ * `%dst = atomicrmw <op> ptr %ptr, <ty> %val seq_cst` and yielding the value
+ * the slot held before the operation. The pointer must come from store_ptr
+ * (validated and SMC-checked), %val must already be W-bit typed, and `dst` is
+ * a fresh temp the caller allocated; xchg consumes the result, the locked ALU
+ * forms only need the side effect and read the flags from their own copy of
+ * the result. seq_cst is exactly the ordering LOCK and the implicit xchg lock
+ * imply on x86-64. `align` is left implicit: LLVM then requires the natural
+ * alignment of <ty>, which is why unaligned guest atomics stay a documented
+ * limitation instead of being silently miscompiled. */
+void!error emit_atomic_rmw(Lifter *l, const char *op, u8 size, u32 dst, u32 ptr, u32 val)
+{
+    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = atomicrmw {op} ptr {ir.ref_tmp(ptr)},");
+    try line(l, f" {ir.ref_ty(size)} {ir.ref_tmp(val)} seq_cst");
 }
 
 /* ---- control-flow helpers ------------------------------------------------ */
