@@ -752,6 +752,7 @@ static void!error parse_dynamic(Elf *e)
         return err(DYNAMIC, diag.at_addr("PT_DYNAMIC is not covered by a PT_LOAD", seg->vaddr));
     };
     bool terminated = 0;
+    bool seen_relaent = 0;
     u64 i = 0;
     while (i < n) {
         u64 at = off + i * 16;
@@ -796,6 +797,7 @@ static void!error parse_dynamic(Elf *e)
                 break;
             case DT_RELAENT:
                 e->dyn.relaent = val;
+                seen_relaent = 1;
                 break;
             case DT_STRSZ:
                 e->dyn.strsz = val;
@@ -923,6 +925,12 @@ static void!error parse_dynamic(Elf *e)
                        diag.at_addr("DT_STRTAB is not covered by a PT_LOAD", e->dyn.strtab));
         };
     }
+    /* Real ELF only writes DT_RELAENT beside DT_RELA, and DT_JMPREL entries are
+     * always Elf64_Rela once DT_PLTREL is DT_RELA (a PIE with only .rela.plt,
+     * like the main_add fixture, has no DT_RELAENT at all). Default the tag to
+     * 24 for a RELA table; when the file does carry it, it must still be 24. */
+    if (!seen_relaent && (e->dyn.rela != 0 || e->dyn.jmprel != 0))
+        e->dyn.relaent = 24;
     if (e->dyn.rela != 0 || e->dyn.relasz != 0) {
         if (e->dyn.relaent != 24)
             return err(DYN_TAG, diag.at_addr("DT_RELAENT is not 24", e->dyn.relaent));
@@ -1329,6 +1337,8 @@ enum FakeKnob {
     FK_DF_SYMBOLIC = 26,
     FK_SYMTAB_SHNDX = 27,
     FK_PREINIT = 28,
+    FK_JMPREL_ONLY = 29,
+    FK_JMPREL_BAD_RELAENT = 30,
 };
 
 static void fake8(u8 *b, u64 off, u64 v)
@@ -1601,6 +1611,19 @@ static void fake_build(u8 *b, int knob)
         break;
     case FK_PREINIT:
         fake_dyn(b, FD_DEBUG, DT_PREINIT_ARRAY, FK_BASE + 0x1b00);
+        break;
+    /* A PIE like build/fixtures/m2/main_add carries .rela.plt only: DT_RELA,
+     * DT_RELASZ and DT_RELAENT are all absent, and the entries are still
+     * Elf64_Rela because DT_PLTREL says so. */
+    case FK_JMPREL_ONLY:
+        fake_dyn(b, FD_RELA, DT_DEBUG, 0);
+        fake_dyn(b, FD_RELASZ, DT_DEBUG, 0);
+        fake_dyn(b, FD_RELAENT, DT_DEBUG, 0);
+        break;
+    case FK_JMPREL_BAD_RELAENT:
+        fake_dyn(b, FD_RELA, DT_DEBUG, 0);
+        fake_dyn(b, FD_RELASZ, DT_DEBUG, 0);
+        fake_dyn(b, FD_RELAENT, DT_RELAENT, 16);
         break;
     default:
         break;
@@ -1879,6 +1902,31 @@ test "合成 ET_DYN 解析动态段、dynsym、dynstr 与重定位表" {
     if (code != 0 || off != FK_TEXT_OFF)
         return err(45, "the static path still translates PT_LOAD addresses");
     release(&st);
+
+    /* .rela.plt-only PIE (the main_add fixture's shape): no DT_RELA and no
+     * DT_RELAENT, so the tag defaults to 24 and the JMPREL entries keep their
+     * plt flag instead of being rejected for the absent tag. */
+    u8 *jonly = calloc(FK_SIZE, 1);
+    if (jonly == 0)
+        return err(46, "out of memory for the JMPREL-only fixture");
+    fake_build(jonly, FK_JMPREL_ONLY);
+    Elf jo = {0};
+    u8[:] jo_img = {jonly, FK_SIZE};
+    x64.elf.parse_into(&jo, jo_img) catch ex {
+        return err(47, "a JMPREL-only PIE must parse without DT_RELA/DT_RELAENT");
+    };
+    Dynamic *jd = x64.elf.dynamic(&jo);
+    if (jd == 0 || jd->rela != 0 || jd->relasz != 0 || jd->relaent != 24)
+        return err(48, "an absent DT_RELAENT must default to 24 beside DT_JMPREL");
+    if (jd->jmprel != FK_BASE + FK_JMPREL_OFF || jd->pltrelsz != FK_JMPREL_N * 24)
+        return err(49, "the DT_JMPREL/DT_PLTRELSZ tags survive without DT_RELA");
+    if (x64.elf.nreloc(&jo) != (u32)FK_JMPREL_N)
+        return err(50, "a JMPREL-only PIE has just the .rela.plt entries");
+    Reloc *jr = x64.elf.reloc_table(&jo);
+    if (jr == 0 || jr[0].offset != FK_BASE + 0x1410 || jr[0].sym != 2 ||
+        jr[0].type != (u32)FR_JUMP_SLOT || !jr[0].plt)
+        return err(51, "the DT_JMPREL entry must come out with plt = true");
+    release(&jo);
     return 0;
 }
 
@@ -1964,5 +2012,10 @@ test "坏动态元数据逐条给出带地址的错误码" {
     got = fake_parse_code(FK_PREINIT);
     if (got != (int)x64.elf.UNSUPPORTED)
         return err(27, "DT_PREINIT_ARRAY must be rejected as unsupported");
+    /* DT_RELAENT is only optional when the tag is absent; a present tag that
+     * is not 24 must still be rejected, JMPREL-only table or not. */
+    got = fake_parse_code(FK_JMPREL_BAD_RELAENT);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(28, "a present DT_RELAENT != 24 must stay DYN_TAG");
     return 0;
 }
