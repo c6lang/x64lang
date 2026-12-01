@@ -100,21 +100,50 @@ else
 fi
 
 say "c6 unit tests (c6c -test)"
-if lock "$C6C" -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
-        src/x64/decode.c6 src/x64/ir.c6 src/x64/machine.c6 src/x64/lower.c6 \
-        src/x64/lift.c6 >"$BUILD/test-unit.log" 2>&1; then
-    summary=$(grep -E '^[0-9]+ test\(s\), [0-9]+ failure\(s\)$' "$BUILD/test-unit.log" | tail -1)
-    passes=$(grep -c '^PASS:' "$BUILD/test-unit.log")
-    ran=$(sed -n 's/^\([0-9]*\) test(s), .*/\1/p' <<<"$summary")
-    if grep -q ' 0 failure(s)$' <<<"$summary" && [ "${passes:-0}" -eq "${ran:-0}" ]; then
-        ok "unit tests: $summary ($passes PASS lines, every registered test ran)"
+# One c6c process per module, not one process over all eight files. c6c's test
+# registry is a fixed 512-slot table (src/parse.c6: static u32 TESTS[512]) and
+# it silently drops every test block registered past the cap, so one -test over
+# the whole import closure can evict a module's tests while still printing
+# "0 failure(s)". Each per-module invocation stays far below 512. The
+# passes == N check still catches truncation inside a single closure: the
+# summary's N is clamped with the registry, so only the PASS lines a module
+# actually printed prove how many registered tests ran.
+unit_modules="types diag elf decode ir machine lower lift"
+unit_tests=0
+unit_passes=0
+unit_failed=0
+unit_counts=""
+for unit_mod in $unit_modules; do
+    log="$BUILD/test-unit-$unit_mod.log"
+    if lock "$C6C" -I src -test "src/x64/$unit_mod.c6" >"$log" 2>&1; then
+        summary=$(grep -E '^[0-9]+ test\(s\), [0-9]+ failure\(s\)$' "$log" | tail -1)
+        passes=$(grep -c '^PASS:' "$log")
+        if [ -n "$summary" ]; then
+            ran=$(sed -n 's/^\([0-9]*\) test(s), .*/\1/p' <<<"$summary")
+            fails=$(sed -n 's/^[0-9]* test(s), \([0-9]*\) failure(s)$/\1/p' <<<"$summary")
+        else
+            # c6c prints no summary when a module registers no tests at all.
+            ran=0
+            fails=0
+        fi
+        if [ "$fails" -eq 0 ] && [ "$passes" -eq "$ran" ]; then
+            unit_tests=$((unit_tests + ran))
+            unit_passes=$((unit_passes + passes))
+            unit_counts="$unit_counts $unit_mod=$ran"
+        else
+            unit_failed=1
+            tail -30 "$log"
+            bad "unit tests: $unit_mod failed (${summary:-no summary}, $passes PASS lines)"
+        fi
     else
-        tail -30 "$BUILD/test-unit.log"
-        bad "unit tests reported failures or skipped modules ($summary, $passes PASS lines)"
+        unit_failed=1
+        tail -30 "$log"
+        bad "unit tests: $unit_mod: c6c -test failed"
     fi
-else
-    tail -30 "$BUILD/test-unit.log"
-    bad "c6c -test failed"
+done
+if [ "$unit_failed" -eq 0 ]; then
+    ok "unit tests: $unit_tests test(s) across 8 modules, 0 failure(s) \
+($unit_passes PASS lines; per-module counts:$unit_counts)"
 fi
 
 say "CLI surface"
