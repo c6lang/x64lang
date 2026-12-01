@@ -177,16 +177,24 @@ static void!error add_func(Lifter *l, Symbol *s)
  * here and enqueue every direct call target that names a sized function.
  * Symbols outside the reachable set are never decoded, so an unsupported
  * opcode in dead code cannot block a lift; an unsupported opcode in reachable
- * code still is a hard error. */
+ * code still is a hard error.
+ *
+ * This is also the one place statistics are counted: emission decodes the
+ * functions again, so counting there would double every instruction. */
 static void!error discover(Lifter *l)
 {
     u32 i = 0;
     while (i < l->nfunc) {
         Func *f = &l->funcs[i];
         try decode_function(l, f);
+        l->stats.instructions += (u64)l->ninsn;
         u32 k = 0;
         while (k < l->ninsn) {
             Insn *ins = &l->insns[k];
+            if (ins->mnem == M_SYSCALL)
+                l->stats.syscalls++;
+            else if (ins->mnem == M_UD2 || ins->mnem == M_INT3)
+                l->stats.traps++;
             if (ins->mnem == M_CALL) {
                 Symbol *s = sized_func_at(l, (u64)ins->dst.disp);
                 if (s == 0)
@@ -199,6 +207,7 @@ static void!error discover(Lifter *l)
         }
         i++;
     }
+    l->stats.functions = (u64)l->nfunc;
 }
 
 static void!error collect(Lifter *l)
@@ -247,7 +256,7 @@ static void!error emit_declares(Lifter *l)
 static void!error emit_globals(Lifter *l, const char *path)
 {
     Elf *e = l->elf;
-    try x64.machine.line(l, f"; x64lang M0 -- x86-64 machine code lifted to LLVM IR");
+    try x64.machine.line(l, f"; x64lang M1 -- x86-64 machine code lifted to LLVM IR");
     try x64.machine.line(l, f"; source: {path}");
     try ir.put(l->out, f"; guest image base 0x{ir.ref_hex(e->image_base, 8)}");
     try x64.machine.line(l, f" size 0x{ir.ref_hex(e->image_size, 8)}");
@@ -296,7 +305,7 @@ static void!error emit_blobs(Lifter *l)
     }
     if (total > (u64)MAX_BLOB)
         return err(x64.machine.TOO_BIG,
-                   diag.at_addr("loadable file bytes exceed MAX_BLOB for M0", total));
+                   diag.at_addr("loadable file bytes exceed MAX_BLOB for M1", total));
     i = 0;
     while (i < e->nseg) {
         Segment *s = &e->segs[i];
@@ -453,7 +462,7 @@ static void!error emit_start(Lifter *l)
     try x64.machine.line(l, "}");
 }
 
-void!error lift(Elf *e, ir.Buf *out, const char *path)
+void!error lift(Elf *e, ir.Buf *out, const char *path, Stats *stats)
 {
     Lifter l = {0};
     l.elf = e;
@@ -489,6 +498,12 @@ void!error lift(Elf *e, ir.Buf *out, const char *path)
         i++;
     }
     try emit_start(&l);
+    if (stats != 0) {
+        stats->functions = l.stats.functions;
+        stats->instructions = l.stats.instructions;
+        stats->syscalls = l.stats.syscalls;
+        stats->traps = l.stats.traps;
+    }
 }
 
 /* ---- tests ---------------------------------------------------------------
@@ -510,7 +525,8 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
         x64.elf.release(&e);
         return err(2, "out of memory");
     };
-    x64.lift.lift(&e, &b, "build/fixtures/hello") catch ex {
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/hello", &st) catch ex {
         x64.ir.release(&b);
         x64.elf.release(&e);
         return err(3, "lift failed on the hello fixture");
@@ -552,6 +568,12 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
         return err(10, "the module must define all four guest memory windows");
     if (!has_consts)
         return err(11, "the module must emit the eight layout constants");
+    if (st.functions < 1)
+        return err(12, "the hello fixture must lift at least one function");
+    if (st.instructions == 0)
+        return err(13, "the hello fixture must decode instructions");
+    if (st.syscalls != 2)
+        return err(14, "the hello fixture makes exactly two syscalls");
     return 0;
 }
 
@@ -569,7 +591,8 @@ test "访存与 push/pop 的 x64_addr 调用携带真实宽度" {
         x64.elf.release(&e);
         return err(2, "out of memory");
     };
-    x64.lift.lift(&e, &b, "build/fixtures/aluops") catch ex {
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/aluops", &st) catch ex {
         x64.ir.release(&b);
         x64.elf.release(&e);
         return err(3, "lift failed on the aluops fixture");
@@ -646,7 +669,8 @@ test "可达集只提升入口可达的函数，不可达坏指令不阻塞" {
     x64.ir.init(&b, 8192) catch ex {
         return err(1, "out of memory");
     };
-    x64.lift.lift(&e, &b, "synthetic") catch ex {
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "synthetic", &st) catch ex {
         x64.ir.release(&b);
         return err(2, "lift must succeed when only unreachable code is unsupported");
     };
@@ -667,6 +691,10 @@ test "可达集只提升入口可达的函数，不可达坏指令不阻塞" {
         return err(6, "an unreachable function must not be emitted by name");
     if (has_dead_addr)
         return err(7, "an unreachable function must not be decoded or emitted");
+    if (st.functions != 2)
+        return err(8, "discovery must count the two reachable functions once");
+    if (st.instructions != 5)
+        return err(9, "discovery must count each decoded instruction exactly once");
     return 0;
 }
 

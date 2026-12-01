@@ -89,7 +89,7 @@ else
 fi
 
 say "CLI surface"
-if ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.1\.0-m0$'; then
+if ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.2\.0-m1$'; then
     ok "--version prints the version"
 else
     bad "--version is wrong"
@@ -99,7 +99,38 @@ if ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-symbols | grep -q ' _start$'; the
 else
     bad "--dump-symbols does not list _start"
 fi
-if [ -e "$BUILD/x64lift" ] && ./"$BUILD/x64lift" --version | grep -q '^x64lang 0\.1\.0-m0$'; then
+if ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-ir >"$BUILD/dump-ir.ll" 2>"$BUILD/dump-ir.err"; then
+    if grep -q 'define i64 @_start' "$BUILD/dump-ir.ll"; then
+        ok "--dump-ir prints the lifted module to stdout and exits 0"
+    else
+        bad "--dump-ir printed no @_start"
+    fi
+else
+    bad "--dump-ir failed on hello: $(cat "$BUILD/dump-ir.err")"
+fi
+if ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/hello.ll" --stats 2>"$BUILD/stats.log"; then
+    if grep -qE '^x64lang: stats functions=[0-9]+ instructions=[0-9]+ syscalls=2 traps=0$' \
+            "$BUILD/stats.log"; then
+        ok "--stats reports hello's counters: $(grep -E '^x64lang: stats ' "$BUILD/stats.log")"
+    else
+        bad "--stats line is wrong: $(cat "$BUILD/stats.log")"
+    fi
+else
+    bad "--stats failed on hello: $(cat "$BUILD/stats.log")"
+fi
+if ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-ir -o "$BUILD/dump-both.ll" \
+        >"$BUILD/dump-stdout.ll" 2>/dev/null \
+        && cmp -s "$BUILD/dump-stdout.ll" "$BUILD/dump-both.ll"; then
+    ok "--dump-ir and -o emitted the same module"
+else
+    bad "--dump-ir and -o disagree or the command failed"
+fi
+if ./"$BUILD/x64lang" "$FIXTURES/hello" >/dev/null 2>&1; then
+    bad "an input without -o or --dump-ir must be a usage error"
+else
+    ok "an input without -o or --dump-ir is a usage error"
+fi
+if [ -e "$BUILD/x64lift" ] && ./"$BUILD/x64lift" --version | grep -q '^x64lang 0\.2\.0-m1$'; then
     ok "the x64lift compatibility alias runs the same binary"
 else
     bad "build/x64lift is missing or does not behave like build/x64lang"
@@ -118,7 +149,8 @@ else
     bad "x64lang failed on hello"
 fi
 if "$CLANG" -O2 -Wno-override-module -fno-builtin -nostdlib -static -Wl,-e,_start \
-        "$BUILD/hello.ll" tests/runtime/x64_runtime.c -o "$BUILD/hello.native" 2>"$BUILD/hello-clang.log"; then
+        "$BUILD/hello.ll" tests/runtime/x64_runtime.c \
+        -o "$BUILD/hello.native" 2>"$BUILD/hello-clang.log"; then
     ok "clang accepted the lifted IR and produced a native executable"
 else
     cat "$BUILD/hello-clang.log"
@@ -151,7 +183,8 @@ else
     bad "x64lang failed on sumloop"
 fi
 if "$CLANG" -O2 -Wno-override-module -fno-builtin -nostdlib -static -Wl,-e,_start \
-        "$BUILD/sumloop.ll" tests/runtime/x64_runtime.c -o "$BUILD/sumloop.native" 2>"$BUILD/sumloop-clang.log"; then
+        "$BUILD/sumloop.ll" tests/runtime/x64_runtime.c \
+        -o "$BUILD/sumloop.native" 2>"$BUILD/sumloop-clang.log"; then
     ok "clang accepted the lifted IR and produced a native executable"
 else
     cat "$BUILD/sumloop-clang.log"
@@ -187,7 +220,8 @@ else
 fi
 # Guest memory must be volatile (coding-style 10): aluops spills through the
 # guest stack, so a non-volatile emitter would show up here.
-if grep -q 'load volatile i64' "$BUILD/aluops.ll" && grep -q 'store volatile i64' "$BUILD/aluops.ll"; then
+if grep -q 'load volatile i64' "$BUILD/aluops.ll" \
+        && grep -q 'store volatile i64' "$BUILD/aluops.ll"; then
     ok "guest loads and stores are emitted volatile"
 else
     bad "guest memory accesses are not volatile in $BUILD/aluops.ll"
@@ -200,7 +234,8 @@ else
     bad "guest function names do not carry the guest address"
 fi
 if "$CLANG" -O2 -Wno-override-module -fno-builtin -nostdlib -static -Wl,-e,_start \
-        "$BUILD/aluops.ll" tests/runtime/x64_runtime.c -o "$BUILD/aluops.native" 2>"$BUILD/aluops-clang.log"; then
+        "$BUILD/aluops.ll" tests/runtime/x64_runtime.c \
+        -o "$BUILD/aluops.native" 2>"$BUILD/aluops-clang.log"; then
     ok "clang accepted the lifted IR and produced a native executable"
 else
     cat "$BUILD/aluops-clang.log"
@@ -222,7 +257,8 @@ if "$CLANG" -O2 -fno-builtin -ffreestanding -Wno-override-module --target=wasm32
         -nostdlib -Wl,--no-entry -Wl,--export=_start \
         -Wl,--export=x64_wasm_get_writes -Wl,--export=x64_wasm_get_exit \
         -Wl,--export=x64_wasm_get_exit_seen -Wl,--allow-undefined \
-        "$BUILD/hello.ll" tests/runtime/wasm_shim.c -o "$BUILD/hello.wasm" 2>"$BUILD/wasm-clang.log"; then
+        "$BUILD/hello.ll" tests/runtime/wasm_shim.c \
+        -o "$BUILD/hello.wasm" 2>"$BUILD/wasm-clang.log"; then
     ok "clang --target=wasm32 built hello.wasm from the same IR"
 else
     cat "$BUILD/wasm-clang.log"
@@ -253,7 +289,8 @@ for w in sumloop aluops; do
             -Wno-override-module -Wl,--no-entry -Wl,--export=_start \
             -Wl,--export=x64_wasm_get_writes -Wl,--export=x64_wasm_get_exit \
             -Wl,--export=x64_wasm_get_exit_seen -Wl,--allow-undefined \
-            "$BUILD/$w.ll" tests/runtime/wasm_shim.c -o "$BUILD/$w.wasm" 2>"$BUILD/$w-wasm.log"; then
+            "$BUILD/$w.ll" tests/runtime/wasm_shim.c \
+            -o "$BUILD/$w.wasm" 2>"$BUILD/$w-wasm.log"; then
         ok "clang --target=wasm32 built $w.wasm"
     else
         cat "$BUILD/$w-wasm.log"
