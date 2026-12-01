@@ -74,7 +74,8 @@ fi
 
 say "c6 unit tests (c6c -test)"
 if "$C6C" -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
-        src/x64/decode.c6 src/x64/ir.c6 src/x64/lift.c6 >"$BUILD/test-unit.log" 2>&1; then
+        src/x64/decode.c6 src/x64/ir.c6 src/x64/machine.c6 src/x64/lower.c6 \
+        src/x64/lift.c6 >"$BUILD/test-unit.log" 2>&1; then
     summary=$(grep -E '^[0-9]+ test\(s\), [0-9]+ failure\(s\)$' "$BUILD/test-unit.log" | tail -1)
     if grep -q ' 0 failure(s)$' <<<"$summary"; then
         ok "unit tests: $summary"

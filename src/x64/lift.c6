@@ -24,6 +24,10 @@
  *
  * Every failure is a structured error naming the guest address and the bytes,
  * so a partially supported binary fails loudly instead of producing wrong IR.
+ *
+ * This file is the driver: function discovery, leader analysis and module
+ * level emission. The shared state and the guest CPU-state helpers live in
+ * x64.machine; the per-instruction semantics live in x64.lower.
  */
 module x64.lift;
 
@@ -36,739 +40,8 @@ import x64.diag;
 import x64.elf;
 import x64.decode;
 import x64.ir;
-
-enum Const {
-    STACK_SIZE = 65536,
-    MAX_FUNCS = 128,
-    MAX_INSNS = 4096,
-    MAX_NAME = 96,
-    MAX_BLOB = 4 * 1024 * 1024,
-};
-
-enum Error {
-    OK = 0,
-    OOM = 1,
-    NO_TEXT = 2,
-    ENTRY = 3,
-    FUNC_RANGE = 4,
-    INSNS = 5,
-    CFG = 6,
-    TARGET = 7,
-    CALL = 8,
-    OVERLAP = 9,
-    TOO_MANY = 10,
-    TOO_BIG = 11,
-    BAD_SYM = 12,
-};
-
-struct Func {
-    u64 addr;
-    u64 size;
-    char name[MAX_NAME];
-};
-
-/* Per-function emission state. SSA names are numbered per function, which
- * keeps the output stable across runs (same input -> same bytes). */
-struct Frame {
-    u32 rip_p;
-    u32 flg_p;
-    u32 tmp;
-};
-
-struct Lifter {
-    Elf *elf;
-    ir.Buf *out;
-    Func *funcs;
-    u32 nfunc;
-    Insn *insns;
-    bool *leaders;
-    u32 ninsn;
-    u64 fn_addr;
-    u64 fn_end;
-    u64 entry;
-    Func *entry_func;
-    Frame fr;
-};
-
-/* ---- small helpers ------------------------------------------------------- */
-
-static void!error line(Lifter *l, const char *s)
-{
-    try ir.line(l->out, s);
-}
-
-static u32 tnew(Lifter *l)
-{
-    l->fr.tmp++;
-    return l->fr.tmp;
-}
-
-/* LLVM identifiers keep [A-Za-z0-9_.$-]; everything else becomes '_'. Guest
- * symbols are attacker-controlled input, so this is a sanitizer, not a
- * cosmetic step. */
-static void sanitize(char *dst, const char *src, u32 cap)
-{
-    u32 i = 0;
-    u32 o = 0;
-    if (src == 0) {
-        dst[0] = 0;
-        return;
-    }
-    while (src[i] != 0 && o + 1 < cap) {
-        char c = src[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                  || c == '_' || c == '.' || c == '$' || c == '-';
-        dst[o] = ok ? c : '_';
-        o++;
-        i++;
-    }
-    if (o == 0) {
-        dst[0] = 'f';
-        o = 1;
-    }
-    dst[o] = 0;
-}
-
-static Func *find_func_at(Lifter *l, u64 addr)
-{
-    u32 i = 0;
-    while (i < l->nfunc) {
-        if (l->funcs[i].addr == addr)
-            return &l->funcs[i];
-        i++;
-    }
-    return 0;
-}
-
-/* Instruction index whose address is exactly `addr`, or -1. Instructions are
- * decoded in ascending order, so binary search is valid. */
-static isize find_insn(Lifter *l, u64 addr)
-{
-    isize lo = 0;
-    isize hi = (isize)l->ninsn - 1;
-    while (lo <= hi) {
-        isize mid = lo + (hi - lo) / 2;
-        u64 a = l->insns[mid].addr;
-        if (a == addr)
-            return mid;
-        if (a < addr)
-            lo = mid + 1;
-        else
-            hi = mid - 1;
-    }
-    return -1;
-}
-
-/* ---- emitted CPU state access -------------------------------------------- */
-
-static u32!error gpr_ptr(Lifter *l, u8 reg)
-{
-    u32 t = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr %x64.state, ptr %st,");
-    try line(l, f" i32 0, i32 0, i64 {(int)reg}");
-    return t;
-}
-
-/* Register read, widened to i64. 32-bit and smaller reads model the
- * architectural value of the sub-register, not the whole GPR. */
-static u32!error load_reg(Lifter *l, u8 reg, u8 size)
-{
-    u32 p = try gpr_ptr(l, reg);
-    if (size >= 8) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = load i64, ptr {ir.ref_tmp(p)}");
-        return t;
-    }
-    u32 raw = tnew(l);
-    try line(l, f"  {ir.ref_tmp(raw)} = load {ir.ref_ty(size)}, ptr {ir.ref_tmp(p)}");
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(raw)} to i64");
-    return t;
-}
-
-/* Register write from an i64-typed SSA value. 32-bit writes zero the upper
- * half (x86-64 semantics); 8/16-bit writes merge into the existing value. */
-static void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
-{
-    u32 p = try gpr_ptr(l, reg);
-    if (size >= 8) {
-        try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
-        return;
-    }
-    if (size == 4) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(val)}, 4294967295");
-        try line(l, f"  store i64 {ir.ref_tmp(t)}, ptr {ir.ref_tmp(p)}");
-        return;
-    }
-    u64 mask = size == 2 ? 65535 : 255;
-    u64 keep = ~mask;
-    ir.ref_u64(mask);
-    ir.ref_u64(keep);
-    u32 old = tnew(l);
-    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(p)}");
-    u32 lo = tnew(l);
-    try line(l, f"  {ir.ref_tmp(lo)} = and i64 {ir.ref_tmp(val)}, {ir.ref_u64(mask)}");
-    u32 hi = tnew(l);
-    try line(l, f"  {ir.ref_tmp(hi)} = and i64 {ir.ref_tmp(old)}, {ir.ref_u64(keep)}");
-    u32 comb = tnew(l);
-    try line(l, f"  {ir.ref_tmp(comb)} = or i64 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
-    try line(l, f"  store i64 {ir.ref_tmp(comb)}, ptr {ir.ref_tmp(p)}");
-}
-
-/* Guest effective address of a memory operand, as an i64 SSA value. LEA uses
- * this directly (no load, no x64_addr call). */
-static u32!error mem_addr(Lifter *l, Insn *ins, Operand *op)
-{
-    i64 disp = op->disp;
-    if (op->rip)
-        disp += (i64)(ins->addr + (u64)ins->len);
-    bool have = 0;
-    u32 acc = 0;
-    if (op->reg != REG_NONE) {
-        acc = try load_reg(l, op->reg, 8);
-        have = 1;
-    }
-    if (op->index != REG_NONE) {
-        u32 idx = try load_reg(l, op->index, 8);
-        if (op->scale != 1) {
-            u32 s = tnew(l);
-            try line(l, f"  {ir.ref_tmp(s)} = mul i64 {ir.ref_tmp(idx)}, {(int)op->scale}");
-            idx = s;
-        }
-        if (!have) {
-            acc = idx;
-            have = 1;
-        } else {
-            u32 s = tnew(l);
-            try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_tmp(idx)}");
-            acc = s;
-        }
-    }
-    if (!have) {
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = add i64 0, {ir.ref_i64(disp)}");
-        return s;
-    }
-    if (disp != 0) {
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_i64(disp)}");
-        acc = s;
-    }
-    return acc;
-}
-
-static u32!error mem_ptr(Lifter *l, Insn *ins, Operand *op)
-{
-    u32 addr = try mem_addr(l, ins, op);
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)})");
-    return t;
-}
-
-static u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
-{
-    u32 p = try mem_ptr(l, ins, op);
-    u8 size = op->size;
-    if (size >= 8) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
-        return t;
-    }
-    u32 raw = tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(raw)} = load volatile {ir.ref_ty(size)},");
-    try line(l, f" ptr {ir.ref_tmp(p)}, align 1");
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(raw)} to i64");
-    return t;
-}
-
-static void!error store_mem(Lifter *l, Insn *ins, Operand *op, u32 val)
-{
-    u32 p = try mem_ptr(l, ins, op);
-    u8 size = op->size;
-    if (size >= 8) {
-        try line(l, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 1");
-        return;
-    }
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(val)} to {ir.ref_ty(size)}");
-    try ir.put(l->out, f"  store volatile {ir.ref_ty(size)} {ir.ref_tmp(t)},");
-    try line(l, f" ptr {ir.ref_tmp(p)}, align 1");
-}
-
-/* Value of a decoded operand as an i64-typed SSA value. Immediates are
- * materialised so every consumer can treat operands uniformly. */
-static u32!error operand_val(Lifter *l, Insn *ins, Operand *op)
-{
-    if (op->kind == K_REG)
-        return load_reg(l, op->reg, op->size);
-    if (op->kind == K_MEM)
-        return load_mem(l, ins, op);
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = add i64 0, {ir.ref_u64(op->imm)}");
-    return t;
-}
-
-static void!error store_operand(Lifter *l, Insn *ins, Operand *op, u32 val)
-{
-    if (op->kind == K_REG) {
-        try store_reg(l, op->reg, op->size, val);
-        return;
-    }
-    try store_mem(l, ins, op, val);
-}
-
-/* Narrow an i64 value to the operand width for arithmetic and flags. */
-static u32!error to_w(Lifter *l, u32 v, u8 size)
-{
-    if (size >= 8)
-        return v;
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to {ir.ref_ty(size)}");
-    return t;
-}
-
-static u32!error from_w(Lifter *l, u32 v, u8 size)
-{
-    if (size >= 8)
-        return v;
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = zext {ir.ref_ty(size)} {ir.ref_tmp(v)} to i64");
-    return t;
-}
-
-/* ---- flags --------------------------------------------------------------- */
-
-/* i1 constant false, materialised so flag consumers can share one shape. */
-static u32!error flag_false(Lifter *l)
-{
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = icmp eq i1 true, false");
-    return t;
-}
-
-static u32!error flag_bit(Lifter *l, u64 mask)
-{
-    u32 f = tnew(l);
-    try line(l, f"  {ir.ref_tmp(f)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
-    u32 m = tnew(l);
-    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(f)}, {ir.ref_u64(mask)}");
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = icmp ne i64 {ir.ref_tmp(m)}, 0");
-    return t;
-}
-
-/* Replace CF/PF/ZF/SF/OF in %rflags with the given i1 values. Other bits
- * (DF/IF/...) are inherited from the entry value: M0 does not model them
- * because nothing in the lifted subset reads them. */
-static void!error flags_commit(Lifter *l, u32 zf, u32 sf, u32 cf, u32 of, u32 pf, bool keep_cf)
-{
-    i64 clear = keep_cf ? -2245 : -2246;   /* ~(CF|PF|ZF|SF|OF), CF optional */
-    u32 old = tnew(l);
-    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
-    u32 kept = tnew(l);
-    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(old)}, {ir.ref_i64(clear)}");
-    u32 zs = tnew(l);
-    try line(l, f"  {ir.ref_tmp(zs)} = select i1 {ir.ref_tmp(zf)}, i64 64, i64 0");
-    u32 ss = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ss)} = select i1 {ir.ref_tmp(sf)}, i64 128, i64 0");
-    u32 os = tnew(l);
-    try line(l, f"  {ir.ref_tmp(os)} = select i1 {ir.ref_tmp(of)}, i64 2048, i64 0");
-    u32 ps = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ps)} = select i1 {ir.ref_tmp(pf)}, i64 4, i64 0");
-    u32 acc = tnew(l);
-    try line(l, f"  {ir.ref_tmp(acc)} = or i64 {ir.ref_tmp(zs)}, {ir.ref_tmp(ss)}");
-    u32 acc2 = tnew(l);
-    try line(l, f"  {ir.ref_tmp(acc2)} = or i64 {ir.ref_tmp(acc)}, {ir.ref_tmp(os)}");
-    u32 acc3 = tnew(l);
-    try line(l, f"  {ir.ref_tmp(acc3)} = or i64 {ir.ref_tmp(acc2)}, {ir.ref_tmp(ps)}");
-    if (!keep_cf) {
-        u32 cs = tnew(l);
-        try line(l, f"  {ir.ref_tmp(cs)} = select i1 {ir.ref_tmp(cf)}, i64 1, i64 0");
-        u32 acc4 = tnew(l);
-        try line(l, f"  {ir.ref_tmp(acc4)} = or i64 {ir.ref_tmp(acc3)}, {ir.ref_tmp(cs)}");
-        acc3 = acc4;
-    }
-    u32 fin = tnew(l);
-    try line(l, f"  {ir.ref_tmp(fin)} = or i64 {ir.ref_tmp(acc3)}, {ir.ref_tmp(kept)}");
-    try line(l, f"  store i64 {ir.ref_tmp(fin)}, ptr {ir.ref_tmp(l->fr.flg_p)}");
-}
-
-/* PF counts the parity of the low byte: even parity -> PF = 1. */
-static u32!error parity_of(Lifter *l, u32 rw, u8 size)
-{
-    u32 low = rw;
-    if (size != 1) {
-            u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = trunc {ir.ref_ty(size)} {ir.ref_tmp(rw)} to i8");
-        low = t;
-    }
-    u32 pop = tnew(l);
-    try line(l, f"  {ir.ref_tmp(pop)} = call i8 @llvm.ctpop.i8(i8 {ir.ref_tmp(low)})");
-    u32 one = tnew(l);
-    try line(l, f"  {ir.ref_tmp(one)} = and i8 {ir.ref_tmp(pop)}, 1");
-    u32 pf = tnew(l);
-    try line(l, f"  {ir.ref_tmp(pf)} = icmp eq i8 {ir.ref_tmp(one)}, 0");
-    return pf;
-}
-
-/* ---- ALU ---------------------------------------------------------------- */
-
-/* One binary IR operation. The statement is built from two fragments because a
- * single source line would exceed the 100 column limit (coding-style 3); the
- * emitted IR is still exactly one line. */
-static void!error emit_bin(Lifter *l, const char *op, u8 size, u32 dst, u32 a, u32 b)
-{
-    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = {op} {ir.ref_ty(size)} {ir.ref_tmp(a)}");
-    try line(l, f", {ir.ref_tmp(b)}");
-}
-
-/* `icmp <pred> <ty> <a>, <b>` with both operands as SSA values. */
-static void!error emit_icmp(Lifter *l, const char *pred, u8 size, u32 dst, u32 a, u32 b)
-{
-    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} {ir.ref_tmp(a)}");
-    try line(l, f", {ir.ref_tmp(b)}");
-}
-
-/* `icmp <pred> <ty> <a>, 0` -- the compare-against-zero shape used by flags. */
-static void!error emit_icmp0(Lifter *l, const char *pred, u8 size, u32 dst, u32 a)
-{
-    try ir.put(l->out, f"  {ir.ref_tmp(dst)} = icmp {pred} {ir.ref_ty(size)} ");
-    try line(l, f"{ir.ref_tmp(a)}, 0");
-}
-
-static void!error emit_alu(Lifter *l, Insn *ins, int mnem)
-{
-    u8 size = ins->dst.size;
-    u32 a64 = try operand_val(l, ins, &ins->dst);
-    u32 b64 = try operand_val(l, ins, &ins->src);
-    u32 aw = try to_w(l, a64, size);
-    u32 bw = try to_w(l, b64, size);
-    u32 rw = tnew(l);
-    bool is_cmp = mnem == M_CMP;
-    bool is_logic = mnem == M_AND || mnem == M_OR || mnem == M_XOR || mnem == M_TEST;
-    if (mnem == M_ADD)
-        try emit_bin(l, "add", size, rw, aw, bw);
-    else if (mnem == M_SUB || mnem == M_CMP)
-        try emit_bin(l, "sub", size, rw, aw, bw);
-    else if (mnem == M_AND || mnem == M_TEST)
-        try emit_bin(l, "and", size, rw, aw, bw);
-    else if (mnem == M_OR)
-        try emit_bin(l, "or", size, rw, aw, bw);
-    else if (mnem == M_XOR)
-        try emit_bin(l, "xor", size, rw, aw, bw);
-    else
-        return err(CFG, diag.at_insn("internal: not an ALU opcode", ins->addr, ins->raw));
-
-    u32 zf = tnew(l);
-    try emit_icmp0(l, "eq", size, zf, rw);
-    u32 sf = tnew(l);
-    try emit_icmp0(l, "slt", size, sf, rw);
-    u32 cf = 0;
-    u32 of = 0;
-    if (is_logic) {
-        cf = try flag_false(l);
-        of = try flag_false(l);
-    } else if (mnem == M_ADD) {
-        cf = tnew(l);
-        try emit_icmp(l, "ult", size, cf, rw, aw);
-        u32 x1 = tnew(l);
-        try emit_bin(l, "xor", size, x1, aw, rw);
-        u32 x2 = tnew(l);
-        try emit_bin(l, "xor", size, x2, bw, rw);
-        u32 x3 = tnew(l);
-        try emit_bin(l, "and", size, x3, x1, x2);
-        of = tnew(l);
-        try emit_icmp0(l, "slt", size, of, x3);
-    } else {
-        /* sub / cmp: CF is the borrow, OF is the sign change of a-b. */
-        cf = tnew(l);
-        try emit_icmp(l, "ult", size, cf, aw, bw);
-        u32 x1 = tnew(l);
-        try emit_bin(l, "xor", size, x1, aw, bw);
-        u32 x2 = tnew(l);
-        try emit_bin(l, "xor", size, x2, aw, rw);
-        u32 x3 = tnew(l);
-        try emit_bin(l, "and", size, x3, x1, x2);
-        of = tnew(l);
-        try emit_icmp0(l, "slt", size, of, x3);
-    }
-    u32 pf = try parity_of(l, rw, size);
-    try flags_commit(l, zf, sf, cf, of, pf, 0);
-    if (is_cmp || mnem == M_TEST)
-        return 0;
-    u32 r64 = try from_w(l, rw, size);
-    try store_operand(l, ins, &ins->dst, r64);
-}
-
-static void!error emit_incdec(Lifter *l, Insn *ins, bool inc)
-{
-    u8 size = ins->dst.size;
-    u32 a64 = try operand_val(l, ins, &ins->dst);
-    u32 aw = try to_w(l, a64, size);
-    u32 rw = tnew(l);
-    if (inc)
-        try line(l, f"  {ir.ref_tmp(rw)} = add {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 1");
-    else
-        try line(l, f"  {ir.ref_tmp(rw)} = sub {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 1");
-    u32 zf = tnew(l);
-    try emit_icmp0(l, "eq", size, zf, rw);
-    u32 sf = tnew(l);
-    try emit_icmp0(l, "slt", size, sf, rw);
-    u32 of = tnew(l);
-    if (inc)
-        try line(l, f"  {ir.ref_tmp(of)} = icmp eq {ir.ref_ty(size)} {ir.ref_tmp(rw)}, {(i64)-1}");
-    else
-        try line(l, f"  {ir.ref_tmp(of)} = icmp eq {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 0");
-    u32 cf = try flag_false(l);
-    u32 pf = try parity_of(l, rw, size);
-    /* inc/dec leave CF alone. */
-    try flags_commit(l, zf, sf, cf, of, pf, 1);
-    u32 r64 = try from_w(l, rw, size);
-    try store_operand(l, ins, &ins->dst, r64);
-}
-
-/* ---- control flow ------------------------------------------------------- */
-
-static u32!error jcc_cond(Lifter *l, u8 cc)
-{
-    u32 zf = 0;
-    u32 sf = 0;
-    u32 of = 0;
-    u32 cf = 0;
-    if (cc == 4 || cc == 5 || cc == 6 || cc == 7 || cc == 14 || cc == 15)
-        zf = try flag_bit(l, 64);
-    if (cc == 8 || cc == 9 || cc >= 12)
-        sf = try flag_bit(l, 128);
-    if (cc == 0 || cc == 1 || cc == 12 || cc == 13 || cc == 14 || cc == 15)
-        of = try flag_bit(l, 2048);
-    if (cc == 2 || cc == 3 || cc == 6 || cc == 7)
-        cf = try flag_bit(l, 1);
-    if (cc == 10 || cc == 11)
-        return flag_bit(l, 4);
-    if (cc == 0)
-        return of;
-    if (cc == 1) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(of)}, true");
-        return t;
-    }
-    if (cc == 2)
-        return cf;
-    if (cc == 3) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(cf)}, true");
-        return t;
-    }
-    if (cc == 4)
-        return zf;
-    if (cc == 5) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(zf)}, true");
-        return t;
-    }
-    if (cc == 6) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(cf)}, {ir.ref_tmp(zf)}");
-        return t;
-    }
-    if (cc == 7) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(cf)}, {ir.ref_tmp(zf)}");
-        u32 u = tnew(l);
-        try line(l, f"  {ir.ref_tmp(u)} = xor i1 {ir.ref_tmp(t)}, true");
-        return u;
-    }
-    if (cc == 8)
-        return sf;
-    if (cc == 9) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(sf)}, true");
-        return t;
-    }
-    /* 12..15: signed comparisons combine SF and OF. */
-    u32 ne = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ne)} = xor i1 {ir.ref_tmp(sf)}, {ir.ref_tmp(of)}");
-    if (cc == 12)
-        return ne;
-    if (cc == 13) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(ne)}, true");
-        return t;
-    }
-    if (cc == 14) {
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(zf)}, {ir.ref_tmp(ne)}");
-        return t;
-    }
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(ne)}, true");
-    u32 u = tnew(l);
-    try line(l, f"  {ir.ref_tmp(u)} = and i1 {ir.ref_tmp(t)}, {ir.ref_tmp(zf)}");
-    u32 v = tnew(l);
-    try line(l, f"  {ir.ref_tmp(v)} = xor i1 {ir.ref_tmp(u)}, true");
-    return v;
-}
-
-static void!error branch_to(Lifter *l, u64 target)
-{
-    try line(l, f"  br label %{ir.ref_label(target)}");
-}
-
-static void!error branch_cond(Lifter *l, u32 cond, u64 t, u64 f)
-{
-    try line(l, f"  br i1 {ir.ref_tmp(cond)}, label %{ir.ref_label(t)}, label %{ir.ref_label(f)}");
-}
-
-/* Trap for guest control flow that leaves the lifted code: the lifter refuses
- * to guess what the bytes after a function would have done. */
-static void!error emit_trap(Lifter *l, u64 where)
-{
-    try line(l, f"  call void @__x64_trap(i64 {ir.ref_u64(where)}, i64 1)");
-    try line(l, "  unreachable");
-}
-
-/* ---- instruction emission ------------------------------------------------ */
-
-static void!error emit_syscall(Lifter *l, Insn *ins)
-{
-    u32 nr = try load_reg(l, RAX, 8);
-    u32 a1 = try load_reg(l, RDI, 8);
-    u32 a2 = try load_reg(l, RSI, 8);
-    u32 a3 = try load_reg(l, RDX, 8);
-    u32 a4 = try load_reg(l, R10, 8);
-    u32 a5 = try load_reg(l, R8, 8);
-    u32 a6 = try load_reg(l, R9, 8);
-    u32 r = tnew(l);
-    /* One IR statement, so it is built with put() and closed by a bare line():
-     * line() always appends a newline and splitting the statement would emit
-     * seven separate lines. */
-    try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_syscall(i64 {ir.ref_tmp(nr)}");
-    try ir.put(l->out, f", i64 {ir.ref_tmp(a1)}, i64 {ir.ref_tmp(a2)}, i64 {ir.ref_tmp(a3)}");
-    try ir.put(l->out, f", i64 {ir.ref_tmp(a4)}, i64 {ir.ref_tmp(a5)}, i64 {ir.ref_tmp(a6)})");
-    try line(l, "");
-    try store_reg(l, RAX, 8, r);
-}
-
-static void!error emit_push(Lifter *l, Insn *ins)
-{
-    u32 v = try load_reg(l, ins->dst.reg, 8);
-    u32 sp = try load_reg(l, RSP, 8);
-    u32 ns = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ns)} = sub i64 {ir.ref_tmp(sp)}, 8");
-    try store_reg(l, RSP, 8, ns);
-    u32 p = tnew(l);
-    try line(l, f"  {ir.ref_tmp(p)} = call ptr @x64_addr(i64 {ir.ref_tmp(ns)})");
-    try line(l, f"  store volatile i64 {ir.ref_tmp(v)}, ptr {ir.ref_tmp(p)}, align 1");
-}
-
-static void!error emit_pop(Lifter *l, Insn *ins)
-{
-    u32 sp = try load_reg(l, RSP, 8);
-    u32 p = tnew(l);
-    try line(l, f"  {ir.ref_tmp(p)} = call ptr @x64_addr(i64 {ir.ref_tmp(sp)})");
-    u32 v = tnew(l);
-    try line(l, f"  {ir.ref_tmp(v)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
-    u32 ns = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, 8");
-    try store_reg(l, RSP, 8, ns);
-    try store_reg(l, ins->dst.reg, 8, v);
-}
-
-static void!error emit_insn(Lifter *l, Insn *ins)
-{
-    switch (ins->mnem) {
-    case M_MOV: {
-        u32 v = try operand_val(l, ins, &ins->src);
-        try store_operand(l, ins, &ins->dst, v);
-        return 0;
-    }
-    case M_LEA: {
-        u32 v = try mem_addr(l, ins, &ins->src);
-        try store_reg(l, ins->dst.reg, ins->dst.size, v);
-        return 0;
-    }
-    case M_MOVZX: {
-        u32 v = try operand_val(l, ins, &ins->src);
-        try store_reg(l, ins->dst.reg, ins->dst.size, v);
-        return 0;
-    }
-    case M_MOVSXD: {
-        u32 v = try operand_val(l, ins, &ins->src);
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to i32");
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = sext i32 {ir.ref_tmp(t)} to i64");
-        try store_reg(l, ins->dst.reg, 8, s);
-        return 0;
-    }
-    case M_CDQE: {
-        u32 v = try load_reg(l, RAX, 8);
-        u32 t = tnew(l);
-        try line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to i32");
-        u32 s = tnew(l);
-        try line(l, f"  {ir.ref_tmp(s)} = sext i32 {ir.ref_tmp(t)} to i64");
-        try store_reg(l, RAX, 8, s);
-        return 0;
-    }
-    case M_ADD:
-    case M_SUB:
-    case M_AND:
-    case M_OR:
-    case M_XOR:
-    case M_CMP:
-    case M_TEST:
-        try emit_alu(l, ins, ins->mnem);
-        return 0;
-    case M_INC:
-        try emit_incdec(l, ins, 1);
-        return 0;
-    case M_DEC:
-        try emit_incdec(l, ins, 0);
-        return 0;
-    case M_PUSH:
-        try emit_push(l, ins);
-        return 0;
-    case M_POP:
-        try emit_pop(l, ins);
-        return 0;
-    case M_SYSCALL:
-        try emit_syscall(l, ins);
-        return 0;
-    case M_NOP:
-        return 0;
-    case M_JMP: {
-        u64 target = (u64)ins->dst.disp;
-        try branch_to(l, target);
-        return 0;
-    }
-    case M_JCC: {
-        u32 cond = try jcc_cond(l, ins->cc);
-        try branch_cond(l, cond, (u64)ins->dst.disp, ins->addr + (u64)ins->len);
-        return 0;
-    }
-    case M_CALL: {
-        u64 target = (u64)ins->dst.disp;
-        Func *f = find_func_at(l, target);
-        if (f == 0)
-            return err(CALL, diag.at_insn("call target is not a lifted function entry",
-                                          ins->addr, ins->raw));
-        try line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
-        return 0;
-    }
-    case M_RET:
-        try line(l, "  ret void");
-        return 0;
-    default:
-        return err(CFG, diag.at_insn("internal: unhandled mnemonic", ins->addr, ins->raw));
-    }
-}
-
-static bool is_term(int mnem)
-{
-    return mnem == M_JMP || mnem == M_JCC || mnem == M_RET;
-}
+import x64.machine;
+import x64.lower;
 
 /* ---- one function -------------------------------------------------------- */
 
@@ -781,13 +54,14 @@ static void!error decode_function(Lifter *l, Func *f)
     l->ninsn = 0;
     while (pos < f->size) {
         if (l->ninsn >= MAX_INSNS)
-            return err(TOO_MANY,
+            return err(x64.machine.TOO_MANY,
                        diag.at_addr("function needs more instructions than MAX_INSNS", f->addr));
         Insn *ins = &l->insns[l->ninsn];
         try decode(code, off + pos, f->addr + pos, ins);
         if ((u64)ins->len > f->size - pos)
-            return err(FUNC_RANGE, diag.at_insn("instruction crosses the end of its function",
-                                               ins->addr, ins->raw));
+            return err(x64.machine.FUNC_RANGE,
+                       diag.at_insn("instruction crosses the end of its function",
+                                    ins->addr, ins->raw));
         l->leaders[l->ninsn] = 0;
         l->ninsn++;
         pos += (u64)ins->len;
@@ -797,19 +71,19 @@ static void!error decode_function(Lifter *l, Func *f)
 static void!error mark_leaders(Lifter *l, Func *f)
 {
     if (l->ninsn == 0)
-        return err(FUNC_RANGE,
+        return err(x64.machine.FUNC_RANGE,
                    diag.at_addr("function symbol has a size but no instructions", f->addr));
     l->leaders[0] = 1;
     u32 i = 0;
     while (i < l->ninsn) {
         Insn *ins = &l->insns[i];
-        if (is_term(ins->mnem) && i + 1 < l->ninsn)
+        if (x64.lower.is_term(ins->mnem) && i + 1 < l->ninsn)
             l->leaders[i + 1] = 1;
         if (ins->mnem == M_JMP || ins->mnem == M_JCC) {
             u64 target = (u64)ins->dst.disp;
-            isize idx = find_insn(l, target);
+            isize idx = x64.machine.find_insn(l, target);
             if (idx < 0)
-                return err(TARGET,
+                return err(x64.machine.TARGET,
                            diag.at_insn("branch target is outside this function", ins->addr,
                                         ins->raw));
             l->leaders[(u32)idx] = 1;
@@ -820,7 +94,8 @@ static void!error mark_leaders(Lifter *l, Func *f)
 
 static void!error emit_function(Lifter *l, Func *f)
 {
-    try line(l, f"define internal void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st) {{");
+    try ir.put(l->out, f"define internal void @x64_{ir.ref_hex(f->addr, 16)}");
+    try x64.machine.line(l, f"_{f->name}(ptr %st) {{");
     l->fr.tmp = 0;
     bool open = 0;
     u32 i = 0;
@@ -828,27 +103,28 @@ static void!error emit_function(Lifter *l, Func *f)
         Insn *ins = &l->insns[i];
         if (l->leaders[i]) {
             if (open)
-                try branch_to(l, ins->addr);
-            try line(l, f"{ir.ref_label(ins->addr)}:");
+                try x64.machine.branch_to(l, ins->addr);
+            try x64.machine.line(l, f"{ir.ref_label(ins->addr)}:");
             if (i == 0) {
-                l->fr.rip_p = tnew(l);
+                l->fr.rip_p = x64.machine.tnew(l);
                 try ir.put(l->out, f"  {ir.ref_tmp(l->fr.rip_p)} = getelementptr %x64.state,");
-                try line(l, " ptr %st, i32 0, i32 1");
-                l->fr.flg_p = tnew(l);
+                try x64.machine.line(l, " ptr %st, i32 0, i32 1");
+                l->fr.flg_p = x64.machine.tnew(l);
                 try ir.put(l->out, f"  {ir.ref_tmp(l->fr.flg_p)} = getelementptr %x64.state,");
-                try line(l, " ptr %st, i32 0, i32 2");
+                try x64.machine.line(l, " ptr %st, i32 0, i32 2");
             }
-            try line(l, f"  store i64 {ir.ref_u64(ins->addr)}, ptr {ir.ref_tmp(l->fr.rip_p)}");
+            try ir.put(l->out, f"  store i64 {ir.ref_u64(ins->addr)},");
+            try x64.machine.line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
             open = 1;
         }
-        try emit_insn(l, ins);
-        if (is_term(ins->mnem))
+        try x64.lower.emit_insn(l, ins);
+        if (x64.lower.is_term(ins->mnem))
             open = 0;
         i++;
     }
     if (open)
-        try emit_trap(l, f->addr + f->size);
-    try line(l, "}");
+        try x64.machine.emit_trap(l, f->addr + f->size);
+    try x64.machine.line(l, "}");
 }
 
 /* ---- module-level emission ----------------------------------------------- */
@@ -857,7 +133,7 @@ static void!error collect(Lifter *l)
 {
     Section *text = elf.text_section(l->elf);
     if (text == 0)
-        return err(NO_TEXT, diag.plain("ELF has no executable section to lift"));
+        return err(x64.machine.NO_TEXT, diag.plain("ELF has no executable section to lift"));
     u64 lo = text->addr;
     u64 hi = text->addr + text->size;
     l->nfunc = 0;
@@ -867,21 +143,21 @@ static void!error collect(Lifter *l)
         bool usable = s->type == x64.elf.STT_FUNC && s->size != 0
                       && s->value >= lo && s->value + s->size <= hi;
         if (usable) {
-            Func *dup = find_func_at(l, s->value);
+            Func *dup = x64.machine.find_func_at(l, s->value);
             if (dup == 0) {
                 if (l->nfunc >= MAX_FUNCS)
-                    return err(TOO_MANY, diag.plain("more functions than MAX_FUNCS"));
+                    return err(x64.machine.TOO_MANY, diag.plain("more functions than MAX_FUNCS"));
                 Func *f = &l->funcs[l->nfunc];
                 f->addr = s->value;
                 f->size = s->size;
-                sanitize(f->name, s->name, MAX_NAME);
+                x64.machine.sanitize(f->name, s->name, MAX_NAME);
                 l->nfunc++;
             }
         }
         i++;
     }
     if (l->nfunc == 0)
-        return err(NO_TEXT, diag.plain("no sized STT_FUNC symbol inside .text"));
+        return err(x64.machine.NO_TEXT, diag.plain("no sized STT_FUNC symbol inside .text"));
     /* Sorted symbols mean a simple overlap check; overlapping functions would
      * lift the same bytes twice with different labels. */
     i = 1;
@@ -889,7 +165,7 @@ static void!error collect(Lifter *l)
         Func *p = &l->funcs[i - 1];
         Func *c = &l->funcs[i];
         if (p->addr + p->size > c->addr)
-            return err(OVERLAP, diag.at_addr("overlapping function symbols", c->addr));
+            return err(x64.machine.OVERLAP, diag.at_addr("overlapping function symbols", c->addr));
         i++;
     }
     u32 j = 0;
@@ -900,34 +176,35 @@ static void!error collect(Lifter *l)
         }
         j++;
     }
-    return err(ENTRY,
+    return err(x64.machine.ENTRY,
                diag.at_addr("entry point is not the start of a sized function", l->elf->entry));
 }
 
 static void!error emit_declares(Lifter *l)
 {
-    try line(l, "declare i64 @__x64_syscall(i64, i64, i64, i64, i64, i64, i64)");
-    try line(l, "declare void @__x64_bad_addr(i64)");
-    try line(l, "declare void @__x64_trap(i64, i64)");
-    try line(l, "declare i8 @llvm.ctpop.i8(i8)");
+    try x64.machine.line(l, "declare i64 @__x64_syscall(i64, i64, i64, i64, i64, i64, i64)");
+    try x64.machine.line(l, "declare void @__x64_bad_addr(i64)");
+    try x64.machine.line(l, "declare void @__x64_trap(i64, i64)");
+    try x64.machine.line(l, "declare i8 @llvm.ctpop.i8(i8)");
     try ir.put(l->out, "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly,");
-    try line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
+    try x64.machine.line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
 }
 
 static void!error emit_globals(Lifter *l, const char *path)
 {
     Elf *e = l->elf;
-    try line(l, f"; x64lang M0 -- x86-64 machine code lifted to LLVM IR");
-    try line(l, f"; source: {path}");
+    try x64.machine.line(l, f"; x64lang M0 -- x86-64 machine code lifted to LLVM IR");
+    try x64.machine.line(l, f"; source: {path}");
     try ir.put(l->out, f"; guest image base 0x{ir.ref_hex(e->image_base, 8)}");
-    try line(l, f" size 0x{ir.ref_hex(e->image_size, 8)}");
-    try line(l, "; the emitted module is target independent: LLVM picks the host");
-    try line(l, "; backend (x86-64, wasm32, arm64, ...)");
-    try line(l, "");
-    try line(l, "%x64.state = type { [16 x i64], i64, i64 }");
-    try line(l, "");
-    try line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
-    try line(l, f"@x64_stack = global [{(int)STACK_SIZE} x i8] zeroinitializer, align 16");
+    try x64.machine.line(l, f" size 0x{ir.ref_hex(e->image_size, 8)}");
+    try x64.machine.line(l, "; the emitted module is target independent: LLVM picks the host");
+    try x64.machine.line(l, "; backend (x86-64, wasm32, arm64, ...)");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "%x64.state = type { [16 x i64], i64, i64 }");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
+    try ir.put(l->out, f"@x64_stack = global [{(int)STACK_SIZE} x i8]");
+    try x64.machine.line(l, " zeroinitializer, align 16");
 }
 
 static const char DIGITS[16] = "0123456789abcdef";
@@ -948,7 +225,8 @@ static void!error emit_blobs(Lifter *l)
         i++;
     }
     if (total > (u64)MAX_BLOB)
-        return err(TOO_BIG, diag.at_addr("loadable file bytes exceed MAX_BLOB for M0", total));
+        return err(x64.machine.TOO_BIG,
+                   diag.at_addr("loadable file bytes exceed MAX_BLOB for M0", total));
     i = 0;
     while (i < e->nseg) {
         Segment *s = &e->segs[i];
@@ -976,91 +254,95 @@ static void!error emit_blobs(Lifter *l)
 static void!error emit_load_image(Lifter *l)
 {
     Elf *e = l->elf;
-    try line(l, "");
-    try line(l, "define void @x64_load_image() {");
-    try line(l, "entry:");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "define void @x64_load_image() {");
+    try x64.machine.line(l, "entry:");
     u32 idx = 0;
     u32 i = 0;
     while (i < e->nseg) {
         Segment *s = &e->segs[i];
         if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
             u64 dst = s->vaddr - e->image_base;
-            u32 t = tnew(l);
+            u32 t = x64.machine.tnew(l);
             try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr [{(u64)e->image_size} x i8],");
-            try line(l, f" ptr @x64_mem, i64 0, i64 {ir.ref_u64(dst)}");
+            try x64.machine.line(l, f" ptr @x64_mem, i64 0, i64 {ir.ref_u64(dst)}");
             try ir.put(l->out, f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 {ir.ref_tmp(t)},");
-            try line(l, f" ptr align 1 @x64_img_{idx}, i64 {ir.ref_u64(s->filesz)}, i1 false)");
+            try ir.put(l->out, f" ptr align 1 @x64_img_{idx}, i64 {ir.ref_u64(s->filesz)},");
+            try x64.machine.line(l, " i1 false)");
             idx++;
         }
         i++;
     }
-    try line(l, "  ret void");
-    try line(l, "}");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
 }
 
 static void!error emit_addr(Lifter *l)
 {
     Elf *e = l->elf;
-    try line(l, "");
-    try line(l, "; guest address -> host pointer, or a diagnosed trap.");
-    try line(l, "; Image first, then the guest stack, then __x64_bad_addr.");
-    try line(l, "define ptr @x64_addr(i64 %addr) {");
-    try line(l, "entry:");
-    u32 off = tnew(l);
-    try line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(e->image_base)}");
-    u32 inimg = tnew(l);
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest address -> host pointer, or a diagnosed trap.");
+    try x64.machine.line(l, "; Image first, then the guest stack, then __x64_bad_addr.");
+    try x64.machine.line(l, "define ptr @x64_addr(i64 %addr) {");
+    try x64.machine.line(l, "entry:");
+    u32 off = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(e->image_base)}");
+    u32 inimg = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(inimg)} = icmp ult i64 {ir.ref_tmp(off)},");
-    try line(l, f" {ir.ref_u64(e->image_size)}");
-    try line(l, f"  br i1 {ir.ref_tmp(inimg)}, label %img, label %chk");
-    try line(l, "img:");
-    u32 p = tnew(l);
+    try x64.machine.line(l, f" {ir.ref_u64(e->image_size)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(inimg)}, label %img, label %chk");
+    try x64.machine.line(l, "img:");
+    u32 p = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr [{(u64)e->image_size} x i8],");
-    try line(l, f" ptr @x64_mem, i64 0, i64 {ir.ref_tmp(off)}");
-    try line(l, f"  ret ptr {ir.ref_tmp(p)}");
-    try line(l, "chk:");
-    u32 soff = tnew(l);
-    try line(l, f"  {ir.ref_tmp(soff)} = sub i64 %addr, 140737479966720");
-    u32 inst = tnew(l);
-    try line(l, f"  {ir.ref_tmp(inst)} = icmp ult i64 {ir.ref_tmp(soff)}, {(int)STACK_SIZE}");
-    try line(l, f"  br i1 {ir.ref_tmp(inst)}, label %stk, label %bad");
-    try line(l, "stk:");
-    u32 q = tnew(l);
+    try x64.machine.line(l, f" ptr @x64_mem, i64 0, i64 {ir.ref_tmp(off)}");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(p)}");
+    try x64.machine.line(l, "chk:");
+    u32 soff = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(soff)} = sub i64 %addr, 140737479966720");
+    u32 inst = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(inst)} = icmp ult i64 {ir.ref_tmp(soff)},");
+    try x64.machine.line(l, f" {(int)STACK_SIZE}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(inst)}, label %stk, label %bad");
+    try x64.machine.line(l, "stk:");
+    u32 q = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(q)} = getelementptr [{(int)STACK_SIZE} x i8],");
-    try line(l, f" ptr @x64_stack, i64 0, i64 {ir.ref_tmp(soff)}");
-    try line(l, f"  ret ptr {ir.ref_tmp(q)}");
-    try line(l, "bad:");
-    try line(l, "  call void @__x64_bad_addr(i64 %addr)");
-    try line(l, "  unreachable");
-    try line(l, "}");
+    try x64.machine.line(l, f" ptr @x64_stack, i64 0, i64 {ir.ref_tmp(soff)}");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(q)}");
+    try x64.machine.line(l, "bad:");
+    try x64.machine.line(l, "  call void @__x64_bad_addr(i64 %addr)");
+    try x64.machine.line(l, "  unreachable");
+    try x64.machine.line(l, "}");
 }
 
 static void!error emit_start(Lifter *l)
 {
     Func *f = l->entry_func;
     l->fr.tmp = 0;
-    try line(l, "");
-    try line(l, "; exported entry: run the guest image from its entry point and");
-    try line(l, "; report rax, which is where SysV exit status codes live.");
-    try line(l, "define i64 @_start() {");
-    try line(l, "entry:");
-    try line(l, "  %st = alloca %x64.state, align 8");
-    try line(l, "  store %x64.state zeroinitializer, ptr %st");
-    try line(l, "  call void @x64_load_image()");
-    u32 sp = tnew(l);
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; exported entry: run the guest image from its entry point and");
+    try x64.machine.line(l, "; report rax, which is where SysV exit status codes live.");
+    try x64.machine.line(l, "define i64 @_start() {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
+    try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
+    try x64.machine.line(l, "  call void @x64_load_image()");
+    u32 sp = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
-    try line(l, " i32 0, i32 0, i64 4");
+    try x64.machine.line(l, " i32 0, i32 0, i64 4");
     try ir.put(l->out, f"  store i64 {ir.ref_u64(140737479966720 + (u64)STACK_SIZE)},");
-    try line(l, f" ptr {ir.ref_tmp(sp)}");
-    u32 fl = tnew(l);
-    try line(l, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st, i32 0, i32 2");
-    try line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
-    try line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
-    u32 rax = tnew(l);
-    try line(l, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 0");
-    u32 v = tnew(l);
-    try line(l, f"  {ir.ref_tmp(v)} = load i64, ptr {ir.ref_tmp(rax)}");
-    try line(l, f"  ret i64 {ir.ref_tmp(v)}");
-    try line(l, "}");
+    try x64.machine.line(l, f" ptr {ir.ref_tmp(sp)}");
+    u32 fl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 2");
+    try x64.machine.line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
+    try x64.machine.line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
+    u32 rax = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state,");
+    try x64.machine.line(l, " ptr %st, i32 0, i32 0, i64 0");
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(v)} = load i64, ptr {ir.ref_tmp(rax)}");
+    try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(v)}");
+    try x64.machine.line(l, "}");
 }
 
 void!error lift(Elf *e, ir.Buf *out, const char *path)
@@ -1079,7 +361,7 @@ void!error lift(Elf *e, ir.Buf *out, const char *path)
             free(l.insns);
         if (l.leaders != 0)
             free(l.leaders);
-        return err(OOM, diag.plain("out of memory for the lifter"));
+        return err(x64.machine.OOM, diag.plain("out of memory for the lifter"));
     }
     defer free(l.funcs);
     defer free(l.insns);
@@ -1102,28 +384,12 @@ void!error lift(Elf *e, ir.Buf *out, const char *path)
 
 /* ---- tests ---------------------------------------------------------------
  *
- * The first test is a pure unit test. The second is the module's boundary
- * test: it lifts a real ELF end to end and checks the shape of the IR. It
- * needs build/fixtures/hello, which tests/run.sh builds before running the
- * module tests; without it the error message says so instead of passing
- * silently.
+ * The fixture test is this module's boundary test: it lifts a real ELF end to
+ * end and checks the shape of the IR. It needs build/fixtures/hello, which
+ * tests/run.sh builds before running the module tests; without it the error
+ * message says so instead of passing silently. The error-segment test guards
+ * the ids of x64.machine, which is where the lifter's error codes now live.
  */
-
-test "符号名净化成合法 LLVM 标识符" {
-    char a[32] = {0};
-    char b[32] = {0};
-    char c[32] = {0};
-    x64.lift.sanitize(a, "puts@plt", 32);
-    if (strcmp(a, "puts_plt") != 0)
-        return err(1, "an '@' must become '_'");
-    x64.lift.sanitize(b, "", 32);
-    if (strcmp(b, "f") != 0)
-        return err(2, "an empty name must fall back to 'f'");
-    x64.lift.sanitize(c, "_start.1", 32);
-    if (strcmp(c, "_start.1") != 0)
-        return err(3, "'.' and digits are legal and must be kept");
-    return 0;
-}
 
 test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
     Elf e = {0};
@@ -1166,18 +432,18 @@ test "错误码段跨模块不重叠，且模块内序号连续" {
     int elf_trunc = (int)x64.elf.TRUNCATED;
     int dec_trunc = (int)x64.decode.TRUNCATED;
     int ir_oom = (int)x64.ir.OOM;
-    int lift_oom = (int)x64.lift.OOM;
-    int lift_bad = (int)x64.lift.BAD_SYM;
+    int mach_oom = (int)x64.machine.OOM;
+    int mach_bad = (int)x64.machine.BAD_SYM;
     if (elf_trunc != elf_io + 1)
         return err(1, "ordinals inside one module must stay consecutive");
-    if (lift_bad != lift_oom + 11)
-        return err(2, "x64.lift ordinals shifted: append new codes at the end");
-    if (elf_io == dec_trunc || elf_io == ir_oom || dec_trunc == lift_oom)
+    if (mach_bad != mach_oom + 11)
+        return err(2, "x64.machine ordinals shifted: append new codes at the end");
+    if (elf_io == dec_trunc || elf_io == ir_oom || dec_trunc == mach_oom)
         return err(3, "two modules must never share an error id");
     /* OK is the only id that may be zero: err(0) would look like success. */
-    if (x64.elf.OK != 0 || x64.decode.OK != 0 || x64.ir.OK != 0 || x64.lift.OK != 0)
+    if (x64.elf.OK != 0 || x64.decode.OK != 0 || x64.ir.OK != 0 || x64.machine.OK != 0)
         return err(4, "every module's OK must be zero");
-    if (elf_io == 0 || lift_oom == 0 || dec_trunc == 0)
+    if (elf_io == 0 || mach_oom == 0 || dec_trunc == 0)
         return err(5, "error ids must not be zero");
     return 0;
 }
