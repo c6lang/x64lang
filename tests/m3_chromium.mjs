@@ -22,6 +22,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
     existsSync,
     mkdirSync,
+    mkdtempSync,
     readFileSync,
     rmSync,
     symlinkSync,
@@ -444,8 +445,10 @@ function chromiumStatus() {
 
 async function launchChromium(command) {
     mkdirSync(WORK, { recursive: true });
-    const userDataDir = join(WORK, 'chrome');
-    mkdirSync(userDataDir, { recursive: true });
+    /* A fresh profile per launch. Reusing one directory leaves Chromium's
+     * SingletonLock/SingletonSocket behind; when that lock names a pid that is
+     * gone the next launch silently exits before writing DevToolsActivePort. */
+    const userDataDir = mkdtempSync(join(WORK, 'chrome-'));
     const portFile = join(userDataDir, 'DevToolsActivePort');
     rmSync(portFile, { force: true });
 
@@ -469,6 +472,7 @@ async function launchChromium(command) {
     const page = {
         child,
         portFile,
+        userDataDir,
         logs: { stdout: '', stderr: '' },
         exited: false,
     };
@@ -855,6 +859,13 @@ async function runParity() {
             await stopChromium(page);
             liveChrome = null;
             console.log(`ok: chromium stopped (pid ${page.child.pid})`);
+        }
+        if (page !== null && typeof page.userDataDir === 'string') {
+            try {
+                rmSync(page.userDataDir, { recursive: true, force: true, maxRetries: 3 });
+            } catch {
+                /* Best effort: a stray profile directory must not fail the run. */
+            }
         }
         await serving.close();
     }

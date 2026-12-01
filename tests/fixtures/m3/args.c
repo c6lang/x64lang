@@ -18,6 +18,12 @@
  * makes createRuntime() build the same stack, so the same text must come out
  * of the gcc reference, the lifted native build and the lifted wasm build.
  *
+ * -DM3_DUMP_RSP builds the second, minimal program used by tests/run.sh L36
+ * (docs/m3-design.md §8.4): it prints the initial rsp as 16 hex digits and
+ * returns the known status 42, so the legacy path's M2 constant
+ * 0x7fffff810000 is visible from inside the guest without a debugger. The
+ * default build keeps the argv/env/stdin output above byte-for-byte.
+ *
  * build: gcc -nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
  *            -fno-stack-protector -fcf-protection=none -fno-pic
  */
@@ -109,6 +115,31 @@ __attribute__((naked, noreturn)) void _start(void)
         "syscall\n");
 }
 
+#ifdef M3_DUMP_RSP
+/* L36: the initial rsp as 16 hex digits, then the known status 42. Shifts are
+ * enough, so the fixture needs no division and stays inside the M1 subset. */
+static void write_hex(unsigned long v)
+{
+    static const char hex[] = "0123456789abcdef";
+    char buf[17];
+    int shift = 60;
+    int i = 0;
+
+    while (shift >= 0) {
+        buf[i++] = hex[(v >> shift) & 0xfUL];
+        shift -= 4;
+    }
+    buf[i++] = '\n';
+    write_all(buf, 17);
+}
+
+long m3_main(unsigned long *sp)
+{
+    write_str("rsp=");
+    write_hex((unsigned long)sp);
+    return 42;
+}
+#else
 long m3_main(unsigned long *sp)
 {
     unsigned long argc = sp[0];
@@ -150,3 +181,4 @@ long m3_main(unsigned long *sp)
     write_str("\n");
     return 0;
 }
+#endif

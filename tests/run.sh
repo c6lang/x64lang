@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# tests/run.sh -- the acceptance test for M2 (multi-module / DSO programs).
+# tests/run.sh -- the acceptance test for M3 (browser / Node productisation).
 #
 # It builds the M1 x86-64 fixtures and the M2 DSO/main fixtures, builds the
 # front end, runs the c6 unit tests, lifts the fixtures, links the lifted IR
@@ -8,14 +8,17 @@
 # compares the guest's observable results: stdout bytes, exit codes and
 # diagnostics. The M1 single-module legs are unchanged; the M2 legs add DSOs,
 # cross-module calls, indirect control flow, dlopen/dlsym/dlclose, the SMC
-# diagnostics and the linker's negative cases. Unsupported reachable input is
-# refused with an address; unsupported dead code does not block a lift. Every
-# step is a real command on real files: nothing here inspects expected text
-# that the front end did not produce.
+# diagnostics and the linker's negative cases; the M3 legs L20-L36 then wire
+# in the package surface, the public/worker APIs, Chromium parity, the caches,
+# the budgets and the legacy rsp contract (docs/m3-design.md §8.1-§8.6).
+# Unsupported reachable input is refused with an address; unsupported dead
+# code does not block a lift. Every step is a real command on real files:
+# nothing here inspects expected text that the front end did not produce.
 #
-#   ./tests/run.sh          # exit 0 and "PASS: x64lang M2"
+#   ./tests/run.sh          # exit 0 and last line "PASS: x64lang M3"
 #
 # tools can be overridden: C6C=... CLANG=... GCC=... NODE=... LOCK=...
+#                            X64LANG_CHROMIUM=...
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -24,14 +27,31 @@ CLANG=${CLANG:-clang}
 GCC=${GCC:-gcc}
 NODE=${NODE:-node}
 LOCK=${LOCK:-/tmp/x64lang-verify.lock}
+# L25 uses Chromium; every other M3 leg is browser-free (§8.5). A missing
+# chromium is the one skip M3 allows, but the distro path is tried before
+# declaring it missing. An explicit X64LANG_CHROMIUM is never overridden.
+if [ -z "${X64LANG_CHROMIUM:-}" ]; then
+    X64LANG_CHROMIUM=chromium
+    if ! command -v "$X64LANG_CHROMIUM" >/dev/null 2>&1 \
+            && [ -x /usr/bin/chromium ]; then
+        X64LANG_CHROMIUM=/usr/bin/chromium
+    fi
+fi
+export C6C CLANG GCC NODE LOCK X64LANG_CHROMIUM
 
 BUILD=build
 FIXTURES="$BUILD/fixtures"
 EXPECTED=tests/expected
+# docs/m3-design.md §8.1: every temporary file lives under build/tmp, never in
+# a hardcoded /tmp, so a full host /tmp cannot turn c6c's writes into short
+# copies. $PWD is the repository root after the cd above.
+TMPDIR="$PWD/$BUILD/tmp"
+export TMPDIR
 FAILED=0
+OKS=0
 
 say() { printf '\n== %s\n' "$*"; }
-ok()  { printf 'ok: %s\n' "$*"; }
+ok()  { printf 'ok: %s\n' "$*"; OKS=$((OKS + 1)); }
 bad() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
 # skip: is for a leg the host toolchain genuinely cannot produce (no opt, no
 # TLS relocation, no DT_RELR) or for a native reference the fixture design
@@ -65,10 +85,34 @@ command -v "$CLANG" >/dev/null || { echo "missing clang"; exit 1; }
 command -v "$GCC"   >/dev/null || { echo "missing gcc"; exit 1; }
 command -v "$NODE"  >/dev/null || { echo "missing node"; exit 1; }
 command -v sha256sum >/dev/null || { echo "missing sha256sum"; exit 1; }
+# npm is an M3 requirement (L20/L21 pack and import the real tarball, L30
+# measures it); the M1/M2 legs do not use it.
+command -v npm >/dev/null || { echo "missing npm"; exit 1; }
 [ -x "$C6C" ] || { echo "missing c6c at $C6C (set C6C=...)"; exit 1; }
 [ -x scripts/build-wasm.sh ] || { echo "missing scripts/build-wasm.sh"; exit 1; }
 
-mkdir -p "$BUILD" "$FIXTURES"
+mkdir -p "$BUILD" "$FIXTURES" "$TMPDIR"
+
+# The verdict reports how many ok: lines the whole run printed, which includes
+# the evidence lines of the child harnesses (tests/run_host.mjs prints two or
+# three per M1 wasm leg: the M1/M2 baseline is 172 ok lines, not 159). Tee the
+# transcript under build/ so the count is exact without touching a single M1 or
+# M2 assertion; fd 3 keeps the caller's stdout for the final verdict.
+#
+# The tee is a FIFO plus a background tee, not bash process substitution: this
+# file must still parse under `sh -n`, and a redirect that dash cannot parse is
+# a gate failure even though the shebang is bash.
+GATE_LOG="$BUILD/gate-transcript.log"
+GATE_FIFO="$BUILD/gate-transcript.fifo"
+exec 3>&1
+rm -f "$GATE_FIFO"
+if mkfifo "$GATE_FIFO"; then
+    tee "$GATE_LOG" <"$GATE_FIFO" >&3 &
+    exec >"$GATE_FIFO" 2>&1
+else
+    # No FIFO: fall back to the log alone; the verdict still reads it back.
+    exec >"$GATE_LOG" 2>&1
+fi
 
 # --- 1. x86-64 fixtures ----------------------------------------------------
 # The fixtures are ordinary C with inline syscalls: no libc, static, non-PIE,
@@ -1265,7 +1309,601 @@ else
     bad "--dump-symbols does not carry the per-module prefixes"
 fi
 
+# ===========================================================================
+# M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
+# unchanged and the M2 legs above are unchanged: every new failure also sets
+# FAILED=1, so M3 cannot pass while M1 or M2 is red.
+#
+#   L20  npm pack twice: byte-identical tarball with no src/tests/docs
+#   L21  unpack into node_modules: import 'x64lang/api' and 'x64lang'
+#   L22  m3_api.sh: the main-thread API surface
+#   L23  m3_args.sh: the native / process / legacy initial stack
+#   L24  m3_worker.sh: the Node Worker protocol
+#   L25  m3_chromium.sh: Chromium Worker parity (missing browser is a skip)
+#   L26  m3_panel.sh: structured badcall / smc trap records
+#   L27  m3_panel.sh: the lift-time badop adds only " in <symbol>"
+#   L28  m3_notice.sh: --notice / --help / --version and NOTICE sync
+#   L29  m3_cache.sh + m3_wasm_cache.sh: the lift and wasm caches
+#   L30  budget.mjs: the §7.8 size and cold-start budgets
+#   L31  ABI mismatch is readable and an M2-era IR still runs
+#   L32  determinism: identical bytes, status and truncation across runs
+#   L33  negative argv and sink inputs fail closed
+#   L34  dispose / AbortSignal / timeoutMs leave no pending work
+#   L35  package fields + LICENSE / NOTICE
+#   L36  legacy rsp == 140737480032256 and native argc == 1
+# ===========================================================================
+M12_SKIPS=$skips
+M3LOG="$BUILD/m3-gate"
+lock rm -rf "$M3LOG"
+lock mkdir -p "$M3LOG"
+
+# m3_narrow <leg> <script> <pass-line>: run one narrow M3 acceptance script
+# under the inherited flock, assert its exact PASS line, and count the ok/skip
+# lines it printed. The log stays under build/m3-gate; a failure dumps its
+# tail. A script that exits 0 without its PASS line is a failure, never a pass.
+m3_narrow() {
+    local leg=$1 script=$2 pass=$3
+    local log="$M3LOG/L$leg-$(basename "$script" .sh).log"
+    local nskips
+    if lock ./"$script" >"$log" 2>&1; then
+        if ! grep -qx "$pass" "$log"; then
+            bad "L$leg $script exited 0 without '$pass' (log: $log)"
+            return 1
+        fi
+        ok "L$leg $script: $pass ($(grep -c '^ok:' "$log") ok lines)"
+        # The narrow scripts own their optional skip rules; surface and count
+        # them so the final "N ok, M skip" cannot hide one (§8.6).
+        nskips=$(grep -c '^skip:' "$log" || true)
+        if [ "${nskips:-0}" -gt 0 ]; then
+            grep '^skip:' "$log"
+            skips=$((skips + nskips))
+        fi
+        return 0
+    fi
+    tail -40 "$log"
+    bad "L$leg $script failed (log: $log)"
+    return 1
+}
+
+# m3_evidence <leg> <description> <log> <exact line>: assert one line that the
+# narrow harness printed. m3_api and m3_stream keep their per-check output in
+# their WORK log rather than the script's stdout, so the gate reads the same
+# evidence file the narrow test wrote; no assertion is synthesised here.
+m3_evidence() {
+    local leg=$1 what=$2 log=$3 line=$4
+    if grep -Fqx -- "$line" "$log" 2>/dev/null; then
+        ok "L$leg $what: ${line#ok: }"
+    else
+        bad "L$leg $what: missing '$line' in $log"
+    fi
+}
+
+# --- L20: reproducible tarball with no sources -----------------------------
+say "M3 L20: npm pack twice is byte-identical and ships no src/tests/docs"
+M3_PACK_A="$M3LOG/pack-a"
+M3_PACK_B="$M3LOG/pack-b"
+mkdir -p "$M3_PACK_A" "$M3_PACK_B"
+
+# m3_npm_pack <destination>: the same offline, script-free pack that
+# tests/budget.mjs performs. The cache is pinned under $TMPDIR, so no
+# user-home state is read and no network is available.
+m3_npm_pack() {
+    lock env npm_config_cache="$TMPDIR/npm-cache" \
+        npm_config_offline=true npm_config_prefer_offline=true \
+        npm_config_audit=false npm_config_fund=false \
+        npm_config_update_notifier=false npm_config_loglevel=error \
+        npm pack --json --pack-destination "$1" --ignore-scripts
+}
+m3_tgz_a=""
+m3_tgz_b=""
+if m3_npm_pack "$M3_PACK_A" >"$M3LOG/pack-a.json" 2>"$M3LOG/pack-a.err"; then
+    m3_tgz_a=$(find "$M3_PACK_A" -maxdepth 1 -name '*.tgz' -print -quit)
+    if [ -n "$m3_tgz_a" ]; then
+        ok "L20 the first npm pack produced $(basename "$m3_tgz_a")"
+    else
+        bad "L20 the first npm pack produced no tarball"
+    fi
+else
+    cat "$M3LOG/pack-a.err"
+    bad "L20 the first npm pack failed"
+fi
+if m3_npm_pack "$M3_PACK_B" >"$M3LOG/pack-b.json" 2>"$M3LOG/pack-b.err"; then
+    m3_tgz_b=$(find "$M3_PACK_B" -maxdepth 1 -name '*.tgz' -print -quit)
+    if [ -n "$m3_tgz_b" ]; then
+        ok "L20 the second npm pack produced $(basename "$m3_tgz_b")"
+    else
+        bad "L20 the second npm pack produced no tarball"
+    fi
+else
+    cat "$M3LOG/pack-b.err"
+    bad "L20 the second npm pack failed"
+fi
+if [ -n "$m3_tgz_a" ] && [ -n "$m3_tgz_b" ]; then
+    if cmp -s "$m3_tgz_a" "$m3_tgz_b"; then
+        ok "L20 two packs are byte-identical ($(stat -c %s "$m3_tgz_a") bytes)"
+    else
+        bad "L20 two packs into different directories differ"
+    fi
+    m3_sha_a=$(sha256sum "$m3_tgz_a" | awk '{print $1}')
+    m3_sha_b=$(sha256sum "$m3_tgz_b" | awk '{print $1}')
+    if [ "$m3_sha_a" = "$m3_sha_b" ]; then
+        ok "L20 the tarball sha256 is $m3_sha_a on both packs"
+    else
+        bad "L20 the tarball sha256 differs: $m3_sha_a vs $m3_sha_b"
+    fi
+    if tar -tzf "$m3_tgz_a" >"$M3LOG/tar-list.txt" 2>"$M3LOG/tar.err"; then
+        if grep -qE '^package/(src|tests|docs|scripts|build)/' \
+                "$M3LOG/tar-list.txt"; then
+            grep -nE '^package/(src|tests|docs|scripts|build)/' \
+                "$M3LOG/tar-list.txt" | head -5
+            bad "L20 the tarball ships a source/test/doc tree"
+        else
+            ok "L20 the tarball ships no src/, tests/, docs/, scripts/ or build/"
+        fi
+        if grep -q 'node_modules' "$M3LOG/tar-list.txt"; then
+            bad "L20 the tarball leaks node_modules"
+        else
+            ok "L20 the tarball has no node_modules member"
+        fi
+        m3_missing=""
+        for m3_member in package/package.json package/js/api.mjs package/LICENSE \
+                package/NOTICE wasm/x64_runtime.c; do
+            case "$m3_member" in
+            wasm/*) m3_member="package/$m3_member" ;;
+            esac
+            grep -Fqx "$m3_member" "$M3LOG/tar-list.txt" \
+                || m3_missing="$m3_missing $m3_member"
+        done
+        if [ -z "$m3_missing" ]; then
+            ok "L20 the tarball carries package.json, js/api.mjs, LICENSE, NOTICE and the runtime"
+        else
+            bad "L20 the tarball is missing:$m3_missing"
+        fi
+    else
+        cat "$M3LOG/tar.err"
+        bad "L20 tar -tzf cannot list the tarball"
+    fi
+else
+    bad "L20 cannot compare the tarballs: a pack is missing"
+fi
+
+# --- L21: the packed package imports with zero dependencies -----------------
+say "M3 L21: the tarball imports as a zero-dependency package"
+M3_PKG="$M3LOG/pkg"
+if [ -n "$m3_tgz_a" ]; then
+    rm -rf "$M3_PKG"
+    mkdir -p "$M3_PKG/node_modules"
+    if tar -xzf "$m3_tgz_a" -C "$M3_PKG/node_modules" \
+            && mv "$M3_PKG/node_modules/package" "$M3_PKG/node_modules/x64lang"; then
+        ok "L21 extracted the tarball into a temporary node_modules/x64lang"
+    else
+        bad "L21 cannot extract the tarball into node_modules/x64lang"
+    fi
+    cat >"$M3_PKG/check_imports.mjs" <<'PACKAGE_MJS_EOF'
+/* SPDX-License-Identifier: MIT */
+/* Generated by tests/run.sh L21: import the packed package the way a user
+ * does (docs/m3-design.md §3.1-§3.3, §8.4 L21). */
+import { readFileSync, readdirSync } from 'node:fs';
+
+import * as api from 'x64lang/api';
+import * as root from 'x64lang';
+
+const WANTED = {
+    createRuntime: 'function',
+    createWorkerRuntime: 'function',
+    createNodeWorkerFactory: 'function',
+    createBrowserWorkerFactory: 'function',
+    workerUrl: 'object',
+    X64Exit: 'function',
+    X64TrapError: 'function',
+    X64HostError: 'function',
+};
+let failed = 0;
+
+function check(condition, text) {
+    if (condition) {
+        console.log(`check: ${text}`);
+    } else {
+        console.error(`FAIL: ${text}`);
+        failed += 1;
+    }
+}
+
+for (const [label, exports] of [['x64lang/api', api], ['x64lang', root]]) {
+    for (const [name, kind] of Object.entries(WANTED))
+        check(typeof exports[name] === kind, `${label} exports ${name} (${kind})`);
+}
+check(root.createRuntime === api.createRuntime,
+    'the root and /api entries share one createRuntime');
+const pkg = JSON.parse(readFileSync(
+    new URL('./node_modules/x64lang/package.json', import.meta.url), 'utf8'));
+check(pkg.dependencies !== undefined && Object.keys(pkg.dependencies).length === 0,
+    'the packed package declares zero runtime dependencies');
+check(pkg.devDependencies !== undefined
+    && Object.keys(pkg.devDependencies).length === 0,
+    'the packed package declares zero dev dependencies');
+let nested = [];
+try {
+    nested = readdirSync(new URL('./node_modules/x64lang/node_modules',
+        import.meta.url));
+} catch {
+    nested = [];
+}
+check(nested.length === 0, 'the packed package carries no nested node_modules');
+if (failed !== 0)
+    process.exit(1);
+console.log('PASS: package imports');
+PACKAGE_MJS_EOF
+    if lock "$NODE" "$M3_PKG/check_imports.mjs" >"$M3LOG/L21-imports.log" 2>&1 \
+            && grep -qx 'PASS: package imports' "$M3LOG/L21-imports.log"; then
+        ok "L21 import('x64lang/api') and import('x64lang') expose the documented surface"
+    else
+        cat "$M3LOG/L21-imports.log"
+        bad "L21 the packed package does not import"
+    fi
+else
+    bad "L21 no tarball from L20 to import"
+fi
+
+# --- L22: the main-thread API and streaming --------------------------------
+# m3_stream.sh is the M3-4 half of the same API card; its harness log is the
+# evidence L32/L33/L34 assert below.
+say "M3 L22: the main-thread API and streaming"
+m3_narrow 22 tests/m3_api.sh 'PASS: m3 api'
+m3_narrow 22 tests/m3_stream.sh 'PASS: m3 stream'
+
+# --- L23: the native / process / legacy initial stack ----------------------
+say "M3 L23: the initial stack (native / process / legacy)"
+m3_narrow 23 tests/m3_args.sh 'PASS: m3 args'
+
+# --- L24: the Node Worker protocol -----------------------------------------
+say "M3 L24: the Node Worker protocol"
+m3_narrow 24 tests/m3_worker.sh 'PASS: m3 worker'
+
+# --- L25: Chromium Worker parity (the one allowed M3 skip) -----------------
+say "M3 L25: Chromium Worker parity"
+M3_CHROMIUM_LOG="$M3LOG/L25-m3_chromium.log"
+if command -v "$X64LANG_CHROMIUM" >/dev/null 2>&1; then
+    m3_have_chromium=1
+else
+    m3_have_chromium=0
+fi
+# Chromium keeps its process-singleton socket in $TMPDIR, and Linux caps
+# sun_path at 107 bytes. In a deep worktree the gate's $TMPDIR plus Chromium's
+# ~45-byte ".org.chromium.Chromium.XXXXXX/SingletonSocket" suffix exceeds that,
+# and every launch dies with SIGTRAP before DevToolsActivePort. $TMPDIR exists
+# for c6c's file writes (§8.1), not for the browser, so only when the path is
+# too long unset it for this leg and let Chromium use the host default. The
+# shared checkout's shorter path keeps $TMPDIR.
+m3_chromium_cmd="./tests/m3_chromium.sh"
+if [ $(( ${#TMPDIR} + 45 )) -gt 107 ]; then
+    m3_chromium_cmd="env -u TMPDIR ./tests/m3_chromium.sh"
+fi
+if lock $m3_chromium_cmd >"$M3_CHROMIUM_LOG" 2>&1; then
+    if ! grep -qx 'PASS: m3 chromium' "$M3_CHROMIUM_LOG"; then
+        bad "L25 tests/m3_chromium.sh exited 0 without 'PASS: m3 chromium'"
+    elif [ "$m3_have_chromium" -eq 0 ]; then
+        # §8.5: a genuinely missing browser is a counted skip, not a pass.
+        skip "L25 Chromium is not installed ($X64LANG_CHROMIUM); \
+the offline server checks passed"
+    elif grep -q '^skip: chromium not found' "$M3_CHROMIUM_LOG"; then
+        bad "L25 Chromium is on PATH but the parity leg skipped it"
+    else
+        ok "L25 tests/m3_chromium.sh: PASS: m3 chromium \
+($(grep -c '^ok:' "$M3_CHROMIUM_LOG") ok lines)"
+        m3_evidence 25 "Chromium parity" "$M3_CHROMIUM_LOG" \
+            'ok: the Chromium Worker result is byte-identical to Node'
+    fi
+else
+    tail -40 "$M3_CHROMIUM_LOG"
+    bad "L25 tests/m3_chromium.sh failed (present but broken is a failure)"
+fi
+
+# --- L26: structured trap records ------------------------------------------
+say "M3 L26: structured badcall / smc trap records"
+m3_narrow 26 tests/m3_panel.sh 'PASS: m3 panel'
+m3_evidence 26 "badcall reason" "$M3LOG/L26-m3_panel.log" \
+    'ok: where is 0xdeadbeef'
+m3_evidence 26 "record kind" "$M3LOG/L26-m3_panel.log" \
+    'ok: the record kind is trap'
+m3_evidence 26 "smc panel" "$M3LOG/L26-m3_panel.log" \
+    'ok: the panel has the write line and exit 132'
+
+# --- L27: lift-time badop appends the symbol -------------------------------
+say "M3 L27: lift-time badop appends ' in <symbol>'"
+m3_evidence 27 "badop symbol" "$M3LOG/L26-m3_panel.log" \
+    'ok: the appended symbol is _start'
+m3_evidence 27 "badop bytes" "$M3LOG/L26-m3_panel.log" \
+    'ok: the unsupported byte list is still [06]'
+m3_evidence 27 "badop text" "$M3LOG/L26-m3_panel.log" \
+    "ok: the error is byte-identical to the M1 line plus ' in _start'"
+
+# --- L28: the notice / help / version surface ------------------------------
+say "M3 L28: --notice / --help / --version"
+m3_narrow 28 tests/m3_notice.sh 'PASS: m3 notice'
+
+# --- L29: the lift cache and the Node wasm cache ---------------------------
+say "M3 L29: the lift cache and the Node wasm cache"
+m3_narrow 29 tests/m3_cache.sh 'PASS: m3 cache'
+m3_narrow 29 tests/m3_wasm_cache.sh 'PASS: m3 wasm cache'
+
+# --- L30: the §7.8 budgets -------------------------------------------------
+say "M3 L30: the §7.8 size and cold-start budgets"
+if lock "$NODE" tests/budget.mjs "$PWD" "$PWD/$BUILD" \
+        >"$M3LOG/L30-budget.log" 2>&1 \
+        && grep -qx 'PASS: m3 budget' "$M3LOG/L30-budget.log"; then
+    ok "L30 tests/budget.mjs: PASS: m3 budget \
+($(grep -c '^ok:' "$M3LOG/L30-budget.log") budget checks)"
+else
+    tail -40 "$M3LOG/L30-budget.log"
+    bad "L30 tests/budget.mjs failed or lost its PASS line"
+fi
+
+# --- L31: An ABI mismatch is readable and an M2-era IR still runs ----------
+say "M3 L31: an ABI mismatch is readable and an M2-era IR still runs"
+m3_evidence 31 "M2-era IR" "$M3LOG/L26-m3_panel.log" \
+    'ok: the M2-era wasm still runs and exits 0'
+m3_evidence 31 "M2-era stdout" "$M3LOG/L26-m3_panel.log" \
+    'ok: the M2-era wasm stdout is unchanged'
+m3_evidence 31 "runtime ABI" "$M3LOG/L26-m3_panel.log" \
+    'ok: the M3 runtime still reports ABI 3'
+cat >"$M3LOG/abi3.c" <<'ABI3_C_EOF'
+/* SPDX-License-Identifier: MIT */
+/* Generated by tests/run.sh L31: program ABI 3 against runtime ABI 2. */
+int x64_program_abi(void) { return 3; }
+int x64_runtime_abi(void) { return 2; }
+int _start(void) { return 0; }
+ABI3_C_EOF
+m3_abi_ready=0
+if lock "$CLANG" --target=wasm32 -O1 -nostdlib -Wl,--no-entry \
+        -Wl,--export=_start -Wl,--export=x64_program_abi \
+        -Wl,--export=x64_runtime_abi -Wl,--export-memory \
+        "$M3LOG/abi3.c" -o "$M3LOG/abi3.wasm" \
+        >"$M3LOG/abi3-build.log" 2>&1; then
+    ok "L31 built the program-ABI-3 / runtime-ABI-2 wasm"
+    m3_abi_ready=1
+else
+    cat "$M3LOG/abi3-build.log"
+    bad "L31 cannot build the ABI-mismatch wasm"
+fi
+cat >"$M3LOG/L31-abi.mjs" <<'ABI_MJS_EOF'
+/* SPDX-License-Identifier: MIT */
+/* Generated by tests/run.sh L31: drive the ABI gate in js/core.mjs. */
+import { readFileSync } from 'node:fs';
+
+import { createRuntime, X64HostError } from '../../js/api.mjs';
+
+const [wasmPath] = process.argv.slice(2);
+const err = [];
+const runtime = await createRuntime({
+    wasm: readFileSync(wasmPath),
+    stdout: { write() {} },
+    stderr: { write(bytes) { err.push(Buffer.from(bytes)); } },
+});
+const result = await runtime.run();
+const text = Buffer.concat(err).toString('utf8');
+let failed = 0;
+
+function check(condition, label) {
+    if (condition) {
+        console.log(`check: ${label}`);
+    } else {
+        console.error(`FAIL: ${label}`);
+        failed += 1;
+    }
+}
+
+check(result.exitCode === 1, 'the ABI mismatch exits 1');
+check(result.error instanceof X64HostError && result.error.code === 'abi',
+    'the error is X64HostError code=abi');
+check(text.includes('this wasm was built for runtime ABI 3'),
+    'stderr names program ABI 3 against runtime ABI 2');
+check(text.includes('rebuild it with scripts/build-wasm.sh'),
+    'stderr carries the rebuild hint');
+if (failed !== 0)
+    process.exit(1);
+console.log('PASS: abi mismatch');
+ABI_MJS_EOF
+if [ "$m3_abi_ready" -eq 1 ]; then
+    if lock "$NODE" "$M3LOG/L31-abi.mjs" "$M3LOG/abi3.wasm" \
+            >"$M3LOG/L31-abi.log" 2>&1 \
+            && grep -qx 'PASS: abi mismatch' "$M3LOG/L31-abi.log"; then
+        ok "L31 the ABI mismatch is X64HostError code=abi with the rebuild hint"
+    else
+        cat "$M3LOG/L31-abi.log"
+        bad "L31 the ABI mismatch is not the documented error"
+    fi
+fi
+
+# --- L32: determinism ------------------------------------------------------
+say "M3 L32: determinism across runs and lifts"
+m3_evidence 32 "stream determinism" "$BUILD/m3-stream/stream_main.log" \
+    'ok: two fresh runtimes produce identical stdout, stderr and exitCode'
+m3_evidence 32 "stable truncation" "$BUILD/m3-stream/stream_main.log" \
+    'ok: truncated flags are stable across runs'
+m3_evidence 32 "deterministic lift" "$M3LOG/L26-m3_panel.log" \
+    'ok: two lifts of the same ELF are byte-identical'
+m3_evidence 32 "cross-engine argv" "$M3LOG/L23-m3_args.log" \
+    'ok: native fallback output is byte-for-byte the gcc argv=[x64lang] output'
+
+# --- L33: negative argv and sink inputs fail closed ------------------------
+say "M3 L33: negative argv and sink inputs fail closed"
+m3_evidence 33 "argv validation" "$M3LOG/L23-m3_args.log" \
+    'ok: 13 validation cases, 0 failures'
+m3_evidence 33 "argv budget" "$M3LOG/L23-m3_args.log" \
+    'ok: argc257: fail closed with exit 1'
+m3_evidence 33 "NUL argv" "$M3LOG/L23-m3_args.log" \
+    'ok: nulInside: fail closed with exit 1'
+m3_evidence 33 "bad stdout" "$BUILD/m3-api/api_main.log" \
+    'ok: a non-sink stdout is rejected (code=options)'
+m3_evidence 33 "throwing sink" "$BUILD/m3-stream/stream_main.log" \
+    'ok: the first sink throw is recorded as host/stdout/EIO'
+m3_evidence 33 "sink -EIO" "$BUILD/m3-stream/stream_main.log" \
+    'ok: the guest observes -EIO (251 after & 0xff)'
+
+# --- L34: dispose / abort / timeout ----------------------------------------
+say "M3 L34: dispose, abort and timeout leave no pending work"
+m3_evidence 34 "dispose idempotent" "$M3LOG/L24-m3_worker.log" \
+    'ok: dispose() is idempotent after the run'
+m3_evidence 34 "worker abort" "$M3LOG/L24-m3_worker.log" \
+    'ok: aborting a real spinning worker resolves aborted'
+m3_evidence 34 "worker timeout" "$M3LOG/L24-m3_worker.log" \
+    'ok: timeoutMs terminates a spinning worker and resolves timeout'
+m3_evidence 34 "main abort" "$BUILD/m3-stream/stream_main.log" \
+    'ok: an already-aborted signal resolves exit 1 / aborted'
+m3_evidence 34 "main timeout" "$BUILD/m3-stream/stream_main.log" \
+    'ok: timeoutMs=1 stops a guest at the clock_gettime boundary'
+m3_evidence 34 "disposed runtime" "$BUILD/m3-api/api_main.log" \
+    'ok: dispose is idempotent and a later run is disposed (code=disposed)'
+
+# --- L35: package fields + LICENSE -----------------------------------------
+say "M3 L35: the package fields and the license"
+cat >"$M3LOG/L35-package.mjs" <<'L35_MJS_EOF'
+/* SPDX-License-Identifier: MIT */
+/* Generated by tests/run.sh L35: the §3.1 package fields and LICENSE. */
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const root = process.argv[2];
+const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const license = readFileSync(join(root, 'LICENSE'), 'utf8');
+let failed = 0;
+
+function check(condition, label) {
+    if (condition) {
+        console.log(`check: ${label}`);
+    } else {
+        console.error(`FAIL: ${label}`);
+        failed += 1;
+    }
+}
+
+check(pkg.private === true, 'package.json is private');
+check(pkg.type === 'module', 'package.json type=module');
+check(pkg.version === '0.4.0-m3', 'version is 0.4.0-m3');
+check(pkg.license === 'MIT', 'license is MIT');
+check(pkg.dependencies !== undefined && Object.keys(pkg.dependencies).length === 0,
+    'runtime dependencies are empty');
+check(pkg.devDependencies !== undefined
+    && Object.keys(pkg.devDependencies).length === 0,
+    'dev dependencies are empty');
+check(pkg.engines !== undefined && /^>=\s*20(?:\.|$)/.test(pkg.engines.node),
+    'engines.node is >=20');
+check(license.includes('MIT License')
+    && license.includes('Permission is hereby granted'),
+    'LICENSE carries the MIT text');
+check(existsSync(join(root, 'NOTICE'))
+    && readFileSync(join(root, 'NOTICE'), 'utf8').trim().length > 0,
+    'NOTICE exists');
+if (failed !== 0)
+    process.exit(1);
+console.log('PASS: package fields');
+L35_MJS_EOF
+if lock "$NODE" "$M3LOG/L35-package.mjs" "$PWD" >"$M3LOG/L35-package.log" 2>&1 \
+        && grep -qx 'PASS: package fields' "$M3LOG/L35-package.log"; then
+    ok "L35 private, type=module, version 0.4.0-m3, zero deps, MIT LICENSE, node>=20"
+else
+    cat "$M3LOG/L35-package.log"
+    bad "L35 the package fields or LICENSE are wrong"
+fi
+
+# --- L36: native and legacy rsp compatibility ------------------------------
+say "M3 L36: legacy rsp is 140737480032256 and native argc is 1"
+M3_RSP="$M3LOG/args-rsp"
+m3_rsp_ready=0
+if lock "$GCC" $FIXTURE_FLAGS -DM3_DUMP_RSP tests/fixtures/m3/args.c \
+        -o "$M3_RSP" >"$M3LOG/L36-gcc.log" 2>&1; then
+    ok "L36 gcc built the -DM3_DUMP_RSP args fixture"
+    if lock ./"$BUILD/x64lang" "$M3_RSP" -o "$M3_RSP.ll" \
+            >"$M3LOG/L36-lift.log" 2>&1 \
+            && lock ./scripts/build-wasm.sh "$M3_RSP.ll" "$M3_RSP.wasm" \
+                >"$M3LOG/L36-wasm.log" 2>&1 \
+            && lock ./scripts/build-wasm.sh --native "$M3_RSP.ll" "$M3_RSP.native" \
+                >"$M3LOG/L36-native.log" 2>&1; then
+        ok "L36 lifted and linked the dump-rsp fixture for wasm32 and native"
+        m3_rsp_ready=1
+    else
+        cat "$M3LOG/L36-wasm.log" "$M3LOG/L36-native.log" 2>/dev/null
+        bad "L36 cannot lift or link the dump-rsp fixture"
+    fi
+else
+    cat "$M3LOG/L36-gcc.log"
+    bad "L36 cannot build the -DM3_DUMP_RSP args fixture"
+fi
+cat >"$M3LOG/L36-run.mjs" <<'L36_MJS_EOF'
+/* SPDX-License-Identifier: MIT */
+/* Generated by tests/run.sh L36: run the dump-rsp fixture in legacy mode. */
+import { readFileSync, writeFileSync } from 'node:fs';
+
+import { createRuntime } from '../../js/api.mjs';
+
+const [wasmPath, outPath, errPath] = process.argv.slice(2);
+const out = [];
+const err = [];
+const runtime = await createRuntime({
+    wasm: readFileSync(wasmPath),
+    stdin: new Uint8Array(0),
+    stdout: { write(bytes) { out.push(Buffer.from(bytes)); } },
+    stderr: { write(bytes) { err.push(Buffer.from(bytes)); } },
+});
+const result = await runtime.run();
+writeFileSync(outPath, Buffer.concat(out));
+writeFileSync(errPath, Buffer.concat(err));
+console.log(`exit=${result.exitCode}`);
+L36_MJS_EOF
+if [ "$m3_rsp_ready" -eq 1 ]; then
+    if lock "$NODE" "$M3LOG/L36-run.mjs" "$M3_RSP.wasm" \
+            "$M3LOG/L36-legacy.out" "$M3LOG/L36-legacy.err" \
+            >"$M3LOG/L36-legacy.exit" 2>"$M3LOG/L36-legacy.log" \
+            && [ "$(cat "$M3LOG/L36-legacy.exit")" = "exit=42" ] \
+            && cmp -s "$M3LOG/L36-legacy.out" "$EXPECTED/m3/args-rsp-legacy.out" \
+            && [ ! -s "$M3LOG/L36-legacy.err" ]; then
+        m3_legacy_hex=$(sed -n 's/^rsp=//p' "$M3LOG/L36-legacy.out")
+        if [ -n "$m3_legacy_hex" ] \
+                && [ "$((0x$m3_legacy_hex))" -eq 140737480032256 ]; then
+            ok "L36 legacy rsp is $m3_legacy_hex (140737480032256) and the fixture returns 42"
+        else
+            bad "L36 legacy rsp is '$m3_legacy_hex', want 140737480032256"
+        fi
+    else
+        cat "$M3LOG/L36-legacy.log"
+        bad "L36 legacy dump-rsp run: exit $(cat "$M3LOG/L36-legacy.exit" 2>/dev/null), \
+output $(cat "$M3LOG/L36-legacy.out" 2>/dev/null)"
+    fi
+    m3_native_rc=0
+    lock env -i "$M3_RSP.native" >"$M3LOG/L36-native.out" \
+        2>"$M3LOG/L36-native.err" || m3_native_rc=$?
+    if [ "$m3_native_rc" -eq 42 ] \
+            && cmp -s "$M3LOG/L36-native.out" "$EXPECTED/m3/args-rsp-native.out" \
+            && [ ! -s "$M3LOG/L36-native.err" ]; then
+        ok "L36 lifted native rsp is 00007fffff80ff90 and the fixture returns 42"
+    else
+        bad "L36 lifted native run: exit $m3_native_rc, \
+output $(cat "$M3LOG/L36-native.out" 2>/dev/null)"
+    fi
+    if [ -f "$BUILD/m3-args/args-native.out" ] \
+            && [ "$(sed -n 1p "$BUILD/m3-args/args-native.out")" = "argc=1" ] \
+            && [ "$(sed -n 2p "$BUILD/m3-args/args-native.out")" = "argv[0]=x64lang" ]; then
+        ok "L36 native fallback argc is 1 with argv[0]=x64lang"
+    else
+        bad "L36 native fallback argv is not argc=1 / argv[0]=x64lang"
+    fi
+fi
+
 # --- verdict ---------------------------------------------------------------
+# Close the transcript pipe first: after `wait` every ok: line above has been
+# written both to the caller and to $GATE_LOG, so the counts below are exact.
+exec 1>&3 2>&3 3>&-
+wait
+rm -f "$GATE_FIFO"
+total_ok=$(grep -c '^ok:' "$GATE_LOG")
+m12_ok=$(awk '/^== M3 L20:/{exit} /^ok:/{n++} END{print n+0}' "$GATE_LOG")
+m3_ok=$((total_ok - m12_ok))
+# Every ok() call must leave exactly one ok: line in the transcript; the
+# child harnesses may add more (that is the M1/M2 baseline), never fewer.
+if [ "$total_ok" -lt "$OKS" ]; then
+    bad "the transcript has $total_ok ok: line(s) but $OKS gate checks"
+fi
 printf '\n'
 if [ "$skips" -ne 0 ]; then
     printf 'skip summary: %d leg(s) skipped (listed above)\n' "$skips"
@@ -1273,8 +1911,11 @@ else
     printf 'skip summary: none\n'
 fi
 echo
+printf 'M1/M2: %d ok, %d skip\n' "$m12_ok" "$M12_SKIPS"
+printf 'M3: %d ok, %d skip\n' "$m3_ok" "$((skips - M12_SKIPS))"
+printf '%d ok, %d skip\n' "$total_ok" "$skips"
 if [ "$FAILED" -ne 0 ]; then
-    echo "FAIL: x64lang M2"
+    echo "FAIL: x64lang M3"
     exit 1
 fi
-echo "PASS: x64lang M2"
+echo "PASS: x64lang M3"
