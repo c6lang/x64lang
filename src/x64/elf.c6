@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* src/x64/elf.c6 — ELF64 little-endian reader; never executes guest code. */
-/* x64.elf: an ELF64 little-endian reader for the M0 front end.
+/* x64.elf: an ELF64 little-endian reader for the M0/M1 front end.
  *
  * Scope, stated honestly:
  *   - ELF64, little endian, System V; ET_EXEC and ET_DYN headers are parsed;
@@ -9,8 +9,16 @@
  *   - every byte read is offset-checked against the file buffer first, so a
  *     truncated or hostile file yields a structured error and never an
  *     out-of-bounds read;
- *   - ET_REL (relocatable objects) are rejected: the M0 lifter consumes
+ *   - ET_REL (relocatable objects) are rejected: the lifter consumes
  *     finished static executables, not `.o` files.
+ *
+ * M2 (docs/m2-design.md 1) adds bounded dynamic-linking metadata on top of
+ * the static reader: PT_DYNAMIC tags, the original-index .dynsym table, the
+ * .dynstr view and the flattened RELA tables. Everything is addressed through
+ * PT_LOAD, never through section headers, and the reader only records what
+ * the file says: dependency search, base assignment, symbol resolution and
+ * relocation values belong to x64.link (M2-2). Static executables keep the
+ * M1 shape: no PT_DYNAMIC means has_dyn == 0 and no new allocation.
  *
  * The buffer handed to parse_into() is owned by the Elf from then on, and
  * release() frees it -- including on the parse error path (errdefer release).
@@ -43,6 +51,18 @@ enum Error {
     TOO_BIG = 12,
     NO_SEGMENTS = 13,
     TOO_MANY = 14,
+    /* M2 dynamic-linking codes, appended after TOO_MANY and never inserted:
+     * the numbering follows docs/m2-design.md appendix A. RELOC_TYPE = 20 is
+     * x64.link's relocation-type check (M2-2), so this reader leaves the
+     * number reserved instead of reusing it. */
+    DYNAMIC = 15,
+    DYN_TAG = 16,
+    DYNSTR = 17,
+    DYNSYM = 18,
+    RELOC = 19,
+    RELR = 21,
+    NEEDED = 22,
+    UNSUPPORTED = 23,
 };
 
 /* File format constants, kept in this module's namespace so they cannot drift
@@ -51,8 +71,10 @@ enum ElfConst {
     ET_EXEC = 2,
     ET_DYN = 3,
     PT_LOAD = 1,
+    PT_DYNAMIC = 2,
     SHT_SYMTAB = 2,
     SHT_STRTAB = 3,
+    SHT_RELA = 4,
     SHT_NOBITS = 8,
     SHT_DYNSYM = 11,
     SHF_ALLOC = 2,
@@ -64,6 +86,77 @@ enum ElfConst {
     SHDR_MAX = 256,
     SYM_MAX = 8192,
     NAME_MAX = 512,
+};
+
+/* DT_* tags the dynamic reader understands (docs/m2-design.md 1.4). The tag
+ * word is 64 bits in the file; every documented tag fits in 32 bits, which is
+ * why the switch below can safely narrow after the range check. */
+enum DynTag {
+    DT_NULL = 0,
+    DT_NEEDED = 1,
+    DT_PLTRELSZ = 2,
+    DT_PLTGOT = 3,
+    DT_HASH = 4,
+    DT_STRTAB = 5,
+    DT_SYMTAB = 6,
+    DT_RELA = 7,
+    DT_RELASZ = 8,
+    DT_RELAENT = 9,
+    DT_STRSZ = 10,
+    DT_SYMENT = 11,
+    DT_INIT = 12,
+    DT_FINI = 13,
+    DT_SONAME = 14,
+    DT_RPATH = 15,
+    DT_SYMBOLIC = 16,
+    DT_REL = 17,
+    DT_RELSZ = 18,
+    DT_RELENT = 19,
+    DT_PLTREL = 20,
+    DT_DEBUG = 21,
+    DT_TEXTREL = 22,
+    DT_JMPREL = 23,
+    DT_BIND_NOW = 24,
+    DT_INIT_ARRAY = 25,
+    DT_FINI_ARRAY = 26,
+    DT_INIT_ARRAYSZ = 27,
+    DT_FINI_ARRAYSZ = 28,
+    DT_RUNPATH = 29,
+    DT_FLAGS = 30,
+    DT_PREINIT_ARRAY = 32,
+    DT_PREINIT_ARRAYSZ = 33,
+    DT_SYMTAB_SHNDX = 34,
+    DT_RELRSZ = 35,
+    DT_RELR = 36,
+    DT_RELRENT = 37,
+    DT_GNU_HASH = 0x6ffffef5,
+    DT_VERSYM = 0x6ffffff0,
+    DT_RELACOUNT = 0x6ffffff9,
+    DT_RELCOUNT = 0x6ffffffa,
+    DT_FLAGS_1 = 0x6ffffffb,
+    DT_VERDEF = 0x6ffffffc,
+    DT_VERDEFNUM = 0x6ffffffd,
+    DT_VERNEED = 0x6ffffffe,
+    DT_VERNEEDNUM = 0x6fffffff,
+};
+
+/* DT_FLAGS bits with a meaning for M2 (docs/m2-design.md 1.4). */
+enum DynFlagBit {
+    DF_ORIGIN = 0x1,
+    DF_SYMBOLIC = 0x2,
+    DF_TEXTREL = 0x4,
+    DF_BIND_NOW = 0x8,
+    DF_STATIC_TLS = 0x10,
+};
+
+/* Bounds from docs/m2-design.md 1.2: they are what keeps a hostile
+ * PT_DYNAMIC from turning into unbounded allocation. EXPORT_MAX belongs to
+ * x64.link's dlsym table and lives here so the whole M2 budget is one enum. */
+enum DynConst {
+    DYN_MAX = 512,
+    NEEDED_MAX = 16,
+    RELOC_MAX = 8192,
+    EXPORT_MAX = 16384,
 };
 
 struct Section {
@@ -95,6 +188,56 @@ struct Segment {
     u64 memsz;
 };
 
+/* Dynamic-link metadata, parsed from PT_DYNAMIC (docs/m2-design.md 1.2).
+ * `needed`, `soname`, `rpath` and `runpath` are offsets into .dynstr; 0 means
+ * "absent" for the last three. The remaining u64 fields are guest virtual
+ * addresses or byte counts exactly as the tags give them; x64.link decides
+ * which ones are usable. */
+struct Dynamic {
+    u64 needed[NEEDED_MAX];
+    u32 nneeded;
+    u64 symtab;
+    u64 strtab;
+    u64 strsz;
+    u64 syment;
+    u64 rela;
+    u64 relasz;
+    u64 relaent;
+    u64 jmprel;
+    u64 pltrelsz;
+    u64 pltrel;
+    u64 pltgot;
+    u64 init;
+    u64 fini;
+    u64 init_array;
+    u64 init_arraysz;
+    u64 fini_array;
+    u64 fini_arraysz;
+    u64 soname;
+    u64 rpath;
+    u64 runpath;
+    u64 flags;
+    u64 flags1;
+    u64 relacount;
+    u64 relcount;
+    u64 hash;
+    u64 gnu_hash;
+    bool has_rel;
+    bool has_relr;
+    bool has_textrel;
+    bool has_symbolic;
+};
+
+/* One RELA entry, flattened: .rela.dyn entries first, then .rela.plt, each in
+ * file order (docs/m2-design.md 5.4 relies on that for determinism). */
+struct Reloc {
+    u64 offset;
+    u64 sym;
+    u32 type;
+    i64 addend;
+    bool plt;
+};
+
 struct Elf {
     u8 *raw;
     u64 raw_len;
@@ -108,6 +251,14 @@ struct Elf {
     u32 nsym;
     u64 image_base;
     u64 image_size;
+    /* M2 additions: zero for a static executable, so every M1 caller sees
+     * exactly the shape it saw before. */
+    Dynamic dyn;
+    bool has_dyn;
+    Symbol *dynsyms;
+    u32 ndynsym;
+    Reloc *relocs;
+    u32 nreloc;
 };
 
 /* ---- bounded reads ------------------------------------------------------- */
@@ -268,6 +419,108 @@ bool in_image(Elf *e, u64 addr)
     return addr >= e->image_base && addr < e->image_base + e->image_size;
 }
 
+/* ---- dynamic-linking metadata -------------------------------------------- */
+
+/* Guest virtual address -> file offset for everything the dynamic segment
+ * points at. Only PT_LOAD counts: ELF guarantees program headers, and a
+ * stripped .so may carry no section headers at all (docs/m2-design.md 1.1).
+ * The whole [vaddr, vaddr + size) range must live in one segment, so callers
+ * can read `size` bytes without a second bounds check. */
+u64!error vaddr_to_file(Elf *e, u64 vaddr, u64 size)
+{
+    u32 i = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        if (s->type == PT_LOAD && s->filesz != 0 && vaddr >= s->vaddr) {
+            u64 off = vaddr - s->vaddr;
+            if (off <= s->filesz && size <= s->filesz - off)
+                return s->off + off;
+        }
+        i++;
+    }
+    return err(RELOC, diag.at_addr("no PT_LOAD segment covers the address range", vaddr));
+}
+
+/* File offset of .dynstr. The dynamic segment is the authority for where it
+ * lives; SHT_STRTAB is only a consistency check the parsers do not need. */
+static u64!error dynstr_file(Elf *e)
+{
+    if (!e->has_dyn || e->dyn.strtab == 0 || e->dyn.strsz == 0)
+        return err(DYNSTR, diag.plain("the dynamic segment has no .dynstr"));
+    return vaddr_to_file(e, e->dyn.strtab, e->dyn.strsz);
+}
+
+/* The .dynstr bytes, or an empty slice when the module has no PT_DYNAMIC (a
+ * static M1 executable). Pointers point into the Elf-owned raw buffer. */
+u8[:] dynstr_bytes(Elf *e)
+{
+    u8[:] none = {0, 0};
+    if (!e->has_dyn || e->dyn.strtab == 0 || e->dyn.strsz == 0)
+        return none;
+    u64 base = dynstr_file(e) catch ex {
+        return none;
+    };
+    u8[:] view = {e->raw + base, e->dyn.strsz};
+    return view;
+}
+
+/* A NUL-terminated string at `off` inside .dynstr: bounded by DT_STRSZ, never
+ * past NAME_MAX, and always terminated inside the table. The result points
+ * into the raw image, so it stays valid until release(). */
+char!error *dynstr_at(Elf *e, u64 off)
+{
+    u64 base = try dynstr_file(e);
+    if (off >= e->dyn.strsz)
+        return err(DYNSTR, diag.at_addr("string offset past .dynstr", off));
+    u64 i = off;
+    while (i < e->dyn.strsz) {
+        if (e->raw[base + i] == 0) {
+            if (i - off > (u64)NAME_MAX)
+                return err(DYNSTR, diag.at_addr("string longer than NAME_MAX", off));
+            return (char *)(e->raw + base + off);
+        }
+        i++;
+    }
+    return err(DYNSTR, diag.at_addr("unterminated string in .dynstr", off));
+}
+
+bool has_dynamic(Elf *e)
+{
+    return e->has_dyn;
+}
+
+Dynamic *dynamic(Elf *e)
+{
+    if (!e->has_dyn)
+        return 0;
+    return &e->dyn;
+}
+
+/* .dynsym keeps the file's original indices: index 0 is the null symbol and
+ * SHN_UNDEF entries stay in place, because a relocation's r_sym indexes this
+ * exact array (the sorted `syms` table serves the lifter instead). */
+Symbol *dynsym_at(Elf *e, u64 idx)
+{
+    if (idx >= (u64)e->ndynsym)
+        return 0;
+    return &e->dynsyms[idx];
+}
+
+u32 ndynsym(Elf *e)
+{
+    return e->ndynsym;
+}
+
+Reloc *reloc_table(Elf *e)
+{
+    return e->relocs;
+}
+
+u32 nreloc(Elf *e)
+{
+    return e->nreloc;
+}
+
 /* ---- parsing ------------------------------------------------------------- */
 
 static void!error parse_phdrs(Elf *e)
@@ -316,7 +569,7 @@ static void!error parse_phdrs(Elf *e)
     e->image_base = base;
     e->image_size = end - base;
     if (e->image_size > IMAGE_MAX)
-        return err(TOO_BIG, diag.at_addr("guest image span too large for M0", e->image_size));
+        return err(TOO_BIG, diag.at_addr("guest image span too large for M2", e->image_size));
 }
 
 static void!error parse_shdrs(Elf *e)
@@ -453,6 +706,405 @@ static void!error parse_syms(Elf *e)
         qsort(e->syms, kept, sizeof(Symbol), cmp_symbol);
 }
 
+/* ---- dynamic segment parsing --------------------------------------------- */
+
+static Segment *find_segment(Elf *e, u32 type)
+{
+    u32 i = 0;
+    while (i < e->nseg) {
+        if (e->segs[i].type == type)
+            return &e->segs[i];
+        i++;
+    }
+    return 0;
+}
+
+/* One DT_STRING reference, resolved once at load time so a bad offset is a
+ * bounded diagnostic here instead of a dangling offset in x64.link. */
+static void!error check_dynstr_ref(Elf *e, u64 off, const char *what)
+{
+    if (off == 0)
+        return;
+    char *s = try dynstr_at(e, off);
+    if (s == 0)
+        return err(DYNSTR, diag.at_addr(what, off));
+}
+
+/* Parse PT_DYNAMIC into struct Dynamic and reject everything M2 does not
+ * implement (docs/m2-design.md 1.4/1.5). No PT_DYNAMIC means a static M1
+ * executable: leave has_dyn == 0 and do nothing else. */
+static void!error parse_dynamic(Elf *e)
+{
+    Segment *seg = find_segment(e, PT_DYNAMIC);
+    if (seg == 0)
+        return;
+    if (seg->filesz == 0)
+        return err(DYNAMIC, diag.at_addr("PT_DYNAMIC is empty", seg->off));
+    if (seg->filesz % 16 != 0)
+        return err(DYNAMIC, diag.at_addr("PT_DYNAMIC size is not a multiple of 16", seg->off));
+    u64 n = seg->filesz / 16;
+    if (n > (u64)DYN_MAX)
+        return err(TOO_MANY, diag.at_addr("more PT_DYNAMIC entries than DYN_MAX", n));
+    /* The entries are addressed by the segment's p_vaddr, so read them through
+     * PT_LOAD: a table outside the loadable image is a bad file even when
+     * p_offset happens to point at real bytes. */
+    u64 off = vaddr_to_file(e, seg->vaddr, seg->filesz) catch ex {
+        return err(DYNAMIC, diag.at_addr("PT_DYNAMIC is not covered by a PT_LOAD", seg->vaddr));
+    };
+    bool terminated = 0;
+    u64 i = 0;
+    while (i < n) {
+        u64 at = off + i * 16;
+        u64 entry = seg->vaddr + i * 16;
+        u64 tag = try rd64(e, at);
+        u64 val = try rd64(e, at + 8);
+        if (tag == DT_NULL) {
+            terminated = 1;
+            break;
+        }
+        /* Tags above the documented range (including a 64-bit tag that would
+         * alias a low value after narrowing) are ignored, never guessed. */
+        if (tag <= (u64)DT_VERNEEDNUM) {
+            switch ((int)tag) {
+            case DT_NEEDED:
+                if (e->dyn.nneeded >= (u32)NEEDED_MAX)
+                    return err(NEEDED,
+                               diag.at_addr("more DT_NEEDED entries than NEEDED_MAX", entry));
+                e->dyn.needed[e->dyn.nneeded] = val;
+                e->dyn.nneeded++;
+                break;
+            case DT_PLTRELSZ:
+                e->dyn.pltrelsz = val;
+                break;
+            case DT_PLTGOT:
+                e->dyn.pltgot = val;
+                break;
+            case DT_HASH:
+                e->dyn.hash = val;
+                break;
+            case DT_STRTAB:
+                e->dyn.strtab = val;
+                break;
+            case DT_SYMTAB:
+                e->dyn.symtab = val;
+                break;
+            case DT_RELA:
+                e->dyn.rela = val;
+                break;
+            case DT_RELASZ:
+                e->dyn.relasz = val;
+                break;
+            case DT_RELAENT:
+                e->dyn.relaent = val;
+                break;
+            case DT_STRSZ:
+                e->dyn.strsz = val;
+                break;
+            case DT_SYMENT:
+                e->dyn.syment = val;
+                break;
+            case DT_INIT:
+                e->dyn.init = val;
+                break;
+            case DT_FINI:
+                e->dyn.fini = val;
+                break;
+            case DT_SONAME:
+                e->dyn.soname = val;
+                break;
+            case DT_RPATH:
+                e->dyn.rpath = val;
+                break;
+            case DT_SYMBOLIC:
+                e->dyn.has_symbolic = 1;
+                break;
+            case DT_REL:
+            case DT_RELSZ:
+            case DT_RELENT:
+                e->dyn.has_rel = 1;
+                break;
+            case DT_PLTREL:
+                e->dyn.pltrel = val;
+                break;
+            case DT_TEXTREL:
+                e->dyn.has_textrel = 1;
+                break;
+            case DT_JMPREL:
+                e->dyn.jmprel = val;
+                break;
+            case DT_BIND_NOW:
+                break;      /* M2 binds everything immediately, so this is free */
+            case DT_INIT_ARRAY:
+                e->dyn.init_array = val;
+                break;
+            case DT_FINI_ARRAY:
+                e->dyn.fini_array = val;
+                break;
+            case DT_INIT_ARRAYSZ:
+                e->dyn.init_arraysz = val;
+                break;
+            case DT_FINI_ARRAYSZ:
+                e->dyn.fini_arraysz = val;
+                break;
+            case DT_RUNPATH:
+                e->dyn.runpath = val;
+                break;
+            case DT_FLAGS:
+                e->dyn.flags = val;
+                break;
+            case DT_PREINIT_ARRAY:
+            case DT_PREINIT_ARRAYSZ:
+                return err(UNSUPPORTED,
+                           diag.at_addr("DT_PREINIT_ARRAY is not supported", entry));
+            case DT_SYMTAB_SHNDX:
+                return err(UNSUPPORTED,
+                           diag.at_addr("DT_SYMTAB_SHNDX is not supported", entry));
+            case DT_RELRSZ:
+            case DT_RELR:
+            case DT_RELRENT:
+                e->dyn.has_relr = 1;
+                break;
+            case DT_GNU_HASH:
+                e->dyn.gnu_hash = val;
+                break;
+            case DT_VERSYM:
+            case DT_VERDEF:
+            case DT_VERDEFNUM:
+            case DT_VERNEED:
+            case DT_VERNEEDNUM:
+                break;      /* parsed, intentionally unused (docs/m2-design.md 1.5) */
+            case DT_RELACOUNT:
+                e->dyn.relacount = val;
+                break;
+            case DT_RELCOUNT:
+                e->dyn.relcount = val;
+                break;
+            case DT_FLAGS_1:
+                e->dyn.flags1 = val;
+                break;
+            case DT_DEBUG:
+                break;
+            default:
+                break;      /* unknown tag: recorded nowhere, guessed nowhere */
+            }
+        }
+        i++;
+    }
+    if (!terminated)
+        return err(DYNAMIC, diag.at_addr("dynamic section has no DT_NULL", seg->vaddr));
+    e->has_dyn = 1;
+    if ((e->dyn.flags & (u64)DF_TEXTREL) != 0)
+        e->dyn.has_textrel = 1;
+    if ((e->dyn.flags & (u64)DF_SYMBOLIC) != 0)
+        e->dyn.has_symbolic = 1;
+    if (e->dyn.has_rel)
+        return err(UNSUPPORTED, diag.plain("DT_REL is not supported (x86-64 uses RELA)"));
+    if (e->dyn.has_relr)
+        return err(RELR, diag.plain("DT_RELR is not supported; "
+                                    "relink with -Wl,-z,nopack-relative-relocs"));
+    if (e->dyn.has_textrel)
+        return err(UNSUPPORTED, diag.plain("DT_TEXTREL is not supported "
+                                           "(M2 never writes executable pages)"));
+    if (e->dyn.has_symbolic)
+        return err(UNSUPPORTED, diag.plain("DT_SYMBOLIC is not supported "
+                                           "(it changes the symbol lookup order)"));
+    if (e->dyn.symtab != 0) {
+        if (e->dyn.syment != 24)
+            return err(DYN_TAG, diag.at_addr("DT_SYMENT is not 24", e->dyn.syment));
+        if (e->dyn.strtab == 0 || e->dyn.strsz == 0)
+            return err(DYN_TAG,
+                       diag.at_addr("DT_SYMTAB without DT_STRTAB/DT_STRSZ", e->dyn.symtab));
+    }
+    if (e->dyn.strtab != 0) {
+        if (e->dyn.strsz == 0)
+            return err(DYN_TAG, diag.at_addr("DT_STRSZ is zero", e->dyn.strtab));
+        vaddr_to_file(e, e->dyn.strtab, e->dyn.strsz) catch ex {
+            return err(DYN_TAG,
+                       diag.at_addr("DT_STRTAB is not covered by a PT_LOAD", e->dyn.strtab));
+        };
+    }
+    if (e->dyn.rela != 0 || e->dyn.relasz != 0) {
+        if (e->dyn.relaent != 24)
+            return err(DYN_TAG, diag.at_addr("DT_RELAENT is not 24", e->dyn.relaent));
+        if (e->dyn.rela == 0)
+            return err(RELOC, diag.plain("DT_RELASZ without DT_RELA"));
+        if (e->dyn.relasz % 24 != 0)
+            return err(RELOC, diag.at_addr("DT_RELASZ is not a multiple of 24", e->dyn.relasz));
+    }
+    if (e->dyn.jmprel != 0 || e->dyn.pltrelsz != 0) {
+        if (e->dyn.relaent != 24)
+            return err(DYN_TAG, diag.at_addr("DT_RELAENT is not 24", e->dyn.relaent));
+        if (e->dyn.jmprel == 0)
+            return err(DYN_TAG, diag.plain("DT_PLTRELSZ without DT_JMPREL"));
+        if (e->dyn.pltrelsz == 0)
+            return err(DYN_TAG, diag.plain("DT_JMPREL without DT_PLTRELSZ"));
+        if (e->dyn.pltrel != (u64)DT_RELA)
+            return err(DYN_TAG, diag.at_addr("DT_PLTREL is not DT_RELA", e->dyn.pltrel));
+        if (e->dyn.pltrelsz % 24 != 0)
+            return err(RELOC,
+                       diag.at_addr("DT_PLTRELSZ is not a multiple of 24", e->dyn.pltrelsz));
+    }
+    u64 nrela = e->dyn.relasz / 24;
+    u64 njmp = e->dyn.pltrelsz / 24;
+    if (nrela + njmp > (u64)RELOC_MAX)
+        return err(TOO_MANY,
+                   diag.at_addr("more relocation entries than RELOC_MAX", nrela + njmp));
+    if (nrela != 0) {
+        vaddr_to_file(e, e->dyn.rela, e->dyn.relasz) catch ex {
+            return err(RELOC, diag.at_addr("DT_RELA is not covered by a PT_LOAD", e->dyn.rela));
+        };
+    }
+    if (njmp != 0) {
+        vaddr_to_file(e, e->dyn.jmprel, e->dyn.pltrelsz) catch ex {
+            return err(RELOC,
+                       diag.at_addr("DT_JMPREL is not covered by a PT_LOAD", e->dyn.jmprel));
+        };
+    }
+    if (e->dyn.pltgot != 0 && !in_image(e, e->dyn.pltgot))
+        return err(DYN_TAG,
+                   diag.at_addr("DT_PLTGOT is outside the loadable image", e->dyn.pltgot));
+    if (e->dyn.nneeded != 0 || e->dyn.soname != 0 || e->dyn.rpath != 0 ||
+        e->dyn.runpath != 0) {
+        if (e->dyn.strtab == 0 || e->dyn.strsz == 0)
+            return err(DYN_TAG, diag.plain("dynamic strings without DT_STRTAB/DT_STRSZ"));
+        u32 k = 0;
+        while (k < e->dyn.nneeded) {
+            char *s = dynstr_at(e, e->dyn.needed[k]) catch ex {
+                return err(NEEDED,
+                           diag.at_addr("DT_NEEDED string is outside .dynstr",
+                                        e->dyn.needed[k]));
+            };
+            if (s == 0)
+                return err(NEEDED,
+                           diag.at_addr("DT_NEEDED string is outside .dynstr",
+                                        e->dyn.needed[k]));
+            k++;
+        }
+        try check_dynstr_ref(e, e->dyn.soname, "DT_SONAME string is outside .dynstr");
+        try check_dynstr_ref(e, e->dyn.rpath, "DT_RPATH string is outside .dynstr");
+        try check_dynstr_ref(e, e->dyn.runpath, "DT_RUNPATH string is outside .dynstr");
+    }
+}
+
+/* .dynsym is kept verbatim: original indices, index 0, and SHN_UNDEF entries.
+ * DT_SYMTAB locates it through PT_LOAD; SHT_DYNSYM supplies the entry count
+ * and must agree with the dynamic segment, because r_sym indexes this table. */
+static void!error parse_dynsym(Elf *e)
+{
+    if (!e->has_dyn || e->dyn.symtab == 0)
+        return;
+    u64 symoff = try vaddr_to_file(e, e->dyn.symtab, 24);
+    Section *tab = 0;
+    u32 i = 0;
+    while (i < e->nsec) {
+        if (e->secs[i].type == SHT_DYNSYM) {
+            tab = &e->secs[i];
+            break;
+        }
+        i++;
+    }
+    u64 n = 0;
+    if (tab != 0) {
+        if (tab->entsize != 24)
+            return err(DYNSYM, diag.at_addr("dynsym entry size is not 24", tab->entsize));
+        if (tab->size % 24 != 0)
+            return err(DYNSYM, diag.at_addr("dynsym size is not a multiple of 24", tab->size));
+        if (tab->addr != e->dyn.symtab)
+            return err(DYNSYM,
+                       diag.at_addr("SHT_DYNSYM does not match DT_SYMTAB", tab->addr));
+        n = tab->size / 24;
+    } else {
+        /* No section header to count with: .dynstr is the only bound the
+         * dynamic segment itself provides, so use the gap before it. */
+        u64 stroff = try dynstr_file(e);
+        if (stroff > symoff)
+            n = (stroff - symoff) / 24;
+    }
+    if (n > (u64)SYM_MAX)
+        return err(TOO_MANY, diag.at_addr("more dynsym entries than SYM_MAX", n));
+    if (n == 0)
+        return;
+    symoff = try vaddr_to_file(e, e->dyn.symtab, n * 24);
+    e->dynsyms = calloc((usize)n, sizeof(Symbol));
+    if (e->dynsyms == 0)
+        return err(IO, diag.plain("out of memory for dynsym entries"));
+    e->ndynsym = (u32)n;
+    u64 k = 0;
+    while (k < n) {
+        u64 at = symoff + k * 24;
+        u32 name_off = (u32)try rd32(e, at);
+        u8 info = try rd8(e, at + 4);
+        u16 shndx = try rd16(e, at + 6);
+        Symbol *s = &e->dynsyms[k];
+        s->name = 0;
+        if (name_off != 0) {
+            s->name = dynstr_at(e, name_off) catch ex {
+                return err(DYNSYM, diag.at_addr("bad dynsym name offset", name_off));
+            };
+        }
+        s->type = (u8)(info & 0xf);
+        s->bind = (u8)(info >> 4);
+        s->shndx = shndx;
+        s->value = try rd64(e, at + 8);
+        s->size = try rd64(e, at + 16);
+        k++;
+    }
+}
+
+static void!error read_reloc(Elf *e, u64 at, bool plt, Reloc *out)
+{
+    u64 offset = try rd64(e, at);
+    u64 info = try rd64(e, at + 8);
+    out->offset = offset;
+    out->sym = info >> 32;
+    out->type = (u32)(info & 0xffffffff);
+    out->addend = (i64)try rd64(e, at + 16);
+    out->plt = plt;
+    /* Boundedness only: whether a relocation makes sense is x64.link's call
+     * (docs/m2-design.md 1.6), but it must at least land in this module. */
+    if (offset < e->image_base || offset - e->image_base >= e->image_size)
+        return err(RELOC,
+                   diag.at_addr("relocation offset outside the loadable image", offset));
+    if (out->sym != 0 && out->sym >= (u64)e->ndynsym)
+        return err(RELOC,
+                   diag.at_addr("relocation symbol index past the dynsym table", out->sym));
+}
+
+/* One flat table: .rela.dyn in file order, then .rela.plt (docs/m2-design.md
+ * 5.4), with the `plt` flag marking JUMP_SLOT inputs. */
+static void!error parse_relocs(Elf *e)
+{
+    if (!e->has_dyn)
+        return;
+    u64 nrela = e->dyn.relasz / 24;
+    u64 njmp = e->dyn.pltrelsz / 24;
+    u64 total = nrela + njmp;
+    if (total == 0)
+        return;
+    if (total > (u64)RELOC_MAX)
+        return err(TOO_MANY, diag.at_addr("more relocation entries than RELOC_MAX", total));
+    e->relocs = calloc((usize)total, sizeof(Reloc));
+    if (e->relocs == 0)
+        return err(IO, diag.plain("out of memory for relocation entries"));
+    e->nreloc = (u32)total;
+    if (nrela != 0) {
+        u64 off = try vaddr_to_file(e, e->dyn.rela, e->dyn.relasz);
+        u64 k = 0;
+        while (k < nrela) {
+            try read_reloc(e, off + k * 24, 0, &e->relocs[k]);
+            k++;
+        }
+    }
+    if (njmp != 0) {
+        u64 off = try vaddr_to_file(e, e->dyn.jmprel, e->dyn.pltrelsz);
+        u64 k = 0;
+        while (k < njmp) {
+            try read_reloc(e, off + k * 24, 1, &e->relocs[nrela + k]);
+            k++;
+        }
+    }
+}
+
 void release(Elf *e)
 {
     if (e->segs != 0)
@@ -461,19 +1113,30 @@ void release(Elf *e)
         free(e->secs);
     if (e->syms != 0)
         free(e->syms);
+    if (e->dynsyms != 0)
+        free(e->dynsyms);
+    if (e->relocs != 0)
+        free(e->relocs);
     if (e->raw != 0)
         free(e->raw);
     e->segs = 0;
     e->secs = 0;
     e->syms = 0;
+    e->dynsyms = 0;
+    e->relocs = 0;
     e->raw = 0;
     e->raw_len = 0;
     e->nseg = 0;
     e->nsec = 0;
     e->nsym = 0;
+    e->ndynsym = 0;
+    e->nreloc = 0;
+    e->has_dyn = 0;
     e->image_base = 0;
     e->image_size = 0;
+    memset(&e->dyn, 0, sizeof(Dynamic));
 }
+
 
 /* Parse a buffer that becomes Elf-owned. `e` must be zeroed by the caller.
  * load() and the tests share this path, so both exercise the same code.
@@ -505,6 +1168,11 @@ static void!error parse_into(Elf *e, u8[:] img)
     try parse_syms(e);
     if (text_section(e) == 0)
         return err(NO_TEXT, diag.plain("ELF has no executable section to lift"));
+    /* Dynamic parsing only runs when a PT_DYNAMIC segment exists, so static
+     * M1 inputs keep has_dyn == 0 and allocate nothing new. */
+    try parse_dynamic(e);
+    try parse_dynsym(e);
+    try parse_relocs(e);
 }
 
 void!error load(Elf *e, const char *path)
@@ -536,91 +1204,765 @@ void!error load(Elf *e, const char *path)
     try parse_into(e, img);
 }
 
-test "坏 EI_MAG 是结构化错误而不是越界读" {
-    u8 *buf = calloc(64, 1);
-    buf[0] = 'N';
+/* ---- synthetic images for the dynamic-linking tests ---------------------- */
+
+/* A fixed-slot image whose single PT_LOAD maps the whole file at 0x1000, so
+ * file offset == vaddr - FK_BASE and every DT_* address still has to pass
+ * through vaddr_to_file(). One knob per malformed shape keeps the builder
+ * readable and makes each negative case differ in exactly one field. */
+enum FakeOff {
+    FK_SIZE = 0x6000,
+    FK_BASE = 0x1000,
+    FK_PH_OFF = 0x40,
+    FK_TEXT_OFF = 0x200,
+    FK_DYNSYM_OFF = 0x300,
+    FK_DYNSTR_OFF = 0x500,
+    FK_RELA_OFF = 0x600,
+    FK_JMPREL_OFF = 0x700,
+    FK_SHSTR_OFF = 0x800,
+    FK_DYN_OFF = 0x1000,
+    FK_SHDR_OFF = 0x5000,
+    FK_NSEC = 7,
+    FK_SHSTR_SZ = 53,
+    FK_DYN_ENTRIES = 35,
+    FK_DYNSYM_N = 3,
+    FK_RELA_N = 2,
+    FK_JMPREL_N = 1,
+};
+
+/* PT_DYNAMIC entry order in the synthetic image. */
+enum FakeDyn {
+    FD_NEEDED = 0,
+    FD_SONAME = 1,
+    FD_RPATH = 2,
+    FD_RUNPATH = 3,
+    FD_SYMTAB = 4,
+    FD_SYMENT = 5,
+    FD_STRTAB = 6,
+    FD_STRSZ = 7,
+    FD_RELA = 8,
+    FD_RELASZ = 9,
+    FD_RELAENT = 10,
+    FD_JMPREL = 11,
+    FD_PLTRELSZ = 12,
+    FD_PLTREL = 13,
+    FD_PLTGOT = 14,
+    FD_INIT = 15,
+    FD_FINI = 16,
+    FD_INIT_ARRAY = 17,
+    FD_INIT_ARRAYSZ = 18,
+    FD_FINI_ARRAY = 19,
+    FD_FINI_ARRAYSZ = 20,
+    FD_FLAGS = 21,
+    FD_FLAGS1 = 22,
+    FD_RELACOUNT = 23,
+    FD_RELCOUNT = 24,
+    FD_HASH = 25,
+    FD_GNU_HASH = 26,
+    FD_VERSYM = 27,
+    FD_VERNEED = 28,
+    FD_VERNEEDNUM = 29,
+    FD_VERDEF = 30,
+    FD_VERDEFNUM = 31,
+    FD_BIND_NOW = 32,
+    FD_DEBUG = 33,
+    FD_NULL = 34,
+};
+
+/* .dynstr contents: offsets into the string table. */
+enum FakeStr {
+    DS_NEEDED = 1,
+    DS_SONAME = 11,
+    DS_RPATH = 22,
+    DS_RUNPATH = 30,
+    DS_ADD = 42,
+    DS_UNDEF = 46,
+    DS_SIZE = 61,
+};
+
+/* .shstrtab contents: offsets into the section-name table. */
+enum FakeShStr {
+    SS_TEXT = 1,
+    SS_DYNSYM = 7,
+    SS_DYNSTR = 15,
+    SS_RELA = 23,
+    SS_RELAPLT = 33,
+    SS_SHSTR = 43,
+};
+
+/* R_X86_64_* values the fixtures use (docs/m2-design.md 5.2). */
+enum FakeRel {
+    FR_GLOB_DAT = 6,
+    FR_JUMP_SLOT = 7,
+    FR_RELATIVE = 8,
+};
+
+/* FK_VALID is the well-formed image; FK_NO_DYNAMIC drops PT_DYNAMIC so the
+ * static M1 path can be asserted; every other knob breaks exactly one shape. */
+enum FakeKnob {
+    FK_VALID = 0,
+    FK_NO_DYNAMIC = 1,
+    FK_BAD_FILESZ = 2,
+    FK_NO_NULL = 3,
+    FK_BAD_SYMENT = 4,
+    FK_BAD_RELAENT = 5,
+    FK_BAD_PLTREL = 6,
+    FK_JMPREL_NO_SZ = 7,
+    FK_SZ_NO_JMPREL = 8,
+    FK_NO_STRTAB = 9,
+    FK_BAD_RELASZ = 10,
+    FK_BAD_PLTRELSZ = 11,
+    FK_RELA_UNMAPPED = 12,
+    FK_RELOC_OFFSET = 13,
+    FK_RELOC_MAX = 14,
+    FK_DYN_MAX = 15,
+    FK_NEEDED_MAX = 16,
+    FK_NEEDED_PAST = 17,
+    FK_STRSZ_TRUNC = 18,
+    FK_SONAME_PAST = 19,
+    FK_SYMTAB_MISMATCH = 20,
+    FK_REL = 21,
+    FK_RELR = 22,
+    FK_TEXTREL = 23,
+    FK_DF_TEXTREL = 24,
+    FK_SYMBOLIC = 25,
+    FK_DF_SYMBOLIC = 26,
+    FK_SYMTAB_SHNDX = 27,
+    FK_PREINIT = 28,
+};
+
+static void fake8(u8 *b, u64 off, u64 v)
+{
+    b[off] = (u8)v;
+}
+
+static void fake16(u8 *b, u64 off, u64 v)
+{
+    fake8(b, off, v & 0xff);
+    fake8(b, off + 1, (v >> 8) & 0xff);
+}
+
+static void fake32(u8 *b, u64 off, u64 v)
+{
+    fake16(b, off, v & 0xffff);
+    fake16(b, off + 2, (v >> 16) & 0xffff);
+}
+
+static void fake64(u8 *b, u64 off, u64 v)
+{
+    fake32(b, off, v & 0xffffffff);
+    fake32(b, off + 4, v >> 32);
+}
+
+static void fake_str(u8 *b, u64 off, const char *s)
+{
+    u64 i = 0;
+    while (s[i] != 0) {
+        b[off + i] = (u8)s[i];
+        i++;
+    }
+    b[off + i] = 0;
+}
+
+static void fake_phdr(u8 *b, u64 idx, u64 type, u64 flags, u64 off, u64 vaddr, u64 size)
+{
+    u64 o = FK_PH_OFF + idx * 56;
+    fake32(b, o, type);
+    fake32(b, o + 4, flags);
+    fake64(b, o + 8, off);
+    fake64(b, o + 16, vaddr);
+    fake64(b, o + 24, vaddr);       /* p_paddr mirrors p_vaddr */
+    fake64(b, o + 32, size);        /* p_filesz */
+    fake64(b, o + 40, size);        /* p_memsz */
+    fake64(b, o + 48, 0x1000);      /* p_align */
+}
+
+static void fake_shdr(u8 *b, u64 idx, u64 name, u64 type, u64 flags, u64 addr, u64 off,
+                      u64 size, u64 link, u64 entsize)
+{
+    u64 o = FK_SHDR_OFF + idx * 64;
+    fake32(b, o, name);
+    fake32(b, o + 4, type);
+    fake64(b, o + 8, flags);
+    fake64(b, o + 16, addr);
+    fake64(b, o + 24, off);
+    fake64(b, o + 32, size);
+    fake32(b, o + 40, link);
+    fake64(b, o + 56, entsize);
+}
+
+static void fake_rela(u8 *b, u64 off, u64 offset, u64 sym, u64 type, i64 addend)
+{
+    fake64(b, off, offset);
+    fake64(b, off + 8, (sym << 32) | (type & 0xffffffff));
+    fake64(b, off + 16, (u64)addend);
+}
+
+static void fake_dyn(u8 *b, u64 idx, u64 tag, u64 val)
+{
+    fake64(b, FK_DYN_OFF + idx * 16, tag);
+    fake64(b, FK_DYN_OFF + idx * 16 + 8, val);
+}
+
+static void fake_build(u8 *b, int knob)
+{
+    b[0] = 0x7f;
+    b[1] = 'E';
+    b[2] = 'L';
+    b[3] = 'F';
+    b[4] = 2;                       /* ELFCLASS64 */
+    b[5] = 1;                       /* ELFDATA2LSB */
+    b[6] = 1;                       /* EV_CURRENT */
+    fake16(b, 16, 3);               /* ET_DYN */
+    fake16(b, 18, 0x3e);            /* EM_X86_64 */
+    fake32(b, 20, 1);               /* EV_CURRENT */
+    fake64(b, 24, FK_BASE + FK_TEXT_OFF);   /* e_entry */
+    fake64(b, 32, FK_PH_OFF);
+    fake64(b, 40, FK_SHDR_OFF);
+    fake16(b, 52, 64);
+    fake16(b, 54, 56);
+    if (knob == FK_NO_DYNAMIC)
+        fake16(b, 56, 1);
+    else
+        fake16(b, 56, 2);
+    fake16(b, 58, 64);
+    fake16(b, 60, FK_NSEC);
+    fake16(b, 62, 6);               /* .shstrtab is the last section */
+    /* One PT_LOAD covers the whole file, so every DT_* address the parser
+     * follows has to translate through it. */
+    fake_phdr(b, 0, 1, 7, 0, FK_BASE, FK_SIZE);
+    if (knob != FK_NO_DYNAMIC)
+        fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
+                  FK_DYN_ENTRIES * 16);
+    /* .text: one `ret`, enough for text_section(). */
+    b[FK_TEXT_OFF] = 0xc3;
+    /* .dynstr */
+    fake_str(b, FK_DYNSTR_OFF + DS_NEEDED, "libadd.so");
+    fake_str(b, FK_DYNSTR_OFF + DS_SONAME, "libtest.so");
+    fake_str(b, FK_DYNSTR_OFF + DS_RPATH, "$ORIGIN");
+    fake_str(b, FK_DYNSTR_OFF + DS_RUNPATH, "$ORIGIN/lib");
+    fake_str(b, FK_DYNSTR_OFF + DS_ADD, "add");
+    fake_str(b, FK_DYNSTR_OFF + DS_UNDEF, "undefined_here");
+    /* .dynsym: index 0 is the null symbol, index 1 is a defined function,
+     * index 2 stays SHN_UNDEF because a relocation refers to it by index. */
+    fake32(b, FK_DYNSYM_OFF + 24, DS_ADD);
+    fake8(b, FK_DYNSYM_OFF + 28, 0x12);     /* STB_GLOBAL | STT_FUNC */
+    fake16(b, FK_DYNSYM_OFF + 30, 1);
+    fake64(b, FK_DYNSYM_OFF + 32, FK_BASE + FK_TEXT_OFF);
+    fake64(b, FK_DYNSYM_OFF + 40, 1);
+    fake32(b, FK_DYNSYM_OFF + 48, DS_UNDEF);
+    fake8(b, FK_DYNSYM_OFF + 52, 0x10);     /* STB_GLOBAL | STT_NOTYPE */
+    /* .rela.dyn then .rela.plt. */
+    fake_rela(b, FK_RELA_OFF, FK_BASE + 0x1400, 0, FR_RELATIVE,
+              (i64)(FK_BASE + FK_TEXT_OFF));
+    fake_rela(b, FK_RELA_OFF + 24, FK_BASE + 0x1408, 1, FR_GLOB_DAT, 0);
+    fake_rela(b, FK_JMPREL_OFF, FK_BASE + 0x1410, 2, FR_JUMP_SLOT, 0);
+    /* .shstrtab */
+    fake_str(b, FK_SHSTR_OFF + SS_TEXT, ".text");
+    fake_str(b, FK_SHSTR_OFF + SS_DYNSYM, ".dynsym");
+    fake_str(b, FK_SHSTR_OFF + SS_DYNSTR, ".dynstr");
+    fake_str(b, FK_SHSTR_OFF + SS_RELA, ".rela.dyn");
+    fake_str(b, FK_SHSTR_OFF + SS_RELAPLT, ".rela.plt");
+    fake_str(b, FK_SHSTR_OFF + SS_SHSTR, ".shstrtab");
+    /* section headers: null, .text, .dynsym, .dynstr, .rela.dyn, .rela.plt,
+     * .shstrtab */
+    fake_shdr(b, 1, SS_TEXT, 1, SHF_ALLOC | SHF_EXEC, FK_BASE + FK_TEXT_OFF,
+              FK_TEXT_OFF, 1, 0, 0);
+    fake_shdr(b, 2, SS_DYNSYM, SHT_DYNSYM, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+              FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
+    fake_shdr(b, 3, SS_DYNSTR, SHT_STRTAB, SHF_ALLOC, FK_BASE + FK_DYNSTR_OFF,
+              FK_DYNSTR_OFF, DS_SIZE, 0, 0);
+    fake_shdr(b, 4, SS_RELA, SHT_RELA, SHF_ALLOC, FK_BASE + FK_RELA_OFF,
+              FK_RELA_OFF, FK_RELA_N * 24, 2, 24);
+    fake_shdr(b, 5, SS_RELAPLT, SHT_RELA, SHF_ALLOC, FK_BASE + FK_JMPREL_OFF,
+              FK_JMPREL_OFF, FK_JMPREL_N * 24, 2, 24);
+    fake_shdr(b, 6, SS_SHSTR, SHT_STRTAB, 0, 0, FK_SHSTR_OFF, FK_SHSTR_SZ, 0, 0);
+    if (knob == FK_NO_DYNAMIC)
+        return;
+    fake_dyn(b, FD_NEEDED, DT_NEEDED, DS_NEEDED);
+    fake_dyn(b, FD_SONAME, DT_SONAME, DS_SONAME);
+    fake_dyn(b, FD_RPATH, DT_RPATH, DS_RPATH);
+    fake_dyn(b, FD_RUNPATH, DT_RUNPATH, DS_RUNPATH);
+    fake_dyn(b, FD_SYMTAB, DT_SYMTAB, FK_BASE + FK_DYNSYM_OFF);
+    fake_dyn(b, FD_SYMENT, DT_SYMENT, 24);
+    fake_dyn(b, FD_STRTAB, DT_STRTAB, FK_BASE + FK_DYNSTR_OFF);
+    fake_dyn(b, FD_STRSZ, DT_STRSZ, DS_SIZE);
+    fake_dyn(b, FD_RELA, DT_RELA, FK_BASE + FK_RELA_OFF);
+    fake_dyn(b, FD_RELASZ, DT_RELASZ, FK_RELA_N * 24);
+    fake_dyn(b, FD_RELAENT, DT_RELAENT, 24);
+    fake_dyn(b, FD_JMPREL, DT_JMPREL, FK_BASE + FK_JMPREL_OFF);
+    fake_dyn(b, FD_PLTRELSZ, DT_PLTRELSZ, FK_JMPREL_N * 24);
+    fake_dyn(b, FD_PLTREL, DT_PLTREL, DT_RELA);
+    fake_dyn(b, FD_PLTGOT, DT_PLTGOT, FK_BASE + FK_DYN_OFF);
+    fake_dyn(b, FD_INIT, DT_INIT, FK_BASE + FK_TEXT_OFF);
+    fake_dyn(b, FD_FINI, DT_FINI, FK_BASE + FK_TEXT_OFF);
+    fake_dyn(b, FD_INIT_ARRAY, DT_INIT_ARRAY, FK_BASE + 0x1800);
+    fake_dyn(b, FD_INIT_ARRAYSZ, DT_INIT_ARRAYSZ, 8);
+    fake_dyn(b, FD_FINI_ARRAY, DT_FINI_ARRAY, FK_BASE + 0x1808);
+    fake_dyn(b, FD_FINI_ARRAYSZ, DT_FINI_ARRAYSZ, 8);
+    fake_dyn(b, FD_FLAGS, DT_FLAGS, DF_BIND_NOW);
+    fake_dyn(b, FD_FLAGS1, DT_FLAGS_1, 1);          /* DF_1_NOW */
+    fake_dyn(b, FD_RELACOUNT, DT_RELACOUNT, 1);
+    fake_dyn(b, FD_RELCOUNT, DT_RELCOUNT, 0);
+    fake_dyn(b, FD_HASH, DT_HASH, FK_BASE + 0x1900);
+    fake_dyn(b, FD_GNU_HASH, DT_GNU_HASH, FK_BASE + 0x1908);
+    fake_dyn(b, FD_VERSYM, DT_VERSYM, FK_BASE + 0x1910);
+    fake_dyn(b, FD_VERNEED, DT_VERNEED, FK_BASE + 0x1918);
+    fake_dyn(b, FD_VERNEEDNUM, DT_VERNEEDNUM, 1);
+    fake_dyn(b, FD_VERDEF, DT_VERDEF, FK_BASE + 0x1920);
+    fake_dyn(b, FD_VERDEFNUM, DT_VERDEFNUM, 1);
+    fake_dyn(b, FD_BIND_NOW, DT_BIND_NOW, 0);
+    fake_dyn(b, FD_DEBUG, DT_DEBUG, 0);
+    fake_dyn(b, FD_NULL, DT_NULL, 0);
+    switch (knob) {
+    case FK_BAD_FILESZ:
+        fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
+                  FK_DYN_ENTRIES * 16 + 8);
+        break;
+    case FK_DYN_MAX:
+        fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF, 513 * 16);
+        break;
+    case FK_NO_NULL:
+        fake_dyn(b, FD_NULL, DT_DEBUG, 0);
+        break;
+    case FK_BAD_SYMENT:
+        fake_dyn(b, FD_SYMENT, DT_SYMENT, 16);
+        break;
+    case FK_BAD_RELAENT:
+        fake_dyn(b, FD_RELAENT, DT_RELAENT, 32);
+        break;
+    case FK_BAD_PLTREL:
+        fake_dyn(b, FD_PLTREL, DT_PLTREL, DT_REL);
+        break;
+    case FK_JMPREL_NO_SZ:
+        fake_dyn(b, FD_PLTRELSZ, DT_PLTRELSZ, 0);
+        break;
+    case FK_SZ_NO_JMPREL:
+        fake_dyn(b, FD_JMPREL, DT_JMPREL, 0);
+        break;
+    case FK_NO_STRTAB:
+        fake_dyn(b, FD_STRTAB, DT_STRTAB, 0);
+        break;
+    case FK_BAD_RELASZ:
+        fake_dyn(b, FD_RELASZ, DT_RELASZ, 25);
+        break;
+    case FK_BAD_PLTRELSZ:
+        fake_dyn(b, FD_PLTRELSZ, DT_PLTRELSZ, 25);
+        break;
+    case FK_RELA_UNMAPPED:
+        fake_dyn(b, FD_RELA, DT_RELA, FK_BASE + FK_SIZE - 8);
+        break;
+    case FK_RELOC_OFFSET:
+        fake_rela(b, FK_RELA_OFF, FK_BASE + FK_SIZE, 0, FR_RELATIVE, 0);
+        break;
+    case FK_RELOC_MAX:
+        fake_dyn(b, FD_RELASZ, DT_RELASZ, 24 * 8193);
+        break;
+    case FK_NEEDED_MAX: {
+        u64 i = FD_SONAME;
+        while (i <= FD_FINI) {
+            fake_dyn(b, i, DT_NEEDED, DS_NEEDED);
+            i++;
+        }
+        break;
+    }
+    case FK_NEEDED_PAST:
+        fake_dyn(b, FD_NEEDED, DT_NEEDED, DS_SIZE + 8);
+        break;
+    case FK_STRSZ_TRUNC:
+        fake_dyn(b, FD_STRSZ, DT_STRSZ, 2);
+        break;
+    case FK_SONAME_PAST:
+        fake_dyn(b, FD_SONAME, DT_SONAME, DS_SIZE + 8);
+        break;
+    case FK_SYMTAB_MISMATCH:
+        fake_dyn(b, FD_SYMTAB, DT_SYMTAB, FK_BASE + FK_DYNSYM_OFF + 24);
+        break;
+    case FK_REL:
+        fake_dyn(b, FD_DEBUG, DT_REL, 0);
+        break;
+    case FK_RELR:
+        fake_dyn(b, FD_DEBUG, DT_RELR, FK_BASE + 0x1a00);
+        break;
+    case FK_TEXTREL:
+        fake_dyn(b, FD_DEBUG, DT_TEXTREL, 0);
+        break;
+    case FK_DF_TEXTREL:
+        fake_dyn(b, FD_FLAGS, DT_FLAGS, DF_TEXTREL);
+        break;
+    case FK_SYMBOLIC:
+        fake_dyn(b, FD_DEBUG, DT_SYMBOLIC, 0);
+        break;
+    case FK_DF_SYMBOLIC:
+        fake_dyn(b, FD_FLAGS, DT_FLAGS, DF_SYMBOLIC);
+        break;
+    case FK_SYMTAB_SHNDX:
+        fake_dyn(b, FD_DEBUG, DT_SYMTAB_SHNDX, 0);
+        break;
+    case FK_PREINIT:
+        fake_dyn(b, FD_DEBUG, DT_PREINIT_ARRAY, FK_BASE + 0x1b00);
+        break;
+    default:
+        break;
+    }
+}
+
+/* dynamstr/dynstr_at and vaddr_to_file wrappers that report the error code
+ * instead of propagating it, so a test can assert both value and code. */
+static char *fake_dynstr(Elf *e, u64 off, int *code)
+{
+    char *s = x64.elf.dynstr_at(e, off) catch ex {
+        *code = ex.id;
+        return 0;
+    };
+    *code = 0;
+    return s;
+}
+
+static u64 fake_map(Elf *e, u64 vaddr, u64 size, int *code)
+{
+    u64 off = x64.elf.vaddr_to_file(e, vaddr, size) catch ex {
+        *code = ex.id;
+        return 0;
+    };
+    *code = 0;
+    return off;
+}
+
+/* Parse one synthetic image and return the error id (0 = parsed, -1 = OOM).
+ * parse_into() releases its buffer on the error path, so a loop over knobs
+ * leaks nothing. */
+static int fake_parse_code(int knob)
+{
+    u8 *raw = calloc(FK_SIZE, 1);
+    if (raw == 0)
+        return -1;
+    fake_build(raw, knob);
     Elf e = {0};
-    u8[:] img = {buf, 64};
+    u8[:] img = {raw, FK_SIZE};
     x64.elf.parse_into(&e, img) catch ex {
+        return ex.id;
+    };
+    release(&e);
+    return 0;
+}
+
+test "损坏、截断或非文件的 ELF 输入都是结构化错误" {
+    u8 *bad = calloc(64, 1);
+    if (bad == 0)
+        return err(1, "out of memory for the EI_MAG fixture");
+    bad[0] = 'N';
+    Elf magic = {0};
+    u8[:] magic_img = {bad, 64};
+    bool magic_failed = 0;
+    x64.elf.parse_into(&magic, magic_img) catch ex {
+        magic_failed = 1;
         if (ex.id != (int)x64.elf.MAGIC)
-            return err(1, "expected MAGIC error");
-        return 0;
+            return err(2, "a bad EI_MAG must be a MAGIC error");
+        goto magic_ok;
     };
-    release(&e);
-    return err(2, "a non-ELF buffer must be rejected");
-}
+magic_ok:
+    if (!magic_failed)
+        return err(3, "a non-ELF buffer must be rejected");
 
-test "截断的 ELF 头被拒绝" {
-    u8 *buf = calloc(40, 1);
-    buf[0] = 0x7f;
-    buf[1] = 'E';
-    buf[2] = 'L';
-    buf[3] = 'F';
-    Elf e = {0};
-    u8[:] img = {buf, 40};
-    x64.elf.parse_into(&e, img) catch ex {
+    u8 *cut = calloc(40, 1);
+    if (cut == 0)
+        return err(4, "out of memory for the truncated fixture");
+    cut[0] = 0x7f;
+    cut[1] = 'E';
+    cut[2] = 'L';
+    cut[3] = 'F';
+    Elf cut_e = {0};
+    u8[:] cut_img = {cut, 40};
+    bool cut_failed = 0;
+    x64.elf.parse_into(&cut_e, cut_img) catch ex {
+        cut_failed = 1;
         if (ex.id != (int)x64.elf.TRUNCATED)
-            return err(1, "expected TRUNCATED error");
-        return 0;
+            return err(5, "a 40-byte file must be TRUNCATED");
+        goto cut_ok;
     };
-    release(&e);
-    return err(2, "a 40-byte file must not parse");
-}
+cut_ok:
+    if (!cut_failed)
+        return err(6, "a 40-byte file must not parse");
 
-test "program header 表越界被拒绝" {
-    u8 *buf = calloc(128, 1);
-    buf[0] = 0x7f;
-    buf[1] = 'E';
-    buf[2] = 'L';
-    buf[3] = 'F';
-    buf[4] = 2;         /* ELFCLASS64 */
-    buf[5] = 1;         /* little endian */
-    buf[6] = 1;         /* EV_CURRENT */
-    buf[16] = 3;        /* ET_DYN: only the header shape matters here */
-    buf[32] = 0x40;     /* e_phoff = 64 */
-    buf[54] = 56;       /* e_phentsize */
-    buf[56] = 32;       /* e_phnum = 32 -> table runs past 128 bytes */
-    Elf e = {0};
-    u8[:] img = {buf, 128};
-    x64.elf.parse_into(&e, img) catch ex {
+    u8 *ph = calloc(128, 1);
+    if (ph == 0)
+        return err(7, "out of memory for the program-header fixture");
+    ph[0] = 0x7f;
+    ph[1] = 'E';
+    ph[2] = 'L';
+    ph[3] = 'F';
+    ph[4] = 2;              /* ELFCLASS64 */
+    ph[5] = 1;              /* little endian */
+    ph[6] = 1;              /* EV_CURRENT */
+    ph[16] = 3;             /* ET_DYN: only the header shape matters here */
+    ph[32] = 0x40;          /* e_phoff = 64 */
+    ph[54] = 56;            /* e_phentsize */
+    ph[56] = 32;            /* e_phnum = 32 -> table runs past 128 bytes */
+    Elf phdr_e = {0};
+    u8[:] phdr_img = {ph, 128};
+    bool phdr_failed = 0;
+    x64.elf.parse_into(&phdr_e, phdr_img) catch ex {
+        phdr_failed = 1;
         if (ex.id != (int)x64.elf.PHDR)
-            return err(1, "expected PHDR error");
-        return 0;
+            return err(8, "a program header table past EOF must be PHDR");
+        goto phdr_ok;
     };
-    release(&e);
-    return err(2, "a program header table past EOF must be rejected");
-}
+phdr_ok:
+    if (!phdr_failed)
+        return err(9, "a program header table past EOF must be rejected");
 
-test "空文件与目录都是结构化错误，不会崩溃" {
     const char *p = "/tmp/c6-x64-empty.elf";
     FILE *f = fopen(p, "wb");
     if (f == 0)
-        return err(1, "cannot create the empty fixture");
+        return err(10, "cannot create the empty fixture");
     fclose(f);
     Elf e = {0};
     bool failed = 0;
     x64.elf.load(&e, p) catch ex {
         failed = 1;
         if (ex.id != (int)x64.elf.TRUNCATED)
-            return err(2, "an empty file must be TRUNCATED");
+            return err(11, "an empty file must be TRUNCATED");
         /* c6c 0.6.7 requires the catch body to end with return/err/goto; the
          * label sits on the post-catch check, which already passes here. */
         goto empty_checked;
     };
 empty_checked:
     if (!failed)
-        return err(3, "an empty file must not load");
+        return err(12, "an empty file must not load");
     /* How a directory fails depends on the C library (fopen may fail, or the
      * seek/size may), so the contract is only "a structured error, no crash". */
     failed = 0;
     x64.elf.load(&e, "/tmp") catch ex {
         failed = 1;
         if (ex.id == 0)
-            return err(4, "a directory must not report OK");
+            return err(13, "a directory must not report OK");
         goto dir_checked;
     };
 dir_checked:
     if (!failed)
-        return err(5, "a directory must not load");
+        return err(14, "a directory must not load");
+    return 0;
+}
+
+test "合成 ET_DYN 解析动态段、dynsym、dynstr 与重定位表" {
+    u8 *raw = calloc(FK_SIZE, 1);
+    if (raw == 0)
+        return err(1, "out of memory for the synthetic DSO");
+    fake_build(raw, FK_VALID);
+    Elf e = {0};
+    u8[:] img = {raw, FK_SIZE};
+    x64.elf.parse_into(&e, img) catch ex {
+        return err(2, "the valid synthetic DSO must parse");
+    };
+    if (!x64.elf.has_dynamic(&e))
+        return err(3, "a PT_DYNAMIC segment must set has_dyn");
+    Dynamic *d = x64.elf.dynamic(&e);
+    if (d == 0)
+        return err(4, "dynamic() must return the parsed segment");
+    if (d->nneeded != 1)
+        return err(5, "one DT_NEEDED entry");
+    int code = 0;
+    char *needed = fake_dynstr(&e, d->needed[0], &code);
+    if (code != 0 || needed == 0 || strcmp(needed, "libadd.so") != 0)
+        return err(6, "DT_NEEDED must resolve to libadd.so inside .dynstr");
+    char *soname = fake_dynstr(&e, d->soname, &code);
+    if (code != 0 || soname == 0 || strcmp(soname, "libtest.so") != 0)
+        return err(7, "DT_SONAME must resolve inside .dynstr");
+    char *rpath = fake_dynstr(&e, d->rpath, &code);
+    if (code != 0 || rpath == 0 || strcmp(rpath, "$ORIGIN") != 0)
+        return err(8, "DT_RPATH must resolve inside .dynstr");
+    char *runpath = fake_dynstr(&e, d->runpath, &code);
+    if (code != 0 || runpath == 0 || strcmp(runpath, "$ORIGIN/lib") != 0)
+        return err(9, "DT_RUNPATH must resolve inside .dynstr");
+    if (d->symtab != FK_BASE + FK_DYNSYM_OFF || d->strtab != FK_BASE + FK_DYNSTR_OFF ||
+        d->strsz != DS_SIZE || d->syment != 24)
+        return err(10, "DT_SYMTAB/DT_STRTAB/DT_STRSZ/DT_SYMENT");
+    if (d->rela != FK_BASE + FK_RELA_OFF || d->relasz != FK_RELA_N * 24 ||
+        d->relaent != 24)
+        return err(11, "the .rela.dyn tags");
+    if (d->jmprel != FK_BASE + FK_JMPREL_OFF || d->pltrelsz != FK_JMPREL_N * 24 ||
+        d->pltrel != (u64)DT_RELA)
+        return err(12, "the .rela.plt tags");
+    if (d->pltgot != FK_BASE + FK_DYN_OFF)
+        return err(13, "DT_PLTGOT");
+    if (d->init != FK_BASE + FK_TEXT_OFF || d->fini != FK_BASE + FK_TEXT_OFF ||
+        d->init_array != FK_BASE + 0x1800 || d->init_arraysz != 8 ||
+        d->fini_array != FK_BASE + 0x1808 || d->fini_arraysz != 8)
+        return err(14, "DT_INIT/FINI and the constructor arrays");
+    if (d->flags != (u64)DF_BIND_NOW || d->flags1 != 1)
+        return err(15, "DT_FLAGS/DT_FLAGS_1");
+    if (d->relacount != 1 || d->relcount != 0)
+        return err(16, "DT_RELACOUNT/DT_RELCOUNT");
+    if (d->hash != FK_BASE + 0x1900 || d->gnu_hash != FK_BASE + 0x1908)
+        return err(17, "DT_HASH/DT_GNU_HASH");
+    if (d->has_rel || d->has_relr || d->has_textrel || d->has_symbolic)
+        return err(18, "a conforming DSO must not set the reject flags");
+    if (x64.elf.ndynsym(&e) != 3)
+        return err(19, "the null symbol and the SHN_UNDEF entry are both kept");
+    Symbol *nullsym = x64.elf.dynsym_at(&e, 0);
+    if (nullsym == 0 || nullsym->name != 0)
+        return err(20, "dynsym index 0 is the null symbol");
+    Symbol *add = x64.elf.dynsym_at(&e, 1);
+    if (add == 0 || add->name == 0 || strcmp(add->name, "add") != 0)
+        return err(21, "dynsym[1] must be add");
+    if (add->type != (u8)STT_FUNC || add->bind != 1 || add->shndx != 1 ||
+        add->value != FK_BASE + FK_TEXT_OFF || add->size != 1)
+        return err(22, "dynsym[1] must keep the file's value/shndx/size");
+    Symbol *undef = x64.elf.dynsym_at(&e, 2);
+    if (undef == 0 || undef->name == 0 || strcmp(undef->name, "undefined_here") != 0)
+        return err(23, "dynsym[2] must keep undefined_here at its index");
+    if (undef->shndx != 0 || undef->value != 0)
+        return err(24, "SHN_UNDEF entries keep their index and value");
+    if (x64.elf.dynsym_at(&e, 3) != 0)
+        return err(25, "dynsym_at past the table must return 0");
+    if (x64.elf.nreloc(&e) != 3)
+        return err(26, "two .rela.dyn entries plus one .rela.plt entry");
+    Reloc *r = x64.elf.reloc_table(&e);
+    if (r == 0)
+        return err(27, "reloc_table() must point at the flat array");
+    if (r[0].offset != FK_BASE + 0x1400 || r[0].sym != 0 ||
+        r[0].type != (u32)FR_RELATIVE || r[0].addend != (i64)(FK_BASE + FK_TEXT_OFF) ||
+        r[0].plt)
+        return err(28, "the R_X86_64_RELATIVE entry");
+    if (r[1].offset != FK_BASE + 0x1408 || r[1].sym != 1 ||
+        r[1].type != (u32)FR_GLOB_DAT || r[1].addend != 0 || r[1].plt)
+        return err(29, "the R_X86_64_GLOB_DAT entry");
+    if (r[2].offset != FK_BASE + 0x1410 || r[2].sym != 2 ||
+        r[2].type != (u32)FR_JUMP_SLOT || r[2].addend != 0 || !r[2].plt)
+        return err(30, "the R_X86_64_JUMP_SLOT entry keeps its plt flag");
+    u8[:] ds = x64.elf.dynstr_bytes(&e);
+    if (ds.len != (u64)DS_SIZE || ds.data == 0 || ds[0] != 0 || ds[1] != 'l')
+        return err(31, "dynstr_bytes must expose the bounded .dynstr view");
+    if (e.nsym != 1 || find_symbol(&e, "add") == 0 ||
+        find_symbol(&e, "undefined_here") != 0)
+        return err(32, "the M1 syms table must keep dropping SHN_UNDEF entries");
+    u64 off = fake_map(&e, FK_BASE + FK_TEXT_OFF, 1, &code);
+    if (code != 0 || off != FK_TEXT_OFF)
+        return err(33, "vaddr_to_file must translate through PT_LOAD");
+    off = fake_map(&e, FK_BASE, 0, &code);
+    if (code != 0 || off != 0)
+        return err(34, "a zero-sized range at the image base still translates");
+    fake_map(&e, FK_BASE - 1, 1, &code);
+    if (code != (int)x64.elf.RELOC)
+        return err(35, "a vaddr below the image must be a RELOC error");
+    fake_map(&e, FK_BASE + FK_SIZE, 1, &code);
+    if (code != (int)x64.elf.RELOC)
+        return err(36, "a vaddr past the image must be a RELOC error");
+    fake_map(&e, FK_BASE + FK_SIZE - 1, 2, &code);
+    if (code != (int)x64.elf.RELOC)
+        return err(37, "a range crossing the segment end must be a RELOC error");
+    release(&e);
+
+    /* A static M1-shaped image has no PT_DYNAMIC: nothing new may appear. */
+    u8 *plain = calloc(FK_SIZE, 1);
+    if (plain == 0)
+        return err(38, "out of memory for the static fixture");
+    fake_build(plain, FK_NO_DYNAMIC);
+    Elf st = {0};
+    u8[:] st_img = {plain, FK_SIZE};
+    x64.elf.parse_into(&st, st_img) catch ex {
+        return err(39, "the static synthetic ELF must parse");
+    };
+    if (x64.elf.has_dynamic(&st) || x64.elf.dynamic(&st) != 0)
+        return err(40, "a file without PT_DYNAMIC must keep has_dyn == 0");
+    if (x64.elf.ndynsym(&st) != 0 || x64.elf.dynsym_at(&st, 0) != 0)
+        return err(41, "no PT_DYNAMIC means no dynsym table");
+    if (x64.elf.reloc_table(&st) != 0 || x64.elf.nreloc(&st) != 0)
+        return err(42, "no PT_DYNAMIC means no relocation table");
+    if (x64.elf.dynstr_bytes(&st).len != 0)
+        return err(43, "no PT_DYNAMIC means an empty .dynstr view");
+    fake_dynstr(&st, 0, &code);
+    if (code != (int)x64.elf.DYNSTR)
+        return err(44, "dynstr_at without .dynstr must be a DYNSTR error");
+    off = fake_map(&st, FK_BASE + FK_TEXT_OFF, 1, &code);
+    if (code != 0 || off != FK_TEXT_OFF)
+        return err(45, "the static path still translates PT_LOAD addresses");
+    release(&st);
+    return 0;
+}
+
+test "坏动态元数据逐条给出带地址的错误码" {
+    int got = fake_parse_code(FK_BAD_FILESZ);
+    if (got != (int)x64.elf.DYNAMIC)
+        return err(1, "p_filesz % 16 must be DYNAMIC");
+    got = fake_parse_code(FK_NO_NULL);
+    if (got != (int)x64.elf.DYNAMIC)
+        return err(2, "a missing DT_NULL must be DYNAMIC");
+    got = fake_parse_code(FK_BAD_SYMENT);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(3, "DT_SYMENT != 24 must be DYN_TAG");
+    got = fake_parse_code(FK_BAD_RELAENT);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(4, "DT_RELAENT != 24 must be DYN_TAG");
+    got = fake_parse_code(FK_BAD_PLTREL);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(5, "DT_PLTREL != DT_RELA must be DYN_TAG");
+    got = fake_parse_code(FK_JMPREL_NO_SZ);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(6, "DT_JMPREL without DT_PLTRELSZ must be DYN_TAG");
+    got = fake_parse_code(FK_SZ_NO_JMPREL);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(7, "DT_PLTRELSZ without DT_JMPREL must be DYN_TAG");
+    got = fake_parse_code(FK_NO_STRTAB);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(8, "DT_SYMTAB without DT_STRTAB must be DYN_TAG");
+    got = fake_parse_code(FK_BAD_RELASZ);
+    if (got != (int)x64.elf.RELOC)
+        return err(9, "DT_RELASZ % 24 must be RELOC");
+    got = fake_parse_code(FK_BAD_PLTRELSZ);
+    if (got != (int)x64.elf.RELOC)
+        return err(10, "DT_PLTRELSZ % 24 must be RELOC");
+    got = fake_parse_code(FK_RELA_UNMAPPED);
+    if (got != (int)x64.elf.RELOC)
+        return err(11, "a DT_RELA outside PT_LOAD must be RELOC");
+    got = fake_parse_code(FK_RELOC_OFFSET);
+    if (got != (int)x64.elf.RELOC)
+        return err(12, "an r_offset outside the image must be RELOC");
+    got = fake_parse_code(FK_RELOC_MAX);
+    if (got != (int)x64.elf.TOO_MANY)
+        return err(13, "more than RELOC_MAX entries must be TOO_MANY");
+    got = fake_parse_code(FK_DYN_MAX);
+    if (got != (int)x64.elf.TOO_MANY)
+        return err(14, "more than DYN_MAX entries must be TOO_MANY");
+    got = fake_parse_code(FK_NEEDED_MAX);
+    if (got != (int)x64.elf.NEEDED)
+        return err(15, "more than NEEDED_MAX entries must be NEEDED");
+    got = fake_parse_code(FK_NEEDED_PAST);
+    if (got != (int)x64.elf.NEEDED)
+        return err(16, "a DT_NEEDED offset past .dynstr must be NEEDED");
+    got = fake_parse_code(FK_STRSZ_TRUNC);
+    if (got != (int)x64.elf.NEEDED)
+        return err(17, "a truncated DT_STRSZ must be NEEDED");
+    got = fake_parse_code(FK_SONAME_PAST);
+    if (got != (int)x64.elf.DYNSTR)
+        return err(18, "a DT_SONAME offset past .dynstr must be DYNSTR");
+    got = fake_parse_code(FK_SYMTAB_MISMATCH);
+    if (got != (int)x64.elf.DYNSYM)
+        return err(19, "SHT_DYNSYM disagreeing with DT_SYMTAB must be DYNSYM");
+    got = fake_parse_code(FK_REL);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(20, "DT_REL must be rejected as unsupported");
+    got = fake_parse_code(FK_RELR);
+    if (got != (int)x64.elf.RELR)
+        return err(21, "DT_RELR must be rejected with a RELR error");
+    got = fake_parse_code(FK_TEXTREL);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(22, "DT_TEXTREL must be rejected as unsupported");
+    got = fake_parse_code(FK_DF_TEXTREL);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(23, "DF_TEXTREL must be rejected as unsupported");
+    got = fake_parse_code(FK_SYMBOLIC);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(24, "DT_SYMBOLIC must be rejected as unsupported");
+    got = fake_parse_code(FK_DF_SYMBOLIC);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(25, "DF_SYMBOLIC must be rejected as unsupported");
+    got = fake_parse_code(FK_SYMTAB_SHNDX);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(26, "DT_SYMTAB_SHNDX must be rejected as unsupported");
+    got = fake_parse_code(FK_PREINIT);
+    if (got != (int)x64.elf.UNSUPPORTED)
+        return err(27, "DT_PREINIT_ARRAY must be rejected as unsupported");
     return 0;
 }
