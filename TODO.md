@@ -99,7 +99,11 @@
   验收腿，620 单测 / 9 模块，末行 `PASS: x64lang M2`（172 ok、0 FAIL、1 个
   dlopen 原生参考 skip）；`insns.sh`、`m2_runtime.sh` 同步全绿。
 - [ ] **M2-9 文档收尾**：semantics/wasm/design/roadmap/TODO/README 与实现一致。
-- [ ] **M2-A 总验收**：两条独立命令复跑 §11.5，`git status` 干净后提交。
+- [x] **M2-A 总验收**（`745f8ee`、`46df8e8`、`d5a699a`）：`./tests/run.sh`
+  → `PASS: x64lang M2`（172 ok、0 FAIL、1 个有说明的 skip，620 单测）；
+  `./tests/insns.sh` → `PASS: insns differential`（59 记录）；
+  `./tests/m2_runtime.sh` → `PASS: m2 runtime`（29 ok）；`git status` 干净。
+  两条独立命令各跑两遍，结果一致。
 
 ## 结构债（M2 验收后、与 M3 并行；不计入 M2 验收门）
 

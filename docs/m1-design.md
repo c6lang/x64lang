@@ -43,7 +43,7 @@ M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 FAIL）�
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
 | image | ELF `image_base`（`ET_EXEC` 通常 `0x400000`） | `image_size`（≤ 8 MiB） | `PT_LOAD` 映像，只由 `x64_load_image()` 写入 |
-| stack | `0x7fffffe00000` | 64 KiB | guest `rsp` 初值 = 基址 + 大小 |
+| stack | `0x7fffff800000` | 64 KiB | guest `rsp` 初值 = 基址 + 大小 |
 | heap | `0x0000000004000000` | 4 MiB | `brk` |
 | mmap | `0x0000000005000000` | 16 MiB | `mmap` 匿名映射 bump 分配 |
 
