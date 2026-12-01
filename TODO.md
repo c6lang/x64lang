@@ -132,19 +132,25 @@
   256/8 KiB/48 KiB 上限与 fail-closed、native fallback、legacy 常量；
   `wasm/host-node.mjs` 快照与校验 argv/env；`tests/m3_args.sh` 59 ok
   （native/process/legacy/bounds）。
-- [ ] **M3-2 trap 记录与诊断表**：144 字节记录、`x64_last_trap()`、
-  `@x64_diag_fn_*` 四张表、`X64TrapError`/面板；badop/badcall/smc 三例；
-  `bash tests/m3_panel.sh`。
-- [ ] **M3-3 包表面与核心 API**：`package.json`、`js/core.mjs`、
-  `js/api.mjs`、`js/node-api.mjs`、`types/*`、`LICENSE`、`NOTICE`、兼容
-  shim；`createRuntime`/`run`/`dispose`/错误类；`bash tests/m3_api.sh`。
+- [x] **M3-2 trap 记录与诊断表**（`97b692e`）：144 字节记录、
+  `x64_last_trap()` + module/offset 标量、`@x64_diag_fn_*` 四张表、
+  `X64TrapError`/面板；badop/badcall/smc 三例；`tests/m3_panel.sh`
+  100 ok。
+- [x] **M3-3 包表面与核心 API**（`2fac0b8`、`c229025`）：`package.json`、
+  `LICENSE`/`NOTICE`、`types/*`、DOM-free `js/core.mjs`、`js/api.mjs`、
+  惰性 `js/node-api.mjs`、`wasm/host-node.mjs` shim；`tests/m3_api.sh`
+  19 ok / 68 项检查。
 - [ ] **M3-4 流式、上限与取消**：sink 类型、捕获/截断、`maxOutputBytes`、
   `AbortSignal`/`timeoutMs`、结果字段；`bash tests/m3_api.sh` 的流式与负例。
 - [ ] **M3-5 Worker**：统一协议、`js/worker-api.mjs`、`js/worker-host.mjs`、
   Node/浏览器工厂、`tests/serve.mjs`、CDP 脚本；`bash tests/m3_worker.sh`，
   Chromium 可用时 `bash tests/m3_chromium.sh`。
-- [ ] **M3-6 CLI 与缓存**：`--cache-dir`/`--no-cache`/`--notice`、stats
-  追加、lift 缓存、Node wasm 缓存；`bash tests/m3_cache.sh`。
+- [x] **M3-6a CLI `--notice`/版本**（`feee48d`）：`--notice` 精确文案、
+  `--help`、`0.4.0-m3`；`tests/m3_notice.sh`。缓存半见 M3-6b。
+- [ ] **M3-6b lift 缓存**：`--cache-dir`/`--no-cache`、build-id 键、
+  manifest/原子写/损坏处理、stats `cache=`；`bash tests/m3_cache.sh`。
+- [ ] **M3-6c Node wasm 缓存**：`js/cache.mjs`、`cacheDir` 下的 wasm
+  条目与 `cache='hit|miss|corrupt'`；预算/冷启动测量。
 - [ ] **M3-7 文档同步**：README、`docs/wasm.md`（十个 import、ABI 3、
   新协议）、`docs/design.md`/`docs/product.md` 的 M3 口径、`TODO.md`、
   `docs/roadmap.md`；`bash tests/m3_docs.sh`。
