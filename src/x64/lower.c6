@@ -240,6 +240,817 @@ void!error emit_pop(Lifter *l, Insn *ins)
     try x64.machine.store_reg(l, ins->dst.reg, 8, v);
 }
 
+/* ---- M1 semantics helpers ------------------------------------------------ */
+
+/* Short aliases for the IR reference ring. They save horizontal space in the
+ * many emission lines below; ref_* itself is still the single producer. */
+static char *r_tmp(u32 t)
+{
+    return x64.ir.ref_tmp(t);
+}
+
+static char *r_ty(u8 size)
+{
+    return x64.ir.ref_ty(size);
+}
+
+static char *r_u64(u64 v)
+{
+    return x64.ir.ref_u64(v);
+}
+
+static char *r_i64(i64 v)
+{
+    return x64.ir.ref_i64(v);
+}
+
+/* Materialise a constant i64 SSA value. */
+static u32!error const_i64(Lifter *l, u64 v)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = add i64 0, {r_u64(v)}");
+    return t;
+}
+
+/* Truncate an i64 SSA value to the operand width; 64-bit operands keep it. */
+static u32!error trunc_to(Lifter *l, u32 v, u8 size)
+{
+    if (size >= 8)
+        return v;
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(v)} to {r_ty(size)}");
+    return t;
+}
+
+/* Read the W-bit interpretation of an i64 value, sign-extended back to i64. */
+static u32!error sext_w_to_i64(Lifter *l, u32 v, u8 size)
+{
+    if (size >= 8)
+        return v;
+    u32 w = try trunc_to(l, v, size);
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = sext {r_ty(size)} {r_tmp(w)} to i64");
+    return t;
+}
+
+/* Sign-extend an already truncated W-bit value back to i64. */
+static u32!error sext_w_val(Lifter *l, u32 v, u8 size)
+{
+    if (size >= 8)
+        return v;
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = sext {r_ty(size)} {r_tmp(v)} to i64");
+    return t;
+}
+
+/* Widen the W-bit value to i128; `sgn` selects sign or zero extension. */
+static u32!error w_to_i128(Lifter *l, u32 v, u8 size, bool sgn)
+{
+    u32 w = try trunc_to(l, v, size);
+    u32 t = x64.machine.tnew(l);
+    if (sgn) {
+        try ir.put(l->out, f"  {r_tmp(t)} = sext {r_ty(size)} {r_tmp(w)}");
+    } else {
+        try ir.put(l->out, f"  {r_tmp(t)} = zext {r_ty(size)} {r_tmp(w)}");
+    }
+    try x64.machine.line(l, " to i128");
+    return t;
+}
+
+/* Emit an unconditional guest trap (ud2/int3, and code that cannot return). */
+static void!error trap_always(Lifter *l, u64 where, i64 reason)
+{
+    try ir.put(l->out, f"  call void @__x64_trap(i64 {r_u64(where)},");
+    try x64.machine.line(l, f" i64 {r_i64(reason)})");
+    try x64.machine.line(l, "  unreachable");
+}
+
+/* Trap when `cond` holds, then continue in a fresh block. Used by div/idiv:
+ * LLVM's division is undefined on zero or overflowing divisors, so the guest
+ * #DE cases branch to the runtime trap before the division is emitted. */
+static void!error trap_if(Lifter *l, u32 cond, u64 where, i64 reason)
+{
+    u32 id = x64.machine.tnew(l);
+    try ir.put(l->out, f"  br i1 {r_tmp(cond)}, label %x64trap{r_u64(id)},");
+    try x64.machine.line(l, f" label %x64cont{r_u64(id)}");
+    try x64.machine.line(l, f"x64trap{r_u64(id)}:");
+    try ir.put(l->out, f"  call void @__x64_trap(i64 {r_u64(where)},");
+    try x64.machine.line(l, f" i64 {r_i64(reason)})");
+    try x64.machine.line(l, "  unreachable");
+    try x64.machine.line(l, f"x64cont{r_u64(id)}:");
+}
+
+/* Commit ZF/SF/CF/OF/PF computed from a W-bit result. */
+static void!error commit_wide_flags(Lifter *l, u32 result_w, u8 size, u32 cf, u32 of)
+{
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, result_w);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, result_w);
+    u32 pf = try x64.machine.parity_of(l, result_w, size);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+}
+
+/* Restore the pre-shift rflags when the masked count is zero: Intel says a
+ * zero count changes neither the destination nor any flag. */
+static void!error commit_shift_flags(Lifter *l, u32 nonzero, u32 zf, u32 sf, u32 cf, u32 of,
+                                     u32 pf)
+{
+    u32 old = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(old)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+    u32 nw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(nw)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+    u32 fin = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(fin)} = select i1 {r_tmp(nonzero)},");
+    try x64.machine.line(l, f" i64 {r_tmp(nw)}, i64 {r_tmp(old)}");
+    try x64.machine.line(l, f"  store i64 {r_tmp(fin)}, ptr {r_tmp(l->fr.flg_p)}");
+}
+
+/* rsp -= 8 and store the 64-bit value through the checked stack pointer. */
+static void!error push_value(Lifter *l, u32 v)
+{
+    u32 sp = try x64.machine.load_reg(l, RSP, 8);
+    u32 ns = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ns)} = sub i64 {r_tmp(sp)}, 8");
+    try x64.machine.store_reg(l, RSP, 8, ns);
+    u32 p = try x64.machine.checked_ptr(l, ns, 8);
+    try x64.machine.line(l, f"  store volatile i64 {r_tmp(v)}, ptr {r_tmp(p)}, align 1");
+}
+
+/* Store a quotient/remainder pair: rax <- q, rdx <- r, each with the operand
+ * width's register-write semantics (AL/AH for the 8-bit forms). */
+static void!error store_pair(Lifter *l, u8 size, u32 q, u32 r)
+{
+    if (size == 1) {
+        u32 q8 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(q8)} = trunc i64 {r_tmp(q)} to i8");
+        u32 r8 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(r8)} = trunc i64 {r_tmp(r)} to i8");
+        u32 q16 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(q16)} = zext i8 {r_tmp(q8)} to i16");
+        u32 r16 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(r16)} = zext i8 {r_tmp(r8)} to i16");
+        u32 rs = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(rs)} = shl i16 {r_tmp(r16)}, 8");
+        u32 comb = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(comb)} = or i16 {r_tmp(q16)}, {r_tmp(rs)}");
+        u32 c64 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(c64)} = zext i16 {r_tmp(comb)} to i64");
+        try x64.machine.store_reg(l, RAX, 2, c64);
+        return 0;
+    }
+    u32 qw = try trunc_to(l, q, size);
+    u32 q64 = try x64.machine.from_w(l, qw, size);
+    try x64.machine.store_reg(l, RAX, size, q64);
+    u32 rw = try trunc_to(l, r, size);
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_reg(l, RDX, size, r64);
+}
+
+/* Portable unsigned 128/64 restoring division. The caller has already proved
+ * that the quotient fits in 64 bits, so this is 64 shift/subtract steps on an
+ * i128 remainder. It deliberately avoids `udiv i128`: clang lowers that to
+ * __udivti3, which the -nostdlib test/runtime link does not provide. */
+static void!error udiv128_loop(Lifter *l, u32 rinit, u32 b128, u32 lo, u32 *qout, u32 *rout)
+{
+    u32 id = x64.machine.tnew(l);
+    u32 r = x64.machine.tnew(l);
+    u32 rnew = x64.machine.tnew(l);
+    u32 q = x64.machine.tnew(l);
+    u32 qnew = x64.machine.tnew(l);
+    u32 idx = x64.machine.tnew(l);
+    u32 idxnext = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  br label %x64divinit{r_u64(id)}");
+    try x64.machine.line(l, f"x64divinit{r_u64(id)}:");
+    try x64.machine.line(l, f"  br label %x64divhead{r_u64(id)}");
+    try x64.machine.line(l, f"x64divhead{r_u64(id)}:");
+    try ir.put(l->out, f"  {r_tmp(r)} = phi i128 [ {r_tmp(rinit)},");
+    try ir.put(l->out, f" %x64divinit{r_u64(id)} ], [ {r_tmp(rnew)},");
+    try x64.machine.line(l, f" %x64divbody{r_u64(id)} ]");
+    try ir.put(l->out, f"  {r_tmp(q)} = phi i64 [ 0, %x64divinit{r_u64(id)} ],");
+    try x64.machine.line(l, f" [ {r_tmp(qnew)}, %x64divbody{r_u64(id)} ]");
+    try ir.put(l->out, f"  {r_tmp(idx)} = phi i64 [ 63, %x64divinit{r_u64(id)} ],");
+    try x64.machine.line(l, f" [ {r_tmp(idxnext)}, %x64divbody{r_u64(id)} ]");
+    u32 sh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i64 {r_tmp(lo)}, {r_tmp(idx)}");
+    u32 bit = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bit)} = and i64 {r_tmp(sh)}, 1");
+    u32 bit128 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bit128)} = zext i64 {r_tmp(bit)} to i128");
+    u32 r2a = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(r2a)} = shl i128 {r_tmp(r)}, 1");
+    u32 r2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(r2)} = or i128 {r_tmp(r2a)}, {r_tmp(bit128)}");
+    u32 ge = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ge)} = icmp uge i128 {r_tmp(r2)}, {r_tmp(b128)}");
+    u32 rsub = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rsub)} = sub i128 {r_tmp(r2)}, {r_tmp(b128)}");
+    try x64.machine.line(l, f"  {r_tmp(rnew)} = select i1 {r_tmp(ge)},");
+    try ir.put(l->out, f" i128 {r_tmp(rsub)}, i128 {r_tmp(r2)}");
+    try x64.machine.line(l, "");
+    u32 one = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(one)} = shl i64 1, {r_tmp(idx)}");
+    u32 qor = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(qor)} = or i64 {r_tmp(q)}, {r_tmp(one)}");
+    try ir.put(l->out, f"  {r_tmp(qnew)} = select i1 {r_tmp(ge)}, i64 {r_tmp(qor)},");
+    try ir.put(l->out, f" i64 {r_tmp(q)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  {r_tmp(idxnext)} = sub i64 {r_tmp(idx)}, 1");
+    u32 done = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(done)} = icmp eq i64 {r_tmp(idx)}, 0");
+    try x64.machine.line(l, f"  br i1 {r_tmp(done)}, label %x64divdone{r_u64(id)},");
+    try x64.machine.line(l, f" label %x64divbody{r_u64(id)}");
+    try x64.machine.line(l, f"x64divbody{r_u64(id)}:");
+    try x64.machine.line(l, f"  br label %x64divhead{r_u64(id)}");
+    try x64.machine.line(l, f"x64divdone{r_u64(id)}:");
+    u32 r64 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(r64)} = trunc i128 {r_tmp(rnew)} to i64");
+    *qout = qnew;
+    *rout = r64;
+}
+
+/* 64-bit div/idiv. The quotient must fit in 64 bits; every overflow case is
+ * the architectural #DE, so it is checked and trapped before the division. */
+static void!error emit_div64(Lifter *l, Insn *ins, bool is_signed)
+{
+    u32 hi = try x64.machine.load_reg(l, RDX, 8);
+    u32 lo = try x64.machine.load_reg(l, RAX, 8);
+    u32 dv = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 zc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(zc)} = icmp eq i64 {r_tmp(dv)}, 0");
+    u32 h128 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(h128)} = zext i64 {r_tmp(hi)} to i128");
+    u32 l128 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(l128)} = zext i64 {r_tmp(lo)} to i128");
+    u32 hs = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(hs)} = shl i128 {r_tmp(h128)}, 64");
+    u32 dividend = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(dividend)} = or i128 {r_tmp(hs)}, {r_tmp(l128)}");
+    u32 q = 0;
+    u32 r = 0;
+    if (is_signed) {
+        u32 signu = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(signu)} = icmp slt i64 {r_tmp(hi)}, 0");
+        u32 neg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(neg)} = sub i128 0, {r_tmp(dividend)}");
+        u32 adiv = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(adiv)} = select i1 {r_tmp(signu)},");
+        try ir.put(l->out, f" i128 {r_tmp(neg)}, i128 {r_tmp(dividend)}");
+        try x64.machine.line(l, "");
+        u32 signd = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(signd)} = icmp slt i64 {r_tmp(dv)}, 0");
+        u32 dneg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(dneg)} = sub i64 0, {r_tmp(dv)}");
+        u32 dabs = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(dabs)} = select i1 {r_tmp(signd)},");
+        try ir.put(l->out, f" i64 {r_tmp(dneg)}, i64 {r_tmp(dv)}");
+        try x64.machine.line(l, "");
+        u32 b128 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(b128)} = zext i64 {r_tmp(dabs)} to i128");
+        u32 ahi = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ahi)} = lshr i128 {r_tmp(adiv)}, 64");
+        u32 hge = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(hge)} = icmp uge i128 {r_tmp(ahi)}, {r_tmp(b128)}");
+        u32 cond = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cond)} = or i1 {r_tmp(zc)}, {r_tmp(hge)}");
+        try trap_if(l, cond, ins->addr, 2);
+        u32 alo = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(alo)} = trunc i128 {r_tmp(adiv)} to i64");
+        u32 qa = 0;
+        u32 ra = 0;
+        try udiv128_loop(l, ahi, b128, alo, &qa, &ra);
+        u32 negq = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(negq)} = xor i1 {r_tmp(signu)}, {r_tmp(signd)}");
+        u32 qneg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(qneg)} = sub i64 0, {r_tmp(qa)}");
+        u32 qs = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(qs)} = select i1 {r_tmp(negq)},");
+        try ir.put(l->out, f" i64 {r_tmp(qneg)}, i64 {r_tmp(qa)}");
+        try x64.machine.line(l, "");
+        u32 rneg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(rneg)} = sub i64 0, {r_tmp(ra)}");
+        u32 rs = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(rs)} = select i1 {r_tmp(signu)},");
+        try ir.put(l->out, f" i64 {r_tmp(rneg)}, i64 {r_tmp(ra)}");
+        try x64.machine.line(l, "");
+        u32 limn = try const_i64(l, 9223372036854775808);
+        u32 limp = try const_i64(l, 9223372036854775807);
+        u32 lim = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(lim)} = select i1 {r_tmp(negq)},");
+        try ir.put(l->out, f" i64 {r_tmp(limn)}, i64 {r_tmp(limp)}");
+        try x64.machine.line(l, "");
+        u32 ovf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ovf)} = icmp ugt i64 {r_tmp(qa)}, {r_tmp(lim)}");
+        try trap_if(l, ovf, ins->addr, 2);
+        q = qs;
+        r = rs;
+    } else {
+        u32 hge = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(hge)} = icmp uge i64 {r_tmp(hi)}, {r_tmp(dv)}");
+        u32 cond = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cond)} = or i1 {r_tmp(zc)}, {r_tmp(hge)}");
+        try trap_if(l, cond, ins->addr, 2);
+        u32 b128 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(b128)} = zext i64 {r_tmp(dv)} to i128");
+        try udiv128_loop(l, h128, b128, lo, &q, &r);
+    }
+    try store_pair(l, 8, q, r);
+}
+
+/* 8/16/32-bit div/idiv: the dividend is rax/rdx at twice the operand width.
+ * Unsigned i64 division is hardware on every backend, so it stays libcall
+ * free; the quotient-fit check is exactly the architectural #DE overflow. */
+static void!error emit_div_narrow(Lifter *l, Insn *ins, bool is_signed)
+{
+    u8 size = ins->dst.size;
+    u32 dv = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 zc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(zc)} = icmp eq i64 {r_tmp(dv)}, 0");
+    try trap_if(l, zc, ins->addr, 2);
+    u32 dividend = 0;
+    u32 dsign = 0;
+    if (size == 1) {
+        dividend = try x64.machine.load_reg(l, RAX, 2);
+        if (is_signed)
+            dividend = try sext_w_to_i64(l, dividend, 2);
+    } else {
+        u32 lo = try x64.machine.load_reg(l, RAX, size);
+        u32 hi = try x64.machine.load_reg(l, RDX, size);
+        u32 bits = size == 2 ? 16 : 32;
+        u32 sh = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sh)} = shl i64 {r_tmp(hi)}, {(int)bits}");
+        u32 comb = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(comb)} = or i64 {r_tmp(sh)}, {r_tmp(lo)}");
+        dividend = comb;
+        if (is_signed && size == 2)
+            dividend = try sext_w_to_i64(l, comb, 4);
+    }
+    u32 q = 0;
+    u32 r = 0;
+    if (is_signed) {
+        u32 signu = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(signu)} = icmp slt i64 {r_tmp(dividend)}, 0");
+        u32 nega = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(nega)} = sub i64 0, {r_tmp(dividend)}");
+        u32 a = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(a)} = select i1 {r_tmp(signu)},");
+        try ir.put(l->out, f" i64 {r_tmp(nega)}, i64 {r_tmp(dividend)}");
+        try x64.machine.line(l, "");
+        /* dv is zero-extended from the operand width, so test and negate
+         * the sign-extended copy: a 32-bit -7 must act as -7, not 2^32-7. */
+        u32 dvw = try sext_w_to_i64(l, dv, size);
+        dsign = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(dsign)} = icmp slt i64 {r_tmp(dvw)}, 0");
+        u32 dneg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(dneg)} = sub i64 0, {r_tmp(dvw)}");
+        u32 b = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(b)} = select i1 {r_tmp(dsign)},");
+        try ir.put(l->out, f" i64 {r_tmp(dneg)}, i64 {r_tmp(dvw)}");
+        try x64.machine.line(l, "");
+        u32 qa = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(qa)} = udiv i64 {r_tmp(a)}, {r_tmp(b)}");
+        u32 ra = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ra)} = urem i64 {r_tmp(a)}, {r_tmp(b)}");
+        u32 negq = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(negq)} = xor i1 {r_tmp(signu)}, {r_tmp(dsign)}");
+        u32 qneg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(qneg)} = sub i64 0, {r_tmp(qa)}");
+        q = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(q)} = select i1 {r_tmp(negq)},");
+        try ir.put(l->out, f" i64 {r_tmp(qneg)}, i64 {r_tmp(qa)}");
+        try x64.machine.line(l, "");
+        u32 rneg = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(rneg)} = sub i64 0, {r_tmp(ra)}");
+        r = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(r)} = select i1 {r_tmp(signu)},");
+        try ir.put(l->out, f" i64 {r_tmp(rneg)}, i64 {r_tmp(ra)}");
+        try x64.machine.line(l, "");
+        u32 bits = (u32)((u32)size * 8);
+        u64 signbit = (u64)1 << (u8)(bits - 1);
+        u32 limn = try const_i64(l, signbit);
+        u32 limp = try const_i64(l, signbit - 1);
+        u32 lim = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(lim)} = select i1 {r_tmp(negq)},");
+        try ir.put(l->out, f" i64 {r_tmp(limn)}, i64 {r_tmp(limp)}");
+        try x64.machine.line(l, "");
+        u32 ovf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ovf)} = icmp ugt i64 {r_tmp(qa)}, {r_tmp(lim)}");
+        try trap_if(l, ovf, ins->addr, 2);
+    } else {
+        u32 qa = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(qa)} = udiv i64 {r_tmp(dividend)}, {r_tmp(dv)}");
+        u32 ra = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ra)} = urem i64 {r_tmp(dividend)}, {r_tmp(dv)}");
+        u64 mask = x64.types.size_mask(size);
+        u32 lim = try const_i64(l, mask);
+        u32 ovf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ovf)} = icmp ugt i64 {r_tmp(qa)}, {r_tmp(lim)}");
+        try trap_if(l, ovf, ins->addr, 2);
+        q = qa;
+        r = ra;
+    }
+    try store_pair(l, size, q, r);
+}
+
+/* M_DIV/M_IDIV dispatch: width 8 needs the portable 128/64 loop, narrower
+ * forms use the host's 64-bit divide. */
+static void!error emit_div(Lifter *l, Insn *ins, bool is_signed)
+{
+    if (ins->dst.size >= 8)
+        try emit_div64(l, ins, is_signed);
+    else
+        try emit_div_narrow(l, ins, is_signed);
+}
+
+/* leave: rsp = rbp, then pop rbp (Intel LEAVE). */
+static void!error emit_leave(Lifter *l)
+{
+    u32 rbp = try x64.machine.load_reg(l, RBP, 8);
+    try x64.machine.store_reg(l, RSP, 8, rbp);
+    u32 p = try x64.machine.checked_ptr(l, rbp, 8);
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(v)} = load volatile i64, ptr {r_tmp(p)}, align 1");
+    try x64.machine.store_reg(l, RBP, 8, v);
+    u32 ns = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ns)} = add i64 {r_tmp(rbp)}, 8");
+    try x64.machine.store_reg(l, RSP, 8, ns);
+}
+
+/* ret imm16: the flattened call model has no guest return address on the
+ * stack (docs/semantics.md §5), so only the immediate is added to rsp. */
+static void!error emit_ret_imm(Lifter *l, Insn *ins)
+{
+    u32 sp = try x64.machine.load_reg(l, RSP, 8);
+    u32 ns = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ns)} = add i64 {r_tmp(sp)}, {r_u64(ins->dst.imm)}");
+    try x64.machine.store_reg(l, RSP, 8, ns);
+    try x64.machine.line(l, "  ret void");
+}
+
+/* movsx r, r/m8/16: sign-extend the source to the destination width. */
+static void!error emit_movsx(Lifter *l, Insn *ins)
+{
+    u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 s = try sext_w_to_i64(l, v, ins->src.size);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, s);
+}
+
+/* xchg r/m, r: load both sides first, then write each value to the other
+ * side. Byte and word register writes merge, dword writes zero-extend. */
+static void!error emit_xchg(Lifter *l, Insn *ins)
+{
+    u32 a = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 b = try x64.machine.operand_val(l, ins, &ins->src);
+    try x64.machine.store_operand(l, ins, &ins->dst, b);
+    try x64.machine.store_operand(l, ins, &ins->src, a);
+}
+
+/* bswap r32/r64: assemble the reversed bytes from shifts/ands/ors because the
+ * module cannot declare llvm.bswap from x64.lower. */
+static void!error emit_bswap(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 v = try x64.machine.load_reg(l, ins->dst.reg, size);
+    u32 n = (u32)size;
+    u32 acc = 0;
+    u32 i = 0;
+    while (i < n) {
+        u32 sh = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i64 {r_tmp(v)}, {(int)(i * 8)}");
+        u32 byte = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(byte)} = and i64 {r_tmp(sh)}, 255");
+        u32 lane = x64.machine.tnew(l);
+        u32 amt = (u32)((n - 1 - i) * 8);
+        try x64.machine.line(l, f"  {r_tmp(lane)} = shl i64 {r_tmp(byte)}, {r_u64(amt)}");
+        if (i == 0) {
+            acc = lane;
+        } else {
+            u32 orv = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(orv)} = or i64 {r_tmp(acc)}, {r_tmp(lane)}");
+            acc = orv;
+        }
+        i++;
+    }
+    try x64.machine.store_reg(l, ins->dst.reg, size, acc);
+}
+
+/* neg: result = 0 - x; CF = (x != 0) and OF = (x == INT_MIN) as `sub 0, x`. */
+static void!error emit_neg(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 v = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 xw = try x64.machine.to_w(l, v, size);
+    u32 rw = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rw)} = sub {r_ty(size)} 0,");
+    try x64.machine.line(l, f" {r_tmp(xw)}");
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+    u32 cf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "ne", size, cf, xw);
+    u32 minv = try const_i64(l, x64.types.size_sign(size));
+    u32 minw = try trunc_to(l, minv, size);
+    u32 of = x64.machine.tnew(l);
+    try x64.machine.emit_icmp(l, "eq", size, of, xw, minw);
+    u32 pf = try x64.machine.parity_of(l, rw, size);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_operand(l, ins, &ins->dst, r64);
+}
+
+/* not: bitwise complement; Intel defines no flag update for this form. */
+static void!error emit_not(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 v = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 xw = try x64.machine.to_w(l, v, size);
+    u64 mask = x64.types.size_mask(size);
+    u32 rw = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rw)} = xor {r_ty(size)} {r_tmp(xw)},");
+    try x64.machine.line(l, f" {r_u64(mask)}");
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_operand(l, ins, &ins->dst, r64);
+}
+
+/* Two/three-operand imul. CF = OF = the full product does not fit in W bits;
+ * the other flags are architecturally undefined, so this model derives them
+ * from the low half for deterministic output. */
+static void!error emit_imul2(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 a64 = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 b64 = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 low = 0;
+    u32 of = 0;
+    if (size >= 8) {
+        u32 a128 = try w_to_i128(l, a64, 8, 1);
+        u32 b128 = try w_to_i128(l, b64, 8, 1);
+        u32 prod = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(prod)} = mul i128 {r_tmp(a128)}, {r_tmp(b128)}");
+        low = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(low)} = trunc i128 {r_tmp(prod)} to i64");
+        u32 back = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(back)} = sext i64 {r_tmp(low)} to i128");
+        of = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(of)} = icmp ne i128 {r_tmp(prod)},");
+        try x64.machine.line(l, f" {r_tmp(back)}");
+    } else {
+        u32 ae = try sext_w_to_i64(l, a64, size);
+        u32 be = try sext_w_to_i64(l, b64, size);
+        u32 prod = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(prod)} = mul i64 {r_tmp(ae)}, {r_tmp(be)}");
+        low = try trunc_to(l, prod, size);
+        u32 back = try sext_w_val(l, low, size);
+        of = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(of)} = icmp ne i64 {r_tmp(prod)},");
+        try x64.machine.line(l, f" {r_tmp(back)}");
+    }
+    try commit_wide_flags(l, low, size, of, of);
+    u32 r64 = try x64.machine.from_w(l, low, size);
+    try x64.machine.store_reg(l, ins->dst.reg, size, r64);
+}
+
+/* imul r, r/m, imm: dst := src * imm (the destination is not an input). */
+static void!error emit_imul3(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 b64 = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 c64 = try const_i64(l, ins->aux.imm);
+    u32 low = 0;
+    u32 of = 0;
+    if (size >= 8) {
+        u32 b128 = try w_to_i128(l, b64, 8, 1);
+        u32 c128 = try w_to_i128(l, c64, 8, 1);
+        u32 prod = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(prod)} = mul i128 {r_tmp(b128)}, {r_tmp(c128)}");
+        low = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(low)} = trunc i128 {r_tmp(prod)} to i64");
+        u32 back = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(back)} = sext i64 {r_tmp(low)} to i128");
+        of = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(of)} = icmp ne i128 {r_tmp(prod)},");
+        try x64.machine.line(l, f" {r_tmp(back)}");
+    } else {
+        u32 be = try sext_w_to_i64(l, b64, size);
+        u32 ce = try sext_w_to_i64(l, c64, size);
+        u32 prod = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(prod)} = mul i64 {r_tmp(be)}, {r_tmp(ce)}");
+        low = try trunc_to(l, prod, size);
+        u32 back = try sext_w_val(l, low, size);
+        of = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(of)} = icmp ne i64 {r_tmp(prod)},");
+        try x64.machine.line(l, f" {r_tmp(back)}");
+    }
+    try commit_wide_flags(l, low, size, of, of);
+    u32 r64 = try x64.machine.from_w(l, low, size);
+    try x64.machine.store_reg(l, ins->dst.reg, size, r64);
+}
+
+/* One-operand mul/imul: rax is implicit, the 2W-bit product lands in rdx:rax
+ * (ax for byte operands). CF = OF says the high half is not the extension of
+ * the low half: sign extension for imul, all zeroes for mul. */
+static void!error emit_mul1(Lifter *l, Insn *ins, bool is_signed)
+{
+    u8 size = ins->dst.size;
+    u32 a64 = try x64.machine.load_reg(l, RAX, size);
+    u32 b64 = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 loww = 0;
+    u32 of = 0;
+    if (size >= 8) {
+        u32 a128 = try w_to_i128(l, a64, 8, is_signed);
+        u32 b128 = try w_to_i128(l, b64, 8, is_signed);
+        u32 prod = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(prod)} = mul i128 {r_tmp(a128)}, {r_tmp(b128)}");
+        u32 low = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(low)} = trunc i128 {r_tmp(prod)} to i64");
+        u32 hi = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(hi)} = lshr i128 {r_tmp(prod)}, 64");
+        u32 high = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(high)} = trunc i128 {r_tmp(hi)} to i64");
+        if (is_signed) {
+            u32 back = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(back)} = sext i64 {r_tmp(low)} to i128");
+            of = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(of)} = icmp ne i128 {r_tmp(prod)},");
+            try x64.machine.line(l, f" {r_tmp(back)}");
+        } else {
+            of = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(of)} = icmp ne i64 {r_tmp(high)}, 0");
+        }
+        try store_pair(l, 8, low, high);
+        loww = low;
+    } else {
+        u32 ae = a64;
+        u32 be = b64;
+        if (is_signed) {
+            ae = try sext_w_to_i64(l, a64, size);
+            be = try sext_w_to_i64(l, b64, size);
+        }
+        u32 prod = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(prod)} = mul i64 {r_tmp(ae)}, {r_tmp(be)}");
+        u32 low = try trunc_to(l, prod, size);
+        u32 bits = (u32)((u32)size * 8);
+        u32 hi = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(hi)} = lshr i64 {r_tmp(prod)}, {(int)bits}");
+        u32 high = try trunc_to(l, hi, size);
+        if (is_signed) {
+            u32 back = try sext_w_val(l, low, size);
+            of = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(of)} = icmp ne i64 {r_tmp(prod)},");
+            try x64.machine.line(l, f" {r_tmp(back)}");
+        } else {
+            of = x64.machine.tnew(l);
+            try x64.machine.emit_icmp0(l, "ne", size, of, high);
+        }
+        u32 low64 = try x64.machine.from_w(l, low, size);
+        u32 high64 = try x64.machine.from_w(l, high, size);
+        try store_pair(l, size, low64, high64);
+        loww = low;
+    }
+    try commit_wide_flags(l, loww, size, of, of);
+}
+
+/* cdq (0x99) without REX.W writes edx from eax's sign; with REX.W (cqo) it
+ * writes rdx from rax's sign. Both writes use their own width semantics. */
+static void!error emit_cdq(Lifter *l, Insn *ins)
+{
+    if ((ins->rex & 0x08) != 0) {
+        u32 v = try x64.machine.load_reg(l, RAX, 8);
+        u32 s = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s)} = ashr i64 {r_tmp(v)}, 63");
+        try x64.machine.store_reg(l, RDX, 8, s);
+        return 0;
+    }
+    u32 v = try x64.machine.load_reg(l, RAX, 4);
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(v)} to i32");
+    u32 s = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(s)} = ashr i32 {r_tmp(t)}, 31");
+    u32 z = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(z)} = zext i32 {r_tmp(s)} to i64");
+    try x64.machine.store_reg(l, RDX, 4, z);
+}
+
+/* setcc r/m8: materialise the condition as a byte; flags are only read. */
+static void!error emit_setcc(Lifter *l, Insn *ins)
+{
+    u32 cond = try jcc_cond(l, ins->cc);
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(v)} = zext i1 {r_tmp(cond)} to i64");
+    try x64.machine.store_operand(l, ins, &ins->dst, v);
+}
+
+/* cmovcc r, r/m. A 64-bit destination is a plain full-width select. A 32-bit
+ * destination is a 32-bit operation in 64-bit mode, so the upper half is
+ * cleared whether or not the condition holds (verified on hardware: a
+ * not-taken `cmovel` still zero-extends the destination); the select therefore
+ * runs on zero-extended operands and stores the full 64-bit result. */
+static void!error emit_cmovcc(Lifter *l, Insn *ins)
+{
+    u32 cond = try jcc_cond(l, ins->cc);
+    u32 old = try x64.machine.load_reg(l, ins->dst.reg, 8);
+    u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+    if (ins->dst.size < 8) {
+        u64 mask = x64.types.size_mask(ins->dst.size);
+        u32 ow = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ow)} = and i64 {r_tmp(old)}, {r_u64(mask)}");
+        u32 vw = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(vw)} = and i64 {r_tmp(v)}, {r_u64(mask)}");
+        old = ow;
+        v = vw;
+    }
+    u32 sel = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(cond)},");
+    try ir.put(l->out, f" i64 {r_tmp(v)}, i64 {r_tmp(old)}");
+    try x64.machine.line(l, "");
+    try x64.machine.store_reg(l, ins->dst.reg, 8, sel);
+}
+
+/* shl/shr/sar. The count is masked to 0x3f (64-bit) or 0x1f (8/16/32-bit).
+ * A zero count leaves every flag unchanged and shifts nothing, but the
+ * destination is still written: for a 32-bit register the architectural
+ * zero-extension happens even for a masked count of zero (verified on
+ * hardware: `shl $0, %eax` clears the upper half). 8/16-bit writes merge and
+ * 64-bit writes store the same value back, so only the 32-bit case is
+ * observable. kind: 0 = shl, 1 = shr, 2 = sar. */
+static void!error emit_shift(Lifter *l, Insn *ins, int kind)
+{
+    u8 size = ins->dst.size;
+    u32 raw = try x64.machine.operand_val(l, ins, &ins->src);
+    u64 mask = size >= 8 ? 63 : 31;
+    u32 count = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(count)} = and i64 {r_tmp(raw)}, {r_u64(mask)}");
+    u32 nz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(nz)} = icmp ne i64 {r_tmp(count)}, 0");
+    u32 v = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 xw = try x64.machine.to_w(l, v, size);
+    u32 sh = x64.machine.tnew(l);
+    if (kind == 0) {
+        try x64.machine.line(l, f"  {r_tmp(sh)} = shl i64 {r_tmp(v)}, {r_tmp(count)}");
+    } else if (kind == 1) {
+        try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i64 {r_tmp(v)}, {r_tmp(count)}");
+    } else {
+        u32 xs = try sext_w_to_i64(l, v, size);
+        try x64.machine.line(l, f"  {r_tmp(sh)} = ashr i64 {r_tmp(xs)}, {r_tmp(count)}");
+    }
+    u32 res = try trunc_to(l, sh, size);
+    u32 cf = 0;
+    if (kind == 0) {
+        u32 high = x64.machine.tnew(l);
+        if (size >= 8) {
+            u32 n = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(n)} = sub i64 64, {r_tmp(count)}");
+            u32 nb = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(nb)} = and i64 {r_tmp(n)}, 63");
+            try x64.machine.line(l, f"  {r_tmp(high)} = lshr i64 {r_tmp(v)}, {r_tmp(nb)}");
+        } else {
+            u32 bits = (u32)((u32)size * 8);
+            try x64.machine.line(l, f"  {r_tmp(high)} = lshr i64 {r_tmp(sh)}, {(int)bits}");
+        }
+        u32 bit = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(bit)} = and i64 {r_tmp(high)}, 1");
+        cf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cf)} = icmp ne i64 {r_tmp(bit)}, 0");
+    } else {
+        u32 n = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(n)} = sub i64 {r_tmp(count)}, 1");
+        u32 nb = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(nb)} = and i64 {r_tmp(n)}, 63");
+        u32 bitv = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(bitv)} = lshr i64 {r_tmp(v)}, {r_tmp(nb)}");
+        u32 bit = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(bit)} = and i64 {r_tmp(bitv)}, 1");
+        cf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cf)} = icmp ne i64 {r_tmp(bit)}, 0");
+    }
+    u32 of0 = 0;
+    if (kind == 0) {
+        u32 msb = x64.machine.tnew(l);
+        try x64.machine.emit_icmp0(l, "slt", size, msb, res);
+        of0 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(of0)} = xor i1 {r_tmp(msb)}, {r_tmp(cf)}");
+    } else if (kind == 1) {
+        of0 = x64.machine.tnew(l);
+        try x64.machine.emit_icmp0(l, "slt", size, of0, xw);
+    } else {
+        of0 = try x64.machine.flag_false(l);
+    }
+    u32 one = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(one)} = icmp eq i64 {r_tmp(count)}, 1");
+    u32 of = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(of)} = and i1 {r_tmp(one)}, {r_tmp(of0)}");
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, res);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, res);
+    u32 pf = try x64.machine.parity_of(l, res, size);
+    try commit_shift_flags(l, nz, zf, sf, cf, of, pf);
+    u32 res64 = try x64.machine.from_w(l, res, size);
+    try x64.machine.store_operand(l, ins, &ins->dst, res64);
+}
+
 void!error emit_insn(Lifter *l, Insn *ins)
 {
     switch (ins->mnem) {
@@ -261,18 +1072,18 @@ void!error emit_insn(Lifter *l, Insn *ins)
     case M_MOVSXD: {
         u32 v = try x64.machine.operand_val(l, ins, &ins->src);
         u32 t = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to i32");
+        try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(v)} to i32");
         u32 s = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {ir.ref_tmp(s)} = sext i32 {ir.ref_tmp(t)} to i64");
+        try x64.machine.line(l, f"  {r_tmp(s)} = sext i32 {r_tmp(t)} to i64");
         try x64.machine.store_reg(l, ins->dst.reg, 8, s);
         return 0;
     }
     case M_CDQE: {
         u32 v = try x64.machine.load_reg(l, RAX, 8);
         u32 t = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to i32");
+        try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(v)} to i32");
         u32 s = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {ir.ref_tmp(s)} = sext i32 {ir.ref_tmp(t)} to i64");
+        try x64.machine.line(l, f"  {r_tmp(s)} = sext i32 {r_tmp(t)} to i64");
         try x64.machine.store_reg(l, RAX, 8, s);
         return 0;
     }
@@ -296,6 +1107,73 @@ void!error emit_insn(Lifter *l, Insn *ins)
         return 0;
     case M_POP:
         try emit_pop(l, ins);
+        return 0;
+    case M_LEAVE:
+        try emit_leave(l);
+        return 0;
+    case M_PUSH_IMM:
+    case M_PUSH_RM: {
+        u32 v = try x64.machine.operand_val(l, ins, &ins->dst);
+        try push_value(l, v);
+        return 0;
+    }
+    case M_RET_IMM:
+        try emit_ret_imm(l, ins);
+        return 0;
+    case M_MOVSX:
+        try emit_movsx(l, ins);
+        return 0;
+    case M_XCHG:
+        try emit_xchg(l, ins);
+        return 0;
+    case M_BSWAP:
+        try emit_bswap(l, ins);
+        return 0;
+    case M_NEG:
+        try emit_neg(l, ins);
+        return 0;
+    case M_NOT:
+        try emit_not(l, ins);
+        return 0;
+    case M_IMUL2:
+        try emit_imul2(l, ins);
+        return 0;
+    case M_IMUL3:
+        try emit_imul3(l, ins);
+        return 0;
+    case M_IMUL1:
+        try emit_mul1(l, ins, 1);
+        return 0;
+    case M_MUL1:
+        try emit_mul1(l, ins, 0);
+        return 0;
+    case M_DIV:
+        try emit_div(l, ins, 0);
+        return 0;
+    case M_IDIV:
+        try emit_div(l, ins, 1);
+        return 0;
+    case M_CDQ:
+        try emit_cdq(l, ins);
+        return 0;
+    case M_SETCC:
+        try emit_setcc(l, ins);
+        return 0;
+    case M_CMOVCC:
+        try emit_cmovcc(l, ins);
+        return 0;
+    case M_SHL:
+        try emit_shift(l, ins, 0);
+        return 0;
+    case M_SHR:
+        try emit_shift(l, ins, 1);
+        return 0;
+    case M_SAR:
+        try emit_shift(l, ins, 2);
+        return 0;
+    case M_UD2:
+    case M_INT3:
+        try trap_always(l, ins->addr, 3);
         return 0;
     case M_SYSCALL:
         try emit_syscall(l, ins);
@@ -332,7 +1210,10 @@ void!error emit_insn(Lifter *l, Insn *ins)
 
 bool is_term(int mnem)
 {
-    return mnem == M_JMP || mnem == M_JCC || mnem == M_RET;
+    /* ud2/int3 end the block because their lowering ends in `unreachable`;
+     * ret imm16 is a return just like ret. */
+    return mnem == M_JMP || mnem == M_JCC || mnem == M_RET || mnem == M_RET_IMM
+           || mnem == M_UD2 || mnem == M_INT3;
 }
 
 /* ---- tests ---------------------------------------------------------------- */
