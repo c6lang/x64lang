@@ -71,6 +71,7 @@ enum ElfConst {
     ET_EXEC = 2,
     ET_DYN = 3,
     PT_LOAD = 1,
+    PT_NOTE = 4,
     PT_DYNAMIC = 2,
     SHT_SYMTAB = 2,
     SHT_STRTAB = 3,
@@ -86,6 +87,14 @@ enum ElfConst {
     SHDR_MAX = 256,
     SYM_MAX = 8192,
     NAME_MAX = 512,
+};
+
+/* GNU build-id notes (docs/m3-design.md 7.2). The parser stays inside
+ * PT_NOTE p_offset/p_filesz and accepts at most one 64-byte descriptor. */
+enum NoteConst {
+    NT_GNU_BUILD_ID = 3,
+    NOTE_HDR = 12,
+    BUILD_ID_MAX = 64,
 };
 
 /* DT_* tags the dynamic reader understands (docs/m2-design.md 1.4). The tag
@@ -259,6 +268,10 @@ struct Elf {
     u32 ndynsym;
     Reloc *relocs;
     u32 nreloc;
+    /* M3 addition: first GNU build-id note, or build_id_len == 0 when there
+     * is no PT_NOTE, no NT_GNU_BUILD_ID, or the note is malformed. */
+    u8 build_id_bytes[BUILD_ID_MAX];
+    u32 build_id_len;
 };
 
 /* ---- bounded reads ------------------------------------------------------- */
@@ -521,7 +534,75 @@ u32 nreloc(Elf *e)
     return e->nreloc;
 }
 
+/* GNU build-id, docs/m3-design.md 7.2. This is optional cache metadata: a
+ * missing or malformed note is not a load error, and the first accepted note
+ * wins. The slice points into the Elf and stays valid until release() or a
+ * new parse_into(); a program without a build-id gets an empty slice. */
+bool has_build_id(Elf *e)
+{
+    return e->build_id_len != 0;
+}
+
+u8[:] build_id(Elf *e)
+{
+    u8[:] none = {0, 0};
+    if (e->build_id_len == 0)
+        return none;
+    u8[:] view = {e->build_id_bytes, (u64)e->build_id_len};
+    return view;
+}
+
 /* ---- parsing ------------------------------------------------------------- */
+
+/* Little-endian u32 from a note header. The caller has already proved the
+ * bytes lie inside the PT_NOTE segment and therefore inside e->raw. */
+static u32 note_u32(u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+/* Walk every PT_NOTE segment until the first NT_GNU_BUILD_ID note is accepted.
+ * Note names and descriptors are padded to 4 bytes, and every offset is
+ * bounded by p_filesz before it is compared, so a hostile note cannot read
+ * past the segment. A truncated note or missing trailing padding ends that
+ * segment quietly: build-id is metadata, never a reason to reject an
+ * executable. */
+static void parse_build_id(Elf *e)
+{
+    u32 si = 0;
+    while (si < e->nseg && e->build_id_len == 0) {
+        Segment *s = &e->segs[si];
+        si++;
+        if (s->type != PT_NOTE)
+            continue;
+        u64 seg_end = s->off + s->filesz;
+        u64 pos = 0;
+        while (e->build_id_len == 0 && s->filesz - pos >= NOTE_HDR) {
+            u64 at = s->off + pos;
+            u64 namesz = note_u32(e->raw + at);
+            u64 descsz = note_u32(e->raw + at + 4);
+            u32 type = note_u32(e->raw + at + 8);
+            u64 name_at = at + NOTE_HDR;
+            u64 desc_at = name_at + ((namesz + 3) & ~(u64)3);
+            u64 next = desc_at + ((descsz + 3) & ~(u64)3);
+            if (desc_at > seg_end || next > seg_end)
+                break;              /* name, descriptor or padding past p_filesz */
+            if (type == NT_GNU_BUILD_ID && namesz == 4 && descsz >= 1
+                && descsz <= BUILD_ID_MAX
+                && e->raw[name_at] == 'G' && e->raw[name_at + 1] == 'N'
+                && e->raw[name_at + 2] == 'U' && e->raw[name_at + 3] == 0) {
+                u32 k = 0;
+                while (k < (u32)descsz) {
+                    e->build_id_bytes[k] = e->raw[desc_at + k];
+                    k++;
+                }
+                e->build_id_len = (u32)descsz;
+                return;
+            }
+            pos = next;
+        }
+    }
+}
 
 static void!error parse_phdrs(Elf *e)
 {
@@ -570,6 +651,8 @@ static void!error parse_phdrs(Elf *e)
     e->image_size = end - base;
     if (e->image_size > IMAGE_MAX)
         return err(TOO_BIG, diag.at_addr("guest image span too large for M2", e->image_size));
+    /* Optional metadata, so this never turns into a parse error. */
+    parse_build_id(e);
 }
 
 static void!error parse_shdrs(Elf *e)
@@ -1142,6 +1225,8 @@ void release(Elf *e)
     e->has_dyn = 0;
     e->image_base = 0;
     e->image_size = 0;
+    e->build_id_len = 0;
+    memset(e->build_id_bytes, 0, sizeof(e->build_id_bytes));
     memset(&e->dyn, 0, sizeof(Dynamic));
 }
 
@@ -1229,6 +1314,7 @@ enum FakeOff {
     FK_JMPREL_OFF = 0x700,
     FK_SHSTR_OFF = 0x800,
     FK_DYN_OFF = 0x1000,
+    FK_NOTE_OFF = 0x2000,
     FK_SHDR_OFF = 0x5000,
     FK_NSEC = 7,
     FK_SHSTR_SZ = 53,
@@ -1339,6 +1425,18 @@ enum FakeKnob {
     FK_PREINIT = 28,
     FK_JMPREL_ONLY = 29,
     FK_JMPREL_BAD_RELAENT = 30,
+    /* M3 build-id shapes: every knob >= FK_NOTE_OK adds a third program
+     * header, a PT_NOTE segment at FK_NOTE_OFF, and one or two notes. */
+    FK_NOTE_OK = 31,
+    FK_NOTE_BAD_NAME = 32,
+    FK_NOTE_BAD_TYPE = 33,
+    FK_NOTE_ZERO_DESC = 34,
+    FK_NOTE_LONG_DESC = 35,
+    FK_NOTE_TRUNC_NAME = 36,
+    FK_NOTE_TRUNC_DESC = 37,
+    FK_NOTE_TWO = 38,
+    FK_NOTE_PAD_EDGE = 39,
+    FK_NOTE_NO_PAD = 40,
 };
 
 static void fake8(u8 *b, u64 off, u64 v)
@@ -1414,6 +1512,66 @@ static void fake_dyn(u8 *b, u64 idx, u64 tag, u64 val)
     fake64(b, FK_DYN_OFF + idx * 16 + 8, val);
 }
 
+/* Bytes of PT_NOTE payload for each synthetic shape. The bytes always exist in
+ * the calloc'd image; the "truncated" shapes shrink p_filesz, not the buffer,
+ * so a parser that ignored p_filesz would wrongly accept them. */
+static u64 fake_note_size(int knob)
+{
+    switch (knob) {
+    case FK_NOTE_ZERO_DESC:
+        return 16;
+    case FK_NOTE_LONG_DESC:
+        return 84;
+    case FK_NOTE_TRUNC_NAME:
+        return 14;
+    case FK_NOTE_TRUNC_DESC:
+        return 24;
+    case FK_NOTE_TWO:
+        return 72;
+    case FK_NOTE_PAD_EDGE:
+        return 24;
+    case FK_NOTE_NO_PAD:
+        return 21;
+    default:
+        return 36;
+    }
+}
+
+static void fake_note(u8 *b, u64 rel, u32 namesz, u32 descsz, u32 type,
+                      const char *name, u8 fill)
+{
+    fake32(b, FK_NOTE_OFF + rel, namesz);
+    fake32(b, FK_NOTE_OFF + rel + 4, descsz);
+    fake32(b, FK_NOTE_OFF + rel + 8, type);
+    fake_str(b, FK_NOTE_OFF + rel + NOTE_HDR, name);
+    u64 at = FK_NOTE_OFF + rel + NOTE_HDR + ((u64)(namesz + 3) & ~(u64)3);
+    u64 i = 0;
+    while (i < (u64)descsz) {
+        b[at + i] = fill;
+        i++;
+    }
+}
+
+static void fake_notes(u8 *b, int knob)
+{
+    u32 type = NT_GNU_BUILD_ID;
+    u32 descsz = 20;
+    const char *name = "GNU";
+    if (knob == FK_NOTE_BAD_NAME)
+        name = "FOO";
+    if (knob == FK_NOTE_BAD_TYPE)
+        type = 4;
+    if (knob == FK_NOTE_ZERO_DESC)
+        descsz = 0;
+    if (knob == FK_NOTE_LONG_DESC)
+        descsz = 65;
+    if (knob == FK_NOTE_PAD_EDGE || knob == FK_NOTE_NO_PAD)
+        descsz = 5;
+    fake_note(b, 0, 4, descsz, type, name, 0x11);
+    if (knob == FK_NOTE_TWO)
+        fake_note(b, 36, 4, 20, NT_GNU_BUILD_ID, "GNU", 0x22);
+}
+
 static void fake_build(u8 *b, int knob)
 {
     b[0] = 0x7f;
@@ -1433,6 +1591,8 @@ static void fake_build(u8 *b, int knob)
     fake16(b, 54, 56);
     if (knob == FK_NO_DYNAMIC)
         fake16(b, 56, 1);
+    else if (knob >= FK_NOTE_OK)
+        fake16(b, 56, 3);
     else
         fake16(b, 56, 2);
     fake16(b, 58, 64);
@@ -1444,6 +1604,9 @@ static void fake_build(u8 *b, int knob)
     if (knob != FK_NO_DYNAMIC)
         fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
                   FK_DYN_ENTRIES * 16);
+    if (knob >= FK_NOTE_OK)
+        fake_phdr(b, 2, PT_NOTE, 4, FK_NOTE_OFF, FK_BASE + FK_NOTE_OFF,
+                  fake_note_size(knob));
     /* .text: one `ret`, enough for text_section(). */
     b[FK_TEXT_OFF] = 0xc3;
     /* .dynstr */
@@ -1628,6 +1791,8 @@ static void fake_build(u8 *b, int knob)
     default:
         break;
     }
+    if (knob >= FK_NOTE_OK)
+        fake_notes(b, knob);
 }
 
 /* dynamstr/dynstr_at and vaddr_to_file wrappers that report the error code
@@ -1668,6 +1833,39 @@ static int fake_parse_code(int knob)
     };
     release(&e);
     return 0;
+}
+
+/* Parse one synthetic image into caller-owned `e`; returns 0 or the parser
+ * error id, or -1 on allocation failure. The caller releases e. */
+static int fake_parse_image(Elf *e, int knob)
+{
+    u8 *raw = calloc(FK_SIZE, 1);
+    if (raw == 0)
+        return -1;
+    fake_build(raw, knob);
+    u8[:] img = {raw, FK_SIZE};
+    x64.elf.parse_into(e, img) catch ex {
+        return ex.id;
+    };
+    return 0;
+}
+
+/* Build-id length for one synthetic image (0..64), or -1 when the image does
+ * not parse. At most 64 bytes are copied into out. */
+static int fake_build_id(int knob, u8 *out)
+{
+    Elf e = {0};
+    if (fake_parse_image(&e, knob) != 0)
+        return -1;
+    u8[:] id = build_id(&e);
+    u32 n = (u32)id.len;
+    u32 i = 0;
+    while (i < n) {
+        out[i] = id.data[i];
+        i++;
+    }
+    release(&e);
+    return (int)n;
 }
 
 test "损坏、截断或非文件的 ELF 输入都是结构化错误" {
@@ -2018,4 +2216,59 @@ test "坏动态元数据逐条给出带地址的错误码" {
     if (got != (int)x64.elf.DYN_TAG)
         return err(28, "a present DT_RELAENT != 24 must stay DYN_TAG");
     return 0;
+}
+
+test "PT_NOTE 提取 GNU build-id，且第一条合法 note 胜出" {
+    Elf plain = {0};
+    if (fake_parse_image(&plain, FK_VALID) != 0)
+        return err(1, "plain ET_DYN image must parse");
+    if (has_build_id(&plain))
+        return err(2, "an image without PT_NOTE must not report a build-id");
+    u8[:] none = build_id(&plain);
+    if (none.len != 0)
+        return err(3, "absent build-id must be an empty slice");
+    release(&plain);
+
+    Elf ok = {0};
+    if (fake_parse_image(&ok, FK_NOTE_OK) != 0)
+        return err(4, "NOTE image must parse");
+    if (!has_build_id(&ok))
+        return err(5, "a valid NOTE must report a build-id");
+    u8[:] id = build_id(&ok);
+    if (id.len != 20)
+        return err(6, "a valid NOTE must yield 20 bytes");
+    if (id.data[0] != 0x11 || id.data[19] != 0x11)
+        return err(7, "valid NOTE descriptor bytes");
+    release(&ok);
+
+    u8 two[64] = {0};
+    int n = fake_build_id(FK_NOTE_TWO, two);
+    if (n != 20 || two[0] != 0x11 || two[19] != 0x11)
+        return err(8, "the first of two notes must win");
+}
+
+test "PT_NOTE 忽略错误名字、类型与长度" {
+    u8 id[64] = {0};
+    if (fake_build_id(FK_NOTE_BAD_NAME, id) != 0)
+        return err(1, "a note with the wrong name must be ignored");
+    if (fake_build_id(FK_NOTE_BAD_TYPE, id) != 0)
+        return err(2, "a note with the wrong n_type must be ignored");
+    if (fake_build_id(FK_NOTE_ZERO_DESC, id) != 0)
+        return err(3, "a zero-length descriptor must be ignored");
+    if (fake_build_id(FK_NOTE_LONG_DESC, id) != 0)
+        return err(4, "a descriptor longer than 64 bytes must be ignored");
+}
+
+test "PT_NOTE 的截断与 4 字节填充缺失不会致命" {
+    u8 id[64] = {0};
+    if (fake_build_id(FK_NOTE_TRUNC_NAME, id) != 0)
+        return err(1, "a truncated name must be ignored");
+    if (fake_build_id(FK_NOTE_TRUNC_DESC, id) != 0)
+        return err(2, "a truncated descriptor must be ignored");
+    if (fake_build_id(FK_NOTE_NO_PAD, id) != 0)
+        return err(3, "missing trailing padding must be ignored");
+    if (fake_build_id(FK_NOTE_PAD_EDGE, id) != 5)
+        return err(4, "a padded 5-byte descriptor must be accepted");
+    if (id[0] != 0x11 || id[4] != 0x11)
+        return err(5, "padded descriptor bytes");
 }

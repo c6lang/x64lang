@@ -1,0 +1,415 @@
+/* SPDX-License-Identifier: MIT */
+/* src/hash.c6 — self-contained SHA-256 (FIPS 180-4); no allocation, no I/O. */
+/* hash: SHA-256 for cache keys and file digests (docs/m3-design.md 7.3).
+ *
+ * This module is deliberately standalone: it imports nothing, returns no
+ * errors and never touches a file. Callers read the bytes and pass a u8[:];
+ * the digest is a fixed 32-byte value and the hex form is always 64 lowercase
+ * characters plus the NUL terminator.
+ *
+ * The width typedefs duplicate x64.types on purpose. Importing x64.types would
+ * replay that module's test blocks into `c6c -test src/hash.c6`, and the hash
+ * tests must be auditable on their own. Identical typedef redefinition is
+ * valid C, so a future translation unit can import both modules.
+ *
+ * Reference: FIPS 180-4, Secure Hash Standard (SHA-256, section 6.2).
+ */
+module hash;
+
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef int bool;
+
+enum HashConst {
+    SHA256_SIZE = 32,
+    SHA256_HEX = 64,
+    SHA256_BLOCK = 64,
+    SHA256_WORDS = 64,
+};
+
+struct Sha256 {
+    u32 h[8];
+    u64 len;
+    u8 buf[SHA256_BLOCK];
+    u32 used;
+};
+
+/* Round constants and initial hash value, FIPS 180-4 sections 4.2.2 and 5.3.3. */
+static const u32 HASH_K[SHA256_WORDS] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+
+static const u32 HASH_IV[8] = {
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+};
+
+static u32 rotr(u32 x, u32 n)
+{
+    return (x >> n) | (x << (32 - n));
+}
+
+/* One 64-byte block: expand the message schedule, then run 64 rounds. The
+ * additions wrap modulo 2^32, which is what FIPS 180-4 requires. */
+static void sha256_block(Sha256 *s, u8 *p)
+{
+    u32 w[SHA256_WORDS] = {0};
+    u32 i = 0;
+    while (i < 16) {
+        u32 at = i * 4;
+        w[i] = ((u32)p[at] << 24) | ((u32)p[at + 1] << 16)
+            | ((u32)p[at + 2] << 8) | (u32)p[at + 3];
+        i++;
+    }
+    while (i < SHA256_WORDS) {
+        u32 s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        u32 s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        i++;
+    }
+    u32 a = s->h[0];
+    u32 b = s->h[1];
+    u32 c = s->h[2];
+    u32 d = s->h[3];
+    u32 e = s->h[4];
+    u32 f = s->h[5];
+    u32 g = s->h[6];
+    u32 h = s->h[7];
+    i = 0;
+    while (i < SHA256_WORDS) {
+        u32 big_s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        u32 choose = (e & f) ^ ((u32)(~e) & g);
+        u32 t1 = h + big_s1 + choose + HASH_K[i] + w[i];
+        u32 big_s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        u32 majority = (a & b) ^ (a & c) ^ (b & c);
+        u32 t2 = big_s0 + majority;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+        i++;
+    }
+    s->h[0] += a;
+    s->h[1] += b;
+    s->h[2] += c;
+    s->h[3] += d;
+    s->h[4] += e;
+    s->h[5] += f;
+    s->h[6] += g;
+    s->h[7] += h;
+}
+
+void sha256_init(Sha256 *s)
+{
+    u32 i = 0;
+    while (i < 8) {
+        s->h[i] = HASH_IV[i];
+        i++;
+    }
+    s->len = 0;
+    s->used = 0;
+    i = 0;
+    while (i < SHA256_BLOCK) {
+        s->buf[i] = 0;
+        i++;
+    }
+}
+
+/* Feed any number of bytes, including zero and arbitrary split points. The
+ * byte count lives in s->len and becomes the 64-bit bit count in final(); past
+ * 2^61 bytes that count wraps exactly as the standard says. */
+void sha256_update(Sha256 *s, u8[:] data)
+{
+    s->len += (u64)data.len;
+    u64 at = 0;
+    if (s->used != 0) {
+        u64 room = (u64)(SHA256_BLOCK - s->used);
+        u64 take = data.len - at;
+        if (take > room)
+            take = room;
+        u32 i = 0;
+        while (i < (u32)take) {
+            s->buf[s->used + i] = data.data[at + i];
+            i++;
+        }
+        s->used += (u32)take;
+        at += take;
+        if (s->used < SHA256_BLOCK)
+            return;                 /* still a partial block: keep buffering */
+        sha256_block(s, s->buf);
+        s->used = 0;
+    }
+    while (data.len - at >= SHA256_BLOCK) {
+        sha256_block(s, data.data + at);
+        at += SHA256_BLOCK;
+    }
+    u32 left = (u32)(data.len - at);
+    if (left != 0) {
+        u32 i = 0;
+        while (i < left) {
+            s->buf[i] = data.data[at + i];
+            i++;
+        }
+    }
+    s->used = left;
+}
+
+/* Append 0x80, pad to 56 mod 64, then the 64-bit big-endian bit length, and
+ * write the big-endian digest. `s` may then be re-initialised for a new hash. */
+void sha256_final(Sha256 *s, u8 out[SHA256_SIZE])
+{
+    u64 bits = s->len * 8;
+    u32 used = s->used;
+    s->buf[used] = 0x80;
+    used++;
+    if (used > 56) {
+        while (used < SHA256_BLOCK) {
+            s->buf[used] = 0;
+            used++;
+        }
+        sha256_block(s, s->buf);
+        used = 0;
+    }
+    while (used < 56) {
+        s->buf[used] = 0;
+        used++;
+    }
+    u32 i = 0;
+    while (i < 8) {
+        s->buf[56 + i] = (u8)(bits >> (u8)(56 - 8 * i));
+        i++;
+    }
+    sha256_block(s, s->buf);
+    i = 0;
+    while (i < 8) {
+        out[i * 4] = (u8)(s->h[i] >> 24);
+        out[i * 4 + 1] = (u8)(s->h[i] >> 16);
+        out[i * 4 + 2] = (u8)(s->h[i] >> 8);
+        out[i * 4 + 3] = (u8)s->h[i];
+        i++;
+    }
+    s->used = 0;
+}
+
+void sha256_hex(u8 digest[SHA256_SIZE], char out[SHA256_HEX + 1])
+{
+    static const char DIGITS[17] = "0123456789abcdef";
+    u32 i = 0;
+    while (i < SHA256_SIZE) {
+        out[i * 2] = DIGITS[digest[i] >> 4];
+        out[i * 2 + 1] = DIGITS[digest[i] & 0x0f];
+        i++;
+    }
+    out[SHA256_HEX] = 0;
+}
+
+/* ---- tests --------------------------------------------------------------- */
+
+static bool hex_eq(const char *a, const char *b)
+{
+    u32 i = 0;
+    while (a[i] != 0 || b[i] != 0) {
+        if (a[i] != b[i])
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+static void!error check_sha(const char *what, u8[:] data, const char *want)
+{
+    Sha256 s = {0};
+    u8 digest[SHA256_SIZE] = {0};
+    char hex[SHA256_HEX + 1] = {0};
+    sha256_init(&s);
+    sha256_update(&s, data);
+    sha256_final(&s, digest);
+    sha256_hex(digest, hex);
+    if (!hex_eq(hex, want))
+        return err(1, what);
+    return 0;
+}
+
+/* One-shot digest must equal the same bytes fed in `chunk`-sized pieces. */
+static void!error check_split(const char *what, u8[:] data, u32 chunk)
+{
+    Sha256 one = {0};
+    Sha256 many = {0};
+    u8 d_one[SHA256_SIZE] = {0};
+    u8 d_many[SHA256_SIZE] = {0};
+    sha256_init(&one);
+    sha256_update(&one, data);
+    sha256_final(&one, d_one);
+    sha256_init(&many);
+    u64 at = 0;
+    while (at < data.len) {
+        u64 n = data.len - at;
+        if (n > (u64)chunk)
+            n = (u64)chunk;
+        u8[:] part = {data.data + at, n};
+        sha256_update(&many, part);
+        at += n;
+    }
+    sha256_final(&many, d_many);
+    u32 i = 0;
+    while (i < SHA256_SIZE) {
+        if (d_one[i] != d_many[i])
+            return err(1, what);
+        i++;
+    }
+    return 0;
+}
+
+test "SHA-256 的 NIST 向量：空串、abc、56 字节" {
+    u8 empty[1] = {0};
+    u8[:] none = {empty, 0};
+    try check_sha("empty string", none,
+        "e3b0c44298fc1c149afbf4c8996fb924"
+        "27ae41e4649b934ca495991b7852b855");
+    u8 abc[3] = {'a', 'b', 'c'};
+    u8[:] abc_slice = {abc, 3};
+    try check_sha("abc", abc_slice,
+        "ba7816bf8f01cfea414140de5dae2223"
+        "b00361a396177a9cb410ff61f20015ad");
+    const char *nist = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    u8[:] nist_slice = {(u8 *)nist, 56};
+    try check_sha("56-byte NIST vector", nist_slice,
+        "248d6a61d20638b8e5c026930c3e6039"
+        "a33ce45964ff2167f6ecedd419db06c1");
+}
+
+test "SHA-256 咬合 1,000,000 个 a 的 NIST 向量" {
+    u8 block[1000] = {0};
+    u32 i = 0;
+    while (i < 1000) {
+        block[i] = 'a';
+        i++;
+    }
+    Sha256 s = {0};
+    sha256_init(&s);
+    u64 at = 0;
+    while (at < 1000000) {
+        u8[:] part = {block, 1000};
+        sha256_update(&s, part);
+        at += 1000;
+    }
+    u8 digest[SHA256_SIZE] = {0};
+    sha256_final(&s, digest);
+    char hex[SHA256_HEX + 1] = {0};
+    sha256_hex(digest, hex);
+    if (!hex_eq(hex,
+        "cdc76e5c9914fb9281a1c7e284d73e67"
+        "f1809a48a497200e046d39ccc7112cd0"))
+        return err(1, "million-a vector");
+}
+
+test "SHA-256 55/56/63/64/65 字节边界" {
+    u8 data[65] = {0};
+    u32 i = 0;
+    while (i < 65) {
+        data[i] = (u8)('a' + (i % 26));
+        i++;
+    }
+    u8[:] b55 = {data, 55};
+    u8[:] b56 = {data, 56};
+    u8[:] b63 = {data, 63};
+    u8[:] b64 = {data, 64};
+    u8[:] b65 = {data, 65};
+    try check_sha("55 bytes", b55,
+        "595615dbe4f0f407ae397d08b4c2cb87"
+        "0cb9b0e11937416f950c5160acf9c005");
+    try check_sha("56 bytes", b56,
+        "784f623b787495078e93ff28a25b581d"
+        "f0584055a7e71d8cd90c454716b92f51");
+    try check_sha("63 bytes", b63,
+        "5ca3e1ef5207490eac01a795e5cc94d5"
+        "9582a5118bf9534665c8668d87aa647c");
+    try check_sha("64 bytes", b64,
+        "2fcd5a0d60e4c941381fcc4e00a4bf8b"
+        "e422c3ddfafb93c809e8d1e2bfffae8e");
+    try check_sha("65 bytes", b65,
+        "1b3cd1877ab2f2f19f7be001722554f3"
+        "36cb799df0329de0bb4c118dc6abc06d");
+    try check_split("55-byte split", b55, 1);
+    try check_split("56-byte split", b56, 7);
+    try check_split("63-byte split", b63, 8);
+    try check_split("64-byte split", b64, 16);
+    try check_split("65-byte split", b65, 64);
+}
+
+test "sha256_update 接受任意分块与空切片" {
+    u8 data[130] = {0};
+    u32 i = 0;
+    while (i < 130) {
+        data[i] = (u8)(i * 7 + 3);
+        i++;
+    }
+    u8[:] all = {data, 130};
+    try check_split("split 1", all, 1);
+    try check_split("split 2", all, 2);
+    try check_split("split 3", all, 3);
+    try check_split("split 17", all, 17);
+    try check_split("split 64", all, 64);
+    try check_split("split 65", all, 65);
+    Sha256 s = {0};
+    sha256_init(&s);
+    u8[:] zero = {0, 0};
+    sha256_update(&s, zero);
+    sha256_update(&s, all);
+    sha256_update(&s, zero);
+    u8 digest[SHA256_SIZE] = {0};
+    sha256_final(&s, digest);
+    sha256_init(&s);
+    sha256_update(&s, all);
+    u8 want[SHA256_SIZE] = {0};
+    sha256_final(&s, want);
+    i = 0;
+    while (i < SHA256_SIZE) {
+        if (digest[i] != want[i])
+            return err(1, "empty update changed the digest");
+        i++;
+    }
+}
+
+test "sha256_hex 输出小写十六进制并以 NUL 结尾" {
+    u8 digest[SHA256_SIZE] = {0};
+    digest[0] = 0x00;
+    digest[1] = 0xab;
+    digest[31] = 0xff;
+    char hex[SHA256_HEX + 1] = {0};
+    sha256_hex(digest, hex);
+    u32 i = 0;
+    while (i < SHA256_HEX) {
+        if (hex[i] == 0)
+            return err(1, "hex string is shorter than 64 characters");
+        if (!((hex[i] >= '0' && hex[i] <= '9') || (hex[i] >= 'a' && hex[i] <= 'f')))
+            return err(2, "hex digit is not lowercase");
+        i++;
+    }
+    if (hex[SHA256_HEX] != 0)
+        return err(3, "hex string is not NUL terminated");
+    if (hex[0] != '0' || hex[1] != '0' || hex[2] != 'a' || hex[3] != 'b')
+        return err(4, "leading bytes are not zero padded");
+    if (hex[62] != 'f' || hex[63] != 'f')
+        return err(5, "trailing bytes are not lowercase ff");
+}

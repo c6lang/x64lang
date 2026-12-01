@@ -110,22 +110,29 @@ else
 fi
 
 say "c6 unit tests (c6c -test)"
-# One c6c process per module, not one process over all eight files. c6c's test
-# registry is a fixed 512-slot table (src/parse.c6: static u32 TESTS[512]) and
-# it silently drops every test block registered past the cap, so one -test over
-# the whole import closure can evict a module's tests while still printing
-# "0 failure(s)". Each per-module invocation stays far below 512. The
-# passes == N check still catches truncation inside a single closure: the
-# summary's N is clamped with the registry, so only the PASS lines a module
+# One c6c process per module, not one process over the whole import closure.
+# c6c's test registry is a fixed 512-slot table (src/parse.c6: static u32
+# TESTS[512]) and it silently drops every test block registered past the cap,
+# so one -test over the whole import closure can evict a module's tests while
+# still printing "0 failure(s)". Each per-module invocation stays far below
+# 512. The passes == N check still catches truncation inside a single closure:
+# the summary's N is clamped with the registry, so only the PASS lines a module
 # actually printed prove how many registered tests ran.
-unit_modules="types diag elf link decode ir machine lower lift"
+unit_modules="types diag elf link decode ir machine lower lift hash"
 unit_tests=0
 unit_passes=0
 unit_failed=0
 unit_counts=""
+unit_nmodules=0
 for unit_mod in $unit_modules; do
+    # Most modules live under src/x64; hash is the first top-level module.
+    unit_src="src/x64/$unit_mod.c6"
+    if [ "$unit_mod" = hash ]; then
+        unit_src="src/hash.c6"
+    fi
+    unit_nmodules=$((unit_nmodules + 1))
     log="$BUILD/test-unit-$unit_mod.log"
-    if lock "$C6C" -I src -test "src/x64/$unit_mod.c6" >"$log" 2>&1; then
+    if lock "$C6C" -I src -test "$unit_src" >"$log" 2>&1; then
         summary=$(grep -E '^[0-9]+ test\(s\), [0-9]+ failure\(s\)$' "$log" | tail -1)
         passes=$(grep -c '^PASS:' "$log")
         if [ -n "$summary" ]; then
@@ -153,7 +160,7 @@ for unit_mod in $unit_modules; do
     fi
 done
 if [ "$unit_failed" -eq 0 ]; then
-    ok "unit tests: $unit_tests test(s) across 9 modules, 0 failure(s) \
+    ok "unit tests: $unit_tests test(s) across $unit_nmodules modules, 0 failure(s) \
 ($unit_passes PASS lines; per-module counts:$unit_counts)"
 fi
 
