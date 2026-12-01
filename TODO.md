@@ -175,9 +175,11 @@
 2. **Node-worker 冷启动预算未断言**：`tests/budget.mjs` 对四个 `.wasm` 体积与
    主线程冷启动（1 warmup + 5 次中位数）做硬闸；§7.8 的 Node Worker
    `startup+hello ≤ 500 ms` 仍只是文档预算。
-3. **S-1 结构拆分未做**：`src/x64/lift.c6`、`link.c6`、`elf.c6` 仍超过
-   `docs/coding-style.md` §1.3 的 2000 行硬上限；拆分是行为不变的独立提交，
-   不计入 M3 验收。
+3. **S-1 结构拆分未做（已记录为债，不伪造完成）**：`src/x64/lift.c6`、
+   `link.c6`、`elf.c6` 仍超过 `docs/coding-style.md` §1.3 的 2000 行硬上限；
+   拆分是行为不变的独立重构，不在 M1–M4 门禁内。它需要新的模块边界与
+   `c6c -test` 注册表复核，风险与收益都不应在发布门禁里顺手做；后续按
+   “一次一个模块、只搬家、前后 `./tests/run.sh`/`insns.sh` 计数不变”执行。
 4. **M4 已完成，大端后端未验证**：clang `--target` + `ld.lld` 与
    `qemu-aarch64`/`qemu-riscv64` 已覆盖小端 aarch64/riscv64；本环境没有大端
    交叉后端，大端字节序与未对齐访存的差异只能记录为未验证，不伪造结果。
