@@ -24,7 +24,7 @@ import x64.machine;
 import x64.link;
 import x64.lift;
 
-#define X64LANG_VERSION "0.3.0-m2"
+#define X64LANG_VERSION "0.4.0-m3"
 
 /* Parsed command line. The arrays use the linker's own limits, so a longer
  * option list fails with a usage error instead of overflowing a buffer. */
@@ -39,7 +39,7 @@ struct Cli {
     bool dump_ir;
     bool stats;
     bool lift_all;
-    bool done;      /* --version or --help already produced output */
+    bool done;      /* --version, --help or --notice already produced output */
 };
 
 static void usage(void)
@@ -59,6 +59,7 @@ static void usage(void)
     printf("  --stats          print one lift-statistics line to stderr\n");
     printf("  --dump-symbols   print each module's header, sections and symbols\n");
     printf("  --version        print the version and exit\n");
+    printf("  --notice         print license/limits and exit\n");
     printf("  -h, --help       print this text and exit\n");
     printf("\n");
     printf("M2 scope: exactly one main program (the positional argument) plus the closed\n");
@@ -67,6 +68,120 @@ static void usage(void)
     printf("does not resolve dynamic loader paths itself, does not dlopen files it was\n");
     printf("not given, and does not support argv/env, TLS or SSE. Anything outside that\n");
     printf("subset is a hard error naming the guest address.\n");
+}
+
+/* --notice states the licence stance (docs/m3-design.md 6.7). The frontend
+ * licence id comes from LICENSE, never from this file: a hardcoded id would be
+ * a claim the repository does not make. License files are prose, so match the
+ * title (or MIT's grant line) against the ids this project could plausibly
+ * ship; an unrecognised text reports "unknown" instead of a guess. */
+#define LICENSE_TEXT_MAX 4096
+#define LICENSE_PATH_MAX 1024
+#define LICENSE_MARK_COUNT 7
+
+static const char *const LICENSE_MARKS[LICENSE_MARK_COUNT] = {
+    "MIT License",
+    "Permission is hereby granted, free of charge",
+    "Apache License",
+    "BSD 3-Clause",
+    "BSD 2-Clause",
+    "Mozilla Public License",
+    "ISC License",
+};
+
+static const char *const LICENSE_IDS[LICENSE_MARK_COUNT] = {
+    "MIT", "MIT", "Apache-2.0", "BSD-3-Clause",
+    "BSD-2-Clause", "MPL-2.0", "ISC",
+};
+
+/* Read at most cap - 1 bytes of `path` into `text` and NUL-terminate it. False
+ * when the file cannot be opened or is empty, so the caller tries the next
+ * candidate. A prefix is enough for the identifying title lines. */
+static bool read_license_text(const char *path, char *text, usize cap)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return 0;
+    usize n = (usize)fread(text, 1, cap - 1, f);
+    fclose(f);
+    text[n] = 0;
+    return n != 0;
+}
+
+/* Locate LICENSE: the caller's directory first (the documented use is from the
+ * repository root), then the directory holding the binary and its parent, so
+ * `cd build && ./x64lang --notice` still reads the repository copy. A binary
+ * installed without a LICENSE therefore says "unknown", not "MIT". */
+static bool find_license(const char *argv0, char *text, usize cap)
+{
+    if (read_license_text("LICENSE", text, cap))
+        return 1;
+    if (argv0 == 0)
+        return 0;
+    usize i = 0;
+    usize dir_len = 0;
+    while (argv0[i] != 0) {
+        if (argv0[i] == '/')
+            dir_len = i;
+        i++;
+    }
+    /* The longest candidate appends "/../LICENSE" (11 bytes) to the directory. */
+    if (dir_len == 0 || dir_len + 12 > (usize)LICENSE_PATH_MAX)
+        return 0;
+    char dir[LICENSE_PATH_MAX] = {0};
+    memcpy(dir, argv0, dir_len);
+    char path[LICENSE_PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/LICENSE", dir);
+    if (read_license_text(path, text, cap))
+        return 1;
+    snprintf(path, sizeof(path), "%s/../LICENSE", dir);
+    return read_license_text(path, text, cap);
+}
+
+/* The SPDX id the LICENSE text names. Order matters only for texts carrying
+ * several marks; the table is checked top to bottom. */
+static const char *license_id(const char *text)
+{
+    u32 i = 0;
+    while (i < (u32)LICENSE_MARK_COUNT) {
+        if (strstr(text, LICENSE_MARKS[i]) != 0)
+            return LICENSE_IDS[i];
+        i++;
+    }
+    return "unknown";
+}
+
+/* `x64lang --notice`: the source/licence/limits statement of
+ * docs/m3-design.md 6.7, written to stdout with no `x64lang:` prefix because it
+ * is text, not a diagnostic. argv0 only locates LICENSE; nothing is lifted and
+ * so there is no input file to require. The lines are kept in sync with the
+ * "Runtime `--notice` text" section of NOTICE, which tests/m3_notice.sh checks. */
+static void print_notice(const char *argv0)
+{
+    char text[LICENSE_TEXT_MAX] = {0};
+    const char *id = "unknown";
+    if (find_license(argv0, text, sizeof(text)))
+        id = license_id(text);
+    printf("x64lang %s -- x86-64 machine code as an LLVM source language\n",
+           X64LANG_VERSION);
+    printf("\n");
+    printf("Frontend license: %s (see LICENSE).\n", id);
+    printf("Translation is not relicensing. The output is another representation of\n");
+    printf("the input program and remains subject to the input's license. You must\n");
+    printf("have the right to translate, run and distribute the input.\n");
+    printf("\n");
+    printf("Limits (M3):\n");
+    printf("  - static ELF64 inputs with a closed set of DSOs; no TLS, threads,\n");
+    printf("    signals, fork/exec, arbitrary dlopen, interpreter or JIT\n");
+    printf("  - self-modifying code is a diagnosed trap; unknown instructions are\n");
+    printf("    hard errors with the guest address\n");
+    printf("  - no real libc userland and no kernel fidelity\n");
+    printf("\n");
+    printf("No authorization bypass: this tool does not defeat DRM, license checks,\n");
+    printf("anti-debugging or access controls, and must not be used to do so.\n");
+    printf("\n");
+    printf("The runtime and the lifted output are provided \"as is\", without warranty.\n");
+    printf("See NOTICE for third-party notices.\n");
 }
 
 /* One module's dump. `prefix` is "" for the M1-compatible single-module output
@@ -163,6 +278,14 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             usage();
+            c->done = 1;
+            return 0;
+        }
+        if (strcmp(arg, "--notice") == 0) {
+            /* Informational like --version/--help: the first one wins, so the
+             * rest of the command line is not parsed and cannot become an
+             * input file, a lift or a diagnostic. */
+            print_notice(argv[0]);
             c->done = 1;
             return 0;
         }

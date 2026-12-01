@@ -165,7 +165,7 @@ if [ "$unit_failed" -eq 0 ]; then
 fi
 
 say "CLI surface"
-if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.3\.0-m2$'; then
+if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.4\.0-m3$'; then
     ok "--version prints the version"
 else
     bad "--version is wrong"
@@ -210,7 +210,7 @@ else
     ok "an input without -o or --dump-ir is a usage error"
 fi
 if [ -e "$BUILD/x64lift" ] \
-        && lock ./"$BUILD/x64lift" --version | grep -q '^x64lang 0\.3\.0-m2$'; then
+        && lock ./"$BUILD/x64lift" --version | grep -q '^x64lang 0\.4\.0-m3$'; then
     ok "the x64lift compatibility alias runs the same binary"
 else
     bad "build/x64lift is missing or does not behave like build/x64lang"
@@ -1242,10 +1242,10 @@ fi
 
 # --- M2 L14: the CLI surface ----------------------------------------------
 say "M2 L14: the M2 CLI surface"
-if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.3\.0-m2$'; then
-    ok "--version prints x64lang 0.3.0-m2"
+if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.4\.0-m3$'; then
+    ok "--version prints x64lang 0.4.0-m3"
 else
-    bad "--version is not x64lang 0.3.0-m2"
+    bad "--version is not x64lang 0.4.0-m3"
 fi
 if m2_lift "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
         -o "$M2OUT/cli.ll" --stats 2>"$M2OUT/cli.stats" \
