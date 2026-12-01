@@ -648,7 +648,8 @@ x64lang: build/fixtures/m2/main_add: libadd.so: relocation R_X86_64_32 at
 
 提升器在 `discover` 之后、发射之前做一遍 **fixup 预扫描**：对每个模块、每条
 `PC32`/`PLT32`，找到覆盖它的那条指令，把解析结果写进与指令平行的
-`struct Fixup`（`x64.machine` 所有，`x64.link` 填充）：
+`struct Fixup`（`x64.machine` 所有，由提升驱动的预扫描填充；预扫描调用
+`x64.link.reloc_value` 取值，`x64.link` 自己不碰 `Lifter`）：
 
 ```c
 enum FixKind {
@@ -668,10 +669,11 @@ struct Fixup {
 
 `name` is an M2 as-built addition to the frozen sketch above: `x64.lower` cannot
 look a cross-module target up in its own `Func` table (it has no `Linker` and
-must not import `x64.link`), so `x64.link` copies the relocation symbol into
-`name` when it fills `FX_FUNC`/`FX_RT` (truncated to `MAX_NAME - 1`, sanitized
-by `x64.machine.sanitize`), and the lifter reuses it for the IR name. The other
-fields keep their §5.3 meaning; `name` is empty for `FX_NONE`/`FX_ABS`.
+must not import `x64.link`), so the lift driver's fixup pre-scan copies the
+relocation symbol into `name` (truncated to `MAX_NAME - 1`, sanitized by
+`x64.machine.sanitize`) together with the `reloc_value` result, and the lifter
+reuses it for the IR name. The other fields keep their §5.3 meaning; `name` is
+empty for `FX_NONE`/`FX_ABS`.
 
 `x64.lower`/`x64.machine` 只消费 `Fixup`，不依赖 `x64.link`（分层干净、任务可并行）：
 
