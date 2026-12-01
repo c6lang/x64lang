@@ -178,6 +178,60 @@ static const char *lf_reloc_name(u32 type)
     return "relocation";
 }
 
+/* Relocation families M2 does not implement: TLS (every TPOFF/DTPOFF/TLSDESC
+ * spelling) and IFUNC (m2-design.md 1.5/5.2). Reloc_value owns the canonical
+ * wording for both, so the driver only classifies here. */
+static bool lf_reloc_is_unsupported(u32 type)
+{
+    switch (type) {
+    case LR_TLSGD:
+    case LR_TLSLD:
+    case LR_DTPMOD64:
+    case LR_DTPOFF64:
+    case LR_DTPOFF32:
+    case LR_TPOFF64:
+    case LR_TPOFF32:
+    case LR_GOTTPOFF:
+    case LR_GOTPC32_TLSDESC:
+    case LR_TLSDESC:
+    case LR_TLSDESC_CALL:
+    case LR_IRELATIVE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Discovery and decoding run before any relocation is resolved. Without this
+ * pre-scan an `fs:`-prefixed TLS instruction fails in the decoder as
+ * "unsupported legacy prefix", which hides the documented link diagnostic.
+ * Resolving only the known-unsupported types keeps every supported M1/M2
+ * relocation on its current path and error ordering. */
+static void!error lf_reject_unsupported_relocs(Linker *lk)
+{
+    u32 mid = 0;
+    while (mid < lk->nmod) {
+        Module *m = &lk->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[ri];
+            ri++;
+            if (!lf_reloc_is_unsupported(r->type))
+                continue;
+            u64 value = 0;
+            u8 width = 0;
+            u8 kind = 0;
+            SymbolView view = {0};
+            x64.link.reloc_value(lk, m->id, r, &value, &width, &kind,
+                                 &view) catch ex {
+                return err(ex.id, ex.msg == 0 ? "unsupported relocation" : ex.msg);
+            };
+        }
+        mid++;
+    }
+    return 0;
+}
+
 /* Relocation types whose 4/8 bytes can be consumed by one decoded
  * instruction. Everything else that lands in an execute segment is a table in
  * a code page, which M2 refuses to guess about (m2-design.md 5.1). */
@@ -2572,6 +2626,7 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
         return err(x64.machine.MODULE, diag.plain("more modules than MODULE_MAX"));
     if (main_path == 0)
         main_path = "<program>";
+    try lf_reject_unsupported_relocs(lk);
     Func *all = calloc((usize)MODULE_MAX * (usize)MAX_FUNCS, sizeof(Func));
     if (all == 0)
         return err(x64.machine.OOM, diag.plain("out of memory for the function tables"));
@@ -3228,5 +3283,35 @@ test "init/fini：DT_INIT 与 init_array 的展开顺序" {
         return err(9, "no init_array slot is zero here");
     if (st.dispatcher != 3)
         return err(10, "the dispatcher must cover the seeded init/fini entries");
+    return 0;
+}
+
+/* The classification is the only thing that brings an unsupported relocation
+ * to x64.link before decoding, so both sides are pinned: every TLS/IFUNC
+ * spelling must match, and the supported sample must fall through untouched. */
+test "解码前只拒绝 TLS 与 IFUNC 重定位" {
+    if (!lf_reloc_is_unsupported((u32)LR_TLSGD)
+        || !lf_reloc_is_unsupported((u32)LR_TLSLD)
+        || !lf_reloc_is_unsupported((u32)LR_DTPMOD64)
+        || !lf_reloc_is_unsupported((u32)LR_DTPOFF64)
+        || !lf_reloc_is_unsupported((u32)LR_DTPOFF32)
+        || !lf_reloc_is_unsupported((u32)LR_TPOFF64)
+        || !lf_reloc_is_unsupported((u32)LR_TPOFF32)
+        || !lf_reloc_is_unsupported((u32)LR_GOTTPOFF)
+        || !lf_reloc_is_unsupported((u32)LR_GOTPC32_TLSDESC)
+        || !lf_reloc_is_unsupported((u32)LR_TLSDESC)
+        || !lf_reloc_is_unsupported((u32)LR_TLSDESC_CALL))
+        return err(1, "every TLS relocation spelling must be rejected");
+    if (!lf_reloc_is_unsupported((u32)LR_IRELATIVE))
+        return err(2, "IFUNC is not supported in M2");
+    if (lf_reloc_is_unsupported((u32)LR_64)
+        || lf_reloc_is_unsupported((u32)LR_PC32)
+        || lf_reloc_is_unsupported((u32)LR_PLT32)
+        || lf_reloc_is_unsupported((u32)LR_GLOB_DAT)
+        || lf_reloc_is_unsupported((u32)LR_JUMP_SLOT)
+        || lf_reloc_is_unsupported((u32)LR_RELATIVE)
+        || lf_reloc_is_unsupported((u32)LR_32)
+        || lf_reloc_is_unsupported((u32)LR_32S))
+        return err(3, "supported relocations must not be resolved before decoding");
     return 0;
 }
