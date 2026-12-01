@@ -73,22 +73,25 @@
 > 加载同样需要运行时提升，M2 明确报错（设计 §8）。
 
 - [x] **M2-D0 设计冻结**（`34628a2`）：`docs/m2-design.md`，§10 任务卡、§11 测试腿。
-- [ ] **M2-0 解码器 `ff /2`、`ff /4`**：`M_CALL_IND`/`M_JMP_IND`，`Insn.fixup`；
-  `decode.c6` 单测。
-- [ ] **M2-1 ELF 动态段**：`PT_DYNAMIC`/`DT_*`、`.dynsym`、`.rela.dyn`、
-  `.rela.plt`、SONAME；`elf.c6` 单测。
+- [x] **M2-0 解码器 `ff /2`、`ff /4`**（`2ba12ad`）：`M_CALL_IND`/`M_JMP_IND`，
+  `Insn.fixup`；`decode.c6` 单测（37 tests，0 failures）。
+- [x] **M2-1 ELF 动态段**（`01631ae`）：`PT_DYNAMIC`/`DT_*`、`.dynsym`、
+  `.rela.dyn`、`.rela.plt`、SONAME；合成 ET_DYN + 27 个坏输入单测，真实 `.so`
+  冒烟通过。
 - [ ] **M2-2 链接器 `x64.link`**：输入/`DT_NEEDED` 解析、基址分配、作用域、
   重定位值、COPY、`init_array` 顺序；缺失符号带模块+符号+类型+偏移。
-- [ ] **M2-3 lifter 状态与 fixup**：`machine.c6` 的 `Fixup`、模块号、
-  `func_ir_name`、dispatcher/store 辅助、错误码从 13 起。
+- [x] **M2-3 lifter 状态与 fixup**（`abc4cd7`、`7b4f952`）：`machine.c6` 的
+  `Fixup`（含符号名）、`Func.mod`/`Lifter.mod/nmod/fixups`、`func_ir_name`、
+  dispatcher/store 辅助、错误码 13–16。
 - [ ] **M2-4 多模块驱动 `lift.c6`**：模块窗口/加载器/重定位表/`init_array`/
   dispatcher/单模块退化。
 - [ ] **M2-5 lower**：间接 call/jmp、跨模块 fixup、所有 store 走
   `@x64_store_addr`（SMC 诊断）。
 - [ ] **M2-6 CLI + 构建**：`--lib`/`--lib-path`/`--lift-all`、`0.3.0-m2`、
   `scripts/build-wasm.sh` 透传。
-- [ ] **M2-7 runtime**：`dlopen`/`dlsym`/`dlclose`/`dlerror`、`__x64_smc`、
-  模块元数据；`tests/m2_runtime.sh`。
+- [x] **M2-7 runtime**（`094108b`）：`dlopen`/`dlsym`/`dlclose`/`dlerror`、
+  `__x64_smc`、模块元数据外部声明；`tests/m2_runtime.sh`（29 ok）与 M1 wasm
+  runtime 全绿。
 - [ ] **M2-8 夹具 + `tests/run.sh`**：`libadd.so`+ET_DYN、间接调用、`dlopen`、
   `smc_ok`/`smc_trap`、未知间接目标、重定位错误；末行 `PASS: x64lang M2`。
 - [ ] **M2-9 文档收尾**：semantics/wasm/design/roadmap/TODO/README 与实现一致。
@@ -120,8 +123,9 @@
 - 轮次 2：M1-2 与 M1-3 并行 —— M1-2 已验收提交；M1-3 进行中。
 - 轮次 3：M1-6 CLI —— 已验收提交（`875e4de`）。
 - 轮次 4：M1-7 测试整合 → M1-8 文档 → M1-9/M1-10 语义与解码补齐 → M1 总验收 —— 已完成。
-- 轮次 5：M2 波次 0（M2-0 解码 `/2,/4` + M2-1 ELF 动态段 + M2-7 runtime libdl/SMC，
-  文件互不重叠，可并行）。
+- 轮次 5：M2 波次 0（M2-0、M2-1、M2-7）已提交；M2-3 已提交；期间修复了
+  c6c 512 槽测试注册表饱和（`tests/run.sh` 改为逐模块 `-test`）并补了可选
+  `c6c.yaml`。当前在做 M2-2 链接器。
 - 之后：M2 波次 1（M2-2 link + M2-3 machine）→ 波次 2（M2-4 lift + M2-5 lower）→
   波次 3/4/5/6（CLI、夹具测试、文档、总验收）。
 
