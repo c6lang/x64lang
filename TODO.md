@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | M0 静态单模块前端 | **已完成**（提交 `4dd9e6d`） | `PASS: x64lang M0` |
 | M1 wasm-linux 静态多函数 + syscall runtime | 进行中 | `PASS: x64lang M1` |
-| M2 多模块 / DSO / 重定位 / 间接控制流 | 未开始 | `PASS: x64lang M2` |
+| M2 多模块 / DSO / 重定位 / 间接控制流 | 设计完成（`34628a2`），实施未开始 | `PASS: x64lang M2` |
 | M3 浏览器/Node 产品化（npm/API/诊断） | 未开始 | `PASS: x64lang M3` |
 | M4 ARM64 / RISC-V 后端 | 未开始（环境允许时做） | `PASS: x64lang M4` |
 
@@ -26,24 +26,25 @@
 
 设计与接口：`docs/m1-design.md`。文件所有权见其 §9，禁止两个任务同时改同一文件。
 
-- [ ] **M1-0 lift 拆分**：`lift.c6` → `machine.c6`（状态/内存/flags 辅助 +
+- [x] **M1-0 lift 拆分**（`e9395f9`）：`lift.c6` → `machine.c6`（状态/内存/flags 辅助 +
   `Lifter`/`Frame` 类型）+ `lower.c6`（逐指令语义）+ `lift.c6`（驱动/全局/入口）；
   行为不变：所有夹具 IR 与拆分前逐字节相同，`./tests/run.sh` 仍 PASS。
-- [ ] **M1-1 解码器扩展**：`leave`、`push imm/r/m`、`ret imm16`、`movsx`、
+- [x] **M1-1 解码器扩展**（`13bf607`）：`leave`、`push imm/r/m`、`ret imm16`、`movsx`、
   `xchg`、`bswap`、`neg`/`not`、`imul` 三种形式、`mul`/`div`/`idiv`、
   `cdq`/`cqo`、`shl`/`shr`/`sar`（1/imm8/cl）、`setcc`、`cmovcc`、
   多字节 `nop`、`ud2`/`int3`；每条都有解码单测（长度 + 操作数）。
-- [ ] **M1-2 地址模型 v2 + 可达集**：四窗口（image/stack/heap/mmap）、
+- [x] **M1-2 地址模型 v2 + 可达集**（`3b02d96`）：四窗口（image/stack/heap/mmap）、
   `x64_addr(addr,width)`、`x64_check_range`、布局常量全局、trap 带宽度；
   只提升入口可达函数；更新 `tests/runtime/*` 保持旧测试绿。
-- [ ] **M1-3 新指令 lift**：`lower.c6` 实现 M1-1 全部语义（flags/移位/乘除/
-  条件传送），新增 `tests/fixtures/insns.c` native 差分。
-- [ ] **M1-4 runtime C**：`wasm/x64_runtime.c`（wasm32 + native 双编译）：
+- [ ] **M1-3 新指令 lift**（进行中，lower.c6 + tests/insns.sh）：`lower.c6`
+  实现 M1-1 全部语义（flags/移位/乘除/条件传送），新增
+  `tests/fixtures/insns.c` native 差分。
+- [x] **M1-4 runtime C**（`f573d70`）：`wasm/x64_runtime.c`（wasm32 + native 双编译）：
   `read/write/writev/close/brk/mmap/munmap/clock_gettime/getpid/exit/exit_group`、
   `-errno` 语义、`x64lang:` 诊断、trap reason 1..4。
-- [ ] **M1-5 宿主 + 构建**：`wasm/host-node.mjs`、`wasm/host-worker.mjs`、
+- [x] **M1-5 宿主 + 构建**（`f573d70`）：`wasm/host-node.mjs`、`wasm/host-worker.mjs`、
   `scripts/build-wasm.sh`（构建两次 sha256 相同）、`docs/wasm.md` 参考 sha256。
-- [ ] **M1-6 CLI**：`--dump-ir`、`--stats`、版本 `0.2.0-m1`、错误前缀；
+- [x] **M1-6 CLI**（`875e4de`）：`--dump-ir`、`--stats`、版本 `0.2.0-m1`、错误前缀；
   更新 `tests/run.sh` 的版本断言。
 - [ ] **M1-7 夹具 + 测试整合**：`multi.c`（互调 + 三次 syscall）、`badaddr.c`
   （越界 trap：地址 + 宽度 + 退出 134）、`reachable.c`（不可达的未支持指令
@@ -54,20 +55,37 @@
 - [ ] **M1 总验收**：`./tests/run.sh` → `PASS: x64lang M1`；`c6c -test` 0 失败；
   `git status` 干净；提交说明含验收输出摘要。
 
-## M2 — 多模块 / DSO（M1 完成后展开）
+## M2 — 多模块 / DSO（设计已冻结：`docs/m2-design.md`，1584 行，任务卡 §10）
 
-- [ ] 跨模块符号解析：`define`/`declare`，同名符号按 ELF 查找序。
-- [ ] 重定位：`R_X86_64_64`、`PC32`、`PLT32`、`GLOB_DAT`、`JUMP_SLOT`、
-  `RELATIVE`；错误带符号名 + 地址。
-- [ ] GOT/PLT 作为 guest 数据区分配，PLT stub 提升成“读 GOT → 跳”。
-- [ ] 多模块共享一份 `%x64.state` 与一份内存布局；`init_array` 顺序调用。
-- [ ] 间接 `call`/`jmp`（`ff /2`、`ff /4`）→ 客户机目标 `switch` dispatcher，
-  未知目标硬错误（后续再加解释器回退）。
-- [ ] 运行时 `dlopen`/`dlsym`/`dlclose` 接口 + 惰性绑定（宿主回调）。
-- [ ] 自修改代码：写可执行页 → 整模块失效重新提升（不做增量）。
-- [ ] 夹具：`libadd.so` + `ET_DYN` 主程序静态链接、间接调用、`dlopen`、
-  自修改代码；native 差分一致。
-- [ ] `PASS: x64lang M2`。
+> 范围决策（2026-12-01，先记录再实施）：**自修改代码在 M2 = 写可执行段 → 带
+> where/addr/width 的诊断 trap（退出 132）**，数据驱动的动态派发（GOT/函数
+> 指针/dlsym 结果）完全支持。原路线图“整模块失效 → 运行时重新提升”需要运行时
+> 提升器/快照/恢复协议，AOT 架构下放 M3（设计 §9.6 只记录协议草案）；M2-9 必须
+> 同步改 `docs/roadmap.md` 的 M2 验收措辞，不得写成已经支持重提升。
+> `dlopen` 是**闭集**：只打开命令行 `--lib` 已给出的库；任意新 `.so` 的运行时
+> 加载同样需要运行时提升，M2 明确报错（设计 §8）。
+
+- [x] **M2-D0 设计冻结**（`34628a2`）：`docs/m2-design.md`，§10 任务卡、§11 测试腿。
+- [ ] **M2-0 解码器 `ff /2`、`ff /4`**：`M_CALL_IND`/`M_JMP_IND`，`Insn.fixup`；
+  `decode.c6` 单测。
+- [ ] **M2-1 ELF 动态段**：`PT_DYNAMIC`/`DT_*`、`.dynsym`、`.rela.dyn`、
+  `.rela.plt`、SONAME；`elf.c6` 单测。
+- [ ] **M2-2 链接器 `x64.link`**：输入/`DT_NEEDED` 解析、基址分配、作用域、
+  重定位值、COPY、`init_array` 顺序；缺失符号带模块+符号+类型+偏移。
+- [ ] **M2-3 lifter 状态与 fixup**：`machine.c6` 的 `Fixup`、模块号、
+  `func_ir_name`、dispatcher/store 辅助、错误码从 13 起。
+- [ ] **M2-4 多模块驱动 `lift.c6`**：模块窗口/加载器/重定位表/`init_array`/
+  dispatcher/单模块退化。
+- [ ] **M2-5 lower**：间接 call/jmp、跨模块 fixup、所有 store 走
+  `@x64_store_addr`（SMC 诊断）。
+- [ ] **M2-6 CLI + 构建**：`--lib`/`--lib-path`/`--lift-all`、`0.3.0-m2`、
+  `scripts/build-wasm.sh` 透传。
+- [ ] **M2-7 runtime**：`dlopen`/`dlsym`/`dlclose`/`dlerror`、`__x64_smc`、
+  模块元数据；`tests/m2_runtime.sh`。
+- [ ] **M2-8 夹具 + `tests/run.sh`**：`libadd.so`+ET_DYN、间接调用、`dlopen`、
+  `smc_ok`/`smc_trap`、未知间接目标、重定位错误；末行 `PASS: x64lang M2`。
+- [ ] **M2-9 文档收尾**：semantics/wasm/design/roadmap/TODO/README 与实现一致。
+- [ ] **M2-A 总验收**：两条独立命令复跑 §11.5，`git status` 干净后提交。
 
 ## M3 — 浏览器/Node 产品化（M2 完成后展开）
 
@@ -91,11 +109,11 @@
 
 ## 当前轮次
 
-- 轮次 1：M1-0 / M1-1 / M1-4+M1-5 并行（文件互不重叠）。
-- 轮次 2：M1-2 与 M1-3 并行（拆分后文件互不重叠）。
-- 轮次 3：M1-6 CLI，随后 M1-7 测试整合。
-- 轮次 4：M1-8 文档 + 总验收，提交。
-- 之后：M2 任务按同一模式拆分。
+- 轮次 1：M1-0 / M1-1 / M1-4+M1-5 并行 —— 已完成并提交。
+- 轮次 2：M1-2 与 M1-3 并行 —— M1-2 已验收提交；M1-3 进行中。
+- 轮次 3：M1-6 CLI —— 已验收提交（`875e4de`）。
+- 轮次 4：M1-7 测试整合 → M1-8 文档 + 总验收，提交。
+- 之后：M2 按 `docs/m2-design.md` §10 的波次执行（波次 0 三项可并行）。
 
 ## 已知风险（摘要，详见 `docs/m1-design.md` §10）
 
@@ -105,3 +123,6 @@
 3. wasm `exit` 靠 JS 异常穿过 wasm 栈，`unreachable` 不得当成正常退出。
 4. `.wasm` 字节随 clang/wasm-ld 版本变化：只断言同环境两次构建相同。
 5. M1 不承诺 libc/BusyBox 全量；真实程序覆盖矩阵属于 M2。
+6. c6c 0.6.7 的 `-test` 注册表是固定 512 项，`import` 会重放依赖闭包；M1-2 通过
+   去掉 `lift.c6` 对 decode/ir 的冗余直接 import 把 lift 测试装回上限内。M1-7
+   需要复核 8 文件命令里每个模块的测试都真的执行（`grep '^PASS:'` 数 = 汇总数）。
