@@ -50,7 +50,8 @@
 - CLI 增加 `--dump-ir`/`--stats`（函数数、指令数、syscall/trap 计数），版本
   `0.2.0-m1`；错误一律 `x64lang: ...` 前缀 + 退出码非 0。
 
-验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 个 FAIL）：
+验收（M1 当时 `./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 个
+FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 
 - `hello`/`sumloop`/`aluops`：同一份 `.ll` 经**真实 runtime**（不是测试 shim）
   在 native 与 wasm32/Node 上运行，stdout 逐字节一致，退出码 0/55/45 一致；
@@ -82,27 +83,59 @@
   MMX、字符串指令或原子；mmap 仅匿名私有、`munmap` 仅整段且地址不复用；
 - 没有 TLS、多 DSO、重定位、GOT/PLT、`init_array` 或动态加载器。
 
-## M2 — 多模块与 DSO（静态已知 → 动态加载）
+## M2 — 多模块与 DSO（已完成）
 
-范围：一个可执行文件 + 它的 `DT_NEEDED` 库，先全部静态已知，再支持运行时加载。
+范围：一个可执行文件 + 它的 `DT_NEEDED` 库，全部在提升期已知；运行期只做
+“复制映像、按表应用数据重定位、把间接目标派发到已提升函数”。
+**M2 没有运行时提升，也没有解释器回退。**
 
-要做：
+实现（每条都有测试）：
 
-- 跨模块符号解析：`define`/`declare` 映射，同名符号按 ELF 查找序；
-- 重定位：`R_X86_64_64`、`PC32`、`PLT32`、`GLOB_DAT`、`JUMP_SLOT`；
-- `GOT`/`PLT` 作为客户机数据区的一部分分配，`PLT` stub 提升成“读 GOT → 跳”；
-- 多模块共享一份 `%x64.state` 与一份客户机内存布局；`init_array` 依次调用；
-- 间接 `call`/`jmp`（`ff /2`、`ff /4`）→ 客户机目标 `switch` dispatcher，
-  未知目标进解释器回退；
-- 运行时加载 `dlopen`/`dlsym`/`dlclose`，惰性绑定；
-- 自修改代码：写可执行页时整模块失效 → 重新提升（不做增量）。
+- 输出是**一个 LLVM 模块**（不是每个 DSO 一个 `.ll`）：`%x64.state`、窗口、
+  `@_start`、dispatcher 都只有一份；模块 0 = 主程序，`ET_DYN` 按
+  `0x10000000 + id * 0x01000000` 分配（DSO 从 `0x11000000` 起）；
+- CLI 增加 `--lib`、`--lib-path`、`--lift-all`；`--stats` 追加
+  `modules/relocs/exports/dispatcher`，`--dump-symbols` 每条前缀
+  `[<module>]`；`DT_NEEDED` 按 `--lib`/`--lib-path`/`$ORIGIN` 解析，版本
+  `0.3.0-m2`；
+- 重定位：`64`、`PC32`、`PLT32`、`GLOB_DAT`、`JUMP_SLOT`、`RELATIVE`、`COPY`、
+  `32`、`32S`、`PC64`；GOT 槽是真实客户机内存，`.plt` 字节随映像复制但
+  **不提升**：`call foo@plt` 直接解析成目标模块 `define` 的调用；
+- 间接 `call`/`jmp`（`ff /2`、`ff /4`）→ `@__x64_call` 的 `switch`
+  dispatcher；未知目标 = `guest trap ... reason 4`（退出 132），**没有解释器
+  回退**；
+- 闭集 `dlopen`/`dlsym`/`dlclose`/`dlerror`：只能打开提升期见过的库；失败返回
+  0/-1 + `dlerror` 文本；`dlclose` 是 NODELETE（不卸载、不跑 fini）；
+- `DT_INIT`/`init_array` 依赖先行，`DT_FINI`/`fini_array` 反序；
+- 自修改代码（SMC）：写已提升的可执行字节 → `x64lang: self-modifying code at
+  0x...: write to 0x... width N`，退出 132；**不做运行时重提升**。数据驱动派发
+  （改写函数指针/GOT）仍然生效；
+- 不支持：TLS、IFUNC、`DT_RELR`（带重建建议的类型化错误）、`DT_REL`、
+  `TEXTREL`、线程、信号、`fork`/`exec`、guest argv/env。
 
-验收：
+验收（`./tests/run.sh` 末行 `PASS: x64lang M2`，172 个 ok / 0 个 FAIL /
+1 个 skip）：
 
-- `libadd.so`（导出 `add`）+ 一个 `ET_DYN` 主程序调用它，静态链接后提升，
-  退出码等于原生；跨模块调用的 IR 里出现对另一个模块 `define` 的直接 `call`；
-- 重定位错误（指向不存在符号）是硬错误并给出符号名与地址；
-- `dlopen` 后调用被加载库函数、函数指针间接调用、自修改代码三个夹具都通过。
+- `main_add --lib libadd.so` 三路（native / lifted-native / wasm32）退出码
+  42，跨模块 IR 出现 `call void @x64_m1_..._add(ptr %st)`；`--stats` 含
+  `modules/relocs/exports/dispatcher`；
+- `indirect`/`smc_ok`/`dlopen` 三路一致；`badcall` 走 reason 4 + 132；
+  `smc_trap` 打出 SMC 诊断 + 132，并且**不与 native 比较**（native 会真的执行
+  补丁）；
+- `main_add` 缺 `--lib` → `DT_NEEDED 'libadd.so'` 硬错误且不留 `.ll`；
+  `libundef.so` → 含模块名、符号名、`GLOB_DAT`、偏移；重复 SONAME 硬错误；
+  TLS 重定位 → `TLS is not supported in M2`；`DT_RELR` → 类型化错误 + 重建
+  建议；
+- 同一输入两次 `.wasm` 构建字节相同；
+- C6 模块测试 620 test(s)（9 个模块，逐模块 `c6c -test`），0 失败。
+
+与设计稿的偏差（都写在 `docs/semantics.md` §12 与 `docs/m2-design.md`）：
+
+- 不做运行时重提升/JIT/解释器回退；SMC 只诊断并 trap；
+- 不做惰性绑定，`JUMP_SLOT` 在装载期写死；不提升 PLT；
+- `dlopen` 是闭集，`dlclose` 不卸载；没有 TLS/线程/信号，因此也没有 `errno`。
+
+下一阶段是 M3（产品化）。
 
 ## M3 — 浏览器/Node 产品化
 

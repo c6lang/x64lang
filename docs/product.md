@@ -3,6 +3,8 @@
 > 目标：**做产品，不是做研究 demo。**
 > 本文是产品假设与 MVP 边界，不是已完成的商业计划；数字/客户判断需要后续验证。
 > 与 `docs/design.md`/`docs/semantics.md` 冲突时，以可验证的语义和真实客户 PoC 为准。
+> 实现进度以 `README.md` 与 `docs/roadmap.md` 为准：M2 已按闭集多 DSO 落地
+> （`0.3.0-m2`），本文 §5 的 M2 条目已改写为 as-built，其余仍是产品假设。
 
 ## 1. 一句话
 
@@ -40,13 +42,16 @@ wasm-linux：让同一份受控程序在 wasm32 上重新生成，而不是逐�
 
 首个垂直的边界：
 
-- 输入：客户**有权使用**的 x86_64 Linux ELF/DSO；先静态、非 PIE，再动态。
-- 输出：wasm32 模块 + `__x64_syscall`/内存/运行时 shim；不是 x86 ELF 解释器。
+- 输入：客户**有权使用**的 x86_64 Linux ELF/DSO；M1 是静态非 PIE，M2 起是
+  一个主程序 + `DT_NEEDED`/`--lib` 给出的闭集 DSO（≤16 模块）。
+- 输出：wasm32 模块 + `__x64_syscall`/内存/运行时 shim；M2 起还有模块元数据、
+  `dlopen`/`dlsym`/`dlclose`/`dlerror` 与 `__x64_smc` 入口；不是 x86 ELF 解释器。
 - 运行环境：Node 宿主（开发/CI）和浏览器 Worker（COI + SharedArrayBuffer）。
 - 首个可演示对象：自有/开源许可的小型 CLI（hello、coreutils/BusyBox 子集），
-  不是“任意闭源软件”。
-- 先解决：4 GiB 地址空间、guest 内存映射、syscall（write/exit/brk/mmap）、
-  确定性、差分测试；线程/信号/TLS 放后续。
+  不是“任意闭源软件”；M2 的演示是多 DSO 程序，仍限受控夹具。
+- 先解决：窗口化客户机地址空间（wasm32 上没有通用 4 GiB）、guest
+  内存映射、syscall（write/exit/brk/mmap）、确定性、差分测试；M2 加了
+  闭集 `dlopen`，TLS/线程/信号仍未做。
 - 验收必须包含：LLVM IR 可编译为 wasm32；在 wasm-linux 宿主真实输出；
   与 native/qemu 的 stdout/exit code 差分；未支持指令硬错误。
 
@@ -61,7 +66,7 @@ wasm-linux：让同一份受控程序在 wasm32 上重新生成，而不是逐�
 ### 3.1 核心交付
 
 ```text
-x64lang CLI
+x64lang CLI（目标形态）
   x64lang inspect app            # ELF/DSO/symbols/unsupported 报告
   x64lang lift app -o app.ll     # 确定性 LLVM IR
   x64lang verify app --native    # 差分/覆盖/性能报告
@@ -69,13 +74,17 @@ x64lang CLI
   x64lang build app --target aarch64|riscv64|x86_64  # 后续
 ```
 
+> 当前实现（`0.3.0-m2`）只有第一段：`x64lang <input> -o <out.ll>
+> [--lib <dep.so>]... [--lift-all] [--dump-ir|--dump-symbols|--stats]`。
+> `inspect`/`verify`/`build` 仍是产品目标，未实现。
+
 产品由四层组成：
 
 | 层 | 内容 | 产品价值 |
 |---|---|---|
 | Frontend | ELF/DSO 读取、x86_64 解码、CFG/符号/重定位、LLVM IR | 把二进制变可移植源 |
 | Semantic contract | 支持的 ISA/ABI/未定义行为清单、硬错误 | 可审计、可报价 |
-| Runtime | syscall/内存/TLS/信号/线程/加载器 shim | 让 IR 真能跑 |
+| Runtime | syscall/内存/闭集 dlopen/SMC 诊断（无 TLS/信号/线程） | 让 IR 真能跑 |
 | Verifier | 差分测试、覆盖率、性能/内存报告 | 客户敢上线 |
 
 ### 3.2 不做的
@@ -89,9 +98,9 @@ x64lang CLI
 
 | 对手/路线 | 优势 | x64lang 的差异 |
 |---|---|---|
-| QEMU / Box64 / FEX / Rosetta | 成熟、动态代码可跑 | AOT -> LLVM IR，多目标、可审计；但动态代码需兜底 |
+| QEMU/Box64/FEX/Rosetta | 成熟、动态代码可跑 | AOT IR、可审计；无动态兜底 |
 | CheerpX / qemu-wasm | 浏览器可用 | 不自带 x86 模拟器；输出标准 LLVM IR，可脱离浏览器 |
-| McSema / Remill | 研究级 lifting | 产品化 DSO 多模块、运行时、验证、支持；**不复制 AGPL 代码** |
+| McSema / Remill | 研究级 lifting | 闭集多 DSO + 运行时；**不复制 AGPL 代码** |
 | RetDec | 反编译到 C/IR | 面向重编译而非可读 C；确定性 IR + 差分验证 |
 | 手写移植/重写 | 质量最高 | 成本/周期；x64lang 用于“无法重写”的长尾 |
 
@@ -115,11 +124,18 @@ x64lang CLI
 - 产品动作：CLI 打包、错误 UX、LICENSE/NOTICE、wasm 性能基线（对比
   qemu-wasm/原生）。
 
-### M2（wasm-linux 可 PoC beta）
+### M2（wasm-linux 可 PoC beta）— 已实现，版本 `0.3.0-m2`
 
-- 动态 ELF/DSO 多模块、GOT/PLT/重定位、最小 ld.so、TLS/线程/信号子集；
-  wasm32 地址空间映射（4 GiB/内存增长）。
-- 验收：1 个客户自有的多 DSO 程序在 wasm-linux 跑通；差分/覆盖/性能报告。
+- 已实现：一个程序 = 一个 LLVM 模块；`DT_NEEDED`/`--lib` 闭集多 DSO
+  （≤16 模块）；直接跨模块调用 + `@__x64_call` 间接 dispatcher（未知目标
+  reason 4）；重定位 `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT`/`64`/`PC32`/`PLT32`/
+  `COPY` 等；闭集 `dlopen`/`dlsym`/`dlclose`/`dlerror`；init/fini 顺序；
+  `@x64_store_addr` 的 SMC 诊断（trap，不重提升）。
+- 明确未实现：TLS/线程/信号、任意 `.so` 热加载/卸载、惰性绑定、PLT 提升、
+  JIT/解释器回退、IFUNC、`DT_RELR`、argv/env。
+- 验收：`./tests/run.sh` 末行 `PASS: x64lang M2`（172 ok / 0 FAIL / 1 skip），
+  `tests/m2_runtime.sh` 29 ok，620 个 C6 单元测试；三路差分（native/提升
+  native/wasm32）42；`smc_trap`/`badcall` 只对诊断与退出码断言。
 - 产品动作：私有 beta、支持合同模板、输入授权确认、安全审查。
 - ARM64/RISC-V 在此之后作为第二后端，复用同一 IR/语义契约。
 
@@ -154,16 +170,17 @@ x64lang CLI
 
 | 指标 | M1（wasm-linux） | M2（wasm-linux） | 产品意义 |
 |---|---|---|---|
-| 指令/函数覆盖 | 受控 fixture 100% | 真实程序 ≥95% | 可报价的边界 |
+| 指令/函数覆盖 | 受控 fixture 100% | 受控多 DSO 程序 | 可报价的边界 |
 | 未知指令 | 硬错误 100% | 硬错误 + 报告 | 不静默错译 |
-| wasm 差分通过 | 3/3 CLI | 客户程序 | 正确性证据 |
+| wasm 差分通过 | 3/3 CLI | 1 个客户程序（待验证） | 正确性证据 |
 | 性能 | 记录 wasm 基线 | 对比 qemu-wasm/原生 | 是否值得迁 wasm |
 | 首次 PoC 周期 | — | ≤2 周 | 销售可行性 |
 | 客户签收 | — | 1 个 | 产品验证 |
 
 ## 9. 关键风险
 
-1. **正确性**：动态代码/dlopen/自修改/信号/TLS 是长尾；必须硬错误+回退策略。
+1. **正确性**：动态代码/dlopen/自修改/信号/TLS 是长尾；M2 已把 SMC 与未知
+   间接目标做成硬错误，其余尚未支持，不做假回退。
 2. **覆盖成本**：x86_64 指令/ABI 面巨大；按客户 PoC 驱动，不做全量。
 3. **性能**：AOT 不一定赢好 JIT；用实测决定目标场景。
 4. **法律**：输入授权/许可证/专利；没有律师意见不签大单。
@@ -184,4 +201,4 @@ x64lang CLI
 - 交付：CLI 本地 / 私有云 / OEM SDK？
 - 是否把 wasm-linux 运行时作为独立开源组件，还是产品内嵌？
 
-在这些决策前，工程继续按 M0/M1 推进；不把研究结果包装成已可售产品。
+在这些决策前，工程继续按 M2 之后推进；不把结果包装成已可售产品。

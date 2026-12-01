@@ -76,6 +76,22 @@ M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全�
   用 mock 模块自测 runtime 和宿主；`tests/host_worker_smoke.mjs` 自测 Worker
   消息协议。所有比较都是真实执行结果，不检查“期望文本”。
 
+### 2.2 M2 已实现形态（as built）
+
+M2 把 §2.1 的“入口 + 直接 call 闭包”扩成**一个程序 = 一个 LLVM 模块**的
+多 DSO 程序模型；§7 保留 M0 的目标形态原文，口径差异见 §7.4。要点：
+
+- 输出仍是一个 LLVM 模块：模块窗口、`%x64.state`、`@_start`、dispatcher
+  各一份；函数名在单模块时保持 `x64_<addr>_<name>`，多模块时变成
+  `x64_m<id>_<addr>_<name>`；
+- 提升种子 = 入口 + 每个模块有长度的导出 `STT_FUNC` + init/fini 指向的函数
+  + `--lift-all` 的全部有长度 `STT_FUNC`，再按直接 `call` 扩展；
+- 直接跨模块 `call` 解析成对定义模块 `define` 的调用；`call *r/m`/`jmp *r/m`
+  走 `@__x64_call`；未知目标 trap（reason 4），没有解释器回退；
+- 客户机 store 走 `@x64_store_addr`，写可执行字节时 `@__x64_smc` trap；
+- `dlopen` 是闭集，失败返回 0 + `dlerror`；模块元数据与导出表由提升器发射。
+  细节见 `docs/m2-design.md` 与 `docs/semantics.md` §12。
+
 ## 3. 状态模型
 
 客户机的 CPU 状态是一个显式聚合，住在 `@_start` 的 alloca 里：
@@ -95,9 +111,10 @@ M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全�
   `lahf`/`pushf` 直接拒绝）。移位、`mul/imul`、`div/idiv` 的 flags 规则见
   `docs/semantics.md` §3；`jcc` 再把位取出来做条件分支。
 - **内存**：四个全局窗口 `@x64_mem`（ELF 映像，基址 `image_base`）、
-  `@x64_stack`（64 KiB，基址 `0x7fffffe00000`）、`@x64_heap`（4 MiB，基址
-  `0x4000000`）与 `@x64_mmap`（16 MiB，基址 `0x5000000`）。所有客户机访存都
-  经过 `@x64_addr(i64, i64) -> ptr`（地址 + 访问宽度）：四个窗口依次判定，
+  `@x64_stack`（64 KiB，基址 `0x7fffff800000`）、`@x64_heap`（4 MiB，基址
+  `0x4000000`）与 `@x64_mmap`（16 MiB，基址 `0x5000000`）。M2 起另有模块
+  窗口与 `@x64_rt`（见 `docs/semantics.md` §6）。所有客户机访存都
+  经过 `@x64_addr(i64, i64) -> ptr`（地址 + 访问宽度）：窗口依次判定，
   都不命中就 `@__x64_bad_addr` + `unreachable`。系统调用缓冲区另走
   `@x64_check_range(i64, i64)`（`len == 0` 合法）。布局常量以
   `@x64_*_base` 与 `@x64_*_size` 全局发射，运行时读它们而不是重复数字。越界是
@@ -144,9 +161,9 @@ M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全�
 调用，一条 LLVM 调用边足以表达；这样 `ret` 不需要动态 dispatcher。
 
 代价，写清楚：读自己返回地址的代码（栈回溯、`__builtin_return_address`、
-把返回地址当数据用的 thunk）在 M1 下不正确。`push/pop` 仍然用真实的客户机栈，
-所以 `sumloop` 的 `push %rbx` 与局部变量访问是忠实的。要恢复完整语义需要
-M2 的“压返回地址 + 间接跳转 dispatcher”。
+把返回地址当数据用的 thunk）在 M1/M2 下不正确。`push/pop` 仍然用真实的
+客户机栈，所以 `sumloop` 的 `push %rbx` 与局部变量访问是忠实的。M2 只补了
+间接/跨模块 dispatcher（§7.4），**没有**实现“压返回地址”；后者仍未做。
 
 `@_start` 是唯一导出入口（`define i64 @_start() #0`），返回客户机 `rax`，并带
 `attributes #0 = { "stackrealign" }`：native 宿主用 `-Wl,-e,_start` 直接进入
@@ -176,13 +193,15 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
   `unsupported opcode at 0x0000000000401000 [06]`、
   `call target is not a lifted function entry at 0x… [e8 …]`。
 - CLI 的 `--dump-ir` 把成功提升的 IR 打到 stdout；`--stats` 在 stderr 打
-  `x64lang: stats functions=N instructions=M syscalls=K traps=T`。失败不打印
-  stats，也不写输出文件。
+  `x64lang: stats functions=N instructions=M syscalls=K traps=T modules=N
+  relocs=R exports=E dispatcher=D`。失败不打印 stats，也不写输出文件。
 - 可失败函数**不返回聚合**（见 `docs/coding-style.md` 的 c6c 规避一节），
   用出参 + `T!error`。
 - CLI 只在整份提升成功后才写文件：失败的提升不会留下半个 `.ll`。
 
-## 7. 动态库与多模块（本轮只设计，不实现）
+## 7. 动态库与多模块（M0 目标形态；M2 起以 §7.4 为准）
+
+> 状态：本节保留 M0 时代的目标形态原文；**M2 起**的实际口径见 §7.4。
 
 目标形态：**一个 ELF/DSO = 一个 LLVM 模块**，动态库之间的调用就是模块之间的
 调用，由 LLVM 链接器（或我们的模块合并器）拼接。
@@ -197,6 +216,9 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 | 导出数据对象 | `global`（大小取 `st_size`） |
 | `.init_array` / `.fini_array` | 模块级初始化函数列表，由 loader 依次调用 |
 
+**M2 起**：第一行改为“一个程序 = 一个 LLVM 模块”（§7.4 第 1 行）；
+其余映射关系不变，但导入/导出统一在同一条 IR 里按模块 id 消歧。
+
 ### 7.2 需要的新接口
 
 - **符号表 / 符号解析**：`{dso, name, value, size, bind, type}` 的全局视图；
@@ -204,29 +226,44 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
   全局视图。
 - **重定位**：`R_X86_64_*` 里 M2 必须先支持 `RELATIVE`、`GLOB_DAT`、
   `JUMP_SLOT`、`64`、`PC32`、`PLT32`。静态链接阶段（M1）可以直接在 IR 里把
-  引用改成目标模块的 `define`；动态阶段（M2）必须保留 `GOT`/`PLT` 形状。
-- **GOT / PLT**：作为客户机数据区的一部分分配（GOT 槽里放客户机地址），
-  `PLT` stub 提升成一个“读 GOT → 间接跳转”的块；间接跳转需要一个
-  dispatcher：`switch (target)` 到已知函数入口，未知目标 → trap 或（M2 后期）
-  进入解释执行回退。
+  引用改成目标模块的 `define`；**M2 起**也直接解析到定义地址，GOT 只保留
+  数据形状（§7.4 第 2 行）。
+- **GOT / PLT**：作为客户机数据区的一部分分配（GOT 槽里放客户机地址）。
+  **M2 起**：不再提升 `PLT` stub，`PLT32`/`PC32` 直接解析成对定义的调用；
+  dispatcher 只服务 `call *r/m`/`jmp *r/m`，未知目标一律 trap（reason 4），
+  没有解释器回退（§7.4 第 2、3 行）。
 - **动态加载器**：`dlopen`/`dlsym`/`dlclose` 是**运行时**行为，静态提升无法
-  预知。接口设计为一个可选的宿主回调：
-  `i64 @__x64_dlopen(ptr path, i64 flags)`，它把新 DSO 提升/链接进同一个
-  `%x64.state` 空间；失败返回负 errno，客户机看到的是真实返回值。
-- **TLS**：`R_X86_64_TLSGD/TLSIE/TPOFF*` 与 `%fs` 段寻址。M3 用“客户机 TCB”
-  实现：`%fs` 基址存进状态，`TPOFF` 变成 `fs_base + off` 的地址运算
-  （`0x64` 段前缀因此在 M3 才会被解码器接受）。
-- **`init_array`**：模块加载后按序调用；在 LLVM 侧是一个 `void @x64_init_N()`
-  ，由 `@_start`（或 loader）在 `main` 之前调用。
-- **`dlopen` / JIT / 自修改代码**：这三者都要求“运行中产生新代码”。静态提升
-  无法覆盖，设计上的回退是**保留解释器**：dispatcher 遇到未知目标时进入
-  解释执行（同一套 `Insn` 语义，只是不发射 IR），并把热点交给 JIT。这条回退
-  是 M2 之后的工作，不是 M0/M1 的遗留。
+  预知。**M2 起**：`dlopen` 是闭集（只打开提升期见过的库），接口是
+  `i64 @__x64_dlopen(i64 path, i64 flags)`；失败返回 0，错误走 `dlerror`
+  （§7.4 第 4 行）。
+- **TLS**：`R_X86_64_TLSGD/TLSIE/TPOFF*` 与 `%fs` 段寻址。**M2 未实现**：TLS
+  重定位是提升期硬错误（`TLS is not supported in M2`）；客户机 TCB 仍是后续
+  工作，本文不承诺其排期。
+- **`init_array`**：模块加载后按序调用。**M2 起**由 `@x64_init_module(id)` 的
+  `switch` 承担，启动期 `@x64_init_program` 与 `dlopen` 的 0→1 共用它。
+- **`dlopen` / JIT / 自修改代码**：这三者都要求“运行中产生新代码”。
+  M2 的选择是**硬失败**：改可执行字节 → `@__x64_smc` 诊断 + 退出 132；
+  未知间接目标 → reason 4 trap。解释器/JIT 不在 M2，也不在本文的 M2
+  契约里（§7.4 第 3 行）。
 
-### 7.3 为什么不现在做
+### 7.3 为什么当时不先做（历史）
 
 多模块会引入重定位与符号解析；先有 M0/M1 的“单模块、静态、直接调用”闭环，
 才能保证后面每一步都有可运行的验收，而不是先搭一个大而空的多模块框架。
+M2 已按 §7.4 落地，这段保留为当时的排序理由。
+
+### 7.4 M2 起：与本节目标形态的差异（`docs/m2-design.md` §0.5）
+
+| design.md 的说法 | M2 起 | 理由 |
+| --- | --- | --- |
+| 一个 DSO = 一个 LLVM 模块 | 一个程序 = 一个 LLVM 模块 | 状态/窗口/入口一份 |
+| PLT 桩提升成读 GOT 跳转 | 不提升 PLT；`call foo@plt` 直接调用定义 | 见 §6.2 |
+| 未知间接目标 | 一律 trap（reason 4） | 无解释器，回退会伪造语义 |
+| `__x64_dlopen` 失败返负 errno | 返回 0 + `dlerror` | 无 TLS，无 per-thread errno |
+| （未规定提升范围） | 入口+有长度导出FUNC+init/fini+`--lift-all`+可达 | §4.6 |
+
+GOT 的**数据形状**仍然保留（§7.2 的那半句成立），只是 PLT 的**代码形状**
+不保留。§7.1 的“一个 DSO 一个 LLVM 模块”自 M2 起被 §7.4 替代。
 
 ## 8. C6 用法要点
 
@@ -256,7 +293,8 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
    `goto`/`return`，否则编译直接报错。
 4. **`-test` 的注册表固定为 512 项**，而 `import` 会文本重放依赖闭包的测试
    块。`x64.lift` 因此不再直接 import `decode`/`ir`（经 `machine`/`lower` 间接
-   内联），8 文件命令的 491 个测试才能全部装入并运行。完整命令与计数见
+   内联）；M2 起测试改为逐模块调用 `c6c -test`（9 个模块 620 test(s)），避免
+   一个进程超过 512 项被静默截断。完整命令与计数见 `tests/run.sh` 与
    `docs/m1-design.md` §11。
 
 以上都写进了 `docs/coding-style.md`（§15 的“c6c 0.6.7 已知问题”），
@@ -268,7 +306,7 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 
 | 规范条目 | 落地方式 |
 | --- | --- |
-| §1.1 一个文件一个模块、模块名=路径 | 8 个 `module x64.*` 文件；`main.c6` 无 module |
+| §1.1 一个文件一个模块、模块名=路径 | 9 个 `module x64.*` 文件 |
 | §1.2 文件头 SPDX + 路径 | 每个 `.c6` 前两行固定为 SPDX 与 `src/… — 用途` |
 | §3 行宽 ≤ 100 | `awk 'length > 100'` 在 `src/` 下为 0 行 |
 | §4 显式宽度整数 | `u8/u16/u32/u64/i64/bool`，地址/偏移一律 `u64` |
@@ -276,11 +314,11 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 | §5.2 错误码号段 | 每模块 `enum Error`（段号由 c6c 编码），见 §6 与上面那条测试 |
 | §6 `defer`/`errdefer` | `load`/`parse_into`/`lift` 的缓冲与表都登记清理；循环内无 defer |
 | §7 切片与 guest 内存 | `parse_into` 收 `u8[:]`；段/节字节用 `u8[:]` 视图；访存 `volatile` |
-| §8 结构体优先、不用泛型 | 结果用命名结构体/2 元组；M1 没有泛型与 `interface` |
+| §8 结构体优先、不用泛型 | 命名结构体/2 元组；无泛型/`interface` |
 | §9 注释解释语义 | 每条 flags/零扩展规则都注明出处与边界 |
 | §10 IR 确定性、显式状态、flags | `%x64.state`、ZF/SF/CF/OF/PF 显式；符号顺序 = 地址顺序 |
-| §10 函数命名 `x64_<addr>_<name>` | 例：`@x64_0000000000401000__start` |
-| §11 每个模块至少一个测试 | 8 文件命令 491 test(s)，0 failure(s)；关键错误都有触发用例 |
+| §10 函数命名 `x64_<addr>_<name>` | 单模块 `x64_<addr>_<name>` / 多模块 `x64_m<id>_*` |
+| §11 每个模块至少一个测试 | 9 个模块 620 test(s)（逐模块 `c6c -test`） |
 | §12 只读输入、限制规模 | `FILE_MAX`/`PHDR_MAX`/`SHDR_MAX`/`SYM_MAX` 等上限全部显式 |
 
 仍存在的偏差只有两处，都是**有意记录**而不是遗漏：`call`/`ret` 不压客户机

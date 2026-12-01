@@ -1,27 +1,37 @@
 # 语义
 
-本文定义 M1 前端**接受什么**、每条指令**翻译成什么**、以及**哪些东西是硬
-错误**。清单之外的一切都报错，不会“尽力而为”。M1 的运行时行为（系统调用、
-trap、四个地址窗口）以 `wasm/x64_runtime.c` 与 `src/x64/lift.c6` 为准。
+本文定义 M1/M2 前端**接受什么**、每条指令**翻译成什么**、以及**哪些东西
+是硬错误**。清单之外的一切都报错，不会“尽力而为”。运行时行为
+（系统调用、trap、客户机窗口、dlopen）以 `wasm/x64_runtime.c` 与
+`src/x64/lift.c6` / `src/x64/link.c6` 为准；M2 的程序模型见 §12，冻结设计见
+`docs/m2-design.md`。
 
 ## 1. 输入
 
 - ELF64、小端（`EI_CLASS=2`、`EI_DATA=1`）、`EI_VERSION=1`；
-- `e_type` 为 `ET_EXEC`，或 `ET_DYN`（接受头部与节；不处理重定位，因此只对
-  “无需重定位就能按 vaddr 摆放”的映像有意义）；
+- `e_type` 为 `ET_EXEC`，或 `ET_DYN`（M2 起动态段与重定位在提升期解析，见
+  §12；`ET_DYN` 模块按槽位分配基址）；
 - 必须有程序头（`PT_LOAD`）与节头；`e_phentsize=56`、`e_shentsize=64`；
 - 必须有 `.symtab` 或 `.dynsym`，且链接到合法字符串表；
 - 入口必须是可执行节里一个 `STT_FUNC` 且 `st_size != 0` 的符号起点；
-- **只提升入口可达集**：从入口出发，函数内每条直接 `call rel32` 的目标必须是
-  另一个带长度的函数符号起点，目标入队；不可达的 `STT_FUNC` 不解码、不发射。
-  因此，不可达函数里的未支持字节不会阻塞提升；**可达范围内**的未支持指令仍然
-  是带地址 + 字节的硬错误；
-- 上限：文件 64 MiB、映像跨度 8 MiB、程序头 32、节头 256、符号 8192、
-  单函数 4096 条指令、函数 128 个、文件内可加载字节 4 MiB（IR 体积保护）。
+- M2 起输入是 1 个主程序 + 至多 15 个 DSO（`DT_NEEDED` 递归解析或 `--lib`
+  显式给出，合计不超过 `MODULE_MAX=16`）；不读 `LD_LIBRARY_PATH`、不扫目录；
+- **提升种子**（M2 起）：主程序入口；每个模块有长度的**导出** `STT_FUNC`；
+  `init_array`/`fini_array`/`DT_INIT`/`DT_FINI` 指向的函数；`--lift-all` 时
+  再加上 `.symtab` 里所有有长度的 `STT_FUNC`；最后按直接 `call` 扩展可达集。
+  只被函数指针调用的**非导出**本地函数不在默认集合里，需要 `--lift-all`，
+  否则运行期以 reason 4 trap（§12.3）；
+- 上限：文件 64 MiB、映像跨度 8 MiB、模块 16、程序头 32、节头 256、符号
+  8192、单函数 4096 条指令、每模块函数 128 个、全程序 512 个、每模块重定位
+  8192 条、全程序导出 16384 个、每模块构造器 128 个；
+- 不可达的 `STT_FUNC` 不解码，因此死代码里的未支持字节不阻塞提升；**可达
+  范围内**的未支持指令仍然是带地址 + 字节的硬错误。
 
 **硬错误**：`ET_REL`（`.o`）、大端、非 ELF、截断、符号表缺失、入口或可达
 `call` 目标没有长度、可达函数互相重叠、指令越过函数末尾、入口不是有长度函数
-的起点等。
+的起点等。M2 另加：`DT_NEEDED` 找不到、重复 `DT_SONAME`、重定位指向未定义
+强符号、不支持的 TLS/IFUNC/`DT_RELR` 重定位、代码重定位未被提升器消费、
+`jmp` 落到另一个函数的中间（§12.7）。
 
 ## 2. 指令子集与逐条语义
 
@@ -87,19 +97,23 @@ trap、四个地址窗口）以 `wasm/x64_runtime.c` 与 `src/x64/lift.c6` 为�
 | --- | --- |
 | `jmp rel8/32` | `br label %L<target>`（目标 = 下一条指令地址 + 位移） |
 | `jcc rel8/32` | 按 §4 取条件，`br i1`，落空到下一地址 |
-| `call rel32` | `call void @x64_<addr>_<目标>(ptr %st)`；目标必须是已提升函数的入口 |
+| `call rel32` | 直接 `call` 到已提升函数入口（可跨模块） |
+| `call *r/m` | 读 `r/m` 的 64 位目标，`call @__x64_call(target, %st)`（§12.4） |
+| `jmp *r/m` | 同上，再 `ret void`（尾调） |
 | `syscall` | `rax = @__x64_syscall(rax, rdi, rsi, rdx, r10, r8, r9)` |
 | `nop` | 不发射任何指令（`90`、`48 90`） |
 | 多字节 `nop` | `0f 1f /0`、`66 0f 1f /0`、`66 90` 都不发射指令 |
-| `endbr64` | `f3 0f 1e fa`，不发射任何指令（本前端不用函数地址间接调用） |
+| `endbr64` | `f3 0f 1e fa`，不发射任何指令（dispatcher 不依赖 ENDBR） |
 | `ud2` | `call @__x64_trap(addr, 3)` + `unreachable` |
 | `int3` | 同 `ud2`，仍是 reason 3（不模拟任何信号处理器） |
 
-**硬错误**：间接 `call`/`jmp`（`ff /2`、`ff /4`）、`adc`/`sbb`（需要 CF 输入
-建模）、通用 16 位操作数（`0x66`，仅上述 nop 形式例外）、`0x67` 与段前缀、
-x87/SSE/AVX/MMX、字符串指令、`loop`/`jrcxz`、`int`（`cd`）/`hlt`/`lahf`/
-`sahf`/`pushf`/`popf`、未知操作码、两个 REX 前缀、两个 `0x66` 前缀、`lea` 的
-`mod=3` 形式、越界的 ModRM/SIB/disp/imm，以及 `f6/f7 /0,/1` 的立即数 `test`。
+**硬错误**：`ff /3`/`/5`/`/6`（far call、far jmp、`push`）、`adc`/`sbb`（需要
+CF 输入建模）、通用 16 位操作数（`0x66`，仅上述 nop 形式例外）、`0x67` 与段
+前缀、x87/SSE/AVX/MMX、字符串指令、`loop`/`jrcxz`、`int`（`cd`）/`hlt`/
+`lahf`/`sahf`/`pushf`/`popf`、未知操作码、两个 REX 前缀、两个 `0x66` 前缀、
+`lea` 的 `mod=3` 形式、越界的 ModRM/SIB/disp/imm，以及 `f6/f7 /0,/1` 的立即数
+`test`。间接目标本身合法（`ff /2`、`ff /4`）；目标未知是运行期 trap
+（reason 4），不是提升期错误。
 
 ## 3. flags
 
@@ -165,8 +179,9 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
 
 - `call` 不压客户机返回地址，`ret`/`ret imm16` 也不弹；两者直接映射到 LLVM 的
   `call`/`ret`。`rsp` 只被 `push`/`pop`/`leave`/`ret imm16` 改变；
-- 因此：读返回地址的代码、依赖栈布局的 thunk、栈回溯在 M1 下**语义不同**。
-  这是已记录的偏差（`docs/design.md` §5），M2 的 dispatcher 会补上；
+- 因此：读返回地址的代码、依赖栈布局的 thunk、栈回溯**语义不同**。这是
+  已记录的偏差（`docs/design.md` §5）。M2 只补了间接/跨模块派发（§12.4），
+  **没有**补压/弹返回地址；这部分仍未实现；
 - 被调用函数通过 `%st` 共享寄存器状态；SysV 参数寄存器（rdi/rsi/rdx/rcx/r8/r9）
   和返回值（rax）就是客户机自己的寄存器，因此普通函数调用是忠实的；
 - `@_start` 是导出入口：`define i64 @_start() #0`，返回客户机 `rax`，并带
@@ -178,23 +193,30 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
 
 ## 6. 内存模型
 
-客户机地址是 i64；M1 只映射四个窗口：
+客户机地址是 i64；M1 映射四个窗口，M2 追加模块窗口与 `@x64_rt`（§12.1）：
 
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
-| image | ELF `image_base` | ELF `image_size`（≤ 8 MiB） | `PT_LOAD` 映像 |
-| stack | `0x7fffffe00000` | 64 KiB（`0x10000`） | guest `rsp` |
+| image（模块 0） | `ET_EXEC` 基址或 `0x10000000` | `image_size` ≤ 8 MiB | 主程序 |
+| module（id 1..n） | `0x10000000 + id * 0x01000000` | `image_size` ≤ 8 MiB | DSO |
+| stack | `0x7fffff800000` | 64 KiB（`0x10000`） | guest `rsp` |
 | heap | `0x4000000` | 4 MiB（`0x400000`） | `brk` |
 | mmap | `0x5000000` | 16 MiB（`0x1000000`） | `mmap` 匿名映射 |
+| rt | `0x6000000` | 64 KiB（`0x10000`） | `dlerror` 缓冲、trampoline 地址 |
 
-- 映像窗口：`[image_base, image_base + image_size)`，`image_size` 是全部
-  `PT_LOAD` 的并集按 4 KiB 向上取整后的跨度；内容由 `@x64_load_image()` 从
-  `@x64_img_*` 常量 `memcpy` 进来，bss 部分保持零；
-- stack/heap/mmap 三个全局窗口由模块零初始化；`brk` 只动 heap 窗口，
+- 每个模块一个映像窗口：`[base, base + image_size)`，`image_size` 是该模块全部
+  `PT_LOAD` 的并集按 4 KiB 向上取整后的跨度；内容由 `@x64_load_image()` 逐模块
+  从 `@x64_img_*` 常量 `memcpy` 进来，bss 部分保持零；
+- stack/heap/mmap/rt 与全部模块窗口由模块零初始化；`brk` 只动 heap 窗口，
   `mmap` 只动 mmap 窗口；
-- `@x64_addr(addr, width)` 依次检查 image、stack、heap、mmap。每个窗口的判定
-  是 `width > 0 && width <= size && addr - base <= size - width`（无符号比较，
+- `@x64_addr(addr, width)` 的检查顺序是**模块 0 → 模块 1..n（id 升序）→ stack
+  → heap → mmap → rt**。每个窗口的判定是
+  `width > 0 && width <= size && addr - base <= size - width`（无符号比较，
   先减后比，避免 `addr + width` 溢出），因此一次访问必须完整落在一个窗口里；
+- **每个客户机 store 都走 `@x64_store_addr(ptr %st, addr, width)`**（M2 起）：
+  先按各模块 `PF_X` 段判定，命中可执行字节就调
+  `@__x64_smc(where, addr, width)` 并退出 132，否则尾调 `@x64_addr`（§12.5）；
+  `@x64_load_image`/`@x64_apply_relocs` 的 loader 写是例外；
 - `@x64_check_range(addr, len)` 给系统调用缓冲区用：`len == 0` 直接通过（不
   校验指针，Linux 允许任意指针配 0 长度）；否则把 `len` 当宽度交给
   `@x64_addr`，所以整段区间也必须落在一个窗口里；
@@ -216,7 +238,7 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
 ## 7. 系统调用
 
 `syscall` 指令读 `rax` 为调用号，参数依次为 `rdi, rsi, rdx, r10, r8, r9`，
-返回值写回 `rax`。失败按 Linux x86-64 约定返回 `-errno`。M1 的
+返回值写回 `rax`。失败按 Linux x86-64 约定返回 `-errno`。M2 沿用 M1 的
 `wasm/x64_runtime.c` 实现：
 
 | nr | 名字 | 参数 | 行为 |
@@ -258,7 +280,13 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
   时钟返回 `-EINVAL`（两个宿主实现一致，避免 native/wasm 差分漂移）；
 - **退出码**：运行时就做 `status & 0xff`，与 POSIX `wait(2)` 保留的 8 位一致；
 - **不建模**：`rcx`/`r11` 被 `syscall` 破坏这件事没有写回 `%st`。子集里没有
-  代码在 `syscall` 之后读它们；依赖该副作用的代码在 M1 下语义不同（M3 处理）。
+  代码在 `syscall` 之后读它们；依赖该副作用的代码在 M1/M2 下语义不同
+  （M3 处理）。
+
+`dlopen`/`dlsym`/`dlclose`/`dlerror` **不是系统调用**：它们是 M2 runtime 提供的
+符号，由重定位/直接调用绑定到 `@__x64_rt_<name>` trampoline（§12.6）。因此它们
+的失败信息走 `dlerror`，不走 `-errno`；M2 没有 TLS，也就没有每个线程独立的
+`errno`。
 
 ## 8. trap 与硬错误
 
@@ -272,8 +300,21 @@ flags；`div`/`idiv` 不定义 flags，M1 的实现保持 rflags 原值。
 | 4 | 未知控制流目标 | `unknown control-flow target` | 132 |
 
 格式：`x64lang: guest trap at 0x<16 位小写十六进制> reason N (<文字>)`。
-M1 的提升器只会发射 reason 1/2/3：间接控制流在提升期就是硬错误，reason 4 的
-编号留给 M2 dispatcher，运行时已经能打印它。
+M1 的提升器只发射 reason 1/2/3；**M2 起** `@__x64_call` dispatcher 会发射
+reason 4（未知间接目标，§12.4）——仍然没有解释器回退。
+
+M2 的自修改代码是独立诊断，同样退出 132：
+
+```text
+x64lang: self-modifying code at 0x<16 位小写十六进制>:
+         write to 0x<16 位小写十六进制> width N
+```
+
+（实际是一行；这里折行只为排版。）
+
+`where` 是发起写的那条指令的地址（`%st.rip`），`addr`/`width` 是被写的客户机
+地址与宽度。判定按 `PF_X` **段**区间，不按页，所以 `.data.rel.ro` 与 `.text`
+共享一页时不会误报（§12.5）。
 
 地址越界是另一条路径：`@__x64_bad_addr(addr, width)` 打印
 `x64lang: bad guest address 0x<16 位小写十六进制> width N` 后退出 134。
@@ -300,20 +341,22 @@ M0 之前那轮可行性研究留下一课（原文未随仓库迁入，结论�
 4. 寄存器之间的纯计算（`sumloop` 的加法链）**允许**被折叠——这没有语义损失，
    可观测行为（系统调用序列、退出码）保持不变。
 
-如果需要逐条观察，用 `--dump-symbols` 看符号、`--dump-ir` 看 IR、
-`--stats` 看 `functions/instructions/syscalls/traps` 计数，用
-`opt -passes=verify` 检查 IR 形状；`tests/run.sh` 里的 volatile 断言就是这条
+如果需要逐条观察，用 `--dump-symbols` 看符号（多模块时每行带 `[<module>]`
+前缀）、`--dump-ir` 看 IR、`--stats` 看
+`functions/instructions/syscalls/traps/modules/relocs/exports/dispatcher` 计数，
+用 `opt -passes=verify` 检查 IR 形状；`tests/run.sh` 里的 volatile 断言就是这条
 规则的回归测试。
 
 ## 10. 64 位客址 → 32 位宿主（wasm32）
 
 - 客址始终是 `i64` 上的算术；`x64_addr` 用 `sub` + `icmp ult i64` 判断窗口，
   与宿主指针宽度无关；
-- 宿主指针只在 `@x64_mem`/`@x64_stack`/`@x64_heap`/`@x64_mmap` 内部产生，
-  `getelementptr` 的索引是 `i64`（wasm32 上也是 i64），不会溢出成 32 位；
-- 边界情形：四个窗口都必须完整落在 wasm32 线性内存能表示的范围里（映像
-  8 MiB、栈 64 KiB、堆 4 MiB、mmap 16 MiB），否则链接期就会失败，而不是
-  运行期悄悄截断；
+- 宿主指针只在 `@x64_mem`/`@x64_mod_<n>`/`@x64_stack`/`@x64_heap`/`@x64_mmap`/
+  `@x64_rt` 内部产生，`getelementptr` 的索引是 `i64`（wasm32 上也是 i64），
+  不会溢出成 32 位；
+- 边界情形：所有窗口都必须完整落在 wasm32 线性内存能表示的范围里
+  （每模块映像 ≤ 8 MiB、最多 16 个模块、栈 64 KiB、堆 4 MiB、mmap 16 MiB、
+  rt 64 KiB，合计约 148 MiB），否则链接期就会失败，而不是运行期悄悄截断；
 - 运行时 ABI 的整数类型用 `long long`/`unsigned long long`（`wasm/x64_runtime.c`
   的 `i64`/`u64` 别名），不能用 `long`：wasm32 上 `long` 是 32 位，会和 IR 的
   `i64` 对不上。唯一的例外是 `memcpy`/`memset` 的 size 参数用 `unsigned long`
@@ -322,8 +365,148 @@ M0 之前那轮可行性研究留下一课（原文未随仓库迁入，结论�
 
 ## 11. 未定义行为
 
-下列情况前端**拒绝**而不是给出“某种”语义：走出已提升函数的控制流（trap）、
-访问窗口外的地址（trap）、`call` 到未知入口（编译期错误）、跳转落到指令中间
-（编译期错误）、同一段字节被两个可达函数符号覆盖（编译期错误）、可达代码里
-出现子集外操作码（编译期错误）、间接 `call`/`jmp` 或跳转表（编译期错误，不
-猜目标）。
+下列情况前端**拒绝**而不是给出“某种”语义：走出已提升函数的控制流
+（trap）、访问窗口外的地址（trap）、`call` 到未知入口（编译期错误）、
+直接 `jmp` 落到另一个函数中间（编译期错误）、同一段字节被两个可达函数
+符号覆盖（编译期错误）、可达代码里出现子集外操作码（编译期错误）、
+写已提升的可执行字节（trap，退出 132）。间接 `call`/`jmp` 是支持的：
+目标未知才 trap（reason 4），不猜目标；跳转表作为客户机数据是支持的，
+只要表项指向已提升函数的入口。
+
+## 12. M2 多模块程序模型
+
+`docs/m2-design.md` 是冻结的工程契约；本节只写客户机可见的行为与限制。
+
+### 12.1 一个程序 = 一个 LLVM 模块
+
+- 主程序 + 全部 `DT_NEEDED`/`--lib` DSO 在提升期已知，合并成**同一份 LLVM
+  模块**。`%x64.state`、客户机窗口、`@_start`、`@__x64_call` 都只有一份；不是
+  “每个 DSO 一个 `.ll` 再 `llvm-link`”；
+- 模块 id 0 = 主程序；其余按 `DT_NEEDED` 文件序 BFS 分配，BFS 结束后未被命中
+  的 `--lib` 再按命令行顺序追加。同一 `(主程序, --lib 列表, 文件内容)` 得到
+  同一份 IR，不做 ASLR；
+- 槽位：`ET_EXEC` 主程序用链接基址；`ET_DYN` 模块（含 `ET_DYN` 主程序）用
+  `0x10000000 + id * 0x01000000`。主程序 ET_DYN 占 0 槽 `0x10000000`，DSO 从
+  `0x11000000` 起；模块窗口区间是 `[0x10000000, 0x20000000)`；
+- runtime 窗口 `@x64_rt` 在 `0x06000000`（64 KiB）：`0x1000` 起是
+  `__x64_rt_<name>` trampoline 的客户机地址（只是数值，不映射代码），`0x2000`
+  起是 `dlerror` 字符串缓冲；客户机读它们只会读到数据，不会 trap；
+- `@x64_addr` 按“模块 0 → 模块 1..n → stack → heap → mmap → rt”检查（§6）。
+
+### 12.2 元数据、装载、重定位表、init/fini 顺序
+
+- 提升期发射 `@x64_mod_count/names/soname/base/size/preload` 与
+  `@x64_sym_count/names/addr/mod/kind`（`dlsym` 用的导出表，按 `(name, id)`
+  排序）。runtime 用弱声明读取它们，所以 M1 单模块 IR 仍能链接；
+- `@_start` 的顺序固定：零初始化 `%st` → `@x64_load_image()`（逐模块复制
+  `PT_LOAD`）→ `@x64_apply_relocs()` → 写 `rsp`/`rflags` →
+  `@x64_init_program()` → 主程序入口 → 取 `rax` → `@x64_fini_program()` →
+  返回退出码。`exit_group` 不返回，所以只有正常返回才跑 fini；
+- 数据重定位由 `@x64_apply_relocs` 用三张常量表（地址/值/宽度）+ 一个循环
+  写入；宽度只有 4/8，越界走 `bad_addr` trap。`COPY` 在第二遍用 `memcpy`
+  完成，保证定义方的 `RELATIVE` 已经先补好；
+- init 顺序是**依赖先行**（`DT_INIT` 后 `init_array` 下标升序），fini 顺序是
+  **依赖后行**（`fini_array` 下标降序后 `DT_FINI`）。`@x64_init_module(id)`
+  是一份按 id 的 `switch`，启动期与 `dlopen` 的 0→1 共用它；
+- `@x64_init_program` 只静态展开启动期已激活的模块；`--lib` 预载但未被依赖的
+  模块要等 `dlopen` 才跑构造器。`DT_PREINIT_ARRAY` 不支持（提升期拒绝）。
+
+### 12.3 符号解析、提升范围与跨模块直接调用
+
+- 全局作用域顺序 = 模块 0 → `DT_NEEDED` BFS 序；`--lib` 预载但未
+  `dlopen` 的模块不在全局作用域里。同名符号按此顺序取第一个强定义，
+  弱定义只在没有强定义时兜底；
+- `STB_LOCAL`/`STV_HIDDEN` 只在本模块可见；`STV_PROTECTED` 导出但不可抢占；
+  未定义弱引用解析成地址 0（真实语义），调用 0 会在 dispatcher 里 reason 4；
+- 提升范围：入口 + 每个模块有长度的导出 `STT_FUNC` + init/fini 指向的函数 +
+  `--lift-all` 的全部有长度 `STT_FUNC`，再按直接 `call` 扩展。**只被间接调用
+  的本地非导出函数**必须用 `--lift-all`，否则 dispatcher 不认识它的地址；
+- `call foo@plt`（`PLT32`/`PC32`）在提升期解析成目标模块 `define` 的直接
+  `call`；`.plt` 字节仍在客户机映像里，但没有提升代码跳进去。`GOT`/`GLOB_DAT`
+  仍是真实客户机数据，`-fno-plt` 的 `call *foo@GOTPCREL(%rip)` 走 §12.4；
+- `STT_GNU_IFUNC` 是硬错误；`STT_OBJECT` 只能取地址/`COPY`；无长度的
+  `STT_FUNC` 不能作为入口。
+
+### 12.4 间接控制流与 `@__x64_call` dispatcher
+
+- `call *r/m`（`ff /2`）与 `jmp *r/m`（`ff /4`）支持寄存器和内存操作数；
+  内存形式先 `load volatile i64` 取目标，再把目标交给
+  `@__x64_call(i64 %target, ptr %st)`。`jmp *` 是 `call` + `ret` 的尾调，
+  不保证宿主尾调优化；
+- `@__x64_call` 是一个按客户机地址升序的 `switch`，case 集合 = 全部已提升函数
+  + 被引用到的 `__x64_rt_<name>` trampoline；未知目标 →
+  `@__x64_trap(target, 4)`（`guest trap ... reason 4`，退出 132）；
+- **没有解释器回退**：M2 不解释未知目标，也不“猜一个函数继续跑”；
+  解释器与运行时重提升都不在 M2；
+- 上限：每模块 128 个函数、全程序 512 个 dispatcher case；超出是提升期
+  硬错误；
+- 间接调用共享同一个 `%st`，返回语义仍是 M1 的扁平模型（不压/不弹客户机
+  返回地址，§5）。
+
+### 12.5 `@x64_store_addr` 与自修改代码
+
+- M2 起每个客户机 store（含 `push` 与 `x64.machine` 的写路径）都先走
+  `@x64_store_addr(ptr %st, i64 %addr, i64 %width)`：它按每个模块的 `PF_X`
+  **段**区间检查，命中就调 `@__x64_smc(where, addr, width)` 并退出 132，未命中
+  才尾调 `@x64_addr`；
+- 诊断：`x64lang: self-modifying code at 0x<insn>: write to 0x<addr> width N`。
+  `where` 来自 `%st.rip`（每个基本块入口写），因此能定位到发起写的指令；
+- 判段不判页：`.data.rel.ro` 与 `.text` 共享一页时不误报，比按页保护
+  更精确；
+- **数据驱动的自我修改仍然生效**：改写函数指针、GOT 槽、跳转表数据后，
+  下一次 `call *r/m` 立刻读到新目标；只有改写**指令字节**才 trap。
+
+### 12.6 闭集 `dlopen` / `dlsym` / `dlclose` / `dlerror`
+
+- 能打开的库是提升期见过的闭集：`DT_NEEDED` 里的库，或命令行 `--lib`
+  给出的库。其它路径一律失败，`dlerror` 文本是
+  `cannot dlopen '<path>': not lifted (M2 lifts only --lib/DT_NEEDED inputs)`；
+- 客户机 ABI：`void *dlopen(const char *, int)`、
+  `void *dlsym(void *, const char *)`、`int dlclose(void *)`、
+  `char *dlerror(void)`；句柄 = `module_id + 1`，`dlopen(NULL)` 返回主程序句柄；
+- 只理解 `RTLD_LAZY`/`RTLD_NOW`（等价，都是立即绑定）、`RTLD_GLOBAL`、
+  `RTLD_LOCAL`；其它位、`RTLD_NEXT`、版本化符号选择都是失败 + `dlerror`；
+- 失败返回 0（`dlclose` 返回 -1）并把一行文本写进 `@x64_rt` 的 `dlerror`
+  缓冲；`dlerror()` 读一次后清空。**没有 `errno`**（没有 TLS）；
+- `dlclose` 只减引用计数：不 `munmap`、不跑 fini、不重置数据（NODELETE）；
+  重复 `dlopen` 返回同一句柄，0→1 时才跑构造器；
+- 按 SONAME 再按 basename 精确匹配，不做 `realpath`/`./` 规范化，不读
+  `LD_LIBRARY_PATH`、不扫目录。
+
+### 12.7 重定位支持与 M2 的硬错误
+
+支持的 `R_X86_64_*`：`NONE`、`64`、`PC32`、`PLT32`、`GLOB_DAT`、`JUMP_SLOT`、
+`RELATIVE`、`COPY`、`32`、`32S`、`PC64`，以及 `GOTPCREL` 家族的一致性校验
+（不重写）。TLS（`TLSGD`/`TLSLD`/`DTPMOD64`/`DTPOFF*`/`TPOFF*`/`GOTTPOFF`/
+`TLSDESC`）、IFUNC（`IRELATIVE`/`STT_GNU_IFUNC`）与其它未知类型是硬错误：
+
+```text
+x64lang: libtls.so: unsupported relocation R_X86_64_TPOFF64 at 0x0000000000001007
+         (TLS is not supported in M2)
+x64lang: libpacked.so: DT_RELR is not supported; rebuild with -z nopack-relative-relocs
+```
+
+`DT_RELR`/`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持；`DT_RELR`
+的错误带重建建议。符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
+未定义强符号）在提升期报错，消息带模块名、重定位类型、
+偏移与符号名，例如：
+
+```text
+x64lang: main_add: libundef.so: relocation at 0x0000000000003fd8 (R_X86_64_GLOB_DAT)
+         needs symbol 'undefined_here', which no module defines
+x64lang: two inputs claim SONAME 'libadd.so': 'a/libadd.so' and 'b/libadd.so'
+```
+
+这些都是**提升期**错误：退出 1，不写 `.ll`。运行期的 `self-modifying code` 与
+`reason 4` 是 trap，退出 132；地址越界退出 134。`mprotect` 与 `PT_GNU_RELRO`
+页保护都不实现（GOT 始终是可写客户机内存）。
+
+### 12.8 M2 明确不做
+
+- 运行时提升/重提升、JIT、checkpoint/resume、解释器回退；任意新 `.so` 的
+  `dlopen`；卸载后重新加载；
+- TLS、线程、信号、`fork`/`exec`、guest argv/env；
+- IFUNC、版本化符号、`DT_RELR`、`DT_REL`、`TEXTREL`、`DT_SYMBOLIC`、
+  `DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
+- 惰性绑定、PLT 提升、`foo@plt` 作为函数指针、`jmp` 进入另一个函数中间；
+- `mprotect`/RELRO 页保护；真实 libc 的完整符号面。

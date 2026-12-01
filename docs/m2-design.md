@@ -354,7 +354,7 @@ LLVM 模块”在 M2 被本条替代，由 M2-9 在 `docs/design.md` 里标注�
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
 | image（模块 0） | 主程序 `image_base`（ET_EXEC `0x400000`；ET_DYN 见 §3.2） | ≤ 8 MiB | 主程序 `PT_LOAD` |
-| module（模块 1..n） | `MODULE_BASE + (id-1) * MODULE_SLOT` | `image_size` ≤ 8 MiB | 每个 DSO 一个独立全局 |
+| module（模块 1..n） | `MODULE_BASE + id * MODULE_SLOT`（id 从 1 起；主程序 ET_DYN 占第 0 槽） | `image_size` ≤ 8 MiB | 每个 DSO 一个独立全局 |
 | stack | `x64.machine.stack_base()`（`0x7fffff800000`） | 64 KiB | guest `rsp` |
 | heap | `0x04000000` | 4 MiB | `brk` |
 | mmap | `0x05000000` | 16 MiB | 匿名映射 bump |
