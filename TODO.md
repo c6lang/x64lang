@@ -83,10 +83,11 @@
 - [x] **M2-3 lifter 状态与 fixup**（`abc4cd7`、`7b4f952`）：`machine.c6` 的
   `Fixup`（含符号名）、`Func.mod`/`Lifter.mod/nmod/fixups`、`func_ir_name`、
   dispatcher/store 辅助、错误码 13–16。
-- [ ] **M2-4 多模块驱动 `lift.c6`**：模块窗口/加载器/重定位表/`init_array`/
-  dispatcher/单模块退化。
-- [ ] **M2-5 lower**：间接 call/jmp、跨模块 fixup、所有 store 走
-  `@x64_store_addr`（SMC 诊断）。
+- [x] **M2-4 多模块驱动 `lift.c6`**（`37b91d8`）：模块窗口/加载器/重定位表/
+  `init_array`/dispatcher/单模块退化；`.plt` → JUMP_SLOT 解析让普通 DSO 无需
+  `--emit-relocs`；`opt -passes=verify` 接受 main_add 的多模块 IR。
+- [x] **M2-5 lower**（`11a484d`）：间接 call/jmp、跨模块 fixup、所有 store 走
+  `@x64_store_addr`（SMC 诊断）；`is_term` 含 `M_JMP_IND`；578 单测全绿。
 - [ ] **M2-6 CLI + 构建**：`--lib`/`--lib-path`/`--lift-all`、`0.3.0-m2`、
   `scripts/build-wasm.sh` 透传。
 - [x] **M2-7 runtime**（`094108b`）：`dlopen`/`dlsym`/`dlclose`/`dlerror`、
