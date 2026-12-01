@@ -110,17 +110,40 @@
   PASS 行与 `./tests/insns.sh` 的记录数不变。`decode()` 的 541 行分发表最后评估，
   需要单独的行为不变证明。
 
-## M3 — 浏览器/Node 产品化（M2 完成后展开）
+## M3 — 浏览器/Node 产品化（设计已冻结：`docs/m3-design.md`，1990 行，任务卡 §10）
 
-- [ ] npm 包 + ESM API：`createRuntime({ wasm })`、`run({ argv, env, stdin })`；
-  Worker 不阻塞主线程。
-- [ ] 输出流式转发（fd 1/2）、stdin 注入、退出码/信号语义。
-- [ ] 错误面板：客户机地址 + 原始字节 + 符号名。
-- [ ] `--notice` 许可证/来源与限制输出；不做任何授权绕过。
-- [ ] 体积/冷启动预算 + 按 ELF build-id 的增量缓存。
-- [ ] `./tests/run.sh` 完全离线；Node LTS + Chromium Worker 同一夹具输出一致。
-- [ ] 文档：API、限制、许可证姿态、已知不支持清单。
-- [ ] `PASS: x64lang M3`。
+> 一句话：一个 wasm 模块 + 十个宿主 import + 零依赖 ESM 包；`argv`/`env` 走
+> Linux 形状初始栈，trap 走结构化记录，缓存只认 build-id + 提升选项 + 工具版本。
+> M3 不新增指令语义，不做运行时重提升/解释器/TLS/线程/信号/任意 `dlopen`。
+> ABI 3 的降级规则是硬契约：没有 `argv`/`env` 时 `x64_init_stack()` 返回 M2 常量，
+> M1/M2 夹具逐字节不变。
+
+- [ ] **M3-0 SHA-256 与 build-id**（`46df8e8` 设计）：`src/hash.c6` 的
+  SHA-256（NIST 向量、空串、边界）；`x64.elf` 的 `has_build_id`/`build_id`
+  与畸形 note 单测；`bash tests/m3_hash.sh`。
+- [ ] **M3-1 初始栈 ABI**：`@_start` 调 `@x64_init_stack()`；运行时四个
+  `__x64_host_argc/envc/arg/env` import、栈布局、上限、native fallback、
+  legacy 常量；`wasm/host-node.mjs` 快照与校验 argv/env；
+  `bash tests/m3_args.sh`（native/process/legacy 三路）。
+- [ ] **M3-2 trap 记录与诊断表**：144 字节记录、`x64_last_trap()`、
+  `@x64_diag_fn_*` 四张表、`X64TrapError`/面板；badop/badcall/smc 三例；
+  `bash tests/m3_panel.sh`。
+- [ ] **M3-3 包表面与核心 API**：`package.json`、`js/core.mjs`、
+  `js/api.mjs`、`js/node-api.mjs`、`types/*`、`LICENSE`、`NOTICE`、兼容
+  shim；`createRuntime`/`run`/`dispose`/错误类；`bash tests/m3_api.sh`。
+- [ ] **M3-4 流式、上限与取消**：sink 类型、捕获/截断、`maxOutputBytes`、
+  `AbortSignal`/`timeoutMs`、结果字段；`bash tests/m3_api.sh` 的流式与负例。
+- [ ] **M3-5 Worker**：统一协议、`js/worker-api.mjs`、`js/worker-host.mjs`、
+  Node/浏览器工厂、`tests/serve.mjs`、CDP 脚本；`bash tests/m3_worker.sh`，
+  Chromium 可用时 `bash tests/m3_chromium.sh`。
+- [ ] **M3-6 CLI 与缓存**：`--cache-dir`/`--no-cache`/`--notice`、stats
+  追加、lift 缓存、Node wasm 缓存；`bash tests/m3_cache.sh`。
+- [ ] **M3-7 文档同步**：README、`docs/wasm.md`（十个 import、ABI 3、
+  新协议）、`docs/design.md`/`docs/product.md` 的 M3 口径、`TODO.md`、
+  `docs/roadmap.md`；`bash tests/m3_docs.sh`。
+- [ ] **M3-A 门禁与预算**：`tests/run.sh` 接 L20–L36、`PASS: x64lang M3`、
+  fixtures/expected、`tests/budget.mjs`、TMPDIR、skip 计数；末行
+  `PASS: x64lang M3`。
 
 ## M4 — ARM64 / RISC-V（M2 稳定后，环境允许时）
 
