@@ -88,8 +88,9 @@
   `--emit-relocs`；`opt -passes=verify` 接受 main_add 的多模块 IR。
 - [x] **M2-5 lower**（`11a484d`）：间接 call/jmp、跨模块 fixup、所有 store 走
   `@x64_store_addr`（SMC 诊断）；`is_term` 含 `M_JMP_IND`；578 单测全绿。
-- [ ] **M2-6 CLI + 构建**：`--lib`/`--lib-path`/`--lift-all`、`0.3.0-m2`、
-  `scripts/build-wasm.sh` 透传。
+- [x] **M2-6 CLI + 构建**（`57bb97d`）：`--lib`/`--lib-path`/`--lift-all`、
+  `0.3.0-m2`、`scripts/build-wasm.sh` 透传；main_add 三路与 dlopen/indirect/
+  smc_ok/badcall/smc_trap 端到端全绿。
 - [x] **M2-7 runtime**（`094108b`）：`dlopen`/`dlsym`/`dlclose`/`dlerror`、
   `__x64_smc`、模块元数据外部声明；`tests/m2_runtime.sh`（29 ok）与 M1 wasm
   runtime 全绿。
