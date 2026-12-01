@@ -10,7 +10,7 @@
  *
  * build: clang --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--export=_start
  */
-extern void *x64_addr(unsigned long long guest);
+extern void *x64_addr(unsigned long long guest, unsigned long long width);
 
 void *memcpy(void *dst, const void *src, unsigned long n)
 {
@@ -37,23 +37,24 @@ long long x64_wasm_calls = 0;
 long long x64_wasm_trap_where = -1;
 long long x64_wasm_bad = 0;
 
-void __x64_bad_addr(unsigned long long addr)
+void __x64_bad_addr(unsigned long long addr, unsigned long long width)
 {
     x64_wasm_bad = 1;
     (void)addr;
+    (void)width;
     __builtin_trap();
-    (void)addr;
 }
 
 long long __x64_syscall(long long nr, long long a1, long long a2, long long a3,
                          long long a4, long long a5, long long a6)
 {
-    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    (void)a4; (void)a5; (void)a6;
     x64_wasm_calls += 1;
     x64_wasm_last_nr = nr;
     if (nr == 1) {
         x64_wasm_writes += 1;
-        (void)x64_addr((unsigned long long)a2);   /* prove the pointer is mapped */
+        /* Prove the whole buffer is mapped, not just its first byte. */
+        (void)x64_addr((unsigned long long)a2, (unsigned long long)a3);
         return 0;
     }
     if (nr == 60) {

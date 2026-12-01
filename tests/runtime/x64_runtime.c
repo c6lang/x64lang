@@ -16,8 +16,10 @@
 typedef unsigned long u64;
 
 /* Implemented by the lifted module itself: guest address -> host pointer.
- * Everything crossing the host boundary (syscall buffers) goes through it. */
-extern void *x64_addr(u64 guest);
+ * The width is the access length, so the module can reject an access that
+ * only partially fits the window. Everything crossing the host boundary
+ * (syscall buffers) goes through it. */
+extern void *x64_addr(u64 guest, u64 width);
 
 #define SYS_write 1
 #define SYS_exit  60
@@ -83,8 +85,9 @@ void *memset(void *dst, int c, u64 n)
     return dst;
 }
 
-void __x64_bad_addr(u64 addr)
+void __x64_bad_addr(u64 addr, u64 width)
 {
+    (void)width;                          /* the width is part of the trap ABI */
     write_str("x64lift: bad guest address ");
     write_hex(addr);
     raw_syscall(SYS_exit, 134, 0, 0);
@@ -94,7 +97,7 @@ long __x64_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6
 {
     switch (nr) {
     case SYS_write:
-        return raw_syscall(SYS_write, a1, (long)x64_addr((u64)a2), a3);
+        return raw_syscall(SYS_write, a1, (long)x64_addr((u64)a2, (u64)a3), a3);
     case SYS_exit:
         raw_syscall(SYS_exit, a1, 0, 0);
         return 0;

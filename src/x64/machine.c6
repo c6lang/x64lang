@@ -28,7 +28,23 @@ enum Const {
     MAX_INSNS = 4096,
     MAX_NAME = 96,
     MAX_BLOB = 4 * 1024 * 1024,
+    /* Guest address windows appended by M1-2. Existing values never move:
+     * tests/run.sh pins the error-code segment, and these limits are part of
+     * the emitted layout constants. c6c enums are 32-bit, so the stack base
+     * (which needs 47 bits) is a function below instead of a member here. */
+    HEAP_BASE = 67108864,
+    HEAP_SIZE = 4194304,
+    MMAP_BASE = 83886080,
+    MMAP_SIZE = 16777216,
 };
+
+/* Base of the emulated guest stack. Kept out of `enum Const` because it does
+ * not fit in 32 bits; the lifter emits it as @x64_stack_base and runtime code
+ * reads that constant instead of repeating the number. */
+u64 stack_base(void)
+{
+    return 140737479966720;
+}
 
 enum Error {
     OK = 0,
@@ -243,12 +259,21 @@ u32!error mem_addr(Lifter *l, Insn *ins, Operand *op)
     return acc;
 }
 
+/* Guest address -> host pointer through @x64_addr at a real access width.
+ * Validation needs the width as well as the base address: a 4-byte access at
+ * window_size - 1 is valid while an 8-byte access there is not. */
+u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)},");
+    try line(l, f" i64 {ir.ref_u64(width)})");
+    return t;
+}
+
 u32!error mem_ptr(Lifter *l, Insn *ins, Operand *op)
 {
     u32 addr = try mem_addr(l, ins, op);
-    u32 t = tnew(l);
-    try line(l, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)})");
-    return t;
+    return checked_ptr(l, addr, (u64)op->size);
 }
 
 u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
