@@ -79,6 +79,12 @@ export interface NormalisedOptions {
     readonly stdout: ByteSink | null;
     readonly stderr: ByteSink | null;
     readonly signal?: AbortSignal;
+    /**
+     * Host cancellation deadline in milliseconds (integer 1..3600000), or
+     * `null` when the run is untimed. Checked only at host import boundaries:
+     * synchronous wasm cannot be preempted mid-run (§5.5).
+     */
+    readonly timeoutMs: number | null;
     readonly cacheDir: string | null;
     /** Per-stream capture cap; default 8 MiB, integer 0..64 MiB. */
     readonly captureLimit: number;
@@ -119,7 +125,9 @@ export interface CoreRunHooks {
  * `RunResult`. A guest exit becomes `exitCode`; a trap becomes an
  * `X64TrapError` in `error`; a host failure becomes `X64HostError` with exit
  * status 1. Sink errors keep the first `X64HostError` and return `-EIO` to the
- * guest. `options` must come from `normaliseOptions`.
+ * guest; `maxOutputBytes` throws `'budget'` before the crossing chunk is
+ * delivered; `signal`/`timeoutMs` throw `'aborted'`/`'timeout'` at host import
+ * boundaries. `options` must come from `normaliseOptions`.
  */
 export declare function runModule(
     wasm: WasmSource,

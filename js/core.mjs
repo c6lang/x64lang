@@ -32,6 +32,14 @@
  * A trap (x64_last_trap) is read after the guest throws 132/134 and turned into
  * X64TrapError (js/errors.mjs); artifacts without the ABI-3 exports keep the M2
  * text-only behaviour.
+ *
+ * M3-4 adds the §5 streaming contract: one copied Uint8Array per non-empty
+ * fd_write, an independent capped capture per stream, a hard maxOutputBytes
+ * budget that throws from the import, and signal/timeoutMs host cancellation
+ * checked at every import boundary. wasm executes synchronously on the calling
+ * thread, so cancellation is cooperative: a guest that never reaches a host
+ * import cannot be preempted, and a signal that aborts after _start returns has
+ * no effect on the run.
  */
 
 import {
@@ -70,9 +78,19 @@ const CAPTURE_MAX = 64 * MIB;
 const CAPTURE_DEFAULT = 8 * MIB;
 const OUTPUT_MAX = 256 * MIB;
 const OUTPUT_DEFAULT = 64 * MIB;
+const TIMEOUT_MAX = 60 * 60 * 1000; /* one hour */
 
 const utf8 = new TextEncoder();
 const decoder = new TextDecoder();
+
+/* performance.now() is monotonic and is present in Node 20 and every supported
+ * browser; Date.now() is only the fallback (a timeout must not jump backwards).
+ * Neither name is a Node global, so the core stays DOM/Node free. */
+function monotonicNow() {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function')
+        return performance.now();
+    return Date.now();
+}
 
 function optionError(detail, cause) {
     return new X64HostError('options', detail, cause);
@@ -353,6 +371,10 @@ export function normaliseOptions(options, capabilities) {
         options.captureLimit, 'captureLimit', 0, CAPTURE_MAX, CAPTURE_DEFAULT);
     const maxOutputBytes = normaliseInteger(
         options.maxOutputBytes, 'maxOutputBytes', 1, OUTPUT_MAX, OUTPUT_DEFAULT);
+    /* Host cancellation deadline (§5.5): additive M3-4 option. undefined keeps
+     * the run untimed; the guest itself never sees a signal. */
+    const timeoutMs = normaliseInteger(
+        options.timeoutMs, 'timeoutMs', 1, TIMEOUT_MAX, null);
     return Object.freeze({
         wasm: options.wasm,
         process: proc,
@@ -363,6 +385,7 @@ export function normaliseOptions(options, capabilities) {
         cacheDir,
         captureLimit,
         maxOutputBytes,
+        timeoutMs,
     });
 }
 
@@ -585,40 +608,81 @@ export async function runModule(wasm, options, hooks) {
 
     const stdoutCapture = collectSink(options.captureLimit);
     const stderrCapture = collectSink(options.captureLimit);
+    const signal = options.signal === undefined ? null : options.signal;
+    const timeoutMs = Number.isInteger(options.timeoutMs) ? options.timeoutMs : null;
+    /* One monotonic deadline, recorded at run start. The guest is synchronous
+     * wasm on this thread, so the deadline can only be noticed when the guest
+     * calls a host import: a guest that never does cannot be preempted
+     * (docs/m3-design.md §5.5). */
+    const deadline = timeoutMs === null ? null : monotonicNow() + timeoutMs;
+    let outputBytes = 0;
+    let sinkSequence = 0;
     let sinkFailure = null;
-    let sinkTail = Promise.resolve();
+    const pendingWrites = [];
 
-    function recordSinkFailure(error) {
-        if (sinkFailure !== null)
-            return;
-        sinkFailure = error instanceof X64HostError
-            ? error
-            : new X64HostError('host', `sink write failed: ${errorText(error)}`, error);
+    /* Reasons a chunk was refused. Sink failures name the stream and the
+     * errno the guest receives (§5.3). The first failure wins by guest call
+     * order, not by promise settlement order. */
+    function recordSinkFailure(index, label, error) {
+        const hostError = new X64HostError('host',
+            `${label} sink write failed: ${errorText(error)} (EIO)`, error);
+        if (sinkFailure === null || index < sinkFailure.index)
+            sinkFailure = { index, error: hostError };
     }
 
-    /* Await a returned promise after the guest write already returned. The
-     * chain keeps settlement order per stream and records the first failure. */
-    function notePending(value) {
+    /* Collect a returned promise without awaiting it here: the guest is
+     * synchronous and must return first. Mapping rejection to a value keeps
+     * the promise handled, so a rejecting sink never leaves an unhandled
+     * rejection behind; settle() walks the queue in guest call order. */
+    function notePending(value, label, index) {
         if (value === null || value === undefined || typeof value.then !== 'function')
             return;
-        const promise = Promise.resolve(value).catch((error) => {
-            recordSinkFailure(error);
-        });
-        sinkTail = sinkTail.then(() => promise);
+        let promise;
+        try {
+            promise = Promise.resolve(value).then(() => null, (error) => error);
+        } catch (error) {
+            recordSinkFailure(index, label, error);
+            return;
+        }
+        pendingWrites.push({ index, label, promise });
     }
 
-    function emit(sink, capture, bytes) {
+    /* Exactly one call per non-empty fd_write chunk, with the copy the caller
+     * made out of linear memory. A boolean false only means "internal buffer
+     * full" and is ignored: backpressure is never modelled (§5.3). */
+    function emit(sink, capture, bytes, label) {
         capture.write(bytes);
         if (sink === null)
             return bytes.length;
+        const index = sinkSequence++;
         try {
             const result = typeof sink === 'function' ? sink(bytes) : sink.write(bytes);
-            notePending(result);
+            notePending(result, label, index);
             return bytes.length;
         } catch (error) {
-            recordSinkFailure(error);
-            return errnoOf(error, EIO);
+            /* §5.3: a synchronous sink failure returns -EIO to the guest and
+             * is remembered while the guest may keep running. Capture already
+             * has the bytes that were delivered. */
+            recordSinkFailure(index, label, error);
+            return -EIO;
         }
+    }
+
+    /* Host cancellation is cooperative: checked at each import boundary,
+     * never inside a long wasm run. The thrown X64HostError unwinds the wasm
+     * stack and run() resolves with exit 1 and no further output delivery. */
+    function checkCancellation(what) {
+        if (signal !== null && signal.aborted)
+            throw new X64HostError('aborted', `${what} aborted by AbortSignal`);
+        if (deadline !== null && monotonicNow() >= deadline)
+            throw new X64HostError('timeout', `${what} exceeded timeoutMs=${timeoutMs}`);
+    }
+
+    function guarded(name, fn) {
+        return (...args) => {
+            checkCancellation(name);
+            return fn(...args);
+        };
     }
 
     const stdoutSink = options.stdout === undefined ? null : options.stdout;
@@ -639,16 +703,31 @@ export async function runModule(wasm, options, hooks) {
             return -EBADF;
         if (closed[fd])
             return -EBADF;
+        /* Zero-length transfers are accepted without translating the pointer:
+         * Linux never validates an iovec base whose length is zero (§5.2). */
         if (len === 0)
             return 0;
         const view = viewOf(requireMemory('fd_write'), ptr, len);
         if (view === null)
             return -EFAULT;
+        /* maxOutputBytes is a hard host safety valve, not guest semantics:
+         * fail closed before delivering the chunk that would cross it. The
+         * crossing chunk does not count and is not captured or sent to the
+         * sink; a chunk that exactly reaches the limit is delivered. The
+         * thrown error unwinds the wasm stack (§5.4). */
+        if (outputBytes + len > options.maxOutputBytes) {
+            const stream = fd === 1 ? 'stdout' : 'stderr';
+            throw new X64HostError('budget',
+                `${stream} output would exceed maxOutputBytes=`
+                + `${options.maxOutputBytes} (${outputBytes} + ${len} bytes)`);
+        }
+        outputBytes += len;
         /* Copy out of linear memory: a sink may keep the chunk and the guest
          * may overwrite the buffer after the call returns. */
+        const bytes = view.slice();
         return fd === 1
-            ? emit(stdoutSink, stdoutCapture, view.slice())
-            : emit(stderrSink, stderrCapture, view.slice());
+            ? emit(stdoutSink, stdoutCapture, bytes, 'stdout')
+            : emit(stderrSink, stderrCapture, bytes, 'stderr');
     }
 
     function readFd(fd, ptr, len) {
@@ -736,16 +815,20 @@ export async function runModule(wasm, options, hooks) {
 
     const imports = {
         env: {
-            __x64_host_fd_write: writeFd,
-            __x64_host_fd_read: readFd,
-            __x64_host_fd_close: closeFd,
-            __x64_host_clock_gettime: clockGetTime,
-            __x64_host_getpid: getPid,
-            __x64_host_exit: exitGuest,
-            __x64_host_argc: () => (processSnapshot === null ? -1 : argvBytes.length),
-            __x64_host_envc: () => (processSnapshot === null ? 0 : envBytes.length),
-            __x64_host_arg: (index, dstPtr, cap) => hostString(argvBytes, index, dstPtr, cap),
-            __x64_host_env: (index, dstPtr, cap) => hostString(envBytes, index, dstPtr, cap),
+            __x64_host_fd_write: guarded('fd_write', writeFd),
+            __x64_host_fd_read: guarded('fd_read', readFd),
+            __x64_host_fd_close: guarded('fd_close', closeFd),
+            __x64_host_clock_gettime: guarded('clock_gettime', clockGetTime),
+            __x64_host_getpid: guarded('getpid', getPid),
+            __x64_host_exit: guarded('exit', exitGuest),
+            __x64_host_argc: guarded('argc',
+                () => (processSnapshot === null ? -1 : argvBytes.length)),
+            __x64_host_envc: guarded('envc',
+                () => (processSnapshot === null ? 0 : envBytes.length)),
+            __x64_host_arg: guarded('arg',
+                (index, dstPtr, cap) => hostString(argvBytes, index, dstPtr, cap)),
+            __x64_host_env: guarded('env',
+                (index, dstPtr, cap) => hostString(envBytes, index, dstPtr, cap)),
         },
     };
 
@@ -753,7 +836,7 @@ export async function runModule(wasm, options, hooks) {
      * the guest, and these bytes must not be mistaken for guest output. They
      * are still captured, because they are stderr bytes too. */
     function diagnose(text) {
-        emit(stderrSink, stderrCapture, utf8.encode(text));
+        emit(stderrSink, stderrCapture, utf8.encode(text), 'stderr');
     }
 
     /* docs/m3-design.md §6.2: the record carries a module id, while the panel
@@ -845,16 +928,37 @@ export async function runModule(wasm, options, hooks) {
         return result;
     }
 
-    /* All sink promises have settled or failed before run() resolves. A sink
-     * failure is a host failure, so it becomes exit 1 when nothing more
-     * specific ended the run. */
-    async function settle(exitCode, terminalError, trap) {
-        await sinkTail;
-        let error = terminalError;
-        if (error === null && sinkFailure !== null) {
-            error = sinkFailure;
-            exitCode = HOST_ERROR_EXIT;
+    /* Wait for every queued sink promise before resolving run(). A rejection
+     * is recorded in guest call order and never becomes an unhandled
+     * rejection, because notePending() already attached a handler. */
+    async function settleSinks() {
+        if (pendingWrites.length === 0)
+            return;
+        const outcomes = await Promise.allSettled(
+            pendingWrites.map((item) => item.promise));
+        for (let i = 0; i < outcomes.length; i++) {
+            const outcome = outcomes[i];
+            if (outcome.status === 'fulfilled'
+                    && outcome.value !== null && outcome.value !== undefined) {
+                recordSinkFailure(pendingWrites[i].index, pendingWrites[i].label,
+                    outcome.value);
+            }
         }
+    }
+
+    async function settle(exitCode, terminalError, trap) {
+        await settleSinks();
+        let error = null;
+        if (trap !== null && trap !== undefined)
+            error = trap;
+        else if (terminalError !== null && terminalError !== undefined)
+            error = terminalError;
+        else if (sinkFailure !== null)
+            error = sinkFailure.error;
+        /* A guest trap keeps 132/134 and a preempting host error is already
+         * passed as HOST_ERROR_EXIT. A sink failure the guest survived keeps
+         * the guest's own status, with the first sink error alongside it
+         * (§5.3). */
         return resultOf(exitCode, error, trap);
     }
 
@@ -862,6 +966,12 @@ export async function runModule(wasm, options, hooks) {
         diagnose(`x64lang: ${detail}\n`);
         return settle(HOST_ERROR_EXIT, new X64HostError('abi', detail, cause), null);
     };
+
+    /* Already-aborted at run start resolves before any guest code (or
+     * instantiation side effect) runs: exit 1, no output delivered (§5.5). */
+    if (signal !== null && signal.aborted)
+        return settle(HOST_ERROR_EXIT, new X64HostError('aborted',
+            'run aborted by AbortSignal before _start'), null);
 
     let instance;
     try {
@@ -938,7 +1048,12 @@ export async function runModule(wasm, options, hooks) {
         const hostError = error instanceof X64HostError
             ? error
             : new X64HostError('host', errorText(error), error);
-        diagnose(`x64lang: host error: ${errorText(error)}\n`);
+        /* budget/aborted/timeout are deliberate host cancellations, not
+         * crashes: report them through the result only, so a cancelled run
+         * makes no further sink calls (§5.4/§5.5). */
+        if (hostError.code !== 'budget' && hostError.code !== 'aborted'
+                && hostError.code !== 'timeout')
+            diagnose(`x64lang: host error: ${errorText(error)}\n`);
         return settle(HOST_ERROR_EXIT, hostError, null);
     }
 }

@@ -68,10 +68,23 @@ export interface CreateRuntimeOptions {
     stderr?: ByteSink | null;
     /**
      * Host-side cancellation. Aborting before `run()` resolves the result as an
-     * `X64HostError` (`code: 'aborted'`); aborting a running guest terminates
-     * the worker. This is not a POSIX signal to the guest.
+     * `X64HostError` (`code: 'aborted'`); a main-thread run notices it at the
+     * next host import boundary, and a worker run terminates the worker. This
+     * is not a POSIX signal to the guest.
      */
     signal?: AbortSignal;
+    /**
+     * Host-side deadline in milliseconds, an integer 1..3600000; omitted means
+     * no deadline. When it expires the run resolves as an `X64HostError`
+     * (`code: 'timeout'`) with `exitCode: 1`.
+     *
+     * The guest is synchronous wasm on the calling thread, so this is a
+     * cooperative host cancellation: the deadline is checked at host import
+     * boundaries (fd read/write/close, clock, exit, argv/env). A guest that
+     * never calls one cannot be preempted. This is not a POSIX signal and not a
+     * guest-visible timer.
+     */
+    timeoutMs?: number;
     /**
      * Node only: absolute directory for the built-wasm cache. Omitted keeps the
      * cache off (`cache: 'off'`). Passing it in a browser is an options error
