@@ -31,9 +31,26 @@
  * injected; fd 1/2 write to a Node Writable or a { write(bytes) } sink; every
  * other descriptor is -EBADF. Memory is read through instance.exports.memory
  * and imports are only ever called after instantiation.
+ *
+ * A trap (x64_last_trap) is read after the guest throws 132/134 and turned
+ * into X64TrapError (js/errors.mjs); run() returns it as an extra `trap`
+ * field and lastTrap() remembers it. Artifacts without the ABI-3 exports keep
+ * the M2 text-only behaviour.
  */
 
 import { readSync } from 'node:fs';
+
+import {
+    X64Exit,
+    X64TrapError,
+    X64HostError,
+    readTrapRecord,
+} from '../js/errors.mjs';
+
+/* The error surface lives in js/errors.mjs so the worker and browser adapters
+ * share it; re-export it here because these names are part of the public
+ * host-node surface today. */
+export { X64Exit, X64TrapError, X64HostError };
 
 /* errno numbers shared with wasm/x64_runtime.c. */
 const EBADF = 9;
@@ -44,6 +61,10 @@ const EINVAL = 22;
 /* Trap and host failure statuses: the same ones the native reference uses. */
 const TRAP_EXIT = 134;
 const HOST_ERROR_EXIT = 1;
+/* docs/m3-design.md §6.2: __x64_trap/__x64_smc exit with 132, __x64_bad_addr
+ * with 134. Both leave a record behind for the panel. */
+const GUEST_TRAP_EXIT = 132;
+const BAD_ADDR_EXIT = 134;
 
 /* M3 process-interface limits (docs/m3-design.md §2.6). ARG_ONE_MAX counts
  * the NUL, matching the runtime's X64_ARG_ONE_MAX. */
@@ -56,14 +77,7 @@ const ENV_KEY_MAX = 255;
 /* A guest exit(2) crossing the wasm stack. Host code throws it, run() turns
  * it back into a normal exit status. The low eight bits are what a POSIX
  * wait(2) status keeps, so that is what the caller sees. */
-export class X64Exit extends Error {
-    constructor(code) {
-        const status = Number(code) & 0xff;
-        super(`guest called exit(${status})`);
-        this.name = 'X64Exit';
-        this.code = status;
-    }
-}
+/* X64Exit now lives in js/errors.mjs (imported and re-exported above). */
 
 function errnoOf(error, fallback) {
     if (error && typeof error.errno === 'number' && error.errno < 0)
@@ -265,6 +279,8 @@ export async function createRuntime(options = {}) {
     const stdinSource = makeStdinSource(options.stdin);
 
     let memory = null;
+    let instanceExports = null;
+    let lastTrapError = null;
     const closed = [false, false, false];
 
     function requireMemory(what) {
@@ -424,6 +440,77 @@ export async function createRuntime(options = {}) {
         return { exitCode: HOST_ERROR_EXIT };
     }
 
+    /* docs/m3-design.md §6.2: the record carries a module id, while the panel
+     * and X64TrapError.module want the module name. The lifter already emits
+     * @x64_mod_names (id order); build-wasm.sh exports it, and an older
+     * artifact without the export simply leaves the name null. */
+    function moduleNameOf(id) {
+        if (instanceExports === null || memory === null || id < 0)
+            return null;
+        const table = instanceExports.x64_mod_names;
+        if (table === undefined || table === null)
+            return null;
+        const tablePtr = Number(table.value);
+        if (!Number.isInteger(tablePtr) || tablePtr <= 0)
+            return null;
+        const at = tablePtr + id * 4; /* wasm32 pointers are 4 bytes */
+        if (at + 4 > memory.buffer.byteLength)
+            return null;
+        const namePtr = new DataView(memory.buffer).getUint32(at, true);
+        if (namePtr === 0)
+            return null;
+        const view = new Uint8Array(memory.buffer);
+        let end = namePtr;
+        while (end < view.length && view[end] !== 0)
+            end++;
+        if (end === namePtr)
+            return null;
+        return new TextDecoder().decode(view.slice(namePtr, end));
+    }
+
+    /* Turn the runtime's frozen record into an X64TrapError. Returns null for
+     * an M2 artifact (no exports) or a normal exit (magic 0), which is the
+     * signal to fall back to the old text-only result. */
+    function captureTrap() {
+        if (instanceExports === null || memory === null)
+            return null;
+        if (typeof instanceExports.x64_last_trap !== 'function')
+            return null;
+        let raw;
+        try {
+            raw = readTrapRecord(memory, instanceExports.x64_last_trap());
+        } catch {
+            return null;
+        }
+        if (raw === null)
+            return null;
+        let id = -1;
+        let offset = 0;
+        try {
+            if (typeof instanceExports.x64_last_trap_module === 'function')
+                id = Number(instanceExports.x64_last_trap_module());
+            if (typeof instanceExports.x64_last_trap_offset === 'function')
+                offset = Number(instanceExports.x64_last_trap_offset());
+        } catch {
+            return null;
+        }
+        const module = id >= 0 ? moduleNameOf(id) : null;
+        try {
+            return new X64TrapError({
+                kind: raw.kind,
+                where: raw.where,
+                addr: raw.addr,
+                value: raw.value,
+                bytes: raw.bytes,
+                symbol: raw.symbol,
+                module,
+                offset: module === null ? null : offset,
+            });
+        } catch {
+            return null;
+        }
+    }
+
     async function instantiate() {
         if (wasmInput instanceof WebAssembly.Module)
             return new WebAssembly.Instance(wasmInput, imports);
@@ -440,6 +527,8 @@ export async function createRuntime(options = {}) {
         closed[2] = false;
         stdinSource.reset();
         memory = null;
+        instanceExports = null;
+        lastTrapError = null;
 
         let instance;
         try {
@@ -457,21 +546,39 @@ export async function createRuntime(options = {}) {
             diagnose('x64lang: wasm module does not export _start()\n');
             return { exitCode: HOST_ERROR_EXIT };
         }
+        instanceExports = instance.exports;
 
         try {
             const status = instance.exports._start();
             return { exitCode: Number(status) & 0xff };
         } catch (error) {
-            if (error instanceof X64Exit)
-                return { exitCode: error.code };
+            if (error instanceof X64Exit) {
+                /* 132 is __x64_trap/__x64_smc, 134 is __x64_bad_addr; both
+                 * leave the frozen record behind (docs §6.2). */
+                const trap = error.code === GUEST_TRAP_EXIT
+                    || error.code === BAD_ADDR_EXIT ? captureTrap() : null;
+                if (trap === null)
+                    return { exitCode: error.code };
+                lastTrapError = trap;
+                return { exitCode: error.code, trap };
+            }
             if (error instanceof WebAssembly.RuntimeError) {
+                const trap = captureTrap();
                 diagnose(`x64lang: wasm trap: ${errorText(error)}\n`);
-                return { exitCode: TRAP_EXIT };
+                if (trap === null)
+                    return { exitCode: TRAP_EXIT };
+                lastTrapError = trap;
+                return { exitCode: TRAP_EXIT, trap };
             }
             diagnose(`x64lang: host error: ${errorText(error)}\n`);
             return { exitCode: HOST_ERROR_EXIT };
         }
     }
 
-    return { run, argv, env };
+    /* The most recent structured trap of this runtime, or null. */
+    function lastTrap() {
+        return lastTrapError;
+    }
+
+    return { run, argv, env, lastTrap };
 }

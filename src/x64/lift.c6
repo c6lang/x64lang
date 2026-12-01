@@ -1300,6 +1300,19 @@ static void!error lf_collect_entry(Prog *p)
 
 /* ---- decoding ------------------------------------------------------------ */
 
+/* docs/m3-design.md §6.3: the name one lifted function contributes to the
+ * diagnostic table. Func.name is already sanitized when the function is
+ * seeded, but re-run the sanitizer so a hand-built Func keeps the safe
+ * [A-Za-z0-9_.$-] charset; an anonymous function gets sub_<16hex>. */
+static void lf_diag_name(char *out, u32 cap, const Func *f)
+{
+    if (f->name[0] != 0) {
+        x64.machine.sanitize(out, f->name, cap);
+        return;
+    }
+    snprintf(out, (usize)cap, "sub_%016llx", (unsigned long long)f->addr);
+}
+
 static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
 {
     Lifter *l = p->l;
@@ -1332,7 +1345,16 @@ static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
          * fixup" is 0xffffffff; the calloc zero would be read by x64.lower as
          * fixup table index 0 (m2-design.md 5.3). */
         ins->fixup = x64.machine.fixup_none();
-        try decode(code, off + pos, f->addr + pos, ins);
+        decode(code, off + pos, f->addr + pos, ins) catch ex {
+            /* docs/m3-design.md §6.5: the decoder's prefix and byte list stay
+             * byte-identical; only " in <symbol>" is appended, the same symbol
+             * the runtime's diagnostic table would report for this address. */
+            char sym[MAX_NAME] = {0};
+            lf_diag_name(sym, MAX_NAME, f);
+            snprintf(lf_msg, sizeof(lf_msg), "%s in %s",
+                     ex.msg == 0 ? "decode failed" : ex.msg, sym);
+            return err(ex.id, lf_msg);
+        };
         if ((u64)ins->len > f->size - pos)
             return err(x64.machine.FUNC_RANGE,
                        diag.at_insn("instruction crosses the end of its function",
@@ -1603,6 +1625,97 @@ static void!error lf_emit_metadata(Prog *p)
         try lf_emit_u64_array(l, "@x64_sym_mod", tmp, 0);
         try lf_emit_u64_array(l, "@x64_sym_kind", tmp, 0);
     }
+    return 0;
+}
+
+/* docs/m3-design.md §6.3: one diagnostic name per lifted function, ordered by
+ * module id and then function address (both are already sorted by
+ * lf_finish_funcs). The table is capped at LF_MAX_FUNCS_TOTAL; lf_add_func
+ * already refuses to seed more functions than that, so the cap here is the
+ * documented emission bound rather than a second, silently different one. */
+static u32 lf_diag_count(Prog *p)
+{
+    u32 n = p->total_funcs;
+    if (n > (u32)LF_MAX_FUNCS_TOTAL)
+        n = (u32)LF_MAX_FUNCS_TOTAL;
+    return n;
+}
+
+static void!error lf_emit_diag_table(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 n = lf_diag_count(p);
+    u32 i = 0;
+    u32 mid = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; diagnostic function table for the runtime (docs/m3-design.md 6.3).");
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc && i < n) {
+            char nm[MAX_NAME] = {0};
+            lf_diag_name(nm, MAX_NAME, &m->funcs[fi]);
+            try lf_emit_str_const(l, "x64_diag_name", i, nm);
+            i++;
+            fi++;
+        }
+        mid++;
+    }
+    if (n == 0) {
+        try x64.machine.line(l, "@x64_diag_fn_count = global i64 0, align 8");
+        try lf_emit_u64_array(l, "@x64_diag_fn_addr", 0, 0);
+        try lf_emit_u64_array(l, "@x64_diag_fn_size", 0, 0);
+        try lf_emit_ptr_array(l, "@x64_diag_fn_name", "x64_diag_name", 0);
+        return 0;
+    }
+    u64 *tmp = calloc((usize)n, sizeof(u64));
+    if (tmp == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the diagnostic function table"));
+    defer free(tmp);
+    try x64.machine.line(l, f"@x64_diag_fn_count = global i64 {ir.ref_u64((u64)n)}, align 8");
+    i = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc && i < n) {
+            tmp[i] = m->funcs[fi].addr;
+            i++;
+            fi++;
+        }
+        mid++;
+    }
+    try lf_emit_u64_array(l, "@x64_diag_fn_addr", tmp, n);
+    i = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc && i < n) {
+            tmp[i] = m->funcs[fi].size;
+            i++;
+            fi++;
+        }
+        mid++;
+    }
+    try lf_emit_u64_array(l, "@x64_diag_fn_size", tmp, n);
+    try lf_emit_ptr_array(l, "@x64_diag_fn_name", "x64_diag_name", n);
+    return 0;
+}
+
+/* docs/m3-design.md §1.2: the program half of the ABI probe, emitted once per
+ * program. Both the single-module wrapper and lift_program reach this through
+ * lift_program, so the symbol is never duplicated and never missing. */
+static void!error lf_emit_program_abi(Prog *p)
+{
+    Lifter *l = p->l;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; M3 ABI 3: the program half of the version probe.");
+    try x64.machine.line(l, "define i64 @x64_program_abi() {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  ret i64 3");
+    try x64.machine.line(l, "}");
     return 0;
 }
 
@@ -2671,6 +2784,8 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_build_dispatch(p);
     try lf_emit_globals(p, &p->mods[0], main_path);
     try lf_emit_metadata(p);
+    try lf_emit_diag_table(p);
+    try lf_emit_program_abi(p);
     try lf_emit_blobs(p);
     try lf_emit_declares(p);
     try lf_emit_addr(p);
@@ -2783,6 +2898,28 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
     bool has_meta = strstr(b.p, "@x64_mod_count = global i64 1, align 8") != 0
         && strstr(b.p, "@x64_mod_base = global [1 x i64] [i64 4194304], align 8") != 0
         && strstr(b.p, "@x64_sym_count = global i64 0, align 8") != 0;
+    /* M3 ABI 3: one program probe and one diagnostic table entry for the only
+     * lifted function (_start at 0x401000), named with its ELF symbol. The
+     * string constant escapes every byte as hex, so the expected name is the
+     * escaped form of "_start". */
+    bool has_abi = strstr(b.p,
+                          "define i64 @x64_program_abi() {\nentry:\n  ret i64 3\n}") != 0;
+    u32 abi_defs = 0;
+    char *abi_scan = b.p;
+    while (abi_scan != 0) {
+        abi_scan = strstr(abi_scan, "define i64 @x64_program_abi()");
+        if (abi_scan == 0)
+            break;
+        abi_defs++;
+        abi_scan++;
+    }
+    bool has_diag = strstr(b.p, "@x64_diag_fn_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_diag_fn_addr = global [1 x i64] [i64 4198400], align 8") != 0
+        && strstr(b.p, "@x64_diag_fn_size = global [1 x i64] [i64 ") != 0
+        && strstr(b.p,
+                  "@x64_diag_fn_name = global [1 x ptr] [ptr @x64_diag_name_0], align 8") != 0
+        && strstr(b.p, "@x64_diag_name_0 = private unnamed_addr constant [7 x i8] "
+                       "c\"\\5f\\73\\74\\61\\72\\74\\00\"") != 0;
     /* M3 ABI 3: exactly one declaration of the initial-stack entry point and
      * no leftover M2 constant store inside the emitted @_start. The constant
      * still appears in @x64_init_module / @x64_init_program, which keep their
@@ -2862,6 +2999,10 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
         return err(23, "the module must declare @x64_init_stack exactly once");
     if (has_sp_const)
         return err(24, "@_start must not store the M2 rsp constant any more");
+    if (!has_abi || abi_defs != 1)
+        return err(25, "the module must define @x64_program_abi() exactly once");
+    if (!has_diag)
+        return err(26, "the module must emit the M3 diagnostic function table");
     return 0;
 }
 
@@ -3111,6 +3252,10 @@ test "多模块：命名、元数据、导出表与 dispatcher" {
     char dispatch[128] = {0};
     snprintf(dispatch, sizeof(dispatch), "i64 %llu, label %%c1",
              (unsigned long long)add_abs);
+    char diagaddr[192] = {0};
+    snprintf(diagaddr, sizeof(diagaddr),
+             "@x64_diag_fn_addr = global [2 x i64] [i64 %llu, i64 %llu], align 8",
+             (unsigned long long)start_abs, (unsigned long long)add_abs);
     bool has_count = strstr(b.p, "@x64_mod_count = global i64 2, align 8") != 0;
     bool has_names = strstr(b.p,
         "@x64_mod_names = global [2 x ptr] [ptr @x64_mod_name_0, ptr @x64_mod_name_1]") != 0;
@@ -3123,6 +3268,18 @@ test "多模块：命名、元数据、导出表与 dispatcher" {
     bool has_m0 = strstr(b.p, "@x64_m0_0000000010001000__start(ptr %st)") != 0;
     bool has_m1 = strstr(b.p, "@x64_m1_0000000011001000_add(ptr %st)") != 0;
     bool has_switch = strstr(b.p, dispatch) != 0;
+    /* The M3 diagnostic table follows module id then function address, so it
+     * is _start (module 0) and then add (module 1), and the program probe is
+     * present exactly as in the single-module path. */
+    bool has_diag = strstr(b.p, "@x64_diag_fn_count = global i64 2, align 8") != 0
+        && strstr(b.p, diagaddr) != 0
+        && strstr(b.p,
+                  "@x64_diag_fn_name = global [2 x ptr] "
+                  "[ptr @x64_diag_name_0, ptr @x64_diag_name_1], align 8") != 0
+        && strstr(b.p, "@x64_diag_name_1 = private unnamed_addr constant [4 x i8] "
+                       "c\"\\61\\64\\64\\00\"") != 0
+        && strstr(b.p,
+                  "define i64 @x64_program_abi() {\nentry:\n  ret i64 3\n}") != 0;
     x64.ir.release(&b);
     x64.link.link_release(&lk);
     if (!has_count)
@@ -3143,14 +3300,16 @@ test "多模块：命名、元数据、导出表与 dispatcher" {
         return err(15, "a DSO function must carry its module id in the IR name");
     if (!has_switch)
         return err(16, "the dispatcher must switch on the DSO function address");
+    if (!has_diag)
+        return err(17, "both modules must reach the M3 diagnostic table and ABI probe");
     if (st.modules != 2)
-        return err(17, "the stats must report two modules");
+        return err(18, "the stats must report two modules");
     if (st.functions != 2)
-        return err(18, "both modules' seeded functions must be lifted");
+        return err(19, "both modules' seeded functions must be lifted");
     if (st.exports != 1)
-        return err(19, "only the DSO's exported function is exported");
+        return err(20, "only the DSO's exported function is exported");
     if (st.dispatcher != 2)
-        return err(20, "the dispatcher must have one case per lifted function");
+        return err(21, "the dispatcher must have one case per lifted function");
     return 0;
 }
 
@@ -3346,5 +3505,48 @@ test "解码前只拒绝 TLS 与 IFUNC 重定位" {
         || lf_reloc_is_unsupported((u32)LR_32)
         || lf_reloc_is_unsupported((u32)LR_32S))
         return err(3, "supported relocations must not be resolved before decoding");
+    return 0;
+}
+
+/* Lift one fixture that is expected to be refused, and copy the failure text
+ * out before the module-static lf_msg buffer is reused. Returns true when the
+ * lift failed (the expected outcome). The catch blocks end in return, which is
+ * what c6c requires of a fallible helper. */
+static bool lf_lift_failure(Elf *e, const char *path, char *out, usize cap)
+{
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        snprintf(out, cap, "%s", "out of memory");
+        return 0;
+    };
+    x64.lift.lift(e, &b, path, 0) catch ex {
+        snprintf(out, cap, "%s", ex.msg == 0 ? "lift failed" : ex.msg);
+        x64.ir.release(&b);
+        return 1;
+    };
+    x64.ir.release(&b);
+    return 0;
+}
+
+/* docs/m3-design.md §6.5: a decoder error keeps its M1/M2 text byte-identical
+ * ("unsupported opcode at 0x<16hex> [..bytes..]") and only gains " in <sym>",
+ * naming the function whose instruction failed. The badop fixture puts 0x06
+ * at the very start of _start. */
+test "badop：解码错误追加函数符号，前缀与字节保持不变" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/badop") catch ex {
+        return err(1, "cannot load build/fixtures/badop (run tests/run.sh first)");
+    };
+    char msg[512] = {0};
+    bool failed = lf_lift_failure(&e, "build/fixtures/badop", msg, sizeof(msg));
+    x64.elf.release(&e);
+    if (!failed)
+        return err(2, "the badop fixture must be refused");
+    if (strstr(msg, "unsupported opcode at 0x") == 0)
+        return err(3, "the decoder prefix must stay unchanged");
+    if (strstr(msg, "[06]") == 0)
+        return err(4, "the decoder byte list must stay unchanged");
+    if (strstr(msg, " in _start") == 0)
+        return err(5, "the decode error must name the failing function symbol");
     return 0;
 }

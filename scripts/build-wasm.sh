@@ -180,9 +180,17 @@ if [ "$NATIVE" -eq 1 ]; then
 fi
 
 # Deterministic wasm32 link. No timestamp or absolute output path enters the
-# artifact, so building the same input twice yields the same bytes.
+# artifact, so building the same input twice yields the same bytes. The M3
+# probes are exported next to _start so the host can read the runtime ABI and
+# the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
+# do not reference them.
 run_clang --target=wasm32 -O2 -Wno-override-module -nostdlib \
-    -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory -Wl,--allow-undefined
+    -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+    -Wl,--export=x64_runtime_abi -Wl,--export=x64_last_trap \
+    -Wl,--export=x64_last_trap_module -Wl,--export=x64_last_trap_offset \
+    -Wl,--export-if-defined=x64_program_abi \
+    -Wl,--export-if-defined=x64_mod_names \
+    -Wl,--allow-undefined
 
 if ! command -v sha256sum >/dev/null 2>&1; then
     echo "build-wasm.sh: sha256sum not found" >&2

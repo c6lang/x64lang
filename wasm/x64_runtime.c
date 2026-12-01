@@ -41,6 +41,13 @@
  * constant. When the host has no process interface (__x64_host_argc() == -1)
  * x64_init_stack returns that same constant and writes nothing, so M1/M2
  * guests stay byte-identical.
+ *
+ * ABI 3 also adds the error-panel half of docs/m3-design.md §6: a frozen
+ * 144-byte trap record behind x64_last_trap(), filled by __x64_trap,
+ * __x64_bad_addr and __x64_smc before they report on fd 2; the diagnostic
+ * function table the M3 lifter emits as @x64_diag_fn_* (weak here, so M1/M2
+ * IR still links); and the two version probes x64_runtime_abi() /
+ * @x64_program_abi. The stderr bytes of M1/M2 are unchanged.
  */
 
 typedef unsigned long long u64;
@@ -62,6 +69,22 @@ typedef unsigned long x64_size;
 #else
 #define X64_ENTRY_API __attribute__((force_align_arg_pointer))
 #endif
+
+/* docs/m3-design.md §1.1/§1.2: the runtime half of the ABI probe. The lifter
+ * emits the matching @x64_program_abi; the host compares the two before
+ * @_start (M3-2 only exports the probe, the host check lands with M3-3). */
+#define X64_ABI_VERSION 3
+
+/* docs/m3-design.md §6.2/§6.3: forward declarations. The record and the
+ * diagnostic-table lookup live after the M2 services they read, but the trap
+ * functions above them must fill the record first. */
+static void trap_record_reset(void);
+static void trap_record_fill(u64 kind, u64 where, u64 addr, u64 value);
+
+/* The frozen kind values of docs/m3-design.md §6.2. */
+#define X64_TRAP_KIND_TRAP     1ULL
+#define X64_TRAP_KIND_BAD_ADDR 2ULL
+#define X64_TRAP_KIND_SMC      3ULL
 
 /* Supplied by the lifted module: guest address -> host pointer, or a
  * diagnosed trap. `width` is the access width in bytes. */
@@ -329,6 +352,11 @@ X64_ENTRY_API void __x64_bad_addr(i64 addr, i64 width)
 {
     char msg[80];
     int off = 0;
+    /* docs/m3-design.md §6.2 kind 2: where and addr are the fault address,
+     * value is the width, and the bytes stay empty because the address may be
+     * invalid. Filled before the M1/M2 stderr line and exit, which keep their
+     * exact bytes and status. */
+    trap_record_fill(X64_TRAP_KIND_BAD_ADDR, (u64)addr, (u64)addr, (u64)width);
     off = put_str(msg, off, "x64lang: bad guest address ");
     off = put_hex64(msg, off, (u64)addr);
     off = put_str(msg, off, " width ");
@@ -359,6 +387,10 @@ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
 {
     char msg[160];
     int off = 0;
+    /* docs/m3-design.md §6.2 kind 1: where is the trap address, reason is the
+     * value, and the bytes are read back from the instruction when it falls in
+     * a module window. */
+    trap_record_fill(X64_TRAP_KIND_TRAP, (u64)where, 0, (u64)reason);
     off = put_str(msg, off, "x64lang: guest trap at ");
     off = put_hex64(msg, off, (u64)where);
     off = put_str(msg, off, " reason ");
@@ -514,6 +546,10 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
     int envc;
     int i;
 
+    /* docs/m3-design.md §6.2: every run starts with an empty record, so a
+     * previous trap on the same instance cannot leak into this one. This has
+     * to precede the argc == -1 legacy return below. */
+    trap_record_reset();
     argc = __x64_host_argc();
     /* docs/m3-design.md §2.8: -1 means this host has no process interface.
      * Return the M2 constant and touch no stack byte, so createRuntime({wasm})
@@ -625,6 +661,15 @@ extern const char *x64_sym_names[] __attribute__((weak));
 extern u64 x64_sym_addr[] __attribute__((weak));
 extern u64 x64_sym_mod[] __attribute__((weak));
 extern u64 x64_sym_kind[] __attribute__((weak));
+
+/* The M3 diagnostic function table (docs/m3-design.md §6.3): one entry per
+ * lifted function, ordered by module id then entry address. M1/M2 IR defines
+ * none of these, so every symbol is weak and the lookup below reports "no
+ * table" instead of dereferencing address zero. */
+extern u64 x64_diag_fn_count __attribute__((weak));
+extern const u64 x64_diag_fn_addr[] __attribute__((weak));
+extern const u64 x64_diag_fn_size[] __attribute__((weak));
+extern const char *x64_diag_fn_name[] __attribute__((weak));
 
 /* The multi-module driver emits one constructor dispatcher when a module has
  * init code; a runtime linked without one simply has nothing to call. */
@@ -981,6 +1026,10 @@ X64_ENTRY_API void __x64_smc(i64 where, i64 addr, i64 width)
     char msg[160];
     int off = 0;
 
+    /* docs/m3-design.md §6.2 kind 3: where is the writing instruction, addr
+     * is the written address, value is the width; the bytes come from where,
+     * never from the address being written (which may be read-only text). */
+    trap_record_fill(X64_TRAP_KIND_SMC, (u64)where, (u64)addr, (u64)width);
     off = put_str(msg, off, "x64lang: self-modifying code at ");
     off = put_hex64(msg, off, (u64)where);
     off = put_str(msg, off, ": write to ");
@@ -991,6 +1040,265 @@ X64_ENTRY_API void __x64_smc(i64 where, i64 addr, i64 width)
     diag_write(msg, off);
     __x64_host_exit(132);
     __builtin_trap();
+}
+
+/* ------------------------------------------------------------------------ *
+ * M3 ABI 3 structured trap record and diagnostic function table.
+ *
+ * docs/m3-design.md §6.2 freezes a 144-byte record behind x64_last_trap(); the
+ * host pointer (linear-memory offset) is what JS reads with a DataView. The
+ * layout is frozen, so the field offsets are asserted here instead of being
+ * described in prose twice:
+ *
+ *   0 magic, 8 version, 16 kind, 24 where, 32 addr, 40 value, 48 nbytes,
+ *   56 name_len, 64 bytes[16], 80 name[64]; total 144.
+ *
+ * The three trap paths fill the record before their existing stderr line and
+ * exit, so the M1/M2 bytes and statuses never change (docs §6.6).
+ * ------------------------------------------------------------------------ */
+
+#define X64_TRAP_MAGIC   0x3350415254583436ULL /* "X64TRAP3" little-endian */
+#define X64_TRAP_VERSION 1ULL
+#define X64_TRAP_BYTES   16
+#define X64_TRAP_NAME    64
+#define X64_DIAG_FN_MAX  512 /* docs/m3-design.md §6.3: MAX_FUNCS_TOTAL */
+
+struct X64TrapRecord {
+    u64 magic;
+    u64 version;
+    u64 kind;
+    u64 where;
+    u64 addr;
+    u64 value;
+    u64 nbytes;
+    u64 name_len;
+    unsigned char bytes[X64_TRAP_BYTES];
+    char name[X64_TRAP_NAME];
+};
+
+_Static_assert(sizeof(struct X64TrapRecord) == 144,
+               "docs/m3-design.md 6.2: the trap record is frozen at 144 bytes");
+_Static_assert(__builtin_offsetof(struct X64TrapRecord, magic) == 0,
+               "docs/m3-design.md 6.2: magic must start at offset 0");
+_Static_assert(__builtin_offsetof(struct X64TrapRecord, bytes) == 64,
+               "docs/m3-design.md 6.2: bytes must start at offset 64");
+_Static_assert(__builtin_offsetof(struct X64TrapRecord, name) == 80,
+               "docs/m3-design.md 6.2: name must start at offset 80");
+
+/* The record is static, zero-initialized and only meaningful after a trap;
+ * the two scalars are the additive M3-2 fields the frozen layout has no room
+ * for (the module id and the offset from the function entry). */
+static struct X64TrapRecord g_trap;
+static i64 g_trap_mod;
+static u64 g_trap_off;
+
+/* Minimal lowercase hex for the "<module>+0x<offset>" fallback name. */
+static int put_hex_short(char *buf, int off, u64 v)
+{
+    int shift = 60;
+    int started = 0;
+
+    buf[off++] = '0';
+    buf[off++] = 'x';
+    while (shift >= 0) {
+        unsigned digit = (unsigned)((v >> shift) & 0xf);
+        if (digit != 0 || started || shift == 0) {
+            buf[off++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+            started = 1;
+        }
+        shift -= 4;
+    }
+    return off;
+}
+
+/* Copy a name into the record, truncating to 63 bytes on a UTF-8 boundary so
+ * a module path that happens to be non-ASCII cannot leave half a codepoint in
+ * the frozen field. name_len is the byte count actually stored. */
+static void trap_set_name(const char *src)
+{
+    u64 len = 0;
+    u64 i;
+
+    while (len < X64_TRAP_NAME && src[len] != 0)
+        len++;
+    if (len > X64_TRAP_NAME - 1) {
+        len = X64_TRAP_NAME - 1;
+        while (len > 0 && (((unsigned char)src[len]) & 0xc0) == 0x80)
+            len--;
+    }
+    for (i = 0; i < len; i++)
+        g_trap.name[i] = src[i];
+    g_trap.name[len] = 0;
+    g_trap.name_len = len;
+}
+
+/* The module whose window contains `where`, or -1. Only the fields needed to
+ * name a location are checked, so an M1/M2 module with no diagnostic table
+ * still gets the `<module>+0x...` form. */
+static int trap_module_of(u64 where)
+{
+    u64 count;
+    u64 i;
+
+    if (&x64_mod_count == 0 || &x64_mod_base == 0 || &x64_mod_size == 0)
+        return -1;
+    count = x64_mod_count;
+    if (count > (u64)X64_MODULE_MAX)
+        count = (u64)X64_MODULE_MAX;
+    for (i = 0; i < count; i++) {
+        u64 base = x64_mod_base[i];
+        if (where >= base && where - base < x64_mod_size[i])
+            return (int)i;
+    }
+    return -1;
+}
+
+/* Index of the diagnostic entry with the largest addr <= where, when where
+ * also falls inside that entry (docs/m3-design.md §6.3). The table is emitted
+ * in order, but the "largest" rule is kept explicit so a hand-written IR
+ * cannot make the lookup depend on ordering. */
+static i64 trap_diag_index(u64 where)
+{
+    u64 count;
+    u64 i;
+    i64 best = -1;
+    u64 best_addr = 0;
+
+    if (&x64_diag_fn_count == 0 || &x64_diag_fn_addr == 0
+        || &x64_diag_fn_size == 0 || &x64_diag_fn_name == 0)
+        return -1;
+    count = x64_diag_fn_count;
+    if (count > (u64)X64_DIAG_FN_MAX)
+        count = (u64)X64_DIAG_FN_MAX;
+    for (i = 0; i < count; i++) {
+        u64 a = x64_diag_fn_addr[i];
+        if (a > where)
+            continue;
+        if (best < 0 || a >= best_addr) {
+            best = (i64)i;
+            best_addr = a;
+        }
+    }
+    if (best < 0)
+        return -1;
+    /* where - addr <= size is exactly "where < addr + size" plus the
+     * "where == addr + size" end-of-function case, without an overflow. */
+    if (where - best_addr <= x64_diag_fn_size[best])
+        return best;
+    return -1;
+}
+
+/* Symbol first (docs §6.3); otherwise the module name and in-module offset;
+ * otherwise empty. Mutates g_trap.name/g_trap.name_len/g_trap_off. */
+static void trap_set_symbol(u64 where, int mi)
+{
+    i64 fi = trap_diag_index(where);
+    char tmp[160];
+    int off = 0;
+    int k = 0;
+
+    if (fi >= 0) {
+        const char *sym = x64_diag_fn_name[fi];
+        g_trap_off = where - x64_diag_fn_addr[fi];
+        trap_set_name(sym == 0 ? "" : sym);
+        return;
+    }
+    if (mi < 0 || &x64_mod_names == 0)
+        return;
+    const char *mod = x64_mod_names[mi];
+    if (mod == 0)
+        return;
+    /* Bound the module part so the fixed tmp cannot overflow even if a
+     * hand-written IR points the weak table at a very long string. */
+    while (mod[k] != 0 && off < 120)
+        tmp[off++] = mod[k++];
+    tmp[off++] = '+';
+    off = put_hex_short(tmp, off, where - x64_mod_base[mi]);
+    tmp[off] = 0;
+    trap_set_name(tmp);
+}
+
+static void trap_record_reset(void)
+{
+    int i;
+
+    g_trap.magic = 0;
+    g_trap.version = 0;
+    g_trap.kind = 0;
+    g_trap.where = 0;
+    g_trap.addr = 0;
+    g_trap.value = 0;
+    g_trap.nbytes = 0;
+    g_trap.name_len = 0;
+    for (i = 0; i < X64_TRAP_BYTES; i++)
+        g_trap.bytes[i] = 0;
+    for (i = 0; i < X64_TRAP_NAME; i++)
+        g_trap.name[i] = 0;
+    g_trap_mod = -1;
+    g_trap_off = 0;
+}
+
+/* Fill the frozen record. Bytes are read only from `where` when it lies in a
+ * module window, at most 16, and never across the window edge; bad_addr never
+ * reads, because its address may be invalid (docs/m3-design.md §6.2). */
+static void trap_record_fill(u64 kind, u64 where, u64 addr, u64 value)
+{
+    u64 n = 0;
+    u64 i;
+    int mi;
+
+    trap_record_reset();
+    g_trap.magic = X64_TRAP_MAGIC;
+    g_trap.version = X64_TRAP_VERSION;
+    g_trap.kind = kind;
+    g_trap.where = where;
+    g_trap.addr = addr;
+    g_trap.value = value;
+
+    mi = trap_module_of(where);
+    g_trap_mod = (mi < 0) ? -1 : (i64)mi;
+    if (mi >= 0 && kind != X64_TRAP_KIND_BAD_ADDR) {
+        u64 off = where - x64_mod_base[mi];
+        if (off < x64_mod_size[mi]) {
+            n = x64_mod_size[mi] - off;
+            if (n > (u64)X64_TRAP_BYTES)
+                n = (u64)X64_TRAP_BYTES;
+        }
+    }
+    if (n != 0) {
+        const unsigned char *p = (const unsigned char *)x64_addr((i64)where,
+                                                                 (i64)n);
+        for (i = 0; i < n; i++)
+            g_trap.bytes[i] = p[i];
+        g_trap.nbytes = n;
+    }
+    trap_set_symbol(where, mi);
+}
+
+/* docs/m3-design.md §1.2: the runtime half of the ABI probe. */
+X64_ENTRY_API long long x64_runtime_abi(void)
+{
+    return (long long)X64_ABI_VERSION;
+}
+
+/* docs/m3-design.md §6.2: host pointer to the frozen record, not a guest
+ * address. JS reads it through the exported linear memory. */
+X64_ENTRY_API unsigned long long x64_last_trap(void)
+{
+    return (unsigned long long)(unsigned long)(void *)&g_trap;
+}
+
+/* M3-2 as-built addition (docs/m3-design.md §6.2): the frozen record has no
+ * module/offset fields, so these two scalars carry them beside it. Both are
+ * meaningful only while the record's magic is set. */
+X64_ENTRY_API long long x64_last_trap_module(void)
+{
+    return g_trap_mod;
+}
+
+X64_ENTRY_API unsigned long long x64_last_trap_offset(void)
+{
+    return g_trap_off;
 }
 
 /* ------------------------------------------------------------------------ *

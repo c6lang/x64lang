@@ -1203,6 +1203,12 @@ struct X64TrapRecord {
 - 符号名：先查诊断表（§6.3），命中填函数名；否则用模块名 +
   偏移格式化成 `<module>+0x<hex>`；都不命中留空。名字超过 63 字节
   截断（`name_len` 记录实际长度），UTF-8 安全截断到字节边界。
+- M3-2 as-built：冻结布局不变。记录没有模块/偏移字段，运行时另导出
+  两个只读标量 `x64_last_trap_module()`（模块 id，未命中为 -1）与
+  `x64_last_trap_offset()`（`where` 减函数入口，未命中为 0），JS 用
+  它们填 `X64TrapError.module`/`offset`；模块名本身取自提升器已有的
+  `@x64_mod_names`（`build-wasm.sh` 以 `--export-if-defined` 导出），
+  `name` 字段仍是符号名。
 
 ### 6.3 诊断函数表
 
