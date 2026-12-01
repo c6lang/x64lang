@@ -2,12 +2,11 @@
 /* src/x64/decode.c6 — bounded x86-64 decoder; hard errors instead of guesses. */
 /* x64.decode: a bounded x86-64 instruction decoder.
  *
- * It decodes exactly the subset the M0 lifter can translate, and it fails
- * loudly -- with the guest address and the bytes it already consumed -- on
- * anything else. There is no "skip one byte and hope": an unknown opcode, an
- * unsupported prefix, or an indirect call/jump is a hard error, because a
- * front end that silently drops instructions produces wrong code that still
- * looks plausible.
+ * It decodes exactly the subset the front end supports, and it fails loudly
+ * -- with the guest address and the bytes it already consumed -- on anything
+ * else. There is no "skip one byte and hope": an unknown opcode or an
+ * unsupported prefix is a hard error, because a front end that silently drops
+ * instructions produces wrong code that still looks plausible.
  *
  * Decoding is separated from lifting on purpose: the decoder owns byte-level
  * facts (prefixes, REX, ModRM/SIB, displacement and immediate lengths) and the
@@ -17,9 +16,11 @@
  * Not modelled in M0/M1, by design (see docs/semantics.md):
  *   - 16-bit operand forms (0x66 is accepted only on the nop forms below),
  *     0x67 and segment prefixes (32-bit addressing);
- *   - x87/SSE/AVX, MMX, string ops, `loop`, `int`, `hlt`, `lahf`/`sahf`;
- *   - indirect call/jump (`ff /2`, `ff /4`), which needs a dynamic
- *     dispatcher rather than a static edge.
+ *   - x87/SSE/AVX, MMX, string ops, `loop`, `int`, `hlt`, `lahf`/`sahf`.
+ *
+ * M2 adds the indirect control-flow mnemonics (`ff /2` call, `ff /4` jmp) so
+ * the M2 dispatcher can consume them; lowering them is M2-5's job, not the
+ * decoder's.
  */
 module x64.decode;
 
@@ -44,7 +45,7 @@ enum Error {
  * bytes share one meaning gets a name. */
 enum Opcode {
     OP_INCDEC_RM8 = 0xfe,   /* FE /0,/1: inc/dec r/m8 */
-    OP_INCDEC_RM  = 0xff,   /* FF /0,/1: inc/dec r/m32 or r/m64 */
+    OP_INCDEC_RM  = 0xff,   /* FF /0,/1 inc/dec, /2 call, /4 jmp, /6 push */
 };
 
 enum Mnem {
@@ -133,6 +134,19 @@ enum Mnem {
     M_UD2 = 43,
     M_INT3 = 44,
     M_RET_IMM = 45,
+    /* 46..59 stay reserved for future M1 follow-ups. The M2 mnemonics are
+     * appended after that range, so no existing value moves; they are
+     * appended, never renumbered (the lifter switches on these values).
+     *
+     * Operand conventions for the M2 lifter (fields of `struct Insn`):
+     *   M_CALL_IND/M_JMP_IND
+     *                dst = r/m size 8 (register or memory, including
+     *                RIP-relative and SIB); no src and no aux. The target is
+     *                the register value, or the 64-bit value loaded from the
+     *                memory operand.
+     */
+    M_CALL_IND = 60,
+    M_JMP_IND = 61,
 };
 
 /* Operand form. `K_REL` is a control-flow target already resolved to an
@@ -166,6 +180,9 @@ struct Insn {
     Operand dst;
     Operand src;
     Operand aux;   /* third operand (M_IMUL3 immediate); K_NONE otherwise */
+    u32 fixup;     /* driver-owned fixup index; 0xffffffff means "none". The
+                    * driver resets it before each decode and decode() never
+                    * writes it (M2-5 consumes it for indirect control flow). */
     u8[:] raw;     /* the instruction bytes, a view into the caller's buffer */
 };
 
@@ -183,12 +200,20 @@ static u8[:] consumed(Cur *c)
     return got;
 }
 
-static u8!error cur_byte(Cur *c)
+/* Look at the byte under the cursor without consuming it. Used to choose the
+ * operand size of a /digit group before read_rm sees the ModRM byte. Bounds
+ * are checked exactly like cur_byte, so a peek can never read past the end. */
+static u8!error cur_peek(Cur *c)
 {
     if (c->pos >= c->buf.len)
         return err(TRUNCATED, diag.at_insn("instruction runs past the end of the section",
                                           c->base + c->start, consumed(c)));
-    u8 v = c->buf[c->pos];
+    return c->buf[c->pos];
+}
+
+static u8!error cur_byte(Cur *c)
+{
+    u8 v = try cur_peek(c);
     c->pos++;
     return v;
 }
@@ -700,27 +725,42 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         goto finish;
     }
     if (op == OP_INCDEC_RM) {
+        /* FF /0 inc, /1 dec, /2 call, /4 jmp, /6 push. The r/m size must be
+         * chosen before read_rm consumes the ModRM byte: in 64-bit mode near
+         * indirect call, jmp and push all take a 64-bit r/m operand
+         * regardless of REX.W, while /0,/1 keep the REX.W width. The /digit
+         * is the top three bits of the raw ModRM byte, so REX.R never changes
+         * which group member this is (it only extends ModRM.reg). */
+        u8 modrm = try cur_peek(&c);
+        u8 digit = (u8)((modrm >> 3) & 7);
+        u8 size = (digit == 2 || digit == 4 || digit == 6) ? 8 : rex_w(rex);
         u8 reg = 0;
         Operand rm = {0};
-        try read_rm(&c, rex, rex_w(rex), &rm, &reg);
-        if (reg == 0) {
+        try read_rm(&c, rex, size, &rm, &reg);
+        if (digit == 0) {
             out->mnem = M_INC;
             out->dst = rm;
             goto finish;
         }
-        if (reg == 1) {
+        if (digit == 1) {
             out->mnem = M_DEC;
             out->dst = rm;
             goto finish;
         }
-        if (reg == 2)
-            return err(OPERAND, diag.at_insn("indirect call is not in the M0 subset",
-                                             vaddr, consumed(&c)));
-        if (reg == 4)
-            return err(OPERAND, diag.at_insn("indirect jump is not in the M0 subset",
-                                             vaddr, consumed(&c)));
-        if (reg == 6) {
-            /* push r/m64: REX.W selects the 64-bit operand the stack needs. */
+        if (digit == 2) {
+            out->mnem = M_CALL_IND;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 4) {
+            out->mnem = M_JMP_IND;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 6) {
+            /* push r/m64: the operand is already 64-bit wide, but REX.W is
+             * still required because ff /6 is only a valid push with a
+             * 64-bit operand. */
             if ((rex & 0x08) == 0)
                 return err(OPERAND, diag.at_insn("push r/m without REX.W is not supported",
                                                  vaddr, consumed(&c)));
@@ -1565,18 +1605,136 @@ test "66 前缀出现在不支持的形式时是硬错误" {
     return err(3, "66 0f af c0 must be rejected");
 }
 
-test "间接 jmp 仍是带地址的硬错误" {
-    u8 buf[2] = {0xff, 0xe0};
-    u8[:] view = {buf, 2};
+/* ---- M2 indirect call/jmp ------------------------------------------------ */
+
+test "FF /2 与 /4 的间接 call/jmp（寄存器与内存）" {
+    /* ff d0 = call *%rax: the 64-bit target needs no REX.W. */
+    u8 cbuf[2] = {0xff, 0xd0};
+    u8[:] cview = {cbuf, 2};
+    Insn cins = {0};
+    x64.decode.decode(cview, 0, 0x401000, &cins) catch ex {
+        return err(1, "ff d0 (call rax) must decode");
+    };
+    if (cins.len != 2 || cins.mnem != (int)x64.decode.M_CALL_IND)
+        return err(2, "ff /2 is a two-byte indirect call");
+    if (cins.dst.kind != (int)x64.decode.K_REG || cins.dst.reg != RAX
+        || cins.dst.size != 8)
+        return err(3, "call rax targets a 64-bit register");
+    if (cins.src.kind != (int)x64.decode.K_NONE || cins.aux.kind != (int)x64.decode.K_NONE)
+        return err(4, "an indirect call has no src/aux");
+
+    /* ff e0 = jmp *%rax */
+    u8 jbuf[2] = {0xff, 0xe0};
+    u8[:] jview = {jbuf, 2};
+    Insn jins = {0};
+    x64.decode.decode(jview, 0, 0x401002, &jins) catch ex {
+        return err(5, "ff e0 (jmp rax) must decode");
+    };
+    if (jins.len != 2 || jins.mnem != (int)x64.decode.M_JMP_IND)
+        return err(6, "ff /4 is a two-byte indirect jmp");
+    if (jins.dst.kind != (int)x64.decode.K_REG || jins.dst.reg != RAX
+        || jins.dst.size != 8)
+        return err(7, "jmp rax targets a 64-bit register");
+    if (jins.src.kind != (int)x64.decode.K_NONE || jins.aux.kind != (int)x64.decode.K_NONE)
+        return err(8, "an indirect jmp has no src/aux");
+
+    /* ff 10 = call *(%rax) */
+    u8 abuf[2] = {0xff, 0x10};
+    u8[:] aview = {abuf, 2};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401004, &ains) catch ex {
+        return err(9, "ff 10 (call [rax]) must decode");
+    };
+    if (ains.len != 2 || ains.mnem != (int)x64.decode.M_CALL_IND)
+        return err(10, "ff 10 is a two-byte indirect call");
+    if (ains.dst.kind != (int)x64.decode.K_MEM || ains.dst.reg != RAX
+        || ains.dst.size != 8)
+        return err(11, "call [rax] is a 64-bit memory operand");
+
+    /* ff 15 34 12 00 00 = call *0x1234(%rip) */
+    u8 rbuf[6] = {0xff, 0x15, 0x34, 0x12, 0x00, 0x00};
+    u8[:] rview = {rbuf, 6};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401006, &rins) catch ex {
+        return err(12, "ff 15 disp32 (call [rip+0x1234]) must decode");
+    };
+    if (rins.len != 6 || rins.mnem != (int)x64.decode.M_CALL_IND)
+        return err(13, "the RIP form is six bytes");
+    if (rins.dst.kind != (int)x64.decode.K_MEM || !rins.dst.rip || rins.dst.size != 8
+        || rins.dst.disp != 0x1234)
+        return err(14, "call [rip+0x1234] must keep the RIP displacement");
+
+    /* ff 60 08 = jmp *0x8(%rax) */
+    u8 mbuf[3] = {0xff, 0x60, 0x08};
+    u8[:] mview = {mbuf, 3};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x40100c, &mins) catch ex {
+        return err(15, "ff 60 08 (jmp [rax+8]) must decode");
+    };
+    if (mins.len != 3 || mins.mnem != (int)x64.decode.M_JMP_IND)
+        return err(16, "ff /4 disp8 is three bytes");
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.reg != RAX
+        || mins.dst.size != 8 || mins.dst.disp != 8)
+        return err(17, "jmp [rax+8] keeps the disp8 and the 64-bit width");
+}
+
+/* Test helper: decode bytes that must fail, then check the diagnostic
+ * convention -- error id, guest address and consumed bytes. Returns 0 when
+ * all three match; 1/2/3 for the first mismatch, 4 if nothing failed. */
+static int expect_decode_error(u8[:] code, u64 addr, int want_id,
+                               const char *want_addr, const char *want_bytes)
+{
     Insn ins = {0};
-    x64.decode.decode(view, 0, 0x401234, &ins) catch ex {
-        if (ex.id != (int)x64.decode.OPERAND)
-            return err(1, "ff /4 must fail as OPERAND");
-        if (ex.msg == 0 || strstr(ex.msg, "0x0000000000401234") == 0)
-            return err(2, "message must name the address");
-        if (strstr(ex.msg, "ff e0") == 0)
-            return err(3, "message must carry the bytes");
+    decode(code, 0, addr, &ins) catch ex {
+        if (ex.id != want_id)
+            return 1;
+        if (ex.msg == 0 || strstr(ex.msg, want_addr) == 0)
+            return 2;
+        if (strstr(ex.msg, want_bytes) == 0)
+            return 3;
         return 0;
     };
-    return err(4, "ff /4 must be rejected");
+    return 4;
+}
+
+test "FF /3、/5、/6 与截断都是带地址与字节的硬错误" {
+    /* ff d8 = ff /3: the far-call form is outside the subset. */
+    u8 farcall[2] = {0xff, 0xd8};
+    u8[:] farcall_view = {farcall, 2};
+    if (expect_decode_error(farcall_view, 0x401234, (int)x64.decode.MODRM,
+                            "0x0000000000401234", "ff d8") != 0)
+        return err(1, "ff /3 must fail as MODRM with address and bytes");
+
+    /* ff e8 = ff /5: the far-jmp form is outside the subset. */
+    u8 farjmp[2] = {0xff, 0xe8};
+    u8[:] farjmp_view = {farjmp, 2};
+    if (expect_decode_error(farjmp_view, 0x401238, (int)x64.decode.MODRM,
+                            "0x0000000000401238", "ff e8") != 0)
+        return err(2, "ff /5 must fail as MODRM with address and bytes");
+
+    /* ff 30 = push *(%rax) without REX.W: a 64-bit push needs a 64-bit r/m. */
+    u8 pushop[2] = {0xff, 0x30};
+    u8[:] push_view = {pushop, 2};
+    if (expect_decode_error(push_view, 0x40123c, (int)x64.decode.OPERAND,
+                            "0x000000000040123c", "ff 30") != 0)
+        return err(3, "ff /6 without REX.W must fail as OPERAND with address and bytes");
+
+    /* a lone ff: the ModRM byte is missing. */
+    u8 truncop[1] = {0xff};
+    u8[:] trunc_view = {truncop, 1};
+    if (expect_decode_error(trunc_view, 0x401240, (int)x64.decode.TRUNCATED,
+                            "0x0000000000401240", "[ff]") != 0)
+        return err(4, "a lone ff must fail as TRUNCATED with address and byte");
+}
+
+test "decode 不写 driver 的 Insn.fixup" {
+    u8 buf[2] = {0xff, 0xd0};
+    u8[:] view = {buf, 2};
+    Insn ins = {0};
+    ins.fixup = 0x12345678;
+    x64.decode.decode(view, 0, 0x401000, &ins) catch ex {
+        return err(1, "ff d0 must decode");
+    };
+    if (ins.fixup != 0x12345678)
+        return err(2, "decode must leave the driver-owned fixup untouched");
 }
