@@ -137,26 +137,50 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 
 下一阶段是 M3（产品化）。
 
-## M3 — 浏览器/Node 产品化
+## M3 — 浏览器/Node 产品化（工程表面已完成，总门禁待 M3-A）
 
-范围：从“能跑”到“能交付”。
+范围：从“能跑”到“能交付”。工程表面已按 `0.4.0-m3` 落地；冻结契约是
+`docs/m3-design.md`，逐卡提交与测试证据见 `TODO.md` 的 M3 段。
 
-要做：
+已实现（每条都有 `tests/m3_*.sh` 窄测）：
 
-- npm 包 + ESM API：`createRuntime({ wasm })`、`run({ argv, env, stdin })`，
-  Worker 里跑不阻塞主线程；
-- 输出流式转发（`fd 1/2`）、`stdin` 注入、退出码与信号语义；
-- 错误面板：硬错误带客户机地址 + 原始字节 + 符号名，用户能定位到指令；
-- 许可证/版权姿态（见 README）：翻译不改变授权，工具提供 `--notice` 输出
-  来源与限制；不做“绕过授权/反调试/解密”的任何功能；
-- 性能与体积预算：单一 `.wasm` 上限、冷启动时间、增量缓存（按 ELF build-id）；
-- 回归矩阵在 CI 之外也能离线跑：`./tests/run.sh` 不依赖网络。
+- **ESM 包表面**：`package.json` 的 `.`/`./api`/`./worker`/`./core` 导出，
+  Node >= 20、零运行时依赖、MIT；DOM-free `js/core.mjs` + 公开
+  `js/api.mjs`；`wasm/host-node.mjs`/`wasm/host-worker.mjs` 兼容 shim；
+- **ABI 3**：`x64_program_abi()`/`x64_runtime_abi()`（都是 3）、
+  `x64_init_stack()` 的 Linux 初始栈（argv/env；无参数时保持 M2 常量 `rsp`，
+  M1/M2 夹具逐字节不变）、144 字节冻结 trap 记录与 `@x64_diag_fn_*` 诊断表；
+- **主线程 API**：`createRuntime({ wasm, argv, env, stdin, stdout, stderr,
+  signal, timeoutMs, cacheDir, captureLimit, maxOutputBytes })` →
+  `{ run, dispose, argv, env }`；`RunResult` 带捕获字节、`truncated`、
+  `cache`、`error`；
+- **Worker**：`createWorkerRuntime` + `createNodeWorkerFactory` +
+  `createBrowserWorkerFactory` + `workerUrl`；同一消息协议、惰性 worker、
+  abort/timeout 硬终止、无共享内存；
+- **流式/诊断**：一次 write 一次 sink、异步 sink 按序等待、捕获/截断、
+  `maxOutputBytes` 硬闸、`AbortSignal`/`timeoutMs`；`X64TrapError` 面板带
+  地址/字节/符号/模块/偏移；`--notice`/`--help`/`--version`；
+- **缓存/预算**：CLI lift 缓存（build-id 或 SHA-256 + 选项 + 版本）与 Node
+  wasm 缓存（显式 `cacheDir`）；`tests/budget.mjs` 对四个 `.wasm` 体积与
+  主线程冷启动做硬闸；
+- **一致性**：`tests/m3_chromium.sh` 在 Chromium 可用时比较 Chromium Worker
+  与 Node 的退出码和 stdout/stderr 字节；工具缺失时 skip，存在但 CDP 失败
+  是 FAIL。
 
-验收：
+验收状态：
 
-- 一个 npm 包在 Node LTS 与 Chromium Worker 里都能跑同一夹具，输出一致；
-- 错误的 `.wasm`/越界输入给出可读诊断，不吞异常；
-- 文档齐全：API、限制、许可证姿态、已知不支持清单。
+- M3 的窄测（`tests/m3_args.sh`、`m3_panel.sh`、`m3_api.sh`、`m3_stream.sh`、
+  `m3_worker.sh`、`m3_chromium.sh`、`m3_cache.sh`、`m3_wasm_cache.sh`、
+  `m3_notice.sh`、`m3_docs.sh`）离线可跑，均以各自的 `PASS:` 行结束。
+- **总门禁尚未落地**：M3-A 负责把 L20–L36 接进 `tests/run.sh` 并让末行变成
+  `PASS: x64lang M3`。在那之前 `./tests/run.sh` 仍是 `PASS: x64lang M2`
+  （172 ok / 0 FAIL / 1 个有说明的 skip）；本文不把窄测绿当成总门禁绿。
+- 仍不在 M3 验收内（详见 `TODO.md` 的“M3 剩余/限制”）：浏览器 Cache API、
+  Node-worker 冷启动预算断言、S-1 文件规模拆分、M4 交叉工具链。
+- 已知限制与 M2 相同并加上 M3 的取舍：没有解释器/JIT/运行时重提升，SMC 是
+  trap（132）；`dlopen` 闭集；没有 TLS/IFUNC/`DT_RELR`/线程/信号/`fork`/
+  `exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
+  协作式的，只在 host import 边界检查；没有真实 libc userland。
 
 ## M4 — ARM64 及其它后端（后续）
 

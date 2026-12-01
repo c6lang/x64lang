@@ -64,7 +64,8 @@ M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全�
   所需辅助）、`x64.lower`（逐指令语义）、`x64.lift`（可达集、leader、模块）；
   导入图是 `lift -> lower -> machine`，无环；
 - **运行时与宿主**在 `wasm/`：`x64_runtime.c` 一份源码编到 wasm32 和 native；
-  `host-node.mjs`/`host-worker.mjs` 提供同样六个 `env` import；
+  M1 的 `host-node.mjs`/`host-worker.mjs` 提供同样六个 `env` import（M3 起
+  实现移到 `js/`，这两个路径只做兼容 re-export，见 §2.3）；
 - **构建**由 `scripts/build-wasm.sh` 完成：`x64lang` 只写 `.ll`，脚本负责
   `clang --target=wasm32` + `wasm-ld`（或 native 参考链接）并写 sha256；
 - **错误与诊断**：提升期错误带客户机地址 + 原始字节，`x64lang:` 前缀，退出 1；
@@ -91,6 +92,46 @@ M2 把 §2.1 的“入口 + 直接 call 闭包”扩成**一个程序 = 一个 L
 - 客户机 store 走 `@x64_store_addr`，写可执行字节时 `@__x64_smc` trap；
 - `dlopen` 是闭集，失败返回 0 + `dlerror`；模块元数据与导出表由提升器发射。
   细节见 `docs/m2-design.md` 与 `docs/semantics.md` §12。
+
+### 2.3 M3 已实现形态（as built）
+
+M3（`0.4.0-m3`）把“能跑”补成“能交付”，但**没有改任何 guest 语义**：M1 的窗口/trap/
+syscall 与 M2 的多模块/重定位/闭集 `dlopen`/SMC 全部保留。冻结契约是
+`docs/m3-design.md`；实现分成三块：
+
+- **公开面在 JS，不在 wasm 里**。wasm 仍只导出 `_start` 与 memory，另加
+  ABI 3 的三个诊断/版本导出；Node/browser 的 API 不进入客户机 ABI。
+  `js/api.mjs` 是公开入口（`createRuntime`、`createWorkerRuntime`、两个
+  Worker 工厂、`workerUrl`、三个错误类）；`js/core.mjs` 是 DOM-free/
+  Node-free 核心（选项校验、wasm 读取、run 循环、sink/捕获）；
+  `js/node-api.mjs` 只在 Node 主线程惰性加载 `node:fs`/worker_threads；
+  `js/worker-api.mjs` 与 `js/worker-host.mjs` 是同一协议的两端；
+  `js/cache.mjs` 是显式 Node wasm 缓存；`js/errors.mjs` 负责 trap 记录与
+  面板。`wasm/host-node.mjs`、`wasm/host-worker.mjs` 保留为只 re-export 的
+  兼容 shim。
+- **ABI 3 只加三件与 guest 有关的事**：`@_start` 的硬编码 `rsp` 换成
+  `call i64 @x64_init_stack()`（Linux 形状的 argv/env 初始栈，没有
+  argv/env 时返回 M2 常量且不写字节）；运行时写 144 字节冻结 trap 记录并
+  导出 `x64_last_trap`/`x64_last_trap_module`/`x64_last_trap_offset`；提升器
+  发射 `@x64_program_abi()`（返回 3）与 `@x64_diag_fn_*` 诊断函数表。宿主在
+  `_start` 前比较 `x64_program_abi`/`x64_runtime_abi`，2/2、2/3、3/3 允许，
+  3/2 及其它组合是 `X64HostError(code='abi')`。
+- **宿主层是流式、可取消、可缓存的两级结构**：`createRuntime` 一次性快照
+  argv/env，`run()` 把每次 guest write 变成一次 sink 调用并同时捕获
+  （`captureLimit`），`maxOutputBytes` 是硬闸；`signal`/`timeoutMs` 在主线程
+  只在 host import 边界检查，Worker 则 `terminate()` 硬终止。Worker 协议
+  只有 `run`/`dispose`/`stdout`/`stderr`/`exit`/`error` 六种消息，字节转移、
+  无共享内存；Node 与浏览器共用同一份核心与同一组字节结果。
+- **缓存与诊断是产品能力，不是语义捷径**：CLI 的 lift 缓存键由 build-id
+  （或文件 SHA-256）+ 提升选项 + 工具版本组成，写 manifest 并校验 IR 的
+  SHA-256；Node wasm 缓存只在显式 `cacheDir` 下启用；浏览器 Cache API
+  **未实现**（进程内 Map 而已）。`--notice` 输出 MIT 来源/限制/不绕过授权
+  的声明；`X64TrapError` 把 `where`/`reason`/`bytes`/`symbol`/`module`/
+  `offset` 暴露给 JS，同时 stderr 的 M1/M2 稳定行逐字节不变。
+- **验收**：M3 的窄测（`tests/m3_*.sh`）覆盖 ABI 3、API、流式、Worker、
+  Chromium 一致性、两级缓存和 `--notice`；`tests/run.sh` 的 L20–L36 与末行
+  `PASS: x64lang M3` 由 M3-A 接入，**尚未落地**，在那之前门禁仍是
+  `PASS: x64lang M2`。
 
 ## 3. 状态模型
 
@@ -119,6 +160,11 @@ M2 把 §2.1 的“入口 + 直接 call 闭包”扩成**一个程序 = 一个 L
   `@x64_check_range(i64, i64)`（`len == 0` 合法）。布局常量以
   `@x64_*_base` 与 `@x64_*_size` 全局发射，运行时读它们而不是重复数字。越界是
   **被诊断的 trap**，不是宿主段错误。
+- **初始栈（M3）**：`@_start` 不再把 `rsp` 写死，而是 `call i64
+  @x64_init_stack()`。运行时有 argv/env 时按 Linux 形状写 `argc`/`argv`/
+  `envp` 与四个固定 auxv 项并返回对齐后的新 `rsp`；没有 argv/env 时返回
+  M2 常量 `x64_stack_base + x64_stack_size` 且不写任何栈字节。M3 的进程
+  接口因此是**显式 opt-in**，旧夹具输出逐字节不变。
 
 客户机内存是**外部可变**的（运行时、未来的 `dlopen`/JIT 都可能改它），
 所以每一处客户机 load/store 都是 `load volatile`/`store volatile`，这是
@@ -191,10 +237,26 @@ M2 把 §2.1 的“入口 + 直接 call 闭包”扩成**一个程序 = 一个 L
   失去“按模块定位故障”的能力。
 - 所有诊断都过 `x64.diag`，格式统一：
   `unsupported opcode at 0x0000000000401000 [06]`、
-  `call target is not a lifted function entry at 0x… [e8 …]`。
+  `call target is not a lifted function entry at 0x… [e8 …]`。M3 起 badop
+  追加 ` in <symbol>`（既有 grep 只匹配地址与字节，不受影响）。
+- **M3 的结构化 trap（as built）**：运行时在 `__x64_trap`/`__x64_bad_addr`/
+  `__x64_smc` 里填一份 144 字节冻结记录（magic/version/kind/where/addr/
+  value/nbytes/name_len/bytes[16]/name[64]），由 `x64_last_trap()` 返回宿主
+  指针，另有两个标量 `x64_last_trap_module()`/`x64_last_trap_offset()`；
+  提升器发射 `@x64_diag_fn_{count,addr,size,name}` 供运行时查函数名。
+  JS 用 `X64TrapError` 暴露 `kind`/`where`/`reason`/`addr`/`value`/`bytes`/
+  `symbol`/`module`/`offset`/`exitCode` 与多行 `panel`。stderr 的 M1/M2
+  稳定行**不追加**字节/符号，避免既有逐字节比较变红。
+- **M3 的宿主错误**：`X64HostError` 覆盖“不是 guest 自己退出”的失败，
+  `code` 是 `options/wasm/link/host/worker/aborted/timeout/budget/cache/abi/
+  disposed` 之一；`X64Exit` 仍是 guest `exit` 的内部异常。CLI 的 `--notice`
+  打印 MIT 来源/限制/不绕过授权的声明并退出 0；`--help` 列出 `--notice`、
+  `--cache-dir`、`--no-cache`。
 - CLI 的 `--dump-ir` 把成功提升的 IR 打到 stdout；`--stats` 在 stderr 打
   `x64lang: stats functions=N instructions=M syscalls=K traps=T modules=N
   relocs=R exports=E dispatcher=D`。失败不打印 stats，也不写输出文件。
+  M3 的缓存启用时追加 `cache=miss|hit|corrupt` 与 `build_id=...`；不用缓存
+  时这一行与 M2 逐字节一致。
 - 可失败函数**不返回聚合**（见 `docs/coding-style.md` 的 c6c 规避一节），
   用出参 + `T!error`。
 - CLI 只在整份提升成功后才写文件：失败的提升不会留下半个 `.ll`。
@@ -293,7 +355,7 @@ GOT 的**数据形状**仍然保留（§7.2 的那半句成立），只是 PLT �
    `goto`/`return`，否则编译直接报错。
 4. **`-test` 的注册表固定为 512 项**，而 `import` 会文本重放依赖闭包的测试
    块。`x64.lift` 因此不再直接 import `decode`/`ir`（经 `machine`/`lower` 间接
-   内联）；M2 起测试改为逐模块调用 `c6c -test`（9 个模块 620 test(s)），避免
+   内联）；M2 起测试改为逐模块调用 `c6c -test`，避免
    一个进程超过 512 项被静默截断。完整命令与计数见 `tests/run.sh` 与
    `docs/m1-design.md` §11。
 
@@ -306,7 +368,7 @@ GOT 的**数据形状**仍然保留（§7.2 的那半句成立），只是 PLT �
 
 | 规范条目 | 落地方式 |
 | --- | --- |
-| §1.1 一个文件一个模块、模块名=路径 | 9 个 `module x64.*` 文件 |
+| §1.1 一个文件一个模块、模块名=路径 | 9 个 `module x64.*` 文件加 `module hash` |
 | §1.2 文件头 SPDX + 路径 | 每个 `.c6` 前两行固定为 SPDX 与 `src/… — 用途` |
 | §3 行宽 ≤ 100 | `awk 'length > 100'` 在 `src/` 下为 0 行 |
 | §4 显式宽度整数 | `u8/u16/u32/u64/i64/bool`，地址/偏移一律 `u64` |
@@ -318,7 +380,7 @@ GOT 的**数据形状**仍然保留（§7.2 的那半句成立），只是 PLT �
 | §9 注释解释语义 | 每条 flags/零扩展规则都注明出处与边界 |
 | §10 IR 确定性、显式状态、flags | `%x64.state`、ZF/SF/CF/OF/PF 显式；符号顺序 = 地址顺序 |
 | §10 函数命名 `x64_<addr>_<name>` | 单模块 `x64_<addr>_<name>` / 多模块 `x64_m<id>_*` |
-| §11 每个模块至少一个测试 | 9 个模块 620 test(s)（逐模块 `c6c -test`） |
+| §11 每个模块至少一个测试 | `x64.*` 的 9 个模块加 `hash`，逐模块 `c6c -test` |
 | §12 只读输入、限制规模 | `FILE_MAX`/`PHDR_MAX`/`SHDR_MAX`/`SYM_MAX` 等上限全部显式 |
 
 仍存在的偏差只有两处，都是**有意记录**而不是遗漏：`call`/`ret` 不压客户机

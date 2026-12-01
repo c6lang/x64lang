@@ -18,8 +18,8 @@
 | --- | --- | --- |
 | M0 静态单模块前端 | **已完成**（提交 `4dd9e6d`） | `PASS: x64lang M0` |
 | M1 wasm-linux 静态多函数 + syscall runtime | **已完成**（`ef3c283`） | `PASS: x64lang M1` |
-| M2 多模块 / DSO / 重定位 / 间接控制流 | 设计完成（`34628a2`），实施未开始 | `PASS: x64lang M2` |
-| M3 浏览器/Node 产品化（npm/API/诊断） | 未开始 | `PASS: x64lang M3` |
+| M2 多模块 / DSO / 重定位 / 间接控制流 | **已完成**（`745f8ee`、`46df8e8`、`d5a699a`） | `PASS: x64lang M2` |
+| M3 浏览器/Node 产品化（npm/API/诊断） | 工程表面已完成（`0.4.0-m3`）；总门禁待 M3-A | `PASS: x64lang M3` |
 | M4 ARM64 / RISC-V 后端 | 未开始（环境允许时做） | `PASS: x64lang M4` |
 
 ## M1 — wasm-linux 静态多函数 + syscall runtime
@@ -114,13 +114,13 @@
   PASS 行与 `./tests/insns.sh` 的记录数不变。`decode()` 的 541 行分发表最后评估，
   需要单独的行为不变证明。
 
-## M3 — 浏览器/Node 产品化（设计已冻结：`docs/m3-design.md`，1990 行，任务卡 §10）
+## M3 — 浏览器/Node 产品化（设计已冻结：`docs/m3-design.md`，任务卡 §10）
 
 > 一句话：一个 wasm 模块 + 十个宿主 import + 零依赖 ESM 包；`argv`/`env` 走
 > Linux 形状初始栈，trap 走结构化记录，缓存只认 build-id + 提升选项 + 工具版本。
 > M3 不新增指令语义，不做运行时重提升/解释器/TLS/线程/信号/任意 `dlopen`。
 > ABI 3 的降级规则是硬契约：没有 `argv`/`env` 时 `x64_init_stack()` 返回 M2 常量，
-> M1/M2 夹具逐字节不变。
+> M1/M2 夹具逐字节不变。工程表面已按 `0.4.0-m3` 完成；总门禁见 M3-A。
 
 - [x] **M3-0 SHA-256 与 build-id**（`a80527e`）：`src/hash.c6` 的 SHA-256
   （5 个 test block：NIST 空串/abc/56 字节/1,000,000 a、55–65 边界、分块、
@@ -143,23 +143,50 @@
 - [x] **M3-4 流式、上限与取消**（`2a52ad8`）：一次写入一次 sink、异步
   sink 按序等待、捕获/截断、`maxOutputBytes` 硬闸、`AbortSignal`/`timeoutMs`
   协作取消；`tests/m3_stream.sh` 49 项检查。
-- [ ] **M3-5a Worker 协议与 Node**：`js/worker-api.mjs`、`js/worker-host.mjs`、
-  Node 工厂与 `tests/m3_worker.sh`；旧 `wasm/host-worker.mjs` 变 shim。
-- [ ] **M3-5b 浏览器/CDP**：`tests/serve.mjs`、`tests/browser-runner.*`、
-  `tests/m3_chromium*`、Chromium/Node 一致性。
+- [x] **M3-5a Worker 协议与 Node**（`2184fcd`）：`js/worker-api.mjs`、
+  `js/worker-host.mjs`、Node 工厂、协议/错误序列化、生命周期与取消；
+  旧 `wasm/host-worker.mjs` 变 shim；`tests/m3_worker.sh` 与
+  `tests/worker_parity.mjs` 覆盖主线程/Worker 一致性与硬终止。
+- [x] **M3-5b 浏览器/CDP**（`3334618`）：`tests/serve.mjs`、
+  `tests/browser-runner.*`、`tests/m3_chromium*`；Chromium 可用时比较
+  Chromium Worker 与 Node 的退出码及 stdout/stderr 字节，缺失时 skip。
 - [x] **M3-6a CLI `--notice`/版本**（`feee48d`）：`--notice` 精确文案、
   `--help`、`0.4.0-m3`；`tests/m3_notice.sh`。缓存半见 M3-6b。
 - [x] **M3-6b lift 缓存**（`68bf86f`）：`--cache-dir`/`--no-cache`、
   build-id/SHA 键、manifest/原子写/损坏处理、stats `cache=`；
   `tests/m3_cache.sh` 61 ok。
-- [ ] **M3-6c Node wasm 缓存**：`js/cache.mjs`、`cacheDir` 下的 wasm
-  条目与 `cache='hit|miss|corrupt'`；预算/冷启动测量。
-- [ ] **M3-7 文档同步**：README、`docs/wasm.md`（十个 import、ABI 3、
-  新协议）、`docs/design.md`/`docs/product.md` 的 M3 口径、`TODO.md`、
-  `docs/roadmap.md`；`bash tests/m3_docs.sh`。
+- [x] **M3-6c Node wasm 缓存**（`f4454bd`）：`js/cache.mjs`、`cacheDir` 下的
+  wasm 条目（`cache='hit|miss|corrupt'`）、显式启用与写入失败只告警；
+  `tests/m3_wasm_cache.sh` 的 cache 腿，预算腿见 M3-A 的 `tests/budget.mjs`。
+- [x] **M3-7 文档同步**：README、`docs/wasm.md`（十个 import、ABI 3、
+  Worker/流式协议）、`docs/design.md`/`docs/product.md` 的 M3 口径、
+  `TODO.md`、`docs/roadmap.md`；新增 `tests/m3_docs.sh`（链接/版本/ABI/
+  Worker/禁止过时说法/行宽）。
 - [ ] **M3-A 门禁与预算**：`tests/run.sh` 接 L20–L36、`PASS: x64lang M3`、
   fixtures/expected、`tests/budget.mjs`、TMPDIR、skip 计数；末行
-  `PASS: x64lang M3`。
+  `PASS: x64lang M3`。**未完成**：当前 `tests/run.sh` 仍以
+  `PASS: x64lang M2` 结束（M3-A 正在并行接入中）。
+
+### M3 剩余 / 限制（不伪造完成）
+
+1. **M3-A 总门禁未落地**：`tests/run.sh` 的 L20–L36 与末行
+   `PASS: x64lang M3` 还没提交；当前门禁仍是 `PASS: x64lang M2`。窄测
+   `tests/m3_*.sh` 通过不等于总门禁通过。
+2. **浏览器 Cache API 未实现**：wasm 缓存只在 Node 且显式 `cacheDir` 时启用；
+   浏览器只有进程内 `Map`，字节/`Module` 输入永远 `cache='off'`，也不缓存
+   编译后的 `WebAssembly.Module`。
+3. **Node-worker 冷启动预算未断言**：`tests/budget.mjs` 对四个 `.wasm` 体积与
+   主线程冷启动（1 warmup + 5 次中位数）做硬闸；§7.8 的 Node Worker
+   `startup+hello ≤ 500 ms` 仍只是文档预算。
+4. **S-1 结构拆分未做**：`src/x64/lift.c6`、`link.c6`、`elf.c6` 仍超过
+   `docs/coding-style.md` §1.3 的 2000 行硬上限；拆分是行为不变的独立提交，
+   不计入 M3 验收。
+5. **M4 交叉工具链不可用**：本环境没有 aarch64/riscv64 交叉编译器与
+   qemu-user，M4 只能记录为环境阻塞，不能伪造矩阵。
+6. **明确不承诺**：任意新 `.so` 的运行时 `dlopen`、重提升/JIT/解释器、
+   TLS/IFUNC/`DT_RELR`/线程/信号/`fork`/`exec`/guest 信号、真实 libc
+   userland、`musttail`、浏览器端编译；`timeoutMs`/AbortSignal 在主线程是
+   协作式的。
 
 ## M4 — ARM64 / RISC-V（M2 稳定后，环境允许时）
 
@@ -171,15 +198,15 @@
 
 ## 当前轮次
 
-- 轮次 1：M1-0 / M1-1 / M1-4+M1-5 并行 —— 已完成并提交。
-- 轮次 2：M1-2 与 M1-3 并行 —— M1-2 已验收提交；M1-3 进行中。
-- 轮次 3：M1-6 CLI —— 已验收提交（`875e4de`）。
-- 轮次 4：M1-7 测试整合 → M1-8 文档 → M1-9/M1-10 语义与解码补齐 → M1 总验收 —— 已完成。
-- 轮次 5：M2 波次 0（M2-0、M2-1、M2-7）已提交；M2-3 已提交；期间修复了
-  c6c 512 槽测试注册表饱和（`tests/run.sh` 改为逐模块 `-test`）并补了可选
-  `c6c.yaml`。当前在做 M2-2 链接器。
-- 之后：M2 波次 1（M2-2 link + M2-3 machine）→ 波次 2（M2-4 lift + M2-5 lower）→
-  波次 3/4/5/6（CLI、夹具测试、文档、总验收）。
+- 轮次 1–4：M1 全部分卡与总验收 —— 已完成（历史记录见上）。
+- 轮次 5：M2 波次 0–6（解码器、ELF 动态段、链接器、lifter、lower、CLI、
+  runtime、夹具/测试、总验收）—— 已完成（`PASS: x64lang M2`）。
+- 轮次 6（M3）：M3-0 `a80527e`、M3-1 `a3586d7`、M3-2 `97b692e`、
+  M3-3 `2fac0b8`/`c229025`、M3-4 `2a52ad8`、M3-5a `2184fcd`、
+  M3-5b `3334618`、M3-6a `feee48d`、M3-6b `68bf86f`、M3-6c `f4454bd`、
+  M3-7（本次文档 + `tests/m3_docs.sh`）—— 已提交/进行中。
+- 下一步：M3-A 接入 `tests/run.sh` 的 L20–L36、`tests/budget.mjs` 与
+  `PASS: x64lang M3`；之后是 S-1 结构拆分与 M4（仅在交叉工具链可用时）。
 
 ## 已知风险（摘要，详见 `docs/m1-design.md` §10）
 

@@ -16,9 +16,68 @@ graph, the CPU state, guest memory and the syscall ABI — it is not a text
 parser. Everything it cannot prove is a **hard error with the guest address and
 the raw bytes**, never a silent guess.
 
-## Status — M2 done (multi-DSO, closed-set dlopen, SMC trap)
+## Status — M3 surface implemented (`0.4.0-m3`)
 
-Implemented and tested today (binary version `0.3.0-m2`):
+M1 and M2 are implemented and tested: the multi-DSO program model, closed-set
+`dlopen`, the dispatcher and the SMC trap all work, and the wasm runtime is
+real code, not a test shim. **M3 adds the delivery surface** — a zero-dependency
+ESM package, a DOM-free core, a Worker protocol for Node and the browser, the
+Linux-shaped initial stack (ABI 3), structured traps with a diagnostic table,
+streaming capture/budgets/cancellation, `--notice`, and the lift/wasm caches.
+
+The **M3 acceptance gate has not landed yet**: card M3-A owns the
+`L20`–`L36` legs in `tests/run.sh` and the final `PASS: x64lang M3` line.
+Until that commit exists, `./tests/run.sh` still ends `PASS: x64lang M2`
+(172 ok, 0 FAIL, one explained skip). The narrow M3 tests listed below are the
+M3 evidence that exists today; no fake green log is published here.
+
+### What M3 adds
+
+- **Package surface** (`package.json`, `0.4.0-m3`): Node >= 20, ESM only,
+  zero runtime dependencies, MIT. Exports `.`, `./api`, `./worker`, `./core`
+  and `./package.json`. The package is `private: true` — this tree is packed
+  locally (`npm pack`) for verification, it is not published to npm.
+- **Main-thread API** (`js/api.mjs`): `createRuntime(options)` →
+  `{ run, dispose, argv, env }`; `run()` → `{ exitCode, stdoutBytes,
+  stderrBytes, error?, truncated, cache }`.
+- **Worker API** (`js/worker-api.mjs`, `js/worker-host.mjs`):
+  `createWorkerRuntime`, `createNodeWorkerFactory`,
+  `createBrowserWorkerFactory`, `workerUrl`; one message protocol, a lazily
+  created worker, hard termination for `AbortSignal`/`timeoutMs`, and **no
+  shared memory**.
+- **DOM-free core** (`js/core.mjs`): no `node:*` import and no
+  `process`/`Buffer`/DOM access. The Node adapter (`js/node-api.mjs`) loads
+  `node:fs`, the default stdin and the default worker factory only when the
+  Node main thread actually needs them. `wasm/host-node.mjs` and
+  `wasm/host-worker.mjs` remain as re-export shims for M1/M2 callers.
+- **ABI 3** (`wasm/x64_runtime.c` plus the lifter): the
+  `x64_program_abi()`/`x64_runtime_abi()` probes (both return 3),
+  `x64_init_stack()` for the Linux-shaped argv/env stack, a 144-byte frozen
+  trap record behind `x64_last_trap()` with `x64_last_trap_module()`/
+  `x64_last_trap_offset()`, and the `@x64_diag_fn_*` function table. Without
+  `argv`/`env` the initial `rsp` is the M2 constant and M1/M2 fixture output
+  is byte-identical.
+- **Ten host imports** under `env`: the six M1 imports (`fd_write`, `fd_read`,
+  `fd_close`, `clock_gettime`, `getpid`, `exit`) plus four process imports
+  (`argc`, `envc`, `arg`, `env`). The exact signatures are in
+  [`docs/wasm.md`](docs/wasm.md) §5.
+- **Errors and notice**: `X64TrapError` carries `kind`, `where`, `reason`,
+  `addr`, `value`, up to 16 instruction bytes, `symbol`, `module`, `offset`,
+  `exitCode` and a multi-line `panel`; `X64HostError` carries a stable `code`.
+  `x64lang --notice` prints the licensing/limits statement and exits 0.
+- **Caching**: the CLI lift cache (`--cache-dir`, `--no-cache`) keys on each
+  module's build-id (or file SHA-256), the lift options and the tool version;
+  the Node wasm cache is opt-in through `createRuntime({ cacheDir })`. The
+  browser Cache API is **not** implemented; a browser keeps only an in-process
+  map, and byte/`Module` inputs never touch a disk cache.
+- **Narrow M3 tests**: `tests/m3_hash.sh`, `tests/m3_args.sh`,
+  `tests/m3_panel.sh`, `tests/m3_api.sh`, `tests/m3_stream.sh`,
+  `tests/m3_worker.sh`, `tests/m3_chromium.sh` (headless Chromium; skips when
+  the browser is absent), `tests/m3_cache.sh`, `tests/m3_wasm_cache.sh`,
+  `tests/m3_notice.sh` and `tests/m3_docs.sh`. They are offline and
+  deterministic; the Chromium leg only connects to `127.0.0.1`.
+
+### M1/M2 base (unchanged by M3)
 
 - **Program model**: one program = N modules (the main executable, every
   `DT_NEEDED` DSO, and any `--lib` input), all known at lift time and emitted
@@ -47,36 +106,44 @@ Implemented and tested today (binary version `0.3.0-m2`):
   `%x64.state`/ZF/SF/CF/OF/PF, four guest windows, the 11-syscall runtime
   (`read`, `write`, `writev`, `close`, `brk`, `mmap`, `munmap`,
   `clock_gettime`, `getpid`, `exit`, `exit_group`), deterministic IR, and
-  native/wasm32 differential tests. M2 extends it; it does not rewrite it.
-- `./tests/run.sh` ends `PASS: x64lang M2` (172 ok, 0 FAIL; one skip: the
-  `dlopen` fixture has no native reference because its `dl*` symbols stay
-  undefined for the runtime trampolines, while lifted-native and wasm32 both
-  exit 42). `tests/insns.sh` passes its 59 records, `tests/m2_runtime.sh`
-  passes 29 checks, and the 9-module C6 suite runs 620 tests with 0 failures.
+  native/wasm32 differential tests.
 
-Not implemented yet (each limit is an error or a trap, never a silent guess):
+## What M3 does not do
 
-- runtime re-lifting, JIT, checkpoint/resume, and interpreter fallback: SMC
-  writes and unknown indirect targets trap (exit 132); they are not re-lifted;
-- arbitrary `dlopen`: only lift-time inputs are loadable, `dlclose` is
+Each limit is an error or a trap, never a silent guess:
+
+- **No interpreter, JIT or runtime re-lifting.** Self-modifying code is a
+  diagnosed trap (exit 132); an unknown indirect target is reason 4 (exit 132).
+  There is no checkpoint/resume protocol.
+- **No arbitrary `dlopen`.** Only lift-time inputs are loadable; `dlclose` is
   NODELETE (no unmap, no fini, no data reset), binding is immediate, and there
-  is no lazy binding or PLT lifting;
-- TLS (`%fs`, `TPOFF*`/`TLSGD`/`TLSDESC`), IFUNC, `DT_RELR` (a typed link
-  error with relink advice), `DT_REL`, `TEXTREL`, `DT_SYMBOLIC`, symbol
-  versions, `mprotect`/RELRO, threads, signals, `fork`/`exec`, and guest
-  argv/env;
-- 32-bit wasm pointer windows: the guest can only address the image (≤ 8 MiB
-  per module, ≤ 16 modules), the 64 KiB stack, the 4 MiB heap, the 16 MiB
-  mmap window, the 64 KiB rt window, and the module slots under `0x10000000`;
-  there is no general 64-bit address space;
-- only those 11 syscalls; no open/stat/socket, and no `errno` (there is no
-  TLS);
-- integer subset only: no `adc`/`sbb`, general 16-bit (`0x66`) operands,
-  x87/SSE/AVX/MMX, string ops, `loop`/`jrcxz`, or atomics;
-- `call`/`ret` stay flattened onto LLVM calls (no guest return address), the
-  `rcx`/`r11` clobber after `syscall` is not modelled, and `AF` is not updated;
-- `jmp rel32` into the middle of another lifted function is a lift-time error,
-  and a `foo@plt` address used as a function pointer is not dispatcher-known.
+  is no lazy binding or PLT lifting.
+- **No TLS, IFUNC, `DT_RELR`, `DT_REL`, `TEXTREL`, `DT_SYMBOLIC`, symbol
+  versions, `mprotect`/RELRO, threads, signals, `fork`/`exec`, guest signals or
+  guest `errno`.** `AbortSignal`/`timeoutMs` are host cancellation, not
+  signals; on the main thread they are cooperative (checked at host import
+  boundaries), and only a worker run is hard-terminated.
+- **No general 64-bit address space.** wasm32 can address only the module
+  windows (≤ 8 MiB each, ≤ 16 modules), the 64 KiB stack, the 4 MiB heap, the
+  16 MiB mmap window and the 64 KiB rt window.
+- **Only the 11 syscalls above.** No `open`/`stat`/socket, no file mappings,
+  no `MAP_FIXED`, no partial `munmap`.
+- **Integer subset only.** No `adc`/`sbb`, general 16-bit (`0x66`) operands,
+  x87/SSE/AVX/MMX, string ops, `loop`/`jrcxz`, atomics or `musttail`.
+- **`call`/`ret` stay flattened** onto LLVM calls (no guest return address),
+  the `rcx`/`r11` clobber after `syscall` is not modelled, and `AF` is not
+  updated.
+- **No browser Cache API and no persistent compiled `WebAssembly.Module`.**
+  The Node wasm cache is explicit (`cacheDir`) and Node-only; a browser uses
+  only an in-process map. `{ path }` is Node-only.
+- **No Node-worker cold-start budget assertion yet.** The main-thread cold
+  start and the four `.wasm` sizes are measured against the §7.8 hard budgets;
+  the worker startup number is a documented budget, not a test assertion.
+- **No aarch64/riscv64 cross toolchains in this environment**, so M4 stays
+  gated on toolchain availability (recorded as an environment blocker, never
+  faked).
+- Test time is offline: no network, and the browser leg binds only
+  `127.0.0.1`.
 
 ## Quick start
 
@@ -87,7 +154,7 @@ Not implemented yet (each limit is an error or a trap, never a silent guess):
 ./build/x64lang app --lib dist/libplug.so --lift-all -o app.ll
 ./scripts/build-wasm.sh app app.wasm --lib dist/libdep.so
 node tests/run_host.mjs app.wasm --expect-exit N
-./tests/run.sh                              # full M1 + M2 acceptance
+./tests/run.sh                              # M1 + M2 gate today; M3 gate after M3-A
 ./tests/insns.sh                            # instruction differential (59 records)
 ./tests/m2_runtime.sh                       # dlopen/SMC runtime self-check (29)
 for m in types diag elf link decode ir machine lower lift; do
@@ -101,11 +168,157 @@ done
 run one module per `c6c` process: c6c's test registry is a fixed 512-slot
 table, so one command over the whole import closure can silently drop tests.
 
+M3 test commands (each one is also a card gate):
+
+```sh
+for t in m3_hash m3_args m3_panel m3_api m3_stream m3_worker \
+         m3_chromium m3_cache m3_wasm_cache m3_notice m3_docs; do
+    flock /tmp/x64lang-verify.lock "tests/$t.sh" || exit 1
+done
+```
+
+Tests are serialised with `flock /tmp/x64lang-verify.lock` because compile and
+link steps share the build directory. `tests/m3_chromium.sh` prints `skip:` and
+still passes when Chromium is not installed; missing `gcc`/`clang` is a hard
+failure, not a skip.
+
+## Install and import
+
+The repository is the package. `npm pack` produces a zero-dependency tarball;
+unpack it and import the subpaths (Node >= 20, ESM only):
+
+```js
+import { createRuntime, X64TrapError } from 'x64lang/api';
+import {
+    createWorkerRuntime,
+    createNodeWorkerFactory,
+    createBrowserWorkerFactory,
+    workerUrl,
+} from 'x64lang/api';
+```
+
+`x64lang` (the root export) re-exports the same public surface. `x64lang/core`
+exposes the DOM-free validation/run helpers for adapters; `x64lang/worker` is
+the worker-side entry (`createWorkerHost`). The package does not publish to
+npm from this tree (`private: true`), so the relative paths
+(`./js/api.mjs`, `./wasm/host-node.mjs`) used by the tests keep working
+unchanged.
+
+## Main-thread API
+
+```js
+import { createRuntime } from 'x64lang/api';
+
+const runtime = await createRuntime({
+    wasm: { path: 'build/app.wasm' },   // Node only; bytes/Module also work
+    argv: ['app', '--flag'],            // turns on the process interface
+    env: { LANG: 'C' },
+    stdin: 'ping\n',                    // Uint8Array/ArrayBuffer/string/null
+    stdout: (bytes) => process.stdout.write(bytes),
+    stderr: (bytes) => process.stderr.write(bytes),
+    captureLimit: 8 * 1024 * 1024,      // per stream, default 8 MiB
+    maxOutputBytes: 64 * 1024 * 1024,   // stdout+stderr, default 64 MiB
+    signal: AbortSignal.timeout(5000),
+});
+const result = await runtime.run();
+console.log(result.exitCode, result.cache);
+if (result.error) console.error(result.error.panel);
+```
+
+- `wasm` accepts a `WebAssembly.Module`, an `ArrayBuffer`/view, `{ bytes }`,
+  `{ path }` (Node) or `{ url }` (platform `fetch`). A bad or missing input
+  rejects with `X64HostError` (`code: 'options'`/`'wasm'`) before anything is
+  instantiated.
+- `argv`/`env` are snapshotted and frozen by `createRuntime`; passing either
+  one enters **process mode**. Omitting both keeps the M2 constant `rsp`, so
+  old artifacts and fixtures are unchanged. Limits: `argv` 1..256 entries
+  (at most 8192 UTF-8 bytes each), `env` 0..256 entries, 49152 bytes total;
+  overflow is a hard error, never a truncation.
+- `stdin` is injected bytes or a UTF-8 string; `null`/omitted means the host
+  stdin (`fs.readSync(0)` on the Node main thread, immediate EOF in a
+  worker/browser). `read()` never blocks the event loop.
+- `stdout`/`stderr` accept a function or `{ write(bytes) }`. One guest `write`
+  is one sink call; async sinks are awaited in guest order before `run()`
+  resolves. A `false` return from a Node `Writable` is ignored — no backpressure
+  is modelled — and a throwing sink gives the guest `-EIO` while the run keeps
+  the first sink error. Every stream is also captured, up to `captureLimit`;
+  beyond that only the copy truncates (`truncated.*`), the stream continues.
+- `maxOutputBytes` is the only hard output gate: the chunk that would cross it
+  is not delivered and the run resolves with `exitCode: 1` and
+  `error.code: 'budget'`.
+- `run()` is single-use. `dispose()` is idempotent; a later `run()` fails with
+  `code: 'disposed'`. A trap resolves with `exitCode: 132` (or 134) and an
+  `X64TrapError`; a normal `exit` has no `error`.
+- `timeoutMs` (1..3600000, omitted means none) and `signal` are **host**
+  cancellations. On the main thread they are noticed at the next host import
+  (fd read/write/close, clock, exit, argv/env), so a synthetic wasm loop that
+  never calls an import cannot be preempted. In a worker they terminate it.
+
+## Worker API
+
+```js
+import {
+    createWorkerRuntime, createNodeWorkerFactory, workerUrl,
+} from 'x64lang/api';
+
+const runtime = await createWorkerRuntime({
+    wasm: new Uint8Array(wasmBytes),   // bytes or WebAssembly.Module
+    argv: ['app', 'alpha'],
+    env: { FOO: 'bar' },
+    stdin: 'ping\n',
+    workerFactory: await createNodeWorkerFactory(),  // default on Node
+    timeoutMs: 30000,
+});
+const { exitCode, stdoutBytes, error } = await runtime.run();
+await runtime.dispose();
+```
+
+- On Node, `createWorkerRuntime` can use its default `worker_threads` factory;
+  `createNodeWorkerFactory()` returns the same factory explicitly. In a
+  browser, pass `workerFactory: createBrowserWorkerFactory(workerUrl)` or
+  `workerUrl`. A browser module worker must be same-origin and served as
+  `text/javascript`; `file://` does not work.
+- The factory is called lazily on the first `run()`. `run()` is single-use and
+  `dispose()` is idempotent. An abort or timeout hard-terminates the worker
+  (a worker cannot cooperatively interrupt synchronous wasm).
+- `wasm` must be bytes or a `Module`: a worker does not read files or fetch
+  URLs, so read `{ path }`/`{ url }` first on the calling thread. `stdin` is
+  copied unless `transferStdin: true`; `stdout`/`stderr` chunks are
+  transferred one message per guest write.
+- The terminal message is exactly one `exit` or `error`; the protocol carries
+  an `id` (currently always 1), but there is no `SharedArrayBuffer` and no
+  shared memory. Types: `types/worker.d.ts`.
+
+## Errors and `--notice`
+
+```js
+import { X64Exit, X64TrapError, X64HostError } from 'x64lang/api';
+```
+
+- `X64Exit` is the internal guest-exit exception (`code & 0xff`); `run()`
+  converts it to a status. It stays exported for M1/M2 callers.
+- `X64TrapError` is produced only on the trap paths. Its `panel` is the exact
+  multi-line diagnostic; `message` is its first line. Example:
+
+  ```text
+  X64TrapError: undefined instruction at 0x0000000000401000 (reason 3)
+    bytes  0f 0b
+    symbol _start (module badop, offset 0x0)
+    exit   132
+  ```
+
+- `X64HostError.code` is one of `options`, `wasm`, `link`, `host`, `worker`,
+  `aborted`, `timeout`, `budget`, `cache`, `abi`, `disposed`.
+- `x64lang --notice` prints the frontend license, the translation-is-not-
+  relicensing stance, the M3 limits and the no-authorization-bypass statement,
+  then exits 0. It needs no input file and writes no output. `--help` lists
+  `--notice`, `--cache-dir` and `--no-cache`.
+
 ## CLI
 
 ```sh
 $ ./build/x64lang --version
-x64lang 0.3.0-m2
+x64lang 0.4.0-m3
 
 $ ./build/x64lang main_add --lib libadd.so --dump-symbols
 [main_add] image base=0x0000000000000000 size=0x5000 entry=0x0000000000001020 ...
@@ -132,13 +345,43 @@ more than one module; `--stats` reports `functions`, `instructions`,
 count of `@__x64_call`). A failed lift never leaves a half-written `.ll`
 behind; errors print `x64lang: <message>` on stderr with exit code 1 (input
 error) or 2 (usage error), and a guest trap exits 132 (134 for a bad address).
-The `inspect`/`build`/`verify` subcommands described in `docs/product.md` are
-the product surface of M3, not of today's binary.
+
+The CLI lifts only; it does **not** run the guest. `inspect`/`build`/`verify`
+subcommands remain product targets of a later release, not part of M3. The
+runtime ABI 3 symbols are emitted into the `.ll`/`.wasm`, and
+`scripts/build-wasm.sh` exports the runtime probes and diagnostics tables the
+Node/browser API needs.
+
+### Lift cache and Node wasm cache
+
+- `--cache-dir <dir>` enables the lift cache: `<dir>/lift/<key>.ll` plus a
+  line-oriented `.manifest`. The key is SHA-256 of `x64lang-cache-v1`,
+  `tool=0.4.0-m3`, `abi=3`, each module's `build-id:<hex>` (or
+  `sha256:<hex>` when the ELF has no build-id), and `lift_all=<0|1>`. A hit
+  prints `cache=hit` (plus `build_id=` on `--stats`) and reuses the IR; a
+  missing entry is `cache=miss`; a damaged entry is deleted, re-lifted and
+  reported as `cache=corrupt`.
+- `--no-cache` never reads, writes or deletes a lift-cache entry and adds no
+  `cache=` field to stats. The cache is off by default; there is no implicit
+  cache directory and no `X64LANG_CACHE_DIR` fallback in this tree.
+- `createRuntime({ wasm: { path } | { url }, cacheDir })` (Node only) enables
+  the **wasm** cache: `<cacheDir>/wasm/<sha256>.wasm` plus a four-line
+  manifest. `RunResult.cache` reports `'off' | 'miss' | 'hit' | 'corrupt'`.
+  Byte and `Module` inputs have no artifact to cache and stay `'off'`; a
+  browser rejects `cacheDir` as an options error. A cache write failure warns
+  once and never fails the run.
+
+Budgets (§7.8) are hard, measured by `tests/budget.mjs`: `hello.wasm` ≤ 8 KiB,
+`m2/main_add.wasm` ≤ 16 KiB, `m2/dlopen.wasm` and `multi.wasm` ≤ 32 KiB, the
+`npm pack` tarball ≤ 256 KiB, main-thread cold start (compile+run) ≤ 25 ms and
+Node worker startup+hello ≤ 500 ms. The worker number is not yet asserted by
+a test; the other numbers are.
 
 ## Layout
 
 ```text
 src/main.c6          CLI driver
+src/hash.c6          SHA-256 (build-id fallback, cache keys)
 src/x64/types.c6     fixed-width integers, GPR numbers, RFLAGS bits
 src/x64/diag.c6      diagnostics with guest address / bytes
 src/x64/elf.c6       ELF64 + dynamic-section reader (bounded, no execution)
@@ -147,17 +390,22 @@ src/x64/ir.c6        deterministic LLVM IR text buffer
 src/x64/machine.c6   lifter state, CPU-state/flags/memory IR helpers
 src/x64/lower.c6     per-instruction semantics
 src/x64/link.c6      module model: symbols, relocations, GOT/PLT, init order
-src/x64/lift.c6      seeds, CFG, multi-module IR emission
-wasm/x64_runtime.c   the syscall + dlopen + SMC runtime (wasm32 + native)
-wasm/host-node.mjs   Node host adapter
-wasm/host-worker.mjs browser Worker host adapter
+src/x64/lift.c6      seeds, CFG, multi-module IR emission, ABI 3 symbols
+wasm/x64_runtime.c   syscall + dlopen + SMC + ABI 3 runtime (wasm32 + native)
+js/api.mjs           public API: createRuntime, createWorkerRuntime
+js/core.mjs          DOM-free core: options, run loop, sinks, capture
+js/errors.mjs        X64Exit, X64TrapError, X64HostError, panel
+js/node-api.mjs      lazy Node helpers: fs stdin, worker factory, cacheDir
+js/worker-api.mjs    host-side worker runtime (isomorphic)
+js/worker-host.mjs   worker-side protocol entry (isomorphic)
+js/cache.mjs         Node wasm artifact cache helpers (isomorphic, lazy node:*)
+types/*.d.ts         public TypeScript declarations
+wasm/host-node.mjs   compatibility shim -> ../js/api.mjs
+wasm/host-worker.mjs compatibility shim -> ../js/worker-host.mjs
 scripts/build-wasm.sh  lift -> clang -> wasm-ld -> .wasm (+ sha256)
-tests/run.sh         the M1 + M2 acceptance test
-tests/insns.sh       the instruction differential (59 records)
-tests/m2_runtime.sh  dlopen/dlsym/dlclose/dlerror + SMC runtime self-check
-tests/wasm_runtime.sh runtime + Node host self-check (M1, mock module)
-tests/host_worker_smoke.mjs  Worker host self-check
-docs/                product, design, semantics, wasm, m1/m2-design, roadmap, ...
+tests/run.sh         the M1 + M2 acceptance gate (M3 gate after M3-A)
+tests/m3_*.sh        narrow M3 card tests
+docs/                product, design, semantics, wasm, m1/m2/m3-design, roadmap, ...
 ```
 
 Guest memory is a set of explicit windows (details in `docs/semantics.md` §6
@@ -175,21 +423,26 @@ and §12):
 ## Documentation
 
 - [`docs/product.md`](docs/product.md) — product definition, wasm-linux
-  vertical, milestones and gates.
-- [`docs/design.md`](docs/design.md) — frontend architecture and IR model; §7
-  keeps the M0 target text with the M2 as-built differences marked.
+  vertical, milestones, as-built M2/M3 surface and remaining product questions.
+- [`docs/design.md`](docs/design.md) — frontend architecture, IR model and the
+  M1/M2/M3 as-built shapes; §7 keeps the M0 target text with the M2
+  differences marked.
+- [`docs/m3-design.md`](docs/m3-design.md) — the frozen M3 engineering
+  contract: ABI 3, initial stack, package/API, Worker protocol, streaming,
+  traps/notice, caching/budgets and the L20–L36 test legs.
 - [`docs/m2-design.md`](docs/m2-design.md) — the frozen M2 engineering
   contract: modules, relocations, dispatcher, dlopen, SMC, tests.
 - [`docs/semantics.md`](docs/semantics.md) — the exact ISA subset, flag and
-  memory semantics, syscall contract, M2 program model, and every deliberate
+  memory semantics, syscall contract, program model, and every deliberate
   deviation.
-- [`docs/wasm.md`](docs/wasm.md) — the wasm runtime, host ABI, M2 services,
-  build pipeline and reproducibility contract.
+- [`docs/wasm.md`](docs/wasm.md) — the wasm runtime, ABI 3, the ten host
+  imports, Worker/streaming semantics, exit codes, build pipeline and limits.
 - [`docs/m1-design.md`](docs/m1-design.md) — the historical M1 contract and its
   as-built deviations.
 - [`docs/roadmap.md`](docs/roadmap.md) — M0 → M4 with acceptance criteria per
-  stage, wasm-linux first.
+  stage, wasm-linux first, and the honest M3 remaining list.
 - [`docs/coding-style.md`](docs/coding-style.md) — mandatory C6 rules.
+- [`TODO.md`](TODO.md) — the execution checklist with card commit hashes.
 
 ## Copyright and licenses
 
@@ -197,7 +450,7 @@ Translation does not change copyright ownership. A translated binary is
 another representation of the original work and remains subject to the
 original software's license. x64lang is a tool, not a license bypass: users
 are responsible for having the right to translate and distribute the input
-binary. The frontend's own license is not declared yet; it must land in `LICENSE`
-before the first release, and third-party notices belong in `NOTICE`. No
-third-party lifter code (in particular no AGPL McSema/RetDec/Remill code) is
-copied into this repository; only public ISA documentation is referenced.
+binary. The frontend's own license is MIT (see [`LICENSE`](LICENSE)); the
+`--notice` text and [`NOTICE`](NOTICE) state the same stance. No third-party
+lifter code (in particular no AGPL McSema/RetDec/Remill code) is copied into
+this repository; only public ISA documentation is referenced.
