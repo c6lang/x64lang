@@ -712,5 +712,6 @@ done
   主线程冷启动做硬闸；Node Worker 的 500 ms 只是文档预算，尚无测试腿。
 - `AbortSignal`/`timeoutMs` 在主线程是**协作式**的，只在 host import 边界
   检查；只有 Worker 会被硬终止。没有 POSIX 信号语义。
-- native 参考只支持 x86-64 Linux（其他后端属于 M4；本环境没有 aarch64/
-  riscv64 交叉工具链）。
+- native 参考可在 x86-64、aarch64 与 riscv64 上构建：`--target` 交给 clang +
+  `ld.lld`，M4 门禁用 qemu-user 运行并与 x86-64 逐字节比对。只覆盖小端
+  Linux；大端后端、未对齐原子与其它宿主未验证。

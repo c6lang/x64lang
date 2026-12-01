@@ -169,13 +169,14 @@ x64lang CLI（目标形态）
     选项 + 版本）与 Node wasm 缓存（显式 `cacheDir`）；
   - 离线窄测：`tests/m3_*.sh`，Chromium 缺失时 skip，存在但 CDP 失败是
     FAIL。
-- 总门禁：`tests/run.sh` L20–L36 + 末行 `PASS: x64lang M3`（M3-A
-  `0fc0105`）；本机 225 ok / 1 个有说明的 skip（M1/M2 172 ok，M3 53 ok /
-  0 skip），650 个 C6 单元测试 0 失败。
+- 总门禁：`tests/run.sh` L20–L38 + 末行 `PASS: x64lang M4`（M3-A
+  `0fc0105`、M4-3 `feaea5d`）；本机 227 ok / 1 个有说明的 skip（M1/M2 172、
+  M3 53、M4 2），688 个 C6 单元测试 0 失败。
 - 仍需完成/不承诺：
   - 浏览器 Cache API 未实现（只有进程内 Map）；Node-worker 冷启动预算
     尚未断言（`tests/budget.mjs` 只对 wasm 体积与主线程冷启动做硬闸）。
-  - `S-1` 文件规模拆分未做；M4 的 aarch64/riscv64 交叉工具链在本环境不可用。
+  - `S-1` 文件规模拆分未做；大端后端与未对齐原子未验证（M4 已覆盖小端
+    aarch64/riscv64）。
   - **不是安全边界**：运行时假设输入已授权，客户机代码的可信度由 wasm
     引擎隔离负责。
 - 产品动作（未完成）：真实客户 PoC、支持/SLA、定价与许可证选择。

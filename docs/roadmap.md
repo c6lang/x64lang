@@ -172,33 +172,42 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - M3 的窄测（`tests/m3_args.sh`、`m3_panel.sh`、`m3_api.sh`、`m3_stream.sh`、
   `m3_worker.sh`、`m3_chromium.sh`、`m3_cache.sh`、`m3_wasm_cache.sh`、
   `m3_notice.sh`、`m3_docs.sh`）离线可跑，均以各自的 `PASS:` 行结束。
-- **总门禁已落地**（M3-A，`0fc0105`）：L20–L36 已接进 `tests/run.sh`，末行是
-  `PASS: x64lang M3`；本机为 225 ok / 1 个有说明的 `dlopen` skip
+- **M3 门禁曾落地**（M3-A，`0fc0105`）：L20–L36 接进 `tests/run.sh` 时末行是
+  `PASS: x64lang M3`；当时为 225 ok / 1 个有说明的 `dlopen` skip
   （M1/M2 172 ok，M3 53 ok / 0 skip），650 个 C6 单元测试 0 失败，
   L25 是真实 Chromium parity。
-- 仍不在 M3 验收内（详见 `TODO.md` 的“M3 剩余/限制”）：浏览器 Cache API、
-  Node-worker 冷启动预算断言、S-1 文件规模拆分、M4 交叉工具链。
+- **M4 门禁已落地**（M4-1 `1c0d21d`、M4-2 `5f9af23`、M4-3 `feaea5d`）：
+  `tests/run.sh` 现在跑 L20–L38，末行是 `PASS: x64lang M4`；本机为 227 ok /
+  1 个有说明的 `dlopen` skip（M1/M2 172、M3 53、M4 2），688 个 C6 单元测试
+  0 失败。L37 `m4_cross.sh`（53 ok）与 L38 `m4_atomics.sh`（24 ok）分别在
+  x86-64、qemu-aarch64、qemu-riscv64、wasm32 上做逐字节差分。
+- 仍不在门禁内（详见 `TODO.md` 的“剩余 / 限制”）：浏览器 Cache API、
+  Node-worker 冷启动预算断言、S-1 文件规模拆分、大端后端与未对齐访存验证。
 - 已知限制与 M2 相同并加上 M3 的取舍：没有解释器/JIT/运行时重提升，SMC 是
   trap（132）；`dlopen` 闭集；没有 TLS/IFUNC/`DT_RELR`/线程/信号/`fork`/
   `exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
   协作式的，只在 host import 边界检查；没有真实 libc userland。
 
-## M4 — ARM64 及其它后端（后续）
+## M4 — ARM64 / RISC-V（已完成）
 
 范围：同一份 IR 在 aarch64/riscv64 上语义一致。
 
-要做：
+已完成：
 
-- `--target` 无关性验证：aarch64（qemu-user）、riscv64（qemu-user）比对；
-- 大端后端上的字节序（当前依赖宿主小端）；
-- 原子与内存序（`lock` 前缀、`xchg`、`mfence`）到 LLVM atomics 的映射；
-- 未对齐访问在不同后端上的语义差；
-- 每后端 CI 矩阵（编译 + 运行 + 与 native 结果比对）。
+- `--target` 无关性验证：`scripts/build-wasm.sh --native --target
+  aarch64-linux-gnu|riscv64-linux-gnu` 用 clang + `ld.lld` 交叉链接，qemu-user
+  运行；`tests/m4_cross.sh` 对 `hello`/`sumloop` 与 native/wasm32 逐字节比对
+  （M4-1，`1c0d21d`）。
+- 原子与内存序：`lock` 前缀（group-1 ALU、inc/dec、xchg）、隐式锁定 `xchg` 与
+  `mfence` 映射到 `atomicrmw … seq_cst` / `fence seq_cst`；`tests/m4_atomics.sh`
+  在四个后端与 native 逐字节一致（M4-2，`5f9af23`）。
+- 每后端编译 + 运行 + 差分矩阵已接进总门禁 L37/L38，末行
+  `PASS: x64lang M4`（M4-3，`feaea5d`）。
 
-验收：
+未验证（记录为限制，不伪造）：
 
-- `hello`、`sumloop` 与 M2 的夹具在 wasm32、aarch64、riscv64 上与 native 完全
-  一致；原子夹具在各后端通过。
+- 大端后端上的字节序（当前只覆盖小端 aarch64/riscv64）；
+- 未对齐访存在不同后端上的语义差；原子子集依赖自然对齐。
 
 ## 不在路线图上的事
 

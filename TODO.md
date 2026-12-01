@@ -20,7 +20,7 @@
 | M1 wasm-linux 静态多函数 + syscall runtime | **已完成**（`ef3c283`） | `PASS: x64lang M1` |
 | M2 多模块 / DSO / 重定位 / 间接控制流 | **已完成**（`745f8ee`、`46df8e8`、`d5a699a`） | `PASS: x64lang M2` |
 | M3 浏览器/Node 产品化（npm/API/诊断） | **已完成**（`0.4.0-m3`，M3-A `0fc0105`） | `PASS: x64lang M3` |
-| M4 ARM64 / RISC-V 后端 | 未开始（环境允许时做） | `PASS: x64lang M4` |
+| M4 ARM64 / RISC-V 后端 | **已完成**（M4-1/M4-2/M4-3，见下） | `PASS: x64lang M4` |
 
 ## M1 — wasm-linux 静态多函数 + syscall runtime
 
@@ -178,20 +178,33 @@
 3. **S-1 结构拆分未做**：`src/x64/lift.c6`、`link.c6`、`elf.c6` 仍超过
    `docs/coding-style.md` §1.3 的 2000 行硬上限；拆分是行为不变的独立提交，
    不计入 M3 验收。
-4. **M4 交叉工具链不可用**：本环境没有 aarch64/riscv64 交叉编译器与
-   qemu-user，M4 只能记录为环境阻塞，不能伪造矩阵。
+4. **M4 已完成，大端后端未验证**：clang `--target` + `ld.lld` 与
+   `qemu-aarch64`/`qemu-riscv64` 已覆盖小端 aarch64/riscv64；本环境没有大端
+   交叉后端，大端字节序与未对齐访存的差异只能记录为未验证，不伪造结果。
 5. **明确不承诺**：任意新 `.so` 的运行时 `dlopen`、重提升/JIT/解释器、
    TLS/IFUNC/`DT_RELR`/线程/信号/`fork`/`exec`/guest 信号、真实 libc
    userland、`musttail`、浏览器端编译；`timeoutMs`/AbortSignal 在主线程是
    协作式的。
 
-## M4 — ARM64 / RISC-V（M2 稳定后，环境允许时）
+## M4 — ARM64 / RISC-V（已完成）
 
-- [ ] `--target` 无关性：aarch64 / riscv64（qemu-user）与 native 比对。
-- [ ] 大端后端字节序、未对齐访问语义差异。
-- [ ] 原子/内存序（`lock` 前缀、`xchg`、`mfence`）映射到 LLVM atomics。
-- [ ] 每后端编译 + 运行 + 差分矩阵。
-- [ ] `PASS: x64lang M4`（无交叉工具链时记录为环境阻塞，不伪造）。
+- [x] **M4-1 交叉参考后端**（`1c0d21d`）：`wasm/x64_runtime.c` 按构建架构拆分
+  原生 host syscall（x86-64 `syscall`、aarch64 `svc #0`、riscv64 `ecall`，
+  generic 编号，其他架构 `#error`）；`scripts/build-wasm.sh --native` 新增
+  `--target <triple>`；`tests/m4_cross.sh` 在 x86-64、qemu-aarch64、
+  qemu-riscv64 与 wasm32 上对 `hello`/`sumloop` 做逐字节 stdout/status 差分，
+  并检查 ELF machine 与两次构建字节相同（53 ok）。
+- [x] **M4-2 原子子集**（`5f9af23`）：解码 `0xF0 LOCK`（只允许内存目的地的
+  group-1 ALU、inc/dec、xchg）与 `mfence`；`lock` ALU 降成唯一
+  `atomicrmw … seq_cst`（保留 CF/OF/ZF/SF/PF 语义，不二次写内存），内存
+  `xchg` 降成 `atomicrmw xchg` 并回写旧值，`mfence` 降成 `fence seq_cst`；
+  `tests/m4_atomics.sh` 在四个后端上与 native 逐字节一致（24 ok）。
+- [x] **M4-3 总门禁**（`feaea5d`）：`tests/run.sh` 新增 L37/L38 并强制要求
+  交叉后端证据（缺 qemu/clang 就是失败，不是 skip）；末行改为
+  `PASS: x64lang M4`，本机 227 ok / 1 个有说明的 `dlopen` skip
+  （M1/M2 172、M3 53、M4 2），688 个 C6 单元测试 0 失败。
+- [ ] 大端后端字节序与未对齐访存语义：本环境无大端交叉后端，未验证；
+  原子子集依赖自然对齐，属于已记录限制。
 
 ## 当前轮次
 
@@ -203,7 +216,9 @@
   M3-5b `3334618`、M3-6a `feee48d`、M3-6b `68bf86f`、M3-6c `f4454bd`、
   M3-7 `dcfcc66`、M3-A `0fc0105` —— 已完成（末行 `PASS: x64lang M3`，
   225 ok / 1 个有说明的 skip）。
-- 下一步：S-1 结构拆分与 M4（仅在交叉工具链可用时）；M3 剩余限制见上。
+- 轮次 7（M4）：M4-1 `1c0d21d`、M4-2 `5f9af23`、M4-3 `feaea5d` —— 已完成
+  （末行 `PASS: x64lang M4`，227 ok / 1 个有说明的 skip）。
+- 下一步：S-1 结构拆分（行为不变的独立提交）；M3/M4 剩余限制见上。
 
 ## 已知风险（摘要，详见 `docs/m1-design.md` §10）
 

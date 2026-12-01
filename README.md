@@ -16,7 +16,7 @@ graph, the CPU state, guest memory and the syscall ABI — it is not a text
 parser. Everything it cannot prove is a **hard error with the guest address and
 the raw bytes**, never a silent guess.
 
-## Status — M3 surface implemented (`0.4.0-m3`)
+## Status — M1–M4 implemented (`0.4.0-m3` package surface)
 
 M1 and M2 are implemented and tested: the multi-DSO program model, closed-set
 `dlopen`, the dispatcher and the SMC trap all work, and the wasm runtime is
@@ -25,10 +25,15 @@ ESM package, a DOM-free core, a Worker protocol for Node and the browser, the
 Linux-shaped initial stack (ABI 3), structured traps with a diagnostic table,
 streaming capture/budgets/cancellation, `--notice`, and the lift/wasm caches.
 
-The **M3 acceptance gate has landed** (M3-A, `0fc0105`): `tests/run.sh`
-includes the `L20`–`L36` M3 legs and ends `PASS: x64lang M3` — 225 ok with one
-explained `dlopen` skip (M1/M2 172 ok, M3 53 ok / 0 skip), plus 650 C6 unit
-tests with 0 failures. The narrow M3 tests below remain the per-card evidence.
+The **M3 acceptance gate landed** (M3-A, `0fc0105`); the
+**M4 cross-backend gate has landed** too: `tests/run.sh` now runs `L20`–`L38` and ends
+`PASS: x64lang M4` — 227 ok with one explained `dlopen` skip (M1/M2 172 ok,
+M3 53 ok, M4 2 ok), plus 688 C6 unit tests with 0 failures. M4-1 (`1c0d21d`)
+makes the native reference build for aarch64 and riscv64, and M4-2 (`5f9af23`)
+maps `lock`/`xchg`/`mfence` to LLVM atomics; `tests/m4_cross.sh` and
+`tests/m4_atomics.sh` run the same IR on x86-64, qemu-aarch64, qemu-riscv64 and
+wasm32 and require byte-identical output. The narrow M3 tests below remain the
+per-card evidence.
 
 ### What M3 adds
 
@@ -138,9 +143,10 @@ Each limit is an error or a trap, never a silent guess:
 - **No Node-worker cold-start budget assertion yet.** The main-thread cold
   start and the four `.wasm` sizes are measured against the §7.8 hard budgets;
   the worker startup number is a documented budget, not a test assertion.
-- **No aarch64/riscv64 cross toolchains in this environment**, so M4 stays
-  gated on toolchain availability (recorded as an environment blocker, never
-  faked).
+- **M4 covers little-endian aarch64/riscv64 only.** `clang --target=…` plus
+  `ld.lld` builds the native reference for both, and `qemu-aarch64` /
+  `qemu-riscv64` run it in the gate. Big-endian hosts, unaligned guest atomics
+  and non-Linux hosts are not covered; `atomicrmw` relies on natural alignment.
 - Test time is offline: no network, and the browser leg binds only
   `127.0.0.1`.
 
@@ -153,7 +159,7 @@ Each limit is an error or a trap, never a silent guess:
 ./build/x64lang app --lib dist/libplug.so --lift-all -o app.ll
 ./scripts/build-wasm.sh app app.wasm --lib dist/libdep.so
 node tests/run_host.mjs app.wasm --expect-exit N
-./tests/run.sh                              # the M1+M2+M3 acceptance gate
+./tests/run.sh                              # the M1+M2+M3+M4 acceptance gate
 ./tests/insns.sh                            # instruction differential (59 records)
 ./tests/m2_runtime.sh                       # dlopen/SMC runtime self-check (29)
 for m in types diag elf link decode ir machine lower lift; do
@@ -402,8 +408,9 @@ types/*.d.ts         public TypeScript declarations
 wasm/host-node.mjs   compatibility shim -> ../js/api.mjs
 wasm/host-worker.mjs compatibility shim -> ../js/worker-host.mjs
 scripts/build-wasm.sh  lift -> clang -> wasm-ld -> .wasm (+ sha256)
-tests/run.sh         the M1+M2+M3 acceptance gate
+tests/run.sh         the M1+M2+M3+M4 acceptance gate
 tests/m3_*.sh        narrow M3 card tests
+tests/m4_*.sh        narrow M4 cross-backend tests
 docs/                product, design, semantics, wasm, m1/m2/m3-design, roadmap, ...
 ```
 
