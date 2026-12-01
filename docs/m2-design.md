@@ -1254,8 +1254,8 @@ M2 只保证诊断信息足够支撑这条协议（`where`/`addr`/`width` 三个
 #### M2-3 lifter 状态与 fixup
 
 - 目标：`struct Fixup` + `FixupKind`；`Func` 追加 `u32 mod`；`Lifter` 追加
-  `u32 mod`、`Fixup *fixups`、`u32 nfixup`（**不放 `Linker *`**，否则 machine 就要
-  依赖 link，破坏 §5.3 的分层）；`func_ir_name`（§4.4）；
+  `u32 mod`、`u32 nmod`、`Fixup *fixups`、`u32 nfixup`（**不放 `Linker *`**，否则
+  machine 就要依赖 link，破坏 §5.3 的分层）；`func_ir_name`（§4.4）；
   `emit_dispatch_call(l, target_value)`；`emit_store_addr_call`；新错误码
   **从 `BAD_SYM+1 = 13` 开始追加**（`PROGRAM`、`MODULE`、`FIXUP`、`DISPATCH`）。
 - 边界：不改 `sanitize`/`find_func_at`/`load_reg`/`store_reg` 的行为；不改
