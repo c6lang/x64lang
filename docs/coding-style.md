@@ -301,6 +301,7 @@ if (op == 0x0f) return 0;                /* 未知 opcode 静默当 NOP */
 | `顶层声明缺名字` | `module x;` 用了不带点的模块名 | 模块名必须等于路径：`module x64.elf;` |
 | f-string 里写枚举成员报错 | `f"{E3.OK3}"` | 先赋给局部变量再插值：`int a = (int)OK3;` |
 | `-o` 指向目录时静默建目录 | `c6c -o build/dir/ file.c6` | `-o` 一律给文件名；脚本里用绝对文件名 |
+| `-test` 注册表满（512 项） | `import` 会文本重放依赖闭包的 `test` 块；一条命令装下的测试块超过 512 | 本仓库用 8 文件命令 `c6c -I src -test src/x64/*.c6`（484 test(s)）；新增 import 或测试块前先重新核对注册数，`tests/run.sh` 用 `grep -c '^PASS:'` 核对没有漏跑 |
 
 新增的规避必须同时写进本节和 `docs/design.md` §8.1，避免下一个人再花一次时间。
 

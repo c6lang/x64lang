@@ -28,34 +28,59 @@
 `rcx`/`r11` 被 `syscall` 破坏这件事未建模、AF 不更新、间接跳转不支持、只实现
 `write`/`exit` 两个系统调用、只覆盖整数子集（无移位/乘除/SSE）。
 
-## M1 — wasm-linux 静态多函数 + syscall runtime（当前优先）
+## M1 — wasm-linux 静态多函数 + syscall runtime（已完成）
 
 范围：把 M0 的 IR 变成**能交付给 Node/浏览器 Worker 的 wasm-linux 产物**。
 一个静态 ET_EXEC 里的所有可达函数都提升进同一模块；系统调用不再靠测试 shim，
 而是一个真正的最小 Linux 用户态 runtime。
 
-要做：
+实现（每条都有测试）：
 
-- `define`/`declare` 覆盖**每个可达函数**（不只是入口路径），跨函数直接调用；
-- syscall runtime（C + 少量 IR 声明）：`read`、`write`、`writev`、`close`、
-  `brk`、`mmap`/`munmap`（wasm 线性内存内的窗口分配）、`clock_gettime`、
-  `getpid`、`exit_group`；返回值与 `errno` 语义按 Linux x86_64 的约定；
-- 32 位 wasm32 指针与 64 位 guest 地址的窗口化：映像、栈、堆三段显式映射，
-  越界一律 trap（不允许静默回绕）；
-- 宿主接口最小化且显式声明：`fd_write`、`fd_read`、`memory`，Node 与浏览器
-  Worker 各一份薄适配层；
+- `define` 覆盖**入口可达的每个直接调用函数**，跨函数直接调用都在同一模块内；
+  不可达的带长度 `STT_FUNC` 不解码，所以死代码里的未支持字节不阻塞提升；
+- syscall runtime（C + IR 声明）：`read`、`write`、`writev`、`close`、
+  `brk`、`mmap`/`munmap`、`clock_gettime`、`getpid`、`exit`、`exit_group`；
+  返回值与 `errno` 语义按 Linux x86_64 的约定（失败 `-errno`）；
+- 32 位 wasm32 指针与 64 位 guest 地址的窗口化：**image / stack / heap / mmap
+  四个窗口**显式映射，越界一律 trap（不允许静默回绕）；
+- 宿主接口最小化且显式声明：`fd_write`、`fd_read`、`fd_close`、时钟、
+  `getpid`、`exit` 六个 import，Node 与浏览器 Worker 各一份薄适配层；
 - `x64lang` 仍是纯 IR 生成器：`wasm/` 下的 runtime + `scripts/build-wasm.sh`
   负责 clang → wasm-ld → `.wasm`；产物可复现（同输入同字节）；
-- CLI 增加 `--dump-ir`/`--stats`（函数数、指令数、未支持项计数）便于产品化
-  集成；错误一律 `x64lang: ...` 前缀 + 退出码非 0。
+- CLI 增加 `--dump-ir`/`--stats`（函数数、指令数、syscall/trap 计数），版本
+  `0.2.0-m1`；错误一律 `x64lang: ...` 前缀 + 退出码非 0。
 
-验收：
+验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 个 FAIL）：
 
-- `tests/run.sh` 里 hello/sumloop/aluops 走**真实 runtime**（不是测试 shim）在
-  Node 里运行，标准输出逐字节一致、退出码一致；
-- 一个多函数夹具（互相调用 + 三次 syscall）在 runtime 下与原生结果一致；
-- 越界地址访问 → 明确 trap 信息（客户机地址 + 访问宽度），不是静默失败；
-- 仓库里提交 `.wasm` 的**构建脚本与 sha256**，不提交产物。
+- `hello`/`sumloop`/`aluops`：同一份 `.ll` 经**真实 runtime**（不是测试 shim）
+  在 native 与 wasm32/Node 上运行，stdout 逐字节一致，退出码 0/55/45 一致；
+- `multi`：互相调用的多函数夹具 + `write`/`writev`/`write` 三次非 exit
+  syscall，stdout 逐字节一致，退出 26；
+- `badaddr`：窗口外 store → `x64lang: bad guest address 0x0000000000001000
+  width 8`，native 与 wasm32 都是退出 134，不是静默失败；
+- `reachable`：不可达函数里的 SSE（`66 0f 6f c0`）不阻塞提升，IR 里没有
+  `dead_sse`，活路径退出 7；
+- `insns`：新增指令的 native 差分，57 条记录 stdout 逐字节一致、退出码一致；
+  `divzero`/`idivovf`（32/64 位）走 reason 2，`ud2`/`int3` 走 reason 3，
+  提升后一律退出 132；
+- 同一输入两次构建 `.wasm` 的 sha256 相同；`--dump-ir`/`--stats` 行为有测试；
+- 仓库只提交构建脚本与参考 sha256，不提交 `.wasm`；
+- 测试只使用真实 runtime：M0 的测试专用 runtime 目录与记录式 shim 已删除；
+- C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）484 test(s)，0 失败。
+
+已知缺口（与 M1 实现一致，细节见 `docs/semantics.md`）：
+
+- wasm32 指针是 32 位，guest 地址只能落在四个窗口里：映像 ≤ 8 MiB、栈 64 KiB、
+  堆 4 MiB、mmap 16 MiB；没有通用 64 位地址空间；
+- `call`/`ret` 仍是平坦的（不压/不弹 guest 返回地址）；`rcx`/`r11` 被
+  `syscall` 破坏这件事未写回 `%st`；AF 不建模；
+- 间接 `call`/`jmp`、跳转表、自修改代码仍是提升期硬错误；没有惰性绑定
+  （lazy binding）或增量提升；
+- 只有上述 11 个系统调用；没有 open/stat/socket、线程、信号、`fork`/`exec`，
+  guest 也拿不到 argv/env；
+- 只覆盖整数子集：无 `adc`/`sbb`、通用 16 位（`0x66`）操作数、SSE/x87/AVX/
+  MMX、字符串指令或原子；mmap 仅匿名私有、`munmap` 仅整段且地址不复用；
+- 没有 TLS、多 DSO、重定位、GOT/PLT、`init_array` 或动态加载器。
 
 ## M2 — 多模块与 DSO（静态已知 → 动态加载）
 

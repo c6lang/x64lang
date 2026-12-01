@@ -1,6 +1,7 @@
 # M1 设计 — wasm-linux 静态多函数 + syscall runtime
 
-> 状态：实施中。本文是 M1 的工程契约：先定接口与验收，再拆任务。
+> 状态：已实现并通过 M1 验收（`PASS: x64lang M1`）。本文是 M1 的工程契约：
+> 先定接口与验收，再拆任务；实现与契约的差异集中在 §11。
 > 上位文档：`docs/roadmap.md`（M1 范围）、`docs/semantics.md`（语义基线）、
 > `docs/coding-style.md`（强制规范）。执行清单见仓库根 `TODO.md`。
 
@@ -19,16 +20,23 @@ M1 把 M0 的“能提升”变成“能交付给 Node / 浏览器 Worker 的 wa
    同输入同字节（构建两次 sha256 相同），仓库只提交脚本和参考 sha256，不提交产物；
 6. CLI 增加 `--dump-ir`、`--stats`；版本 `0.2.0-m1`；所有错误 `x64lang:` 前缀 + 非零退出。
 
-M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`）：
+M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 FAIL）：
 
-- `hello`/`sumloop`/`aluops`：同一份 `.ll` 经真实 runtime 在 Node 里运行，
-  stdout 逐字节一致、退出码一致（不再使用 `wasm_shim.c` 记录式假 runtime）；
-- `multi`：互相调用 + 三次系统调用的多函数夹具，native / wasm 结果一致；
-- `badaddr`：窗口外读 → 明确的 trap 信息（地址 + 宽度），退出码 134；
-- `reachable`：不可达函数里的未支持指令不阻塞提升（证明按可达集提升）；
-- `insns`：新增指令子集的 native 差分（退出码 / 输出逐字节一致）；
+- `hello`/`sumloop`/`aluops`：同一份 `.ll` 经真实 runtime 在 native 与 wasm32/
+  Node 里运行，stdout 逐字节一致、退出码 0/55/45 一致。M1 删除了 M0 的测试假
+  runtime，测试只链接 `wasm/x64_runtime.c`；
+- `multi`：互相调用 + `write`/`writev`/`write` 三次非 exit 系统调用的多函数
+  夹具，native / wasm 输出逐字节一致，退出 26；
+- `badaddr`：窗口外 store → `x64lang: bad guest address 0x0000000000001000
+  width 8`，退出码 134；
+- `reachable`：不可达函数里的 SSE 指令不阻塞提升（证明按可达集提升），IR 里
+  没有 `dead_sse`，活路径退出 7；
+- `insns`：新增指令子集的 native 差分，57 条记录 stdout 逐字节一致、退出码
+  一致；`divzero`/`idivovf` 与 `ud2`/`int3` 的 trap 路径也覆盖；
 - 构建两次 `.wasm` 的 sha256 相同；`--dump-ir` / `--stats` 行为有测试；
-- C6 模块测试（`c6c -I src -test src/x64/*.c6`）0 失败。
+- C6 模块测试（8 文件 `c6c -I src -test src/x64/*.c6`）484 test(s)，0 失败。
+
+实际验收命令见 §8；逐条偏差见 §11。
 
 ## 2. guest 地址空间（四窗口）
 
@@ -116,7 +124,7 @@ declare void @__x64_trap(i64 where, i64 reason)
 - 导出 `i64 __x64_syscall(nr, a1..a6)`：按 Linux x86-64 ABI，`rax` 返回值，
   错误返回 `-errno`；
 - 导出 `__x64_bad_addr(addr, width)` / `__x64_trap(where, reason)`，打印
-  `x64lang: ...` 到 fd 2 后退出（native）或进宿主 trap（wasm）；
+  `x64lang: ...` 到 fd 2 后退出（native）或调用宿主 exit（wasm）；
 - `brk`：当前 break 从布局常量读，失败返回旧 break（Linux 语义）；
 - `mmap`：仅支持 `MAP_PRIVATE|MAP_ANONYMOUS`，4 KiB 对齐，bump 分配，返回基址；
   其它标志 `-ENODEV`/`-EINVAL` 硬失败；`munmap` 从固定表里释放（不回收复用，
@@ -146,8 +154,9 @@ runtime 只声明 `extern`，两边不复制数字。
 - `wasm/host-worker.mjs`：浏览器 Worker 版，`createWorkerHost(scope)`，用
   `postMessage` 流式转发 stdout/stderr，stdin 走预注入缓冲；入口文件负责
   `self.onmessage`。
-- 两个适配层共享同一份 import 名字表；Node 侧用 `fs.readSync(0)`/`writeSync`，
-  浏览器侧 fd 0 读注入缓冲、fd 1/2 发消息。
+- 两个适配层共享同一份 import 名字表；Node 侧用 `fs.readSync(0)` 读 stdin，
+  用 `process.stdout/stderr.write` 或自定义 sink 写 stdout/stderr，浏览器侧
+  fd 0 读注入缓冲、fd 1/2 发消息。
 
 ## 7. 构建与可复现
 
@@ -156,14 +165,17 @@ runtime 只声明 `extern`，两边不复制数字。
 ```sh
 build/x64lang <input.elf> -o build/<name>.ll
 clang --target=wasm32 -O2 -Wno-override-module -nostdlib \
-      -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
+      -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory -Wl,--allow-undefined \
       build/<name>.ll wasm/x64_runtime.c -o <output.wasm>
 sha256sum <output.wasm> > <output.wasm>.sha256
 ```
 
 - 不写时间戳、不写绝对路径进 IR；同一输入两次构建字节相同；
-- 仓库不提交 `.wasm`；`tests/run.sh` 断言“构建两次 sha256 相同”，
-  `docs/wasm.md` 记录参考环境的 sha256（工具链版本变化时更新）。
+- `--native` 用同一份 IR 和 `wasm/x64_runtime.c` 链接宿主参考程序
+  （`-Wl,-e,_start`），供测试做差分；
+- 仓库不提交 `.wasm`；`tests/run.sh` 对 `hello` 和 `multi` 断言“两次构建
+  字节相同、sha256 相同”，`docs/wasm.md` 记录参考环境的 mock sha256（工具链
+  版本变化时更新）。
 
 ## 8. CLI
 
@@ -172,10 +184,23 @@ x64lang <elf> -o <out.ll> [--dump-ir] [--stats] [--dump-symbols]
 x64lang --version   # x64lang 0.2.0-m1
 ```
 
-- `--dump-ir`：提升成功后把 IR 打到 stdout（仍写 `-o` 文件）；
+- `--dump-ir`：提升成功后把 IR 打到 stdout（若同时给了 `-o` 也写文件）；
 - `--stats`：stderr 输出 `x64lang: stats functions=N instructions=M syscalls=K traps=T`；
   计数来自 lifter 的出参 `Stats`，失败不打印 stats；
 - 失败不留下半截 `.ll`（沿用 M0 约定）。
+
+M1 的实际验收命令（本机用 `flock /tmp/x64lang-verify.lock` 串行化）：
+
+```sh
+./build.sh
+flock /tmp/x64lang-verify.lock ./tests/run.sh          # PASS: x64lang M1
+flock /tmp/x64lang-verify.lock ./tests/insns.sh        # PASS: insns differential
+flock /tmp/x64lang-verify.lock ./tests/wasm_runtime.sh # PASS: wasm runtime M1
+node tests/host_worker_smoke.mjs                       # PASS: host worker smoke
+c6c -I src -test src/x64/types.c6 src/x64/diag.c6 src/x64/elf.c6 \
+    src/x64/decode.c6 src/x64/ir.c6 src/x64/machine.c6 src/x64/lower.c6 \
+    src/x64/lift.c6                                    # 484 test(s), 0 failure(s)
+```
 
 ## 9. 任务拆分与文件所有权（并行开发约束）
 
@@ -209,3 +234,32 @@ x64lang --version   # x64lang 0.2.0-m1
 5. **范围膨胀**：M1 不承诺跑 BusyBox/libc 全量；不计入真实 CLI 覆盖，真实程序
    放到 M2 的覆盖矩阵。
 6. **可达集误判**：跳转表/间接调用仍硬错误；只跟随直接 `call`，不猜测。
+
+## 11. 实现与契约的差异（as built）
+
+1. **`_start` 带 `stackrealign`**：`define i64 @_start() #0`，并发射
+   `attributes #0 = { "stackrealign" }`。native 差分用 `-Wl,-e,_start` 直接
+   进入 C 函数，内核给的 `rsp` 是 16 字节对齐，不重整会在 clang 的对齐 SSE
+   spill 上崩溃；wasm32 没有这个入口约定，属性无害。对应提交 `38b225a`。
+2. **`x64.elf` 的 catch 体改写**：重建后的 c6c 0.6.7 严格执行“catch 体必须以
+   `return`/`err`/`goto` 结尾”，空文件/目录两个测试原本以条件 `return` 结束，
+   改成置失败标志后 `goto` 到原有的 post-catch 检查；断言语义不变。对应提交
+   `0c4809b`。
+3. **c6c `-test` 的 512 项注册表上限**：`import` 会文本重放依赖闭包的测试块。
+   `x64.lift` 因此不直接 import `decode`/`ir`（它们经 `machine`/`lower` 间接
+   内联），8 文件命令的 484 个测试才能全部注册并执行；`tests/run.sh` 用
+   `grep -c '^PASS:'` 必须等于汇总的 test 数来防止“少跑但显示通过”。
+4. **64 位除法的无 libcall 实现**：`udiv128_loop` 用 64 步 restoring 除法
+   （i128 余数 + `lshr`/`sub`/`select`），避免 `udiv i128` 降成 `__udivti3`。
+   `-nostdlib` 的 native/wasm 测试链接不提供该 libcall；8/16/32 位形式仍用宿主
+   的 64 位除法。
+5. **M1-7 的夹具名**：`tests/fixtures/` 下是 `hello.c`、`sumloop.c`、`aluops.c`、
+   `multi.c`（互调 + `write`/`writev`/`write`）、`badaddr.c`（地址 + 宽度 trap）、
+   `reachable.c`（不可达 SSE）、`badop.c`（提升期硬错误）、`insns.c`（指令差分）、
+   `divzero.c`（#DE：64/32 位 × 除零/商溢出）、`ud2.c`（`ud2`/`int3`）。
+   `tests/insns.sh` 负责指令与 trap 差分，`tests/run.sh` 负责其余夹具的
+   native/wasm32 一致性。
+6. **已知语义缺口**：`inc/dec` 的 `OF` 仍用近似公式（`inc` 用“结果 == -1”、
+   `dec` 用“源 == 0”），与 Intel 的溢出规则不一致；依赖 `jo/jno` 的组合在
+   修复前不可用。M1 夹具没有覆盖该组合，记录在这里和 `docs/semantics.md`
+   §3.1，等后续代码轮次补差分后修复。

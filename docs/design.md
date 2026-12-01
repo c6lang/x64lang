@@ -21,21 +21,25 @@
       │  x64.elf       解析头/程序头/节/符号表，建立 image_base/image_size
       ▼
    Elf{segs,secs,syms,entry}
+      │  x64.lift      从入口做可达集发现（直接 call 闭包）
+      ▼
+   可达函数集合
       │  x64.decode    每条指令 → Insn{mnem, dst, src, len, raw}
       ▼
    Insn[]（一个函数内的全部指令）
-      │  x64.lift      leader 分析 → 基本块 → 逐条发射
+      │  x64.lower     逐条指令 → IR；x64.machine 提供状态/flags/内存辅助
       ▼
    x64.ir 缓冲（LLVM IR 文本）
-      │  clang / llc   x86-64、wasm32、aarch64、riscv64 …
+      │  clang / wasm-ld（scripts/build-wasm.sh）
       ▼
    可执行文件 / .wasm / .o
 ```
 
 模块划分刻意让“字节层事实”和“语义”分离：`x64.decode` 不知道寄存器有宽度、
-不知道 flags 怎么算；`x64.lift` 不知道 ModRM 怎么编码。解码器的单元测试因此
-只断言长度和操作数（`48 8d 35 f4 0f 00 00` 必须是 7 字节、RIP+0xff4），
-提升器的测试断言 IR 形状（有 `@_start`、有 `@__x64_syscall` 调用边）。
+不知道 flags 怎么算；`x64.machine` 不知道 ModRM 怎么编码；`x64.lower` 只知道
+“这条指令怎么发射 IR”。解码器的单元测试因此只断言长度和操作数
+（`48 8d 35 f4 0f 00 00` 必须是 7 字节、RIP+0xff4），提升器的测试断言 IR 形状
+（有 `@_start`、有 `@__x64_syscall` 调用边）。
 
 | 模块 | 职责 | 不做什么 |
 | --- | --- | --- |
@@ -44,8 +48,33 @@
 | `x64.elf` | ELF64 读取与校验，符号查询 | 不解释指令 |
 | `x64.decode` | 指令编码 → `Insn` | 不解释语义 |
 | `x64.ir` | IR 文本缓冲、零分配格式化 | 不知道 x86 |
-| `x64.lift` | 状态模型、CFG、flags、内存、syscall | 不碰文件与命令行 |
+| `x64.machine` | `Lifter`/`Frame`/`Func`，状态/flags/内存 IR 辅助 | 不决定指令语义 |
+| `x64.lower` | 每条指令的状态转移（flags 规则调用 machine） | 不碰文件与命令行 |
+| `x64.lift` | 可达集发现、leader 分析、模块级发射 | 不碰文件与命令行 |
 | `main.c6` | 命令行、错误汇报、写文件 | 不含提升逻辑 |
+
+### 2.1 M1 已实现形态（as built）
+
+M1 的闭环是 **ELF → 解码 → CFG → LLVM IR → clang/wasm-ld**，全部命令都是
+真实文件、真实工具链：
+
+- **一个程序 = 一个 LLVM 模块**。从 ELF 入口出发，只解码直接 `call` 闭包里的
+  函数；不可达的 `STT_FUNC` 不看、不发射。`@_start` 是唯一导出入口；
+- **模块拆分**：`x64.machine`（状态、flags、内存、`x64_addr`/`x64_check_range`
+  所需辅助）、`x64.lower`（逐指令语义）、`x64.lift`（可达集、leader、模块）；
+  导入图是 `lift -> lower -> machine`，无环；
+- **运行时与宿主**在 `wasm/`：`x64_runtime.c` 一份源码编到 wasm32 和 native；
+  `host-node.mjs`/`host-worker.mjs` 提供同样六个 `env` import；
+- **构建**由 `scripts/build-wasm.sh` 完成：`x64lang` 只写 `.ll`，脚本负责
+  `clang --target=wasm32` + `wasm-ld`（或 native 参考链接）并写 sha256；
+- **错误与诊断**：提升期错误带客户机地址 + 原始字节，`x64lang:` 前缀，退出 1；
+  用法错误退出 2；地址越界是运行期 trap（退出 134）；guest trap 退出 132。
+  失败不留下半截 `.ll`；
+- **测试策略**：`tests/run.sh` 跑夹具的 native 参考、wasm32/Node 真实运行和
+  逐字节比较；`tests/insns.sh` 用 `tests/fixtures/insns.c` 做 57 条记录的指令
+  语义差分（并覆盖 #DE、`ud2`/`int3` 的 trap 路径）；`tests/wasm_runtime.sh`
+  用 mock 模块自测 runtime 和宿主；`tests/host_worker_smoke.mjs` 自测 Worker
+  消息协议。所有比较都是真实执行结果，不检查“期望文本”。
 
 ## 3. 状态模型
 
@@ -63,18 +92,23 @@
   在 `lea`/内存操作数里用静态已知的下一条指令地址计算，不依赖这个字段。
 - **RFLAGS**：`add/sub/cmp/test/and/or/xor/inc/dec` 之后显式计算
   CF/PF/ZF/SF/OF 并合并进 rflags（AF 与 DF/IF 继承入口值，子集里没人读它们，
-  `lahf`/`pushf` 直接拒绝）。`jcc` 再把位取出来做条件分支。
-- **内存**：两个全局 `@x64_mem`（ELF 映像，基址 `image_base`）与
-  `@x64_stack`（64 KiB，基址 `0x7fffffe00000`）。所有客户机访存都经过
-  `@x64_addr(i64) -> ptr`：映像内 → 映像指针，栈窗口内 → 栈指针，否则
-  `@__x64_bad_addr` + `unreachable`。越界是**被诊断的 trap**，不是宿主段错误。
+  `lahf`/`pushf` 直接拒绝）。移位、`mul/imul`、`div/idiv` 的 flags 规则见
+  `docs/semantics.md` §3；`jcc` 再把位取出来做条件分支。
+- **内存**：四个全局窗口 `@x64_mem`（ELF 映像，基址 `image_base`）、
+  `@x64_stack`（64 KiB，基址 `0x7fffffe00000`）、`@x64_heap`（4 MiB，基址
+  `0x4000000`）与 `@x64_mmap`（16 MiB，基址 `0x5000000`）。所有客户机访存都
+  经过 `@x64_addr(i64, i64) -> ptr`（地址 + 访问宽度）：四个窗口依次判定，
+  都不命中就 `@__x64_bad_addr` + `unreachable`。系统调用缓冲区另走
+  `@x64_check_range(i64, i64)`（`len == 0` 合法）。布局常量以
+  `@x64_*_base` 与 `@x64_*_size` 全局发射，运行时读它们而不是重复数字。越界是
+  **被诊断的 trap**，不是宿主段错误。
 
-客户机内存是**外部可变**的（运行时 shim、未来的 `dlopen`/JIT 都可能改它），
+客户机内存是**外部可变**的（运行时、未来的 `dlopen`/JIT 都可能改它），
 所以每一处客户机 load/store 都是 `load volatile`/`store volatile`，这是
 `docs/coding-style.md` §7/§10 的硬要求，不是优化提示。两条理由同时成立：
 
-1. `@x64_addr` 是导出函数，它把指向 `@x64_mem`/`@x64_stack` 的指针交给外部，
-   在 LLVM 看来指针逃逸了；
+1. `@x64_addr` 是导出函数，它把指向四个窗口的指针交给外部，在 LLVM 看来
+   指针逃逸了；
 2. `volatile` 保证即使指针没逃逸，优化器也不能把客户机访存合并、重排或删掉。
 
 **别让优化器把“没有副作用”的客户机代码整段折掉**——这是 M0 之前可行性研究
@@ -85,14 +119,17 @@
 
 ## 4. CFG 恢复
 
-一个函数 = 一个带长度的 `STT_FUNC` 符号区间 `[addr, addr+size)`：
+可达集里的每个函数 = 一个带长度的 `STT_FUNC` 符号区间 `[addr, addr+size)`。
+从入口开始只解码直接 `call` 闭包里的函数；不可达的符号不进入这个循环，所以
+死代码里的未支持字节不会阻塞提升，可达代码里的未支持字节仍是硬错误。
 
 1. **解码全部指令**，任何一条越过函数末尾都是错误（不猜填充）。
 2. **标 leader**：函数首地址；每条 `jcc` 的目标与落空地址；每条 `jmp` 的目标；
-   终结指令（`jmp/jcc/ret`）之后的那条（死代码也必须是块起点，否则 LLVM
-   不允许）。
+   终结指令（`jmp/jcc/ret/ret imm16/ud2/int3`）之后的那条（死代码也必须是
+   块起点，否则 LLVM 不允许）。
 3. **发块**：遇到 leader 就开新块；上一块没有终结符时补一条落到新块的
-   `br`。块尾遇到 `jmp` → `br`，`jcc` → `br i1`，`ret` → `ret void`。
+   `br`。块尾遇到 `jmp` → `br`，`jcc` → `br i1`，`ret`/`ret imm16` →
+   `ret void`。
 4. 函数末尾没有终结符（例如最后一条是 `syscall`）时，发
    `call @__x64_trap(addr, 1)` + `unreachable`：走出已提升的代码是硬语义错误，
    不是“随便返回”。
@@ -103,13 +140,19 @@
 ## 5. 调用约定映射（已记录的偏差）
 
 `call rel32` → `call void @x64_<addr>_<name>(ptr %st)`；`ret` → `ret void`。客户机
-的 `rsp` **不**因为调用而减 8，返回地址也不进客户机栈。理由：M0 只有直接
+的 `rsp` **不**因为调用而减 8，返回地址也不进客户机栈。理由：M1 仍只有直接
 调用，一条 LLVM 调用边足以表达；这样 `ret` 不需要动态 dispatcher。
 
 代价，写清楚：读自己返回地址的代码（栈回溯、`__builtin_return_address`、
-把返回地址当数据用的 thunk）在 M0 下不正确。`push/pop` 仍然用真实的客户机栈，
+把返回地址当数据用的 thunk）在 M1 下不正确。`push/pop` 仍然用真实的客户机栈，
 所以 `sumloop` 的 `push %rbx` 与局部变量访问是忠实的。要恢复完整语义需要
 M2 的“压返回地址 + 间接跳转 dispatcher”。
+
+`@_start` 是唯一导出入口（`define i64 @_start() #0`），返回客户机 `rax`，并带
+`attributes #0 = { "stackrealign" }`：native 宿主用 `-Wl,-e,_start` 直接进入
+一个 C 函数，内核给的 `rsp` 是 16 字节对齐，而 SysV 的调用帧约定是 8 mod 16；
+`stackrealign` 让 LLVM 在入口先重整栈。wasm32 没有这个入口约定，属性无害。
+宿主读取 `_start` 的返回值时取低 8 位作为退出码。
 
 ## 6. 错误模型
 
@@ -126,12 +169,15 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
   且不同模块的同号成员不相等。
 - 与 `docs/coding-style.md` §5.2 的差异（有意为之，记录在 §9）：该节举例说
   “在 `diag.c6` 集中定义”，实际实现是**每模块一个 `enum Error`**；集中的是
-  段号约定与上面那条结测试，而不是一个全局枚举。理由：c6c 的错误 id 编码
-  以**定义模块**为基准，把全部代码塞进一个枚举反而会让 5 个模块共用一段，
+  段号约定与上面那条测试，而不是一个全局枚举。理由：c6c 的错误 id 编码
+  以**定义模块**为基准，把全部代码塞进一个枚举反而会让多个模块共用一段，
   失去“按模块定位故障”的能力。
 - 所有诊断都过 `x64.diag`，格式统一：
   `unsupported opcode at 0x0000000000401000 [06]`、
   `call target is not a lifted function entry at 0x… [e8 …]`。
+- CLI 的 `--dump-ir` 把成功提升的 IR 打到 stdout；`--stats` 在 stderr 打
+  `x64lang: stats functions=N instructions=M syscalls=K traps=T`。失败不打印
+  stats，也不写输出文件。
 - 可失败函数**不返回聚合**（见 `docs/coding-style.md` 的 c6c 规避一节），
   用出参 + `T!error`。
 - CLI 只在整份提升成功后才写文件：失败的提升不会留下半个 `.ll`。
@@ -156,7 +202,7 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 - **符号表 / 符号解析**：`{dso, name, value, size, bind, type}` 的全局视图；
   同名符号按 ELF 的查找顺序（主可执行文件 → 依赖序）解析，`RTLD_LOCAL` 不进
   全局视图。
-- **重定位**：`R_X86_64_*` 里 M0 之后必须先支持 `RELATIVE`、`GLOB_DAT`、
+- **重定位**：`R_X86_64_*` 里 M2 必须先支持 `RELATIVE`、`GLOB_DAT`、
   `JUMP_SLOT`、`64`、`PC32`、`PLT32`。静态链接阶段（M1）可以直接在 IR 里把
   引用改成目标模块的 `define`；动态阶段（M2）必须保留 `GOT`/`PLT` 形状。
 - **GOT / PLT**：作为客户机数据区的一部分分配（GOT 槽里放客户机地址），
@@ -175,12 +221,12 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 - **`dlopen` / JIT / 自修改代码**：这三者都要求“运行中产生新代码”。静态提升
   无法覆盖，设计上的回退是**保留解释器**：dispatcher 遇到未知目标时进入
   解释执行（同一套 `Insn` 语义，只是不发射 IR），并把热点交给 JIT。这条回退
-  是 M2 之后的工作，不是 M0 的遗留。
+  是 M2 之后的工作，不是 M0/M1 的遗留。
 
 ### 7.3 为什么不现在做
 
-多模块会引入重定位与符号解析；先有 M0 的“单模块、静态、直接调用”闭环，才能
-保证后面每一步都有可运行的验收，而不是先搭一个大而空的多模块框架。
+多模块会引入重定位与符号解析；先有 M0/M1 的“单模块、静态、直接调用”闭环，
+才能保证后面每一步都有可运行的验收，而不是先搭一个大而空的多模块框架。
 
 ## 8. C6 用法要点
 
@@ -196,7 +242,7 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 - 生成 IR 的行用零分配 `f".."` 插值拼装，片段来自 `x64.ir.ref_*`（内部是
   16 槽环，同一行里多个片段互不覆盖）。
 
-### 8.1 对 c6c 0.6.7 的两个规避
+### 8.1 对 c6c 0.6.7 的规避
 
 1. **可失败函数不要返回结构体**。`T v = try f();` 在 `f` 走错误路径时，c6c
    先把返回值当指针复制（`rep movsb` 从空指针读），直接段错误。所以
@@ -205,8 +251,15 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 2. **无符号类型不要用 `x /= 10`**。c6c 会把复合赋值编译成**有符号**除法
    （`0xffffffffffffffff /= 10` 得 0），写成 `x = x / 10` 就正确；
    `x % 10` 没有问题。`x64.ir` 的十进制格式化因此用显式赋值。
+3. **`catch` 体必须以 `return`/`err`/`goto` 结尾**（`void` 函数也一样）。
+   `x64.elf` 的空文件/目录测试因此在重建后的 c6c 下改成 catch 体内显式
+   `goto`/`return`，否则编译直接报错。
+4. **`-test` 的注册表固定为 512 项**，而 `import` 会文本重放依赖闭包的测试
+   块。`x64.lift` 因此不再直接 import `decode`/`ir`（经 `machine`/`lower` 间接
+   内联），8 文件命令的 484 个测试才能全部装入并运行。完整命令与计数见
+   `docs/m1-design.md` §11。
 
-这两条都写进了 `docs/coding-style.md`（§15 的“c6c 0.6.7 已知问题”），
+以上都写进了 `docs/coding-style.md`（§15 的“c6c 0.6.7 已知问题”），
 避免后来人再踩。
 
 ## 9. 与本仓库规范的对应关系
@@ -215,7 +268,7 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 
 | 规范条目 | 落地方式 |
 | --- | --- |
-| §1.1 一个文件一个模块、模块名=路径 | 7 个文件，`module x64.*`；`main.c6` 无 module |
+| §1.1 一个文件一个模块、模块名=路径 | 8 个 `module x64.*` 文件；`main.c6` 无 module |
 | §1.2 文件头 SPDX + 路径 | 每个 `.c6` 前两行固定为 SPDX 与 `src/… — 用途` |
 | §3 行宽 ≤ 100 | `awk 'length > 100'` 在 `src/` 下为 0 行 |
 | §4 显式宽度整数 | `u8/u16/u32/u64/i64/bool`，地址/偏移一律 `u64` |
@@ -223,11 +276,11 @@ M2 的“压返回地址 + 间接跳转 dispatcher”。
 | §5.2 错误码号段 | 每模块 `enum Error`（段号由 c6c 编码），见 §6 与上面那条测试 |
 | §6 `defer`/`errdefer` | `load`/`parse_into`/`lift` 的缓冲与表都登记清理；循环内无 defer |
 | §7 切片与 guest 内存 | `parse_into` 收 `u8[:]`；段/节字节用 `u8[:]` 视图；访存 `volatile` |
-| §8 结构体优先、不用泛型 | 结果用命名结构体/2 元组；M0 没有泛型与 `interface` |
+| §8 结构体优先、不用泛型 | 结果用命名结构体/2 元组；M1 没有泛型与 `interface` |
 | §9 注释解释语义 | 每条 flags/零扩展规则都注明出处与边界 |
 | §10 IR 确定性、显式状态、flags | `%x64.state`、ZF/SF/CF/OF/PF 显式；符号顺序 = 地址顺序 |
 | §10 函数命名 `x64_<addr>_<name>` | 例：`@x64_0000000000401000__start` |
-| §11 每个模块至少一个测试 | 23 个 `test` 块（展开 103 次运行）；每个错误码都有触发用例 |
+| §11 每个模块至少一个测试 | 8 文件命令 484 test(s)，0 failure(s)；关键错误都有触发用例 |
 | §12 只读输入、限制规模 | `FILE_MAX`/`PHDR_MAX`/`SHDR_MAX`/`SYM_MAX` 等上限全部显式 |
 
 仍存在的偏差只有两处，都是**有意记录**而不是遗漏：`call`/`ret` 不压客户机

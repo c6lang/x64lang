@@ -1,6 +1,6 @@
 # wasm 运行时与宿主层（M1-4 / M1-5）
 
-> 状态：已实现并自测。上位文档：`docs/m1-design.md` §2/§5/§6/§7；
+> 状态：已实现并通过 M1 验收。上位文档：`docs/m1-design.md` §2/§5/§6/§7；
 > 逐条语义基线：`docs/semantics.md`；编码规范：`docs/coding-style.md`。
 > 本文描述 wasm 侧的运行时契约、宿主 ABI、构建方式和已知限制。
 
@@ -12,6 +12,7 @@
 | `wasm/host-node.mjs` | Node 宿主层：`createRuntime({ wasm, argv, env, stdin, stdout, stderr })` → `{ run() }` |
 | `wasm/host-worker.mjs` | 浏览器 Worker 宿主层：`createWorkerHost(scope)`，消息式 stdout/stderr/exit |
 | `scripts/build-wasm.sh` | 提升 ELF → IR → wasm32 / native；写 sha256；不重建编译器 |
+| `tests/run_host.mjs` | 用真实 Node 宿主跑一个 `.wasm` 并比较 stdout/退出码/诊断 |
 | `tests/wasm_runtime.sh` | runtime + Node 宿主自测（mock 模块，不依赖提升器） |
 | `tests/host_worker_smoke.mjs` | Worker 宿主自测（假 scope + 极小 wasm） |
 
@@ -50,7 +51,7 @@ unsigned long long x64_mmap_base, x64_mmap_size;
 | --- | --- | --- | --- |
 | 0 | `read` | `fd, buf, count` | `count == 0` 返回 0 且不碰指针；否则校验/翻译缓冲区后交给宿主 |
 | 1 | `write` | `fd, buf, count` | 同上 |
-| 3 | `close` | `fd` | 0 / `-EBADF`；fd 0/1/2 由宿主适配层维护开关状态 |
+| 3 | `close` | `fd` | fd 交给宿主；Node/Worker 只维护 0/1/2 的开关状态，重复 close 为 `-EBADF` |
 | 9 | `mmap` | `addr, len, prot, flags, fd, off` | 仅 `MAP_PRIVATE|MAP_ANONYMOUS`，见 §4 |
 | 11 | `munmap` | `addr, len` | 仅整段释放，见 §4 |
 | 12 | `brk` | `addr` | 当前 break 从 `x64_heap_base` 起；`brk(0)` 返回当前值；区间外返回旧值 |
@@ -66,8 +67,9 @@ unsigned long long x64_mmap_base, x64_mmap_size;
 
 - **零长度**：`read`/`write` 的 `count == 0` 直接返回 0，不校验指针（Linux 允许任意
   指针配 0 长度）；`writev` 的零长度项同样不翻译其 `base`。
-- **writev 溢出与越界**：先整体校验 `count * 16`，再逐项校验每个 iovec；任何一项
-  越界即 trap，不会写出半截数据再猜。
+- **writev 溢出与越界**：`count < 0` 或 `count > 1024` → `-EINVAL`；先校验
+  iovec 数组本身，再逐项校验并写出每个缓冲区。后续项越界时前面的字节已经
+  写出（与真实 `writev` 的部分写一致）；短写返回已接受的字节数。
 - **brk**：只允许 `[heap_base, heap_base + heap_size]`（含尾地址）；越界不是错误，
   按 Linux 返回旧 break。break 由运行时自己记，初始值来自 `x64_heap_base`。
 - **clock_gettime**：只支持 `CLOCK_REALTIME`(0) 与 `CLOCK_MONOTONIC`(1)，其它时钟
@@ -81,8 +83,8 @@ unsigned long long x64_mmap_base, x64_mmap_size;
 - `flags` 必须等于 `MAP_PRIVATE | MAP_ANONYMOUS`（`0x22`）：
   - 未带 `MAP_ANONYMOUS` → `-ENODEV`（没有文件/设备后端）；
   - 带 `MAP_SHARED`、`MAP_FIXED` 或其它位 → `-EINVAL`；
-- `len == 0` → `-EINVAL`；`len` 向上取整到 4 KiB；
-- `prot` 只接受 `PROT_READ|PROT_WRITE|PROT_EXEC` 的组合，其它位 → `-EINVAL`
+- `len <= 0` → `-EINVAL`；`len` 向上取整到 4 KiB；
+- `prot` 只接受 `0x7` 以内的位，其它位 → `-EINVAL`
   （prot 只校验，不真正做页保护：每个窗口本来就是同一块线性内存）；
 - `fd` 必须是 `-1`，`offset` 必须是 0，否则 `-EINVAL`；
 - `addr` 仅当作 hint，运行时忽略它，从 `x64_mmap_base` 起 bump 分配；
@@ -116,7 +118,9 @@ void __x64_host_exit(int code);                          /* Node 抛 X64Exit */
 - `ptr` 是 **宿主指针**：运行时先用 `x64_addr()` 翻译 guest 地址，宿主拿到的
   指针直接索引导出的线性内存。宿主仍应做一次边界检查（两个适配层都做了，
   越界返回 `-EFAULT`）。
-- fd 0/1/2 之外一律 `-EBADF`；`close` 只关闭 guest 视角，不关闭 Node 进程流。
+- 两个 JS 适配层里 fd 0/1/2 之外一律 `-EBADF`；native 参考把 fd 直接交给宿主
+  `syscall`，因此行为与 JS 沙箱不完全相同。M1 的验收只覆盖 0/1/2。
+- `close` 只关闭 guest 视角，不关闭 Node 进程流。
 - `clock_gettime` 的 `sec`/`nsec` 是两个 8 字节宿主指针，宿主分别写入；
   Node 侧用 `DataView.setBigInt64`，native 侧用 `clock_gettime(2)` 后拷贝。
 - `getpid` 在 wasm 恒为 1（沙箱）。
@@ -179,8 +183,10 @@ x64lang: guest trap at 0x0000000000401234 reason 1 (...)   -> exit 132
 
 native 参考实现有一个额外细节：测试与 `scripts/build-wasm.sh --native` 用
 `-Wl,-e,_start` 把 C 函数当进程入口，内核给的 `rsp` 是 16 字节对齐，而 C ABI
-假设入口是 8 mod 16。运行时在 `__x64_syscall` / `__x64_bad_addr` / `__x64_trap`
-（以及 `memcpy`/`memset`）入口做栈重整，避免与本文件无关的 SSE 对齐崩溃。
+假设入口是 8 mod 16。提升出的 `@_start` 本身带 `stackrealign` 属性
+（`attributes #0 = { "stackrealign" }`），运行时在 `__x64_syscall` /
+`__x64_bad_addr` / `__x64_trap`（以及 `memcpy`/`memset`）入口再用
+`force_align_arg_pointer` 重整一次，两道保险都针对同一个入口约定。
 
 ## 7. 构建
 
@@ -211,17 +217,20 @@ sha256sum <output.wasm> > <output.wasm>.sha256
   `unsigned long long`；wasm32 的 size_t 是 32 位，LLVM 把 i64 memcpy 内在函数
   降成 libcall 时按 32 位传长度，写死 64 位反而会签名不匹配）。
 
-**兼容性**：本 runtime 对应 M1-2 之后的两参数地址模型（`x64_addr(i64,i64)`、
-`x64_check_range`、8 个布局常量）。M0 提升器产出的还是 `x64_addr(i64)`、
-`__x64_bad_addr(i64)` 且没有布局常量，直接用它跑 `build-wasm.sh` 会链接失败；
-`tests/wasm_runtime.sh` 因此自带一个实现同一 ABI 的 mock 模块，M1-7 再把真实
-夹具接进来。
+**兼容性**：本 runtime 对应 M1 的两参数地址模型（`x64_addr(i64,i64)`、
+`x64_check_range`、8 个布局常量）。M1-7 之后真实夹具（`hello`/`sumloop`/
+`aluops`/`multi`/`badaddr`/`reachable`）都由 `tests/run.sh` 经
+`scripts/build-wasm.sh` + 本 runtime 在 Node 里运行，不再使用任何记录式假
+runtime；`tests/wasm_runtime.sh` 仍自带一个实现同一 ABI 的 mock 模块，用于
+不依赖提升器地自测 runtime 和宿主。M0 的旧版 `x64_addr(i64)`、
+`__x64_bad_addr(i64)` 接口已不兼容，旧 shim 也已从仓库删除。
 
 ## 8. 可复现性
 
 - 不把时间戳、随机数、绝对输出路径写进产物；同一工具链、同一输入（`.ll` 或
   ELF 内容相同、命令行路径相同）两次构建的 `.wasm` **字节相同**；
 - `tests/wasm_runtime.sh` 每次构建两次并断言两个 sha256 相同、`cmp` 相同；
+  `tests/run.sh` 对 `hello` 和 `multi` 也做同样的双构建字节比较；
 - 跨 clang/wasm-ld 版本不承诺字节相同：只承诺同环境可复现。工具链升级后
   下表的参考值需要重新生成（脚本会打印）；
 - 仓库不提交 `.wasm`；只提交脚本、测试和本文的参考 sha256。
@@ -246,27 +255,42 @@ sha256  1ae4bbe75cce9780d66cd7dad42c92f1cef41b7f20491b7369656c6d1e4cc494
 > 说明：mock 模块由测试脚本内嵌的源码即时生成，上面只是记录本次环境的参考值，
 > **不是**构建契约的一部分。工具链或 mock 改动后该值会变；真正的验收是测试里
 > 的“同输入两次构建 sha256 相同”。产物本身不入库。
+>
+> M1-8 同步文档时重新核对过：mock IR 与工具链未变，重新构建得到同一 sha256，
+> 因此这里**没有**重新生成参考值。
 
 ## 10. 测试
 
+M1 的 wasm 相关测试分四层，全部是真实执行：
+
 ```sh
+flock /tmp/x64lang-verify.lock ./tests/run.sh             # PASS: x64lang M1（93 个 ok）
+flock /tmp/x64lang-verify.lock ./tests/insns.sh           # PASS: insns differential
 flock /tmp/x64lang-verify.lock ./tests/wasm_runtime.sh    # PASS: wasm runtime M1
 node tests/host_worker_smoke.mjs                          # PASS: host worker smoke
 ```
 
-`tests/wasm_runtime.sh` 覆盖：
-
-- write / read（注入 stdin 回显）/ writev（含零长度项）/ close（含二次 close 的
-  `-EBADF`）/ brk（初始值、增长、越界返回旧值）/ mmap+munmap（错误标志、`fd`、
-  `offset`、`prot`、`ENOMEM`、不回收复用）/ clock_gettime（0、1 和非法时钟）/
-  getpid / exit / exit_group / `exit(300)` 的低 8 位；
-- `__x64_bad_addr`（地址 + 宽度 + 退出 134）与 trap reason 1..4（退出 132）；
-- 六个 import 名字与类型、双构建 sha256、Node `Writable` 与字节 sink 两种宿主；
-- 同一批场景 native x86-64 与 wasm32 的 stdout/stderr 逐字节一致、退出码一致
-  （getpid 只比较“是真实正数”，exit 300 比较 44）。
-
-`tests/host_worker_smoke.mjs` 覆盖 Worker 消息协议的 stdout/stderr/exit、
-注入 stdin、`_start` 正常返回的退出码，以及 wasm trap → 134 + 诊断。
+- `tests/run.sh`：从 `tests/fixtures/*.c` 用 c6c 编出静态 ELF，`build/x64lang`
+  提升，`scripts/build-wasm.sh` 链接真实 `wasm/x64_runtime.c`，再由
+  `node tests/run_host.mjs` 跑 wasm32；同一夹具的 native 参考由
+  `scripts/build-wasm.sh --native` 链接生成。`hello`/`sumloop`/`aluops`/`multi`
+  比较 stdout 逐字节和退出码（0/55/45/26），`badaddr` 比较 134 与
+  `x64lang: bad guest address 0x0000000000001000 width 8`，`reachable` 断言
+  不可达 SSE 不进入 IR 且退出 7。脚本末尾还做两次构建的字节比较与 sha256 比较。
+- `tests/insns.sh`：`insns.c` 的 57 条记录在 native 与提升后逐字节比较
+  stdout/退出码；`divzero`/`divzero32`/`idivovf`/`idivovf32` 对齐 #DE 路径，
+  `ud2`/`int3` 对齐未定义指令路径（native 退出状态 136/132/133，提升后 132）。
+- `tests/wasm_runtime.sh`：覆盖 write / read（注入 stdin 回显）/ writev（含零长度
+  项）/ close（含二次 close 的 `-EBADF`）/ brk（初始值、增长、越界返回旧值）/
+  mmap+munmap（错误标志、`fd`、`offset`、`prot`、`ENOMEM`、不回收复用）/
+  clock_gettime（0、1 和非法时钟）/ getpid / exit / exit_group / `exit(300)` 的
+  低 8 位；`__x64_bad_addr`（地址 + 宽度 + 退出 134）与 trap reason 1..4（退出
+  132）；六个 import 名字与类型、双构建 sha256、Node `Writable` 与字节 sink
+  两种宿主；同一批场景 native x86-64 与 wasm32 的 stdout/stderr 逐字节一致。
+- `tests/host_worker_smoke.mjs`：Worker 消息协议的 stdout/stderr/exit、注入
+  stdin、`_start` 正常返回的退出码，以及 wasm trap → 134 + 诊断。
+- `c6c -I src -test`（8 个文件）另行跑 484 test(s)、0 失败；`tests/run.sh` 里用
+  `grep -c '^PASS:'` 等于汇总数来保证没有漏跑。
 
 ## 11. M1 已知限制
 
@@ -278,4 +302,7 @@ node tests/host_worker_smoke.mjs                          # PASS: host worker sm
 - Worker 侧 stdin 必须预注入，不能在运行中追加；
 - mmap 是纯 bump 分配器，`prot` 只校验不执行，`munmap` 只释放整段且空间不复用；
 - 时区/单调时钟精度取决于宿主（`Date.now` 毫秒、`performance.now` 微秒级）；
-- native 参考只支持 x86-64 Linux（其他后端属于 M4）。
+- native 参考只支持 x86-64 Linux（其他后端属于 M4）；
+- M1 不做自修改代码检查：客户机 store 直接写映像数据，不会让已提升的代码失效。
+  M2 会把 store 改走 `@x64_store_addr`，命中可执行块时调 `@__x64_smc` 并 trap；
+  这两个接口在 M1 的 IR 里还不存在。
