@@ -74,11 +74,9 @@ FIXTURE_FLAGS="-nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
 -fno-stack-protector -fcf-protection=none -fno-pic"
 
 # lift_and_link <elf> <tag>: lift, verify and link to <tag>.native.
-# The lifted `define i64 @_start()` is compiled as an ordinary C function, but
-# the kernel enters the ELF with rsp 16-byte aligned instead of the 8-mod-16
-# state a call leaves behind, so clang's aligned spills can fault. The
-# stack-realign attribute fixes the entry frame; it is added to a copy, so the
-# module under test is still exactly what x64lang wrote.
+# The module is linked exactly as x64lang wrote it: @_start carries the
+# stackrealign attribute, so the kernel entering the entry point without a
+# call does not violate the SysV stack alignment clang assumes.
 lift_and_link() {
     local elf=$1
     local tag=$2
@@ -86,19 +84,12 @@ lift_and_link() {
         bad "x64lang failed on $elf: $(tail -2 "$tag.lift.log")"
         return 1
     fi
-    if grep -q '^define i64 @_start() {$' "$tag.ll"; then
-        sed 's/^define i64 @_start() {$/define i64 @_start() #0 {/' \
-            "$tag.ll" >"$tag.entry.ll"
-        printf 'attributes #0 = { "stackrealign" }\n' >>"$tag.entry.ll"
-    else
-        cp "$tag.ll" "$tag.entry.ll"
-    fi
     if ! lock "$OPT" -passes=verify "$tag.ll" -o /dev/null 2>"$tag.verify.log"; then
         bad "the LLVM verifier rejected $tag.ll: $(tail -2 "$tag.verify.log")"
         return 1
     fi
     ok "the LLVM verifier accepts $tag.ll"
-    if ! lock ./scripts/build-wasm.sh --native "$tag.entry.ll" "$tag.native" \
+    if ! lock ./scripts/build-wasm.sh --native "$tag.ll" "$tag.native" \
             >"$tag.link.log" 2>&1; then
         bad "cannot link $tag: $(tail -3 "$tag.link.log")"
         return 1
