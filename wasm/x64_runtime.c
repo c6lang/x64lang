@@ -27,6 +27,13 @@
  * Guest buffers are validated with x64_check_range() and translated with
  * x64_addr() before any host service sees them. A zero-length transfer touches
  * neither: Linux permits any pointer for count 0.
+ *
+ * M2 adds the services lifted code can call directly: __x64_dlopen,
+ * __x64_dlsym, __x64_dlclose and __x64_dlerror behind the closed-world dlopen
+ * model of docs/m2-design.md §8, plus the __x64_smc self-modifying-code
+ * diagnostic of §9. The module metadata and export table they read are
+ * emitted by the multi-module lifter and declared weak here, so M1 modules
+ * (which define neither) still link against this file.
  */
 
 typedef unsigned long long u64;
@@ -299,6 +306,424 @@ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
     off = put_str(msg, off, " (");
     off = put_str(msg, off, trap_reason_text(reason));
     off = put_str(msg, off, ")\n");
+    diag_write(msg, off);
+    __x64_host_exit(132);
+    __builtin_trap();
+}
+
+/* ------------------------------------------------------------------------ *
+ * M2 runtime services: dlopen / dlsym / dlclose / dlerror and the SMC
+ * diagnostic.
+ *
+ * Every module these functions can name was lifted before _start ran, so
+ * dlopen only switches a module from "mapped but inactive" to "active"; it
+ * cannot open a library the lifter never saw. dlclose is NODELETE: it
+ * decrements a reference count and nothing else. Both are the explicit M2
+ * boundaries of docs/m2-design.md §8.
+ * ------------------------------------------------------------------------ */
+
+/* docs/m2-design.md §3.1 / 附录 B: the frozen rt window layout. The lifter
+ * emits @x64_rt_base; the constants keep the dlerror buffer addressable in a
+ * build that was linked without metadata. */
+#define X64_RT_BASE        0x06000000ULL
+#define X64_RT_DLERROR_OFF 0x2000
+#define X64_DLERROR_MAX    256
+#define X64_MODULE_MAX     16
+#define X64_NAME_MAX       256
+
+/* docs/m2-design.md §8.3: the only dlopen flags M2 understands. RTLD_LAZY
+ * and RTLD_NOW are equivalent because every reference was bound at lift
+ * time; RTLD_LOCAL is the zero flag. */
+#define X64_RTLD_LAZY   0x1ULL
+#define X64_RTLD_NOW    0x2ULL
+#define X64_RTLD_GLOBAL 0x100ULL
+#define X64_RTLD_MASK   (X64_RTLD_LAZY | X64_RTLD_NOW | X64_RTLD_GLOBAL)
+
+/* Handle 0 is RTLD_DEFAULT; (void *)-1 is RTLD_NEXT, which M2 refuses. */
+#define X64_HANDLE_NEXT (~0ULL)
+
+/* Module metadata (docs/m2-design.md §3.6) and the dlsym export table (§4.5)
+ * are emitted by the M2 multi-module driver. M1 modules define none of them
+ * and tests/wasm_runtime.sh links such a module, so every symbol is weak: an
+ * unresolved weak symbol is address zero at run time, which the code below
+ * reports as "no metadata" instead of dereferencing it. */
+extern u64 x64_mod_count __attribute__((weak));
+extern const char *x64_mod_names[] __attribute__((weak));
+extern const char *x64_mod_soname[] __attribute__((weak));
+extern u64 x64_mod_base[] __attribute__((weak));
+extern u64 x64_mod_size[] __attribute__((weak));
+extern u64 x64_mod_preload[] __attribute__((weak));
+extern u64 x64_rt_base __attribute__((weak));
+extern u64 x64_rt_size __attribute__((weak));
+
+extern u64 x64_sym_count __attribute__((weak));
+extern const char *x64_sym_names[] __attribute__((weak));
+extern u64 x64_sym_addr[] __attribute__((weak));
+extern u64 x64_sym_mod[] __attribute__((weak));
+extern u64 x64_sym_kind[] __attribute__((weak));
+
+/* The multi-module driver emits one constructor dispatcher when a module has
+ * init code; a runtime linked without one simply has nothing to call. */
+extern void x64_init_module(u64 mod) __attribute__((weak));
+
+/* Runtime-side state: reference counts (initial 1 for modules loaded at
+ * startup, 0 for --lib preloads), the RTLD_GLOBAL set, and whether the
+ * dlerror buffer currently holds a message. */
+static u64 g_mod_ref[X64_MODULE_MAX];
+static u64 g_mod_global[X64_MODULE_MAX];
+static int g_mod_ref_ready;
+static int g_err_set;
+
+static int put_u64_dec(char *buf, int off, u64 v)
+{
+    char digits[20];
+    int count = 0;
+
+    if (v == 0)
+        digits[count++] = '0';
+    while (v > 0) {
+        digits[count++] = (char)('0' + (int)(v % 10));
+        v = v / 10;
+    }
+    while (count > 0)
+        buf[off++] = digits[--count];
+    return off;
+}
+
+static int str_eq(const char *a, const char *b)
+{
+    int i = 0;
+
+    while (a[i] != '\0' && a[i] == b[i])
+        i++;
+    return a[i] == b[i];
+}
+
+/* The last '/' component of a guest-supplied path, without normalisation:
+ * docs/m2-design.md §8.3 deliberately does not resolve './', '../' or
+ * symlinks. */
+static const char *base_name(const char *path)
+{
+    const char *base = path;
+    int i;
+
+    for (i = 0; path[i] != '\0'; i++) {
+        if (path[i] == '/')
+            base = path + i + 1;
+    }
+    return base;
+}
+
+/* Read a guest NUL-terminated string byte by byte so a missing terminator
+ * cannot run beyond the cap or past the end of a window. Returns the length,
+ * or -1 when no NUL appears within cap-1 bytes. */
+static int read_guest_str(i64 addr, char *out, int cap)
+{
+    int i;
+
+    if (addr == 0)
+        return -1;
+    for (i = 0; i < cap - 1; i++) {
+        const char *p = (const char *)x64_addr(addr + i, 1);
+        out[i] = *p;
+        if (*p == '\0')
+            return i;
+    }
+    out[cap - 1] = '\0';
+    return -1;
+}
+
+/* True when the lifter emitted the M2 metadata this runtime consumes. The M1
+ * shape has no @x64_mod_* and no @x64_sym_*; weak declarations make every
+ * address zero there. */
+static int metadata_available(void)
+{
+    if (&x64_mod_count == 0 || x64_mod_count == 0)
+        return 0;
+    if (x64_mod_count > X64_MODULE_MAX)
+        return 0;
+    if (&x64_mod_names == 0 || &x64_mod_soname == 0)
+        return 0;
+    if (&x64_mod_base == 0 || &x64_mod_size == 0 || &x64_mod_preload == 0)
+        return 0;
+    if (&x64_sym_count == 0 || &x64_sym_names == 0 || &x64_sym_addr == 0)
+        return 0;
+    if (&x64_sym_mod == 0 || &x64_sym_kind == 0)
+        return 0;
+    return 1;
+}
+
+static void mod_ref_init(void)
+{
+    int i;
+
+    if (g_mod_ref_ready)
+        return;
+    for (i = 0; i < (int)x64_mod_count; i++)
+        g_mod_ref[i] = x64_mod_preload[i] == 0 ? 1 : 0;
+    g_mod_ref_ready = 1;
+}
+
+/* The guest address of the dlerror string buffer. The constant fallback is
+ * only taken when the lifter did not emit @x64_rt_base; the M2 driver always
+ * does. */
+static i64 dlerror_guest_addr(void)
+{
+    if (&x64_rt_base != 0 && x64_rt_base != 0)
+        return (i64)x64_rt_base + X64_RT_DLERROR_OFF;
+    return (i64)X64_RT_BASE + X64_RT_DLERROR_OFF;
+}
+
+/* Copy a message plus its NUL into the guest-visible dlerror buffer, capped
+ * at 255 bytes so a long path cannot overflow the 256-byte contract. */
+static void set_error(const char *msg, int len)
+{
+    unsigned char *dst;
+    int i;
+
+    if (len < 0)
+        len = 0;
+    if (len > X64_DLERROR_MAX - 1)
+        len = X64_DLERROR_MAX - 1;
+    dst = (unsigned char *)x64_addr(dlerror_guest_addr(), len + 1);
+    for (i = 0; i < len; i++)
+        dst[i] = (unsigned char)msg[i];
+    dst[len] = 0;
+    g_err_set = 1;
+}
+
+static void set_error_lit(const char *msg)
+{
+    int len = 0;
+
+    while (msg[len] != '\0')
+        len++;
+    set_error(msg, len);
+}
+
+static int find_module(const char *path)
+{
+    const char *base;
+    int count = (int)x64_mod_count;
+    int i;
+
+    /* DT_SONAME first, then the requested path's basename against the module
+     * name. Both comparisons are exact and case-sensitive. */
+    for (i = 0; i < count; i++) {
+        const char *soname = x64_mod_soname[i];
+        if (soname != 0 && str_eq(soname, path))
+            return i;
+    }
+    base = base_name(path);
+    for (i = 0; i < count; i++) {
+        const char *name = x64_mod_names[i];
+        if (name != 0 && str_eq(name, base))
+            return i;
+    }
+    return -1;
+}
+
+/* Module id i is in dlsym(0)'s scope when it was loaded at startup (module 0
+ * and every DT_NEEDED dependency, all with preload == 0) or was explicitly
+ * promoted with RTLD_GLOBAL. */
+static int module_global(int id)
+{
+    if (id == 0)
+        return 1;
+    if (x64_mod_preload[id] == 0)
+        return 1;
+    return g_mod_global[id] != 0;
+}
+
+static i64 dlopen_undefined(const char *path)
+{
+    char msg[512];
+    int off = 0;
+
+    off = put_str(msg, off, "cannot dlopen '");
+    off = put_str(msg, off, path);
+    off = put_str(msg, off, "': not lifted (M2 lifts only --lib/DT_NEEDED inputs)");
+    set_error(msg, off);
+    return 0;
+}
+
+static i64 dlsym_undefined(const char *name, u64 handle)
+{
+    char msg[512];
+    int off = 0;
+
+    off = put_str(msg, off, "undefined symbol '");
+    off = put_str(msg, off, name);
+    off = put_str(msg, off, "' (handle ");
+    off = put_u64_dec(msg, off, handle);
+    off = put_str(msg, off, ")");
+    set_error(msg, off);
+    return 0;
+}
+
+static i64 bad_handle_error(const char *what, u64 handle)
+{
+    char msg[96];
+    int off = 0;
+
+    off = put_str(msg, off, "invalid ");
+    off = put_str(msg, off, what);
+    off = put_str(msg, off, " handle ");
+    off = put_hex64(msg, off, handle);
+    set_error(msg, off);
+    return 0;
+}
+
+X64_ENTRY_API i64 __x64_dlopen(i64 path_guest_addr, i64 flags)
+{
+    char path[X64_NAME_MAX];
+    u64 f = (u64)flags;
+    u64 old;
+    int id;
+    int len;
+
+    /* docs/m2-design.md §8.3: flags outside the known mask are a hard
+     * failure, even for dlopen(NULL). */
+    if ((f & ~X64_RTLD_MASK) != 0) {
+        char msg[96];
+        int off = 0;
+        off = put_str(msg, off, "unsupported dlopen flags ");
+        off = put_hex64(msg, off, f);
+        set_error(msg, off);
+        return 0;
+    }
+    if (!metadata_available()) {
+        set_error_lit("cannot dlopen: no M2 module metadata in this build");
+        return 0;
+    }
+    mod_ref_init();
+
+    if (path_guest_addr == 0) {
+        id = 0; /* dlopen(NULL) is the main program handle */
+    } else {
+        len = read_guest_str(path_guest_addr, path, (int)sizeof(path));
+        if (len < 0) {
+            set_error_lit("dlopen path is longer than 255 bytes or not NUL-terminated");
+            return 0;
+        }
+        id = find_module(path);
+        if (id < 0)
+            return dlopen_undefined(path);
+    }
+
+    old = g_mod_ref[id];
+    g_mod_ref[id] = old + 1;
+    if (old == 0 && x64_init_module != 0)
+        x64_init_module((u64)id);
+    if ((f & X64_RTLD_GLOBAL) != 0)
+        g_mod_global[id] = 1;
+    return (i64)((u64)id + 1);
+}
+
+X64_ENTRY_API i64 __x64_dlsym(i64 handle, i64 name_guest_addr)
+{
+    char name[X64_NAME_MAX];
+    u64 h = (u64)handle;
+    u64 addr;
+    int count;
+    int len;
+    int i;
+    int id;
+
+    if (!metadata_available()) {
+        set_error_lit("cannot dlsym: no M2 module metadata in this build");
+        return 0;
+    }
+    if (h == X64_HANDLE_NEXT) {
+        set_error_lit("RTLD_NEXT is not supported in M2");
+        return 0;
+    }
+    count = (int)x64_mod_count;
+    if (h > (u64)count)
+        return bad_handle_error("dlsym", h);
+    if (name_guest_addr == 0) {
+        set_error_lit("dlsym: symbol name is NULL");
+        return 0;
+    }
+    len = read_guest_str(name_guest_addr, name, (int)sizeof(name));
+    if (len < 0) {
+        set_error_lit("dlsym name is longer than 255 bytes or not NUL-terminated");
+        return 0;
+    }
+
+    if (h == 0) {
+        /* RTLD_DEFAULT: the global scope. The export table is sorted by
+         * (name, module id), so the first visible match is also the one that
+         * module 0 / the earliest dependency wins. */
+        for (i = 0; i < (int)x64_sym_count; i++) {
+            if (!str_eq(x64_sym_names[i], name))
+                continue;
+            id = (int)x64_sym_mod[i];
+            if (id < 0 || id >= count)
+                continue;
+            if (!module_global(id))
+                continue;
+            return (i64)x64_sym_addr[i];
+        }
+    } else {
+        int want = (int)(h - 1);
+        for (i = 0; i < (int)x64_sym_count; i++) {
+            if ((int)x64_sym_mod[i] != want)
+                continue;
+            if (str_eq(x64_sym_names[i], name))
+                return (i64)x64_sym_addr[i];
+        }
+    }
+    return dlsym_undefined(name, h);
+}
+
+X64_ENTRY_API i64 __x64_dlclose(i64 handle)
+{
+    u64 h = (u64)handle;
+    int id;
+
+    if (!metadata_available()) {
+        set_error_lit("cannot dlclose: no M2 module metadata in this build");
+        return -1;
+    }
+    mod_ref_init();
+    if (h == 0 || h == X64_HANDLE_NEXT || h > x64_mod_count) {
+        (void)bad_handle_error("dlclose", h);
+        return -1;
+    }
+    id = (int)(h - 1);
+    if (g_mod_ref[id] > 0)
+        g_mod_ref[id] = g_mod_ref[id] - 1;
+    /* NODELETE: no munmap, no fini, no data reset. RTLD_GLOBAL membership
+     * also stays: the module is still mapped and still in the process. */
+    return 0;
+}
+
+X64_ENTRY_API i64 __x64_dlerror(void)
+{
+    i64 addr;
+
+    if (!g_err_set)
+        return 0;
+    g_err_set = 0;
+    addr = dlerror_guest_addr();
+    return addr;
+}
+
+/* docs/m2-design.md §9.2: a store into an executable segment cannot take
+ * effect in an AOT design, so report where/addr/width and stop. */
+X64_ENTRY_API void __x64_smc(i64 where, i64 addr, i64 width)
+{
+    char msg[160];
+    int off = 0;
+
+    off = put_str(msg, off, "x64lang: self-modifying code at ");
+    off = put_hex64(msg, off, (u64)where);
+    off = put_str(msg, off, ": write to ");
+    off = put_hex64(msg, off, (u64)addr);
+    off = put_str(msg, off, " width ");
+    off = put_u64_dec(msg, off, (u64)width);
+    msg[off++] = '\n';
     diag_write(msg, off);
     __x64_host_exit(132);
     __builtin_trap();
