@@ -122,13 +122,16 @@
 > ABI 3 的降级规则是硬契约：没有 `argv`/`env` 时 `x64_init_stack()` 返回 M2 常量，
 > M1/M2 夹具逐字节不变。
 
-- [ ] **M3-0 SHA-256 与 build-id**（`46df8e8` 设计）：`src/hash.c6` 的
-  SHA-256（NIST 向量、空串、边界）；`x64.elf` 的 `has_build_id`/`build_id`
-  与畸形 note 单测；`bash tests/m3_hash.sh`。
-- [ ] **M3-1 初始栈 ABI**：`@_start` 调 `@x64_init_stack()`；运行时四个
-  `__x64_host_argc/envc/arg/env` import、栈布局、上限、native fallback、
-  legacy 常量；`wasm/host-node.mjs` 快照与校验 argv/env；
-  `bash tests/m3_args.sh`（native/process/legacy 三路）。
+- [x] **M3-0 SHA-256 与 build-id**（`a80527e`）：`src/hash.c6` 的 SHA-256
+  （5 个 test block：NIST 空串/abc/56 字节/1,000,000 a、55–65 边界、分块、
+  hex）；`x64.elf` 的 `has_build_id`/`build_id`（15 个 test block，含合法/
+  缺失/坏名/坏类型/0 长/65 长/截断/双 note/填充边界）；`tests/m3_hash.sh`
+  用空文件、`abc` 与自身源码对 `sha256sum` 交叉验证。
+- [x] **M3-1 初始栈 ABI**（`a3586d7`）：`@_start` 调 `@x64_init_stack()`；
+  运行时四个 `__x64_host_argc/envc/arg/env` import、Linux 初始栈布局、
+  256/8 KiB/48 KiB 上限与 fail-closed、native fallback、legacy 常量；
+  `wasm/host-node.mjs` 快照与校验 argv/env；`tests/m3_args.sh` 59 ok
+  （native/process/legacy/bounds）。
 - [ ] **M3-2 trap 记录与诊断表**：144 字节记录、`x64_last_trap()`、
   `@x64_diag_fn_*` 四张表、`X64TrapError`/面板；badop/badcall/smc 三例；
   `bash tests/m3_panel.sh`。
