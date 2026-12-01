@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/diag.c6 — formatted diagnostics carrying a guest address and bytes. */
+/* x64.diag: one formatted diagnostic line, with guest address and bytes.
+ *
+ * `err(id, msg)` carries only an int and a `const char *`, so diagnostics are
+ * formatted into a module-static buffer and the pointer is handed to err().
+ * The CLI is single threaded and copies the line out immediately, which is why
+ * one buffer is enough; every function here documents that it returns the
+ * shared buffer.
+ */
+module x64.diag;
+
+#include <string.h>
+
+import x64.types;
+
+enum Error {
+    OK = 0,
+    OVERFLOW = 1,
+};
+
+static char g_line[320];
+
+static u32 put(char *buf, u32 at, const char *s)
+{
+    while (*s != 0 && at + 1 < 320) {
+        buf[at] = *s;
+        at++;
+        s++;
+    }
+    buf[at] = 0;
+    return at;
+}
+
+/* "what at 0x0000000000401005" */
+char *at_addr(const char *what, u64 addr)
+{
+    u32 at = put(g_line, 0, what);
+    at = put(g_line, at, " at 0x");
+    at = put(g_line, at, f"{addr;016x}");
+    return g_line;
+}
+
+/* "what at 0x0000000000401005 [d6 90 ..]" -- at most eight bytes, because a
+ * diagnostic should name the instruction, not dump the section. */
+char *at_insn(const char *what, u64 addr, u8[:] bytes)
+{
+    u32 at = put(g_line, 0, what);
+    at = put(g_line, at, " at 0x");
+    at = put(g_line, at, f"{addr;016x}");
+    at = put(g_line, at, " [");
+    u32 n = 0;
+    foreach (u8 b = bytes) {
+        if (n >= 8) {
+            at = put(g_line, at, " ..");
+            break;
+        }
+        if (n != 0)
+            at = put(g_line, at, " ");
+        at = put(g_line, at, f"{b;02x}");
+        n++;
+    }
+    at = put(g_line, at, "]");
+    return g_line;
+}
+
+/* "what: <text>" -- for path/format context that has no guest address. */
+char *with_text(const char *what, const char *text)
+{
+    u32 at = put(g_line, 0, what);
+    at = put(g_line, at, ": ");
+    at = put(g_line, at, text);
+    return g_line;
+}
+
+char *plain(const char *what)
+{
+    put(g_line, 0, what);
+    return g_line;
+}
+
+test "at_addr 打印 16 位小写十六进制" {
+    const char *m = at_addr("opcode", 0x401005);
+    if (strstr(m, "0x0000000000401005") == 0)
+        return err(1, "address must be 0x + 16 hex digits");
+}
+
+test "at_insn 带上字节与截断标记" {
+    u8 code[10] = {0xd6, 0x90, 0x48, 0x8d, 0x04, 0x37, 0x0f, 0x05, 0xc3, 0x00};
+    const char *m = at_insn("unsupported opcode", 0x401001, code);
+    if (strstr(m, "0x0000000000401001") == 0)
+        return err(1, "address");
+    if (strstr(m, "d6 90 48 8d 04 37 0f 05") == 0)
+        return err(2, "first eight bytes");
+    if (strstr(m, "..") == 0)
+        return err(3, "a ninth byte must be elided");
+}
+
+test "with_text 拼出上下文" {
+    const char *m = with_text("cannot open input", "build/nope.elf");
+    if (strstr(m, "build/nope.elf") == 0)
+        return err(1, "text part");
+    if (strstr(m, "cannot open input") == 0)
+        return err(2, "what part");
+}

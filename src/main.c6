@@ -1,0 +1,139 @@
+/* SPDX-License-Identifier: MIT */
+/* src/main.c6 — CLI driver: parse flags, load an ELF, lift it, write LLVM IR. */
+/* x64lang: an x86-64 machine code front end for LLVM.
+ *
+ *   x64lang <elf> -o out.ll [--dump-symbols]
+ *
+ * The program is a driver: read the ELF, lift to LLVM IR text, write it. All
+ * the interesting work lives in the x64.* modules, so this file stays a thin
+ * command-line shell that reports structured errors and never leaves a
+ * half-written .ll behind (the buffer is written only after a full lift).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import x64.types;
+import x64.diag;
+import x64.elf;
+import x64.decode;
+import x64.ir;
+import x64.lift;
+
+#define X64LANG_VERSION "0.1.0-m0"
+
+static void usage(void)
+{
+    printf("x64lang %s -- x86-64 machine code as an LLVM source language\n", X64LANG_VERSION);
+    printf("\n");
+    printf("usage: x64lang <elf> -o <out.ll> [options]\n");
+    printf("\n");
+    printf("options:\n");
+    printf("  -o <path>        write the lifted LLVM IR to <path>\n");
+    printf("  --dump-symbols   print the symbol table and stop (or keep going)\n");
+    printf("  --version        print the version and exit\n");
+    printf("  -h, --help       print this text and exit\n");
+    printf("\n");
+    printf("M0 scope: static ET_EXEC/ET_DYN ELF64, little endian, direct calls,\n");
+    printf("the integer subset described in docs/semantics.md. Anything outside\n");
+    printf("that subset is a hard error naming the guest address.\n");
+}
+
+static void dump_symbols(Elf *e)
+{
+    printf("image base=0x%016llx size=0x%llx entry=0x%016llx type=%s\n",
+           e->image_base, e->image_size, e->entry, e->type == 3 ? "ET_DYN" : "ET_EXEC");
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *s = &e->secs[i];
+        printf("section %-18s type=%-2u flags=0x%03llx addr=0x%016llx off=0x%06llx size=0x%llx\n",
+               s->name == 0 ? "(none)" : s->name, (unsigned)s->type, s->flags,
+               s->addr, s->off, s->size);
+        i++;
+    }
+    i = 0;
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        printf("symbol  0x%016llx size=%-6llu %s\n", s->value, s->size,
+               s->name == 0 ? "(none)" : s->name);
+        i++;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *input = 0;
+    const char *output = 0;
+    bool dump = 0;
+    int i = 1;
+    while (i < argc) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--version") == 0) {
+            printf("x64lang %s\n", X64LANG_VERSION);
+            return 0;
+        }
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            usage();
+            return 0;
+        }
+        if (strcmp(arg, "--dump-symbols") == 0) {
+            dump = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "-o") == 0) {
+            i++;
+            if (i >= argc) {
+                fprintf(stderr, "x64lang: -o needs a path\n");
+                return 2;
+            }
+            output = argv[i];
+            i++;
+            continue;
+        }
+        if (arg[0] == '-') {
+            fprintf(stderr, "x64lang: unknown option '%s' (try --help)\n", arg);
+            return 2;
+        }
+        if (input != 0) {
+            fprintf(stderr, "x64lang: more than one input file ('%s' and '%s')\n", input, arg);
+            return 2;
+        }
+        input = arg;
+        i++;
+    }
+    if (input == 0) {
+        usage();
+        return 2;
+    }
+    Elf e = {0};
+    x64.elf.load(&e, input) catch ex {
+        fprintf(stderr, "x64lang: %s: %s\n", input, ex.msg == 0 ? "cannot read ELF" : ex.msg);
+        return 1;
+    };
+    defer x64.elf.release(&e);
+    if (dump)
+        dump_symbols(&e);
+    if (output == 0) {
+        if (dump)
+            return 0;
+        fprintf(stderr, "x64lang: -o <out.ll> is required (try --help)\n");
+        return 2;
+    }
+    ir.Buf buf = {0};
+    x64.ir.init(&buf, 65536) catch ex {
+        fprintf(stderr, "x64lang: %s\n", ex.msg == 0 ? "out of memory" : ex.msg);
+        return 1;
+    };
+    defer x64.ir.release(&buf);
+    x64.lift.lift(&e, &buf, input) catch ex {
+        fprintf(stderr, "x64lang: %s: %s\n", input, ex.msg == 0 ? "cannot lift" : ex.msg);
+        return 1;
+    };
+    x64.ir.write_file(&buf, output) catch ex {
+        fprintf(stderr, "x64lang: %s\n", ex.msg == 0 ? "cannot write output" : ex.msg);
+        return 1;
+    };
+    fprintf(stderr, "x64lang: wrote %s (%llu bytes of LLVM IR)\n", output, buf.len);
+    return 0;
+}

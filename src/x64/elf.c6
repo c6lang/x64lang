@@ -1,0 +1,620 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/elf.c6 — ELF64 little-endian reader; never executes guest code. */
+/* x64.elf: an ELF64 little-endian reader for the M0 front end.
+ *
+ * Scope, stated honestly:
+ *   - ELF64, little endian, System V; ET_EXEC and ET_DYN headers are parsed;
+ *   - program headers (PT_LOAD) give the loadable image, section headers give
+ *     .text/.rodata/.data plus the symbol and string tables;
+ *   - every byte read is offset-checked against the file buffer first, so a
+ *     truncated or hostile file yields a structured error and never an
+ *     out-of-bounds read;
+ *   - ET_REL (relocatable objects) are rejected: the M0 lifter consumes
+ *     finished static executables, not `.o` files.
+ *
+ * The buffer handed to parse_into() is owned by the Elf from then on, and
+ * release() frees it -- including on the parse error path (errdefer release).
+ * Fallible functions fill a caller-provided Elf instead of returning one: a
+ * struct return plus `try` materialises the aggregate on the error path, and
+ * c6c 0.6.7 copies from a null return there (see docs/design.md).
+ */
+module x64.elf;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import x64.types;
+import x64.diag;
+
+enum Error {
+    OK = 0,
+    IO = 1,
+    TRUNCATED = 2,
+    MAGIC = 3,
+    CLASS = 4,
+    ENDIAN = 5,
+    TYPE = 6,
+    PHDR = 7,
+    SHDR = 8,
+    SYMTAB = 9,
+    STRTAB = 10,
+    NO_TEXT = 11,
+    TOO_BIG = 12,
+    NO_SEGMENTS = 13,
+    TOO_MANY = 14,
+};
+
+/* File format constants, kept in this module's namespace so they cannot drift
+ * from the ELF64 numbers they mirror. */
+enum ElfConst {
+    ET_EXEC = 2,
+    ET_DYN = 3,
+    PT_LOAD = 1,
+    SHT_SYMTAB = 2,
+    SHT_STRTAB = 3,
+    SHT_NOBITS = 8,
+    SHT_DYNSYM = 11,
+    SHF_ALLOC = 2,
+    SHF_EXEC = 4,
+    STT_FUNC = 2,
+    FILE_MAX = 64 * 1024 * 1024,
+    IMAGE_MAX = 8 * 1024 * 1024,
+    PHDR_MAX = 32,
+    SHDR_MAX = 256,
+    SYM_MAX = 8192,
+    NAME_MAX = 512,
+};
+
+struct Section {
+    char *name;
+    u32 type;
+    u64 flags;
+    u64 addr;
+    u64 off;
+    u64 size;
+    u32 link;
+    u64 entsize;
+};
+
+struct Symbol {
+    char *name;
+    u8 type;
+    u8 bind;
+    u16 shndx;
+    u64 value;
+    u64 size;
+};
+
+struct Segment {
+    u32 type;
+    u32 flags;
+    u64 vaddr;
+    u64 off;
+    u64 filesz;
+    u64 memsz;
+};
+
+struct Elf {
+    u8 *raw;
+    u64 raw_len;
+    u16 type;
+    u64 entry;
+    Segment *segs;
+    u32 nseg;
+    Section *secs;
+    u32 nsec;
+    Symbol *syms;
+    u32 nsym;
+    u64 image_base;
+    u64 image_size;
+};
+
+/* ---- bounded reads ------------------------------------------------------- */
+
+static u64!error rd(Elf *e, u64 off, u8 n)
+{
+    if (off > e->raw_len || (u64)n > e->raw_len - off)
+        return err(TRUNCATED, diag.at_addr("ELF field past end of file", off));
+    u64 v = 0;
+    u64 i = 0;
+    while (i < n) {
+        v |= ((u64)e->raw[off + i]) << (u8)(8 * i);
+        i++;
+    }
+    return v;
+}
+
+static u8!error rd8(Elf *e, u64 off)
+{
+    u64 v = try rd(e, off, 1);
+    return (u8)v;
+}
+
+static u16!error rd16(Elf *e, u64 off)
+{
+    u64 v = try rd(e, off, 2);
+    return (u16)v;
+}
+
+static u32!error rd32(Elf *e, u64 off)
+{
+    u64 v = try rd(e, off, 4);
+    return (u32)v;
+}
+
+static u64!error rd64(Elf *e, u64 off)
+{
+    u64 v = try rd(e, off, 8);
+    return v;
+}
+
+/* A section's bytes. NOBITS (bss) and out-of-range sections give an empty
+ * slice; callers that need to tell "empty" from "broken" ask has_bytes(). */
+u8[:] bytes_of(Elf *e, Section *s)
+{
+    u8[:] none = {0, 0};
+    if (s == 0 || s->type == SHT_NOBITS || s->size == 0)
+        return none;
+    if (s->off > e->raw_len || s->size > e->raw_len - s->off)
+        return none;
+    u8[:] view = {e->raw + s->off, s->size};
+    return view;
+}
+
+bool has_bytes(Elf *e, Section *s)
+{
+    if (s == 0 || s->type == SHT_NOBITS || s->size == 0)
+        return 0;
+    return s->off <= e->raw_len && s->size <= e->raw_len - s->off;
+}
+
+/* Resolve an offset inside a string table into a NUL-terminated string that
+ * points into the raw image: no copy, and the buffer outlives every view. */
+static char!error *str_at(Elf *e, Section *tab, u64 off)
+{
+    u8[:] b = bytes_of(e, tab);
+    if (off >= b.len)
+        return err(STRTAB, diag.at_addr("string offset past string table", off));
+    u64 i = off;
+    while (i < b.len) {
+        if (b[i] == 0) {
+            if (i - off > NAME_MAX)
+                return err(STRTAB, diag.at_addr("string longer than NAME_MAX", off));
+            return (char *)(b.data + off);
+        }
+        i++;
+    }
+    return err(STRTAB, diag.at_addr("unterminated string in string table", off));
+}
+
+/* ---- section and symbol lookup ------------------------------------------- */
+
+Section *find_section(Elf *e, const char *name)
+{
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *s = &e->secs[i];
+        if (s->name != 0 && strcmp(s->name, name) == 0)
+            return s;
+        i++;
+    }
+    return 0;
+}
+
+Section *text_section(Elf *e)
+{
+    Section *s = find_section(e, ".text");
+    if (has_bytes(e, s))
+        return s;
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *c = &e->secs[i];
+        if ((c->flags & SHF_ALLOC) != 0 && (c->flags & SHF_EXEC) != 0 && has_bytes(e, c))
+            return c;
+        i++;
+    }
+    return 0;
+}
+
+Symbol *find_symbol(Elf *e, const char *name)
+{
+    u32 i = 0;
+    while (i < e->nsym) {
+        if (e->syms[i].name != 0 && strcmp(e->syms[i].name, name) == 0)
+            return &e->syms[i];
+        i++;
+    }
+    return 0;
+}
+
+/* The function symbol that starts exactly at `addr`. Aliases prefer the entry
+ * with a real size; size-0 symbols (`__bss_start`) are not functions. */
+Symbol *find_func(Elf *e, u64 addr)
+{
+    Symbol *best = 0;
+    u32 i = 0;
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        if (s->type == STT_FUNC && s->value == addr) {
+            if (s->size != 0)
+                return s;
+            if (best == 0)
+                best = s;
+        }
+        i++;
+    }
+    return best;
+}
+
+/* Guest virtual address -> file offset, via allocated sections. Returns
+ * (ok, offset) instead of an out-parameter. */
+(bool, u64) vaddr_to_off(Elf *e, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *s = &e->secs[i];
+        if ((s->flags & SHF_ALLOC) != 0 && s->type != SHT_NOBITS && s->size != 0) {
+            if (vaddr >= s->addr && vaddr < s->addr + s->size)
+                return {1, s->off + (vaddr - s->addr)};
+        }
+        i++;
+    }
+    return {0, 0};
+}
+
+bool in_image(Elf *e, u64 addr)
+{
+    return addr >= e->image_base && addr < e->image_base + e->image_size;
+}
+
+/* ---- parsing ------------------------------------------------------------- */
+
+static void!error parse_phdrs(Elf *e)
+{
+    u64 phoff = try rd64(e, 32);
+    u16 phentsize = try rd16(e, 54);
+    u16 phnum = try rd16(e, 56);
+    if (phnum == 0)
+        return err(NO_SEGMENTS, diag.plain("ELF has no program headers"));
+    if (phnum > PHDR_MAX)
+        return err(TOO_MANY, diag.at_addr("more program headers than PHDR_MAX", phnum));
+    if (phentsize != 56)
+        return err(PHDR, diag.at_addr("phentsize is not 56", phentsize));
+    if (phoff > e->raw_len || (u64)phnum * 56 > e->raw_len - phoff)
+        return err(PHDR, diag.at_addr("program header table past end of file", phoff));
+    e->segs = calloc(phnum, sizeof(Segment));
+    if (e->segs == 0)
+        return err(IO, diag.plain("out of memory for program headers"));
+    e->nseg = phnum;
+    u64 base = 0xffffffffffffffff;
+    u64 end = 0;
+    foreach (u32 i = 0:phnum) {
+        u64 o = phoff + (u64)i * 56;
+        Segment *s = &e->segs[i];
+        s->type = (u32)try rd32(e, o);
+        s->flags = (u32)try rd32(e, o + 4);
+        s->off = try rd64(e, o + 8);
+        s->vaddr = try rd64(e, o + 16);
+        s->filesz = try rd64(e, o + 32);
+        s->memsz = try rd64(e, o + 40);
+        if (s->memsz < s->filesz)
+            return err(PHDR, diag.at_addr("PT_LOAD p_memsz < p_filesz at vaddr", s->vaddr));
+        if (s->filesz != 0 && (s->off > e->raw_len || s->filesz > e->raw_len - s->off))
+            return err(PHDR, diag.at_addr("PT_LOAD file range past end of file", s->off));
+        if (s->type == PT_LOAD && s->memsz != 0) {
+            u64 lo = s->vaddr & 0xfffffffffffff000;
+            if (lo < base)
+                base = lo;
+            if (s->vaddr + s->memsz > end)
+                end = s->vaddr + s->memsz;
+        }
+    }
+    if (end == 0)
+        return err(NO_SEGMENTS, diag.plain("ELF has no loadable PT_LOAD content"));
+    end = (end + 0xfff) & 0xfffffffffffff000;
+    e->image_base = base;
+    e->image_size = end - base;
+    if (e->image_size > IMAGE_MAX)
+        return err(TOO_BIG, diag.at_addr("guest image span too large for M0", e->image_size));
+}
+
+static void!error parse_shdrs(Elf *e)
+{
+    u64 shoff = try rd64(e, 40);
+    u16 shentsize = try rd16(e, 58);
+    u16 shnum = try rd16(e, 60);
+    u16 shstrndx = try rd16(e, 62);
+    if (shoff == 0)
+        return err(SHDR, diag.plain("ELF has no section headers"));
+    if (shentsize != 64)
+        return err(SHDR, diag.at_addr("shentsize is not 64", shentsize));
+    if (shnum == 0) {
+        /* ELF extended numbering: the real count lives in section 0. */
+        if (shoff > e->raw_len || 64 > e->raw_len - shoff)
+            return err(SHDR, diag.at_addr("section header 0 past end of file", shoff));
+        u64 n = try rd64(e, shoff + 32);
+        if (n > SHDR_MAX)
+            return err(TOO_MANY, diag.at_addr("more section headers than SHDR_MAX", n));
+        shnum = (u16)n;
+    }
+    if (shnum > SHDR_MAX)
+        return err(TOO_MANY, diag.at_addr("more section headers than SHDR_MAX", shnum));
+    if (shoff > e->raw_len || (u64)shnum * 64 > e->raw_len - shoff)
+        return err(SHDR, diag.at_addr("section header table past end of file", shoff));
+    if (shstrndx >= shnum)
+        return err(SHDR, diag.at_addr("e_shstrndx outside the section table", shstrndx));
+    e->secs = calloc(shnum, sizeof(Section));
+    if (e->secs == 0)
+        return err(IO, diag.plain("out of memory for section headers"));
+    e->nsec = shnum;
+    foreach (u32 i = 0:shnum) {
+        u64 o = shoff + (u64)i * 64;
+        Section *s = &e->secs[i];
+        u32 name_off = (u32)try rd32(e, o);
+        s->type = (u32)try rd32(e, o + 4);
+        s->flags = try rd64(e, o + 8);
+        s->addr = try rd64(e, o + 16);
+        s->off = try rd64(e, o + 24);
+        s->size = try rd64(e, o + 32);
+        s->link = (u32)try rd32(e, o + 40);
+        s->entsize = try rd64(e, o + 56);
+        if (s->type != SHT_NOBITS && s->size != 0)
+            if (s->off > e->raw_len || s->size > e->raw_len - s->off)
+                return err(SHDR, diag.at_addr("section body past end of file", s->off));
+    }
+    /* Second pass: names live in the shstrtab section, whose own header may
+     * come after the sections that reference it, so it is only usable once
+     * every header has been read. */
+    Section *shstr = &e->secs[shstrndx];
+    foreach (u32 i = 0:shnum) {
+        u64 o = shoff + (u64)i * 64;
+        u32 name_off = (u32)try rd32(e, o);
+        e->secs[i].name = str_at(e, shstr, name_off) catch ex {
+            return err(SHDR, diag.at_addr("bad section name offset", name_off));
+        };
+    }
+}
+
+static int cmp_symbol(const void *pa, const void *pb)
+{
+    const Symbol *a = (const Symbol *)pa;
+    const Symbol *b = (const Symbol *)pb;
+    if (a->value < b->value)
+        return -1;
+    if (a->value > b->value)
+        return 1;
+    return 0;
+}
+
+static void!error parse_syms(Elf *e)
+{
+    Section *tab = 0;
+    u32 i = 0;
+    while (i < e->nsec) {
+        if (e->secs[i].type == SHT_SYMTAB) {
+            tab = &e->secs[i];
+            break;
+        }
+        i++;
+    }
+    if (tab == 0) {
+        i = 0;
+        while (i < e->nsec) {
+            if (e->secs[i].type == SHT_DYNSYM) {
+                tab = &e->secs[i];
+                break;
+            }
+            i++;
+        }
+    }
+    if (tab == 0)
+        return err(SYMTAB, diag.plain("ELF has neither .symtab nor .dynsym"));
+    if (tab->entsize != 24)
+        return err(SYMTAB, diag.at_addr("symbol entry size is not 24", tab->entsize));
+    if (tab->size % 24 != 0)
+        return err(SYMTAB, diag.at_addr("symbol table size is not a multiple of 24", tab->size));
+    u64 n = tab->size / 24;
+    if (n > SYM_MAX)
+        return err(TOO_MANY, diag.at_addr("more symbols than SYM_MAX", n));
+    if (tab->link >= e->nsec)
+        return err(SYMTAB, diag.at_addr("symbol table links outside the section table", tab->link));
+    Section *strtab = &e->secs[tab->link];
+    if (strtab->type != SHT_STRTAB || !has_bytes(e, strtab))
+        return err(SYMTAB, diag.plain("symbol table does not link to a string table"));
+    e->syms = calloc((usize)n, sizeof(Symbol));
+    if (e->syms == 0)
+        return err(IO, diag.plain("out of memory for symbols"));
+    u32 kept = 0;
+    u64 k = 0;
+    while (k < n) {
+        u64 o = tab->off + k * 24;
+        u32 name_off = (u32)try rd32(e, o);
+        u8 info = try rd8(e, o + 4);
+        u16 shndx = try rd16(e, o + 6);
+        u64 value = try rd64(e, o + 8);
+        u64 size = try rd64(e, o + 16);
+        if (name_off != 0 && shndx != 0) {
+            Symbol *s = &e->syms[kept];
+            s->name = str_at(e, strtab, name_off) catch ex {
+                return err(SYMTAB, diag.at_addr("bad symbol name offset", name_off));
+            };
+            s->type = (u8)(info & 0xf);
+            s->bind = (u8)(info >> 4);
+            s->shndx = shndx;
+            s->value = value;
+            s->size = size;
+            kept++;
+        }
+        k++;
+    }
+    e->nsym = kept;
+    if (kept > 1)
+        qsort(e->syms, kept, sizeof(Symbol), cmp_symbol);
+}
+
+void release(Elf *e)
+{
+    if (e->segs != 0)
+        free(e->segs);
+    if (e->secs != 0)
+        free(e->secs);
+    if (e->syms != 0)
+        free(e->syms);
+    if (e->raw != 0)
+        free(e->raw);
+    e->segs = 0;
+    e->secs = 0;
+    e->syms = 0;
+    e->raw = 0;
+    e->raw_len = 0;
+    e->nseg = 0;
+    e->nsec = 0;
+    e->nsym = 0;
+    e->image_base = 0;
+    e->image_size = 0;
+}
+
+/* Parse a buffer that becomes Elf-owned. `e` must be zeroed by the caller.
+ * load() and the tests share this path, so both exercise the same code.
+ * The image is a slice, not a (pointer, length) pair: coding-style 7. */
+static void!error parse_into(Elf *e, u8[:] img)
+{
+    u8 *raw = img.data;
+    u64 len = img.len;
+    e->raw = img.data;
+    e->raw_len = img.len;
+    errdefer release(e);
+    if (len < 64)
+        return err(TRUNCATED, diag.plain("file is smaller than an ELF64 header"));
+    if (!(raw[0] == 0x7f && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'F'))
+        return err(MAGIC, diag.plain("not an ELF file (bad EI_MAG)"));
+    if (raw[4] != 2)
+        return err(CLASS, diag.plain("not ELF64 (EI_CLASS != ELFCLASS64)"));
+    if (raw[5] != 1)
+        return err(ENDIAN, diag.plain("not little endian (EI_DATA != ELFDATA2LSB)"));
+    if (raw[6] != 1)
+        return err(ENDIAN, diag.plain("unsupported EI_VERSION"));
+    u16 type = try rd16(e, 16);
+    if (type != ET_EXEC && type != ET_DYN)
+        return err(TYPE, diag.at_addr("unsupported e_type (need ET_EXEC or ET_DYN)", type));
+    e->type = type;
+    e->entry = try rd64(e, 24);
+    try parse_phdrs(e);
+    try parse_shdrs(e);
+    try parse_syms(e);
+    if (text_section(e) == 0)
+        return err(NO_TEXT, diag.plain("ELF has no executable section to lift"));
+}
+
+void!error load(Elf *e, const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return err(IO, diag.with_text("cannot open input ELF", path));
+    defer fclose(f);
+    if (fseek(f, 0, SEEK_END) != 0)
+        return err(IO, diag.with_text("cannot seek input ELF", path));
+    long n = ftell(f);
+    if (n < 0)
+        return err(IO, diag.with_text("cannot measure input ELF", path));
+    if (n == 0)
+        return err(TRUNCATED, diag.with_text("input file is empty", path));
+    /* A directory opens fine and reports a huge size, so this also covers
+     * "not a regular file" instead of leaking a 0x7fff... number. */
+    if ((u64)n > FILE_MAX)
+        return err(TOO_BIG, diag.with_text("input is too large or not a regular file", path));
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return err(IO, diag.with_text("cannot rewind input ELF", path));
+    u8 *raw = malloc((usize)n);
+    if (raw == 0)
+        return err(IO, diag.plain("out of memory for input file"));
+    /* parse_into() takes ownership of raw from here on, error path included. */
+    if ((long)fread(raw, 1, (usize)n, f) != n)
+        return err(IO, diag.with_text("short read on input ELF", path));
+    u8[:] img = {raw, (u64)n};
+    try parse_into(e, img);
+}
+
+test "坏 EI_MAG 是结构化错误而不是越界读" {
+    u8 *buf = calloc(64, 1);
+    buf[0] = 'N';
+    Elf e = {0};
+    u8[:] img = {buf, 64};
+    x64.elf.parse_into(&e, img) catch ex {
+        if (ex.id != (int)x64.elf.MAGIC)
+            return err(1, "expected MAGIC error");
+        return 0;
+    };
+    release(&e);
+    return err(2, "a non-ELF buffer must be rejected");
+}
+
+test "截断的 ELF 头被拒绝" {
+    u8 *buf = calloc(40, 1);
+    buf[0] = 0x7f;
+    buf[1] = 'E';
+    buf[2] = 'L';
+    buf[3] = 'F';
+    Elf e = {0};
+    u8[:] img = {buf, 40};
+    x64.elf.parse_into(&e, img) catch ex {
+        if (ex.id != (int)x64.elf.TRUNCATED)
+            return err(1, "expected TRUNCATED error");
+        return 0;
+    };
+    release(&e);
+    return err(2, "a 40-byte file must not parse");
+}
+
+test "program header 表越界被拒绝" {
+    u8 *buf = calloc(128, 1);
+    buf[0] = 0x7f;
+    buf[1] = 'E';
+    buf[2] = 'L';
+    buf[3] = 'F';
+    buf[4] = 2;         /* ELFCLASS64 */
+    buf[5] = 1;         /* little endian */
+    buf[6] = 1;         /* EV_CURRENT */
+    buf[16] = 3;        /* ET_DYN: only the header shape matters here */
+    buf[32] = 0x40;     /* e_phoff = 64 */
+    buf[54] = 56;       /* e_phentsize */
+    buf[56] = 32;       /* e_phnum = 32 -> table runs past 128 bytes */
+    Elf e = {0};
+    u8[:] img = {buf, 128};
+    x64.elf.parse_into(&e, img) catch ex {
+        if (ex.id != (int)x64.elf.PHDR)
+            return err(1, "expected PHDR error");
+        return 0;
+    };
+    release(&e);
+    return err(2, "a program header table past EOF must be rejected");
+}
+
+test "空文件与目录都是结构化错误，不会崩溃" {
+    const char *p = "/tmp/c6-x64-empty.elf";
+    FILE *f = fopen(p, "wb");
+    if (f == 0)
+        return err(1, "cannot create the empty fixture");
+    fclose(f);
+    Elf e = {0};
+    bool failed = 0;
+    x64.elf.load(&e, p) catch ex {
+        failed = 1;
+        if (ex.id != (int)x64.elf.TRUNCATED)
+            return err(2, "an empty file must be TRUNCATED");
+    };
+    if (!failed)
+        return err(3, "an empty file must not load");
+    /* How a directory fails depends on the C library (fopen may fail, or the
+     * seek/size may), so the contract is only "a structured error, no crash". */
+    failed = 0;
+    x64.elf.load(&e, "/tmp") catch ex {
+        failed = 1;
+        if (ex.id == 0)
+            return err(4, "a directory must not report OK");
+    };
+    if (!failed)
+        return err(5, "a directory must not load");
+    return 0;
+}

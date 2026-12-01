@@ -1,0 +1,285 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/ir.c6 — deterministic LLVM IR text buffer and formatters. */
+/* x64.ir: the text buffer the lifter appends LLVM IR to.
+ *
+ * LLVM IR is text, so the front end is a text emitter: every lift step appends
+ * one or more complete lines. A single growable buffer keeps the output
+ * deterministic (same input -> byte-identical .ll) and lets `x64lang` write the
+ * file only after the whole lift succeeded, so a failed lift never leaves a
+ * half-written module behind.
+ *
+ * The ref_* helpers format the small pieces the lifter interpolates (SSA
+ * names, constants, labels) into caller-provided buffers. They never
+ * allocate, which keeps them safe to use inside f".." interpolation.
+ */
+module x64.ir;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import x64.types;
+import x64.diag;
+
+enum Error {
+    OK = 0,
+    OOM = 1,
+    IO = 2,
+};
+
+struct Buf {
+    char *p;
+    u64 len;
+    u64 cap;
+};
+
+static void!error grow(Buf *b, u64 need)
+{
+    if (b->cap - b->len >= need)
+        return 0;
+    u64 cap = b->cap == 0 ? 8192 : b->cap;
+    while (cap - b->len < need)
+        cap *= 2;
+    char *np = realloc(b->p, (usize)cap);
+    if (np == 0)
+        return err(OOM, "out of memory growing the IR buffer");
+    b->p = np;
+    b->cap = cap;
+}
+
+void!error init(Buf *b, u64 cap)
+{
+    b->p = 0;
+    b->len = 0;
+    b->cap = 0;
+    try grow(b, cap == 0 ? 8192 : cap);
+    b->p[0] = 0;
+}
+
+void release(Buf *b)
+{
+    if (b->p != 0)
+        free(b->p);
+    b->p = 0;
+    b->len = 0;
+    b->cap = 0;
+}
+
+void!error put(Buf *b, const char *s)
+{
+    u64 n = strlen(s);
+    try grow(b, n + 1);
+    memcpy(b->p + b->len, s, (usize)n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+void!error put_bytes(Buf *b, const u8 *src, u64 n)
+{
+    try grow(b, n + 1);
+    if (n != 0)
+        memcpy(b->p + b->len, src, (usize)n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+void!error line(Buf *b, const char *s)
+{
+    try put(b, s);
+    try put(b, "\n");
+}
+
+void!error write_file(Buf *b, const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == 0)
+        return err(IO, diag.with_text("cannot open the output file", path));
+    defer fclose(f);
+    if (b->len != 0 && fwrite(b->p, 1, (usize)b->len, f) != (usize)b->len)
+        return err(IO, diag.with_text("short write on the output file", path));
+}
+
+/* ---- allocation-free number formatting ----------------------------------
+ *
+ * These helpers hand back a formatted fragment for use *inside* one f".."
+ * interpolation. Several fragments often appear on the same line, and an
+ * f".." expression evaluates its pieces left to right, so each call returns a
+ * different slot of a small ring: no caller has to declare a buffer, and two
+ * ref_* calls in one line cannot overwrite each other. The returned pointer
+ * stays valid for the next REF_RING calls, which is longer than any single
+ * emitted line needs.
+ */
+
+enum Const {
+    REF_RING = 16,
+    REF_SLOT = 40,
+};
+
+static char g_ref[REF_RING][REF_SLOT];
+static u32 g_ref_next = 0;
+
+static char *ref_slot(void)
+{
+    char *p = g_ref[g_ref_next];
+    g_ref_next = (g_ref_next + 1) % (u32)REF_RING;
+    p[0] = 0;
+    return p;
+}
+
+static char *put_str(char *d, const char *s)
+{
+    while (*s != 0) {
+        *d = *s;
+        d++;
+        s++;
+    }
+    *d = 0;
+    return d;
+}
+
+static char *put_dec(char *d, u64 v)
+{
+    char tmp[24] = {0};
+    u32 n = 0;
+    if (v == 0) {
+        *d = '0';
+        d[1] = 0;
+        return d;
+    }
+    while (v != 0) {
+        tmp[n] = (char)('0' + (int)(v % 10));
+        n++;
+        v = v / 10;
+    }
+    u32 i = 0;
+    while (i < n) {
+        d[i] = tmp[n - 1 - i];
+        i++;
+    }
+    d[n] = 0;
+    return d;
+}
+
+char *ref_u64(u64 v)
+{
+    char *d = ref_slot();
+    put_dec(d, v);
+    return d;
+}
+
+char *ref_i64(i64 v)
+{
+    char *d = ref_slot();
+    if (v < 0) {
+        d[0] = '-';
+        put_dec(d + 1, (u64)0 - (u64)v);
+        return d;
+    }
+    put_dec(d, (u64)v);
+    return d;
+}
+
+char *ref_hex(u64 v, u8 digits)
+{
+    static const char HEX[17] = "0123456789abcdef";
+    char *d = ref_slot();
+    u8 i = 0;
+    while (i < digits && (u32)i + 1 < (u32)REF_SLOT) {
+        d[i] = HEX[(v >> (u8)(4 * (digits - 1 - i))) & 0xf];
+        i++;
+    }
+    d[i] = 0;
+    return d;
+}
+
+char *ref_tmp(u32 t)
+{
+    char *d = ref_slot();
+    put_str(d, "%t");
+    put_dec(d + 2, (u64)t);
+    return d;
+}
+
+char *ref_label(u64 addr)
+{
+    char *d = ref_slot();
+    put_str(d, "L");
+    put_dec(d + 1, addr);
+    return d;
+}
+
+char *ref_ty(u8 size)
+{
+    char *d = ref_slot();
+    if (size == 1)
+        put_str(d, "i8");
+    else if (size == 2)
+        put_str(d, "i16");
+    else if (size == 4)
+        put_str(d, "i32");
+    else
+        put_str(d, "i64");
+    return d;
+}
+
+/* ---- tests --------------------------------------------------------------- */
+
+test "缓冲区跨过初始容量后内容仍然完整" {
+    Buf b = {0};
+    try x64.ir.init(&b, 8);
+    u32 i = 0;
+    while (i < 200) {
+        try x64.ir.line(&b, "0123456789");
+        i++;
+    }
+    if (b.len != 200 * 11)
+        return err(1, "length must be 200 lines of 10 bytes plus newlines");
+    if (b.p[0] != '0' || b.p[b.len - 1] != '\n')
+        return err(2, "content must start and end where expected");
+    x64.ir.release(&b);
+    return 0;
+}
+
+test "ref_* 系列一行里互不覆盖" {
+    if (strcmp(x64.ir.ref_tmp(12), "%t12") != 0)
+        return err(1, "ref_tmp must produce %t12");
+    if (strcmp(x64.ir.ref_u64(18446744073709551615), "18446744073709551615") != 0)
+        return err(2, "ref_u64 must print the full unsigned value");
+    if (strcmp(x64.ir.ref_i64(-2242), "-2242") != 0)
+        return err(3, "ref_i64 must keep the sign");
+    if (strcmp(x64.ir.ref_label(0x401010), "L4198416") != 0)
+        return err(4, "ref_label must print a decimal suffix");
+    if (strcmp(x64.ir.ref_hex(0x0f, 2), "0f") != 0)
+        return err(5, "ref_hex must zero-pad");
+    /* The whole point of the ring: four fragments alive at once. */
+    const char *a = x64.ir.ref_tmp(1);
+    const char *b = x64.ir.ref_tmp(2);
+    const char *c = x64.ir.ref_tmp(3);
+    const char *d = x64.ir.ref_ty(8);
+    if (strcmp(a, "%t1") != 0 || strcmp(b, "%t2") != 0 || strcmp(c, "%t3") != 0)
+        return err(6, "four fragments must not share a slot");
+    if (strcmp(d, "i64") != 0)
+        return err(7, "ref_ty must print i64");
+    return 0;
+}
+
+test "写文件后读回来一致" {
+    const char *path = "/tmp/x64lang-ir-test.ll";
+    Buf b = {0};
+    try x64.ir.init(&b, 64);
+    try x64.ir.line(&b, "; hello");
+    try x64.ir.line(&b, "define i64 @_start() {");
+    try x64.ir.write_file(&b, path);
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return err(1, "the file must exist after write_file");
+    char got[64] = {0};
+    usize n = fread(got, 1, 63, f);
+    fclose(f);
+    if (n != b.len)
+        return err(2, "the written file must have the buffer length");
+    if (strcmp(got, b.p) != 0)
+        return err(3, "the written file must match the buffer");
+    x64.ir.release(&b);
+    return 0;
+}

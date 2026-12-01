@@ -286,3 +286,30 @@ if (op == 0x0f) return 0;                /* 未知 opcode 静默当 NOP */
 ```
 
 违反以上规范不是风格问题，而是正确性/安全问题；评审应直接打回。
+
+## 15. c6c 0.6.7 已知问题（实测，含规避写法）
+
+以下都是在本项目里真跑出来的，不是传闻；踩到时照“规避”列写，并在提交说明里
+注明，别改测试去迁就编译器。
+
+| 现象 | 触发 | 规避 |
+| --- | --- | --- |
+| 段错误（`rep movsb` 读空指针） | `T v = try f();` 且 `f` 返回**聚合**（结构体）并走错误路径 | 可失败函数用**出参 + `T!error`**：`static void!error parse_into(Elf *e, u8[:] img)`；不要 `Elf!error load()` |
+| 解析错误 `'!error' requires a function declarator` | 可失败函数返回**枚举**：`Ee!error f()` | 可失败函数只能返回 `void` 或非枚举标量；错误码只作为 `err(id, …)` 的第一参数 |
+| `x /= 10` 在 `0xffffffffffffffff` 上得 0 | 无符号类型用复合赋值 `/=`, `%=` | 写成 `x = x / 10;`（`%` 无此问题） |
+| `'catch' body must end with 'return', 'err()' or 'goto'` | `catch` 块末句不是三者之一（`void` 函数也一样） | `catch ex { … return err(...); }` 或 `catch ex { return 0; }` |
+| `顶层声明缺名字` | `module x;` 用了不带点的模块名 | 模块名必须等于路径：`module x64.elf;` |
+| f-string 里写枚举成员报错 | `f"{E3.OK3}"` | 先赋给局部变量再插值：`int a = (int)OK3;` |
+| `-o` 指向目录时静默建目录 | `c6c -o build/dir/ file.c6` | `-o` 一律给文件名；脚本里用绝对文件名 |
+
+新增的规避必须同时写进本节和 `docs/design.md` §8.1，避免下一个人再花一次时间。
+
+## 16. IR 文本发射的两个写法
+
+- **一条 IR 语句 = 一次 `line()`**：`line()` 一定补换行，把一条 `add` 拆成两次
+  `line()` 会变成两条语句。需要分段（例如控制在 100 列内）时用
+  `ir.put(buf, "前半")` + `line(buf, "后半")`，两段拼起来仍是**同一行**。
+- **同一行里的多个片段走 `x64.ir.ref_*` 环**：`ref_tmp/ref_u64/ref_ty/ref_label`
+  返回 16 槽环形缓冲里的 `char*`，所以 `f"…{ref_tmp(a)}…{ref_tmp(b)}…"` 不会
+  互相覆盖；但**不要跨过十几次 `ref_*` 调用后再用旧指针**，也不要把它存进
+  结构体。需要长期持有就当场 `strcpy` 到调用方缓冲。
