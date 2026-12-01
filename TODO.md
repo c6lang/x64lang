@@ -17,7 +17,7 @@
 | 里程碑 | 状态 | 验收开关 |
 | --- | --- | --- |
 | M0 静态单模块前端 | **已完成**（提交 `4dd9e6d`） | `PASS: x64lang M0` |
-| M1 wasm-linux 静态多函数 + syscall runtime | 进行中 | `PASS: x64lang M1` |
+| M1 wasm-linux 静态多函数 + syscall runtime | **已完成**（`ef3c283`） | `PASS: x64lang M1` |
 | M2 多模块 / DSO / 重定位 / 间接控制流 | 设计完成（`34628a2`），实施未开始 | `PASS: x64lang M2` |
 | M3 浏览器/Node 产品化（npm/API/诊断） | 未开始 | `PASS: x64lang M3` |
 | M4 ARM64 / RISC-V 后端 | 未开始（环境允许时做） | `PASS: x64lang M4` |
@@ -52,11 +52,15 @@
   与 native 一致；删除 `wasm_shim.c` 记录式假 runtime。
 - [x] **M1-8 文档**（`5a81f03`）：README 状态、roadmap M1 勾选、semantics 新指令/
   系统调用/四窗口/trap、design §M1、wasm.md 测试腿与 as-built 偏差。
-- [ ] **M1-9 inc/dec OF 修复**（进行中，worker）：按 Intel 规则比较操作数宽度的有符号
+- [x] **M1-9 inc/dec OF 修复**（`a0d7a77`）：按 Intel 规则比较操作数宽度的有符号
   最小值，`insns.c` 新增 `incdec` 差分记录（INT_MAX/INT_MIN 环绕 + `dec 0` 反例），
   同步 semantics §3.1 / m1-design §11.6 与记录数。
-- [ ] **M1 总验收**：`./tests/run.sh` → `PASS: x64lang M1`；`c6c -test` 0 失败；
-  `git status` 干净；提交说明含验收输出摘要。
+- [x] **M1-10 8 位 inc/dec**（`ef3c283`）：解码 `0xFE /0,/1`（r/m8），新增
+  `incdec8` 差分记录与解码单测；记录数 58→59，C6 测试 484→491。
+- [x] **M1 总验收**（`ef3c283`）：`./tests/run.sh` → `PASS: x64lang M1`
+  （93 ok / 0 FAIL，491 test(s) / 0 failure(s)）；`./tests/insns.sh` → PASS
+  （59 records，native 与 lifted 逐字节一致）；`./tests/wasm_runtime.sh` →
+  PASS；`node tests/host_worker_smoke.mjs` → PASS；工作树干净后提交。
 
 ## M2 — 多模块 / DSO（设计已冻结：`docs/m2-design.md`，1584 行，任务卡 §10）
 
@@ -115,8 +119,11 @@
 - 轮次 1：M1-0 / M1-1 / M1-4+M1-5 并行 —— 已完成并提交。
 - 轮次 2：M1-2 与 M1-3 并行 —— M1-2 已验收提交；M1-3 进行中。
 - 轮次 3：M1-6 CLI —— 已验收提交（`875e4de`）。
-- 轮次 4：M1-7 测试整合 → M1-8 文档 + 总验收，提交。
-- 之后：M2 按 `docs/m2-design.md` §10 的波次执行（波次 0 三项可并行）。
+- 轮次 4：M1-7 测试整合 → M1-8 文档 → M1-9/M1-10 语义与解码补齐 → M1 总验收 —— 已完成。
+- 轮次 5：M2 波次 0（M2-0 解码 `/2,/4` + M2-1 ELF 动态段 + M2-7 runtime libdl/SMC，
+  文件互不重叠，可并行）。
+- 之后：M2 波次 1（M2-2 link + M2-3 machine）→ 波次 2（M2-4 lift + M2-5 lower）→
+  波次 3/4/5/6（CLI、夹具测试、文档、总验收）。
 
 ## 已知风险（摘要，详见 `docs/m1-design.md` §10）
 
