@@ -41,3 +41,17 @@ export function stdoutSink() {
 export function stderrSink() {
     return process.stderr;
 }
+
+/**
+ * One-line warning for the Node wasm cache. The cache is loaded before a run
+ * exists, so there is no sink to route it through; process stderr is the
+ * documented diagnostic stream. A warning never throws, because a broken cache
+ * must not fail the load (docs/m3-design.md §7.6).
+ */
+export function warnCache(text) {
+    try {
+        process.stderr.write(`x64lang: ${text}\n`);
+    } catch {
+        /* a diagnostic that cannot be written is not an error */
+    }
+}

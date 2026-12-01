@@ -15,6 +15,7 @@ import {
     readWasmInput,
     runModule,
 } from './core.mjs';
+import { readWasmCache } from './cache.mjs';
 
 export { X64Exit, X64TrapError, X64HostError };
 
@@ -43,10 +44,26 @@ async function loadNodeHelpers(supported) {
     return import('./node-api.mjs');
 }
 
+/* `{ url }` sources are fetched with the platform `fetch`, which Node 20+ and
+ * every supported browser provide (§4.7). The wrapper defers the lookup so a
+ * host without fetch falls back to the core's usual `{ url }` error. */
+function platformFetch(url) {
+    return globalThis.fetch(url);
+}
+
+function platformFetchBytes() {
+    return typeof globalThis.fetch === 'function' ? platformFetch : null;
+}
+
 /**
  * Create a main-thread runtime. Options are validated and argv/env snapshotted
  * before any wasm is touched; an invalid input rejects with X64HostError
  * (`code: 'options'`/`'wasm'`) and never instantiates a module.
+ *
+ * An explicit `cacheDir` (Node only) resolves a `{ path }`/`{ url }` source
+ * through the §7.6 artifact cache; the cache state is reported once per run in
+ * `RunResult.cache`. Byte and Module inputs never touch the disk and stay
+ * `'off'`.
  *
  * The returned Runtime is single-use: the first run() consumes it, a later
  * run() rejects with `code: 'disposed'`, and dispose() is idempotent. In-flight
@@ -59,7 +76,16 @@ export async function createRuntime(options = {}) {
     const helpers = await loadNodeHelpers(node);
 
     const readers = helpers === null ? {} : { readFile: helpers.readFile };
-    const wasm = await readWasmInput(normalised.wasm, readers);
+    /* §7.6: the wasm cache is explicit and Node-only. readWasmCache answers
+     * 'off' for any input without an artifact (bytes, Module), so the legacy
+     * paths keep their exact behaviour. */
+    const cached = await readWasmCache(normalised.wasm, {
+        cacheDir: normalised.cacheDir,
+        readFile: typeof readers.readFile === 'function' ? readers.readFile : null,
+        fetchBytes: platformFetchBytes(),
+        warn: helpers === null ? null : helpers.warnCache,
+    });
+    const wasm = await readWasmInput(cached.bytes, readers);
 
     const stdout = normalised.stdout !== null && normalised.stdout !== undefined
         ? normalised.stdout
@@ -85,6 +111,7 @@ export async function createRuntime(options = {}) {
     let disposed = false;
     let started = false;
     let lastTrapError = null;
+    const cacheState = cached.cache;
 
     async function run() {
         if (disposed)
@@ -97,7 +124,11 @@ export async function createRuntime(options = {}) {
         const result = await runModule(wasm, runOptions, hooks);
         if (result.error instanceof X64TrapError)
             lastTrapError = result.error;
-        return result;
+        /* §3.5/§5.6: `cache` is the only field that may differ between two
+         * otherwise identical runs, and it is the state observed when the
+         * source was loaded. The core result is copied, never mutated: another
+         * caller (or a future frozen result) may share that object. */
+        return { ...result, cache: cacheState };
     }
 
     async function dispose() {

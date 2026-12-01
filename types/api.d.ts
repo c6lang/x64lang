@@ -86,9 +86,21 @@ export interface CreateRuntimeOptions {
      */
     timeoutMs?: number;
     /**
-     * Node only: absolute directory for the built-wasm cache. Omitted keeps the
-     * cache off (`cache: 'off'`). Passing it in a browser is an options error
-     * (docs/m3-design.md §7.6).
+     * Node only: absolute directory for the built-wasm cache (docs/m3-design.md
+     * §7.6/§7.7). Omitted keeps the cache off (`cache: 'off'`). Passing it in a
+     * browser is an options error.
+     *
+     * With a `{ path }` or `{ url }` source the bytes are read, hashed with
+     * SHA-256 and stored as `<cacheDir>/wasm/<sha256>.wasm` plus a four-line
+     * `<sha256>.manifest` (`x64lang-wasm-cache 1`, `sha256`, `size`, `abi 3`).
+     * A validated entry answers `'hit'`; an absent one is written and answers
+     * `'miss'`; a damaged entry is deleted, rebuilt and answers `'corrupt'`.
+     * Byte and Module inputs have no artifact to cache and stay `'off'`.
+     *
+     * Cache failures never fail the load: a cache that cannot be written only
+     * prints one `x64lang: cache: ...` warning on the Node process stderr and
+     * the freshly read bytes are used. There is no default directory: the
+     * cache is opt-in only, so nothing is written to the user's home.
      */
     cacheDir?: string;
     /** Per-stream capture cap in bytes, an integer 0..64 MiB. Default 8 MiB. */
@@ -117,8 +129,18 @@ export interface RunResult {
     /** Which capture stopped early because `captureLimit` was reached. */
     readonly truncated: { readonly stdout: boolean; readonly stderr: boolean };
     /**
-     * Deterministic cache outcome: always `'off'` without `cacheDir`, otherwise
-     * whether this run read, wrote or found a corrupt cache entry.
+     * Deterministic cache outcome observed when the source was loaded, so a
+     * trap or cancellation still reports the same state:
+     *
+     * - `'off'` — no `cacheDir`, or a Module/byte input;
+     * - `'miss'` — no usable entry, so the source bytes were used (an entry was
+     *   written unless the cache directory could not be written);
+     * - `'hit'` — a validated entry was used;
+     * - `'corrupt'` — an entry failed its manifest/size/SHA check, was deleted
+     *   and rebuilt, and the freshly read source bytes were used.
+     *
+     * `cache` is the only field that differs between runs of the same guest
+     * with the same inputs (docs/m3-design.md §5.6).
      */
     readonly cache: 'off' | 'miss' | 'hit' | 'corrupt';
 }

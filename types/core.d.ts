@@ -85,6 +85,12 @@ export interface NormalisedOptions {
      * synchronous wasm cannot be preempted mid-run (§5.5).
      */
     readonly timeoutMs: number | null;
+    /**
+     * The explicit Node wasm-cache directory, or `null` when the cache is off
+     * (docs/m3-design.md §7.6). Core only validates it; `js/api.mjs` resolves a
+     * `{ path }`/`{ url }` source through `js/cache.mjs` with this value and
+     * reports the outcome in `RunResult.cache`.
+     */
     readonly cacheDir: string | null;
     /** Per-stream capture cap; default 8 MiB, integer 0..64 MiB. */
     readonly captureLimit: number;
