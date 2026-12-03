@@ -194,6 +194,7 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_CONNECT       42
 #define X64_NR_SENDTO        44
 #define X64_NR_RECVFROM      45
+#define X64_NR_SETSOCKOPT    54
 #define X64_NR_GETSOCKOPT    55
 #define X64_NR_FCNTL         72
 #define X64_NR_GETCWD        79
@@ -2501,6 +2502,9 @@ static i64 sys_getsockopt(i64 fd, i64 level, i64 optname, i64 optval,
 #define X64_POLL_MAX     65536 /* the bridge scratch holds 512 KiB of pollfd */
 #define X64_TERMIOS_SIZE 36
 #define X64_WINSIZE_SIZE 8
+#define X64_SOCKADDR_IN  16   /* sizeof(struct sockaddr_in) */
+#define X64_SOCKADDR_MAX 128  /* kernel sockaddr_storage-ish ceiling */
+#define X64_OPT_MAX      256  /* sockopt values are at most a timeval (16) */
 
 /* Length of a NUL-terminated guest path. Each byte goes through x64_addr(),
  * so a string that runs off its guest window is the same diagnosed trap as a
@@ -2673,6 +2677,131 @@ static i64 sys_readlinkat(i64 dirfd, i64 path, i64 buf, i64 bufsiz)
                                bufsiz, 0, 0);
 }
 
+/* The socket family is the one place where the kernel dispatch has fixed-size
+ * pointer records in addition to byte buffers. Every guest pointer below goes
+ * through x64_check_range() *before* x64_addr(), exactly like the file-path
+ * cases above; the host bridge must only ever see wasm linear-memory offsets.
+ *
+ * socket(41), connect(42), sendto(44), recvfrom(45), setsockopt(54) and
+ * getsockopt(55) are all forwarded: the pinned c6os kernel's lx_socket_call()
+ * implements 42/44/45/54 itself and passes 41/55 to the host's wasm_syscall.
+ * The kernel rejects a connect/recvfrom address length below 16, so
+ * sockaddr_in is never clamped below its full 16-byte size here.
+ */
+
+static i64 sys_socket(i64 domain, i64 type, i64 protocol)
+{
+    return __x64_linux_syscall(X64_NR_SOCKET, domain, type, protocol, 0, 0, 0);
+}
+
+static i64 sys_connect(i64 fd, i64 addr, i64 addrlen)
+{
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (addrlen < X64_SOCKADDR_IN || addrlen > X64_SOCKADDR_MAX)
+        return X64_EINVAL;
+    if (addr == 0)
+        return X64_EFAULT;
+    x64_check_range(addr, addrlen);
+    return __x64_linux_syscall(X64_NR_CONNECT, fd,
+                               linux_offset(x64_addr(addr, addrlen)), addrlen,
+                               0, 0, 0);
+}
+
+static i64 sys_sendto(i64 fd, i64 buf, i64 len, i64 flags, i64 addr,
+                      i64 addrlen)
+{
+    i64 addr_off = 0;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (len < 0)
+        return X64_EINVAL;
+    if (len > 0) {
+        x64_check_range(buf, len);
+        buf = linux_offset(x64_addr(buf, len));
+    }
+    if (addrlen != 0) {
+        if (addrlen < X64_SOCKADDR_IN || addrlen > X64_SOCKADDR_MAX)
+            return X64_EINVAL;
+        if (addr == 0)
+            return X64_EFAULT;
+        x64_check_range(addr, addrlen);
+        addr_off = linux_offset(x64_addr(addr, addrlen));
+    }
+    return __x64_linux_syscall(X64_NR_SENDTO, fd, buf, len, flags, addr_off,
+                               addrlen);
+}
+
+static i64 sys_recvfrom(i64 fd, i64 buf, i64 len, i64 flags, i64 addr,
+                        i64 addrlenp)
+{
+    i64 addr_off = 0;
+    i64 addrlenp_off = 0;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (len < 0)
+        return X64_EINVAL;
+    if (len > 0) {
+        x64_check_range(buf, len);
+        buf = linux_offset(x64_addr(buf, len));
+    }
+    if (addrlenp != 0) {
+        u64 want;
+
+        if (addr == 0)
+            return X64_EFAULT;
+        x64_check_range(addrlenp, 4);
+        want = load_u32_le((const unsigned char *)x64_addr(addrlenp, 4));
+        if (want < X64_SOCKADDR_IN || want > X64_SOCKADDR_MAX)
+            return X64_EINVAL;
+        x64_check_range(addr, (i64)want);
+        addr_off = linux_offset(x64_addr(addr, (i64)want));
+        addrlenp_off = linux_offset(x64_addr(addrlenp, 4));
+    }
+    return __x64_linux_syscall(X64_NR_RECVFROM, fd, buf, len, flags, addr_off,
+                               addrlenp_off);
+}
+
+static i64 sys_setsockopt(i64 fd, i64 level, i64 optname, i64 optval,
+                          i64 optlen)
+{
+    i64 val_off = 0;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (optlen < 0 || optlen > X64_OPT_MAX)
+        return X64_EINVAL;
+    if (optlen > 0) {
+        if (optval == 0)
+            return X64_EFAULT;
+        x64_check_range(optval, optlen);
+        val_off = linux_offset(x64_addr(optval, optlen));
+    }
+    return __x64_linux_syscall(X64_NR_SETSOCKOPT, fd, level, optname, val_off,
+                               optlen, 0);
+}
+
+static i64 sys_getsockopt(i64 fd, i64 level, i64 optname, i64 optval,
+                          i64 optlenp)
+{
+    u64 cap;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (optval == 0 || optlenp == 0)
+        return X64_EFAULT;
+    x64_check_range(optlenp, 4);
+    cap = load_u32_le((const unsigned char *)x64_addr(optlenp, 4));
+    if (cap < 4 || cap > X64_OPT_MAX)
+        return X64_EINVAL;
+    x64_check_range(optval, (i64)cap);
+    return __x64_linux_syscall(X64_NR_GETSOCKOPT, fd, level, optname,
+                               linux_offset(x64_addr(optval, (i64)cap)),
+                               linux_offset(x64_addr(optlenp, 4)), 0);
+}
+
 #endif /* X64_LINUX_ABI */
 
 X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
@@ -2714,6 +2843,18 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return sys_getsockopt(a1, a2, a3, a4, a5);
 #endif
 #ifdef X64_LINUX_ABI
+    case X64_NR_SOCKET:
+        return sys_socket(a1, a2, a3);
+    case X64_NR_CONNECT:
+        return sys_connect(a1, a2, a3);
+    case X64_NR_SENDTO:
+        return sys_sendto(a1, a2, a3, a4, a5, a6);
+    case X64_NR_RECVFROM:
+        return sys_recvfrom(a1, a2, a3, a4, a5, a6);
+    case X64_NR_SETSOCKOPT:
+        return sys_setsockopt(a1, a2, a3, a4, a5);
+    case X64_NR_GETSOCKOPT:
+        return sys_getsockopt(a1, a2, a3, a4, a5);
     case X64_NR_OPEN:
         return sys_open(a1, a2, a3);
     case X64_NR_FSTAT:
