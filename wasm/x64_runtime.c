@@ -2082,7 +2082,7 @@ static i64 sys_brk(i64 new_break)
 #define X64_MAP_PRIVATE 0x02ULL
 #define X64_MAP_ANON    0x20ULL
 #define X64_PROT_MASK   0x7ULL
-#define X64_MAX_MAPS    64
+#define X64_MAX_MAPS    1024
 
 static u64 g_mmap_used;
 static int g_mmap_ready;
