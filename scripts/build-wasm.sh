@@ -31,6 +31,12 @@ set -eu
 
 ROOT=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 CLANG=${CLANG:-clang}
+# wasm32 link optimisation level. -Oz is the default because it keeps the same
+# IR and runtime while shrinking the artifact by roughly two thirds (the
+# uya-agent reference went from 108,906,218 to 35,496,086 bytes). The native
+# path below always stays at -O2 as the differential reference;
+# X64_WASM_OPT=-O2 restores the old wasm link.
+X64_WASM_OPT=${X64_WASM_OPT:--Oz}
 NATIVE=0
 TARGET=
 TARGET_SET=
@@ -59,6 +65,9 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
   --lib-path <dir>
                 add a DT_NEEDED search directory (repeatable, in order)
   CLANG=...     clang to use (default: clang in PATH)
+  X64_WASM_OPT=...
+                wasm32 optimisation level (default: -Oz; -O2 restores the
+                old link). The native reference always uses -O2.
 USAGE
 }
 
@@ -232,8 +241,9 @@ fi
 # artifact, so building the same input twice yields the same bytes. The M3
 # probes are exported next to _start so the host can read the runtime ABI and
 # the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
-# do not reference them.
-run_clang --target=wasm32 -O2 -Wno-override-module -nostdlib \
+# do not reference them. X64_WASM_OPT carries the optimisation level exactly as
+# one argument: the default is -Oz, and an explicit value is never re-split.
+run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
     -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
     -Wl,--export=x64_runtime_abi -Wl,--export=x64_last_trap \
     -Wl,--export=x64_last_trap_module -Wl,--export=x64_last_trap_offset \
