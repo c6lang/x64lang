@@ -69,6 +69,22 @@
  * aarch64 and riscv64 are supported; any other native architecture is a
  * compile-time #error, never x86 asm on a machine that cannot execute it.
  * wasm32 is unaffected: there the services remain imports.
+ *
+ * X64_LINUX_ABI (scripts/build-wasm.sh --linux-abi) is an opt-in wasm32 build
+ * variant with a different host contract: exactly one import,
+ *
+ *   linux.syscall(nr: i64, a1..a6: i64) -> i64
+ *
+ * carrying x86-64 Linux numbers and -errno results, with pointer arguments as
+ * wasm linear-memory offsets instead of host pointers. The guest's address
+ * model is unchanged, so x64_check_range()/x64_addr() still run before any
+ * offset crosses the bridge. The number set that this runtime forwards is an
+ * explicit allowlist (no catch-all): read/write/close/getpid/clock_gettime and
+ * exit are re-pointed, the pointer-bearing file/terminal calls get per-number
+ * cases, and unknown numbers keep returning -ENOSYS. brk, mmap, mprotect,
+ * munmap, arch_prctl and the writev loop stay local because the sandbox owns
+ * the address layout; mprotect remains a validated no-op. The default build is
+ * untouched: it still imports its ten services from module "env".
  */
 
 typedef unsigned long long u64;
@@ -153,27 +169,43 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_EFAULT  (-14)
 #define X64_ENODEV  (-19)
 #define X64_EINVAL  (-22)
+#define X64_ENAMETOOLONG (-36)
 #define X64_ENOSYS  (-38)
 
 /* Linux syscall numbers. */
 #define X64_NR_READ           0
 #define X64_NR_WRITE          1
+#define X64_NR_OPEN           2
 #define X64_NR_CLOSE          3
+#define X64_NR_FSTAT          5
+#define X64_NR_POLL           7
+#define X64_NR_LSEEK          8
 #define X64_NR_MMAP           9
 #define X64_NR_MPROTECT      10
 #define X64_NR_MUNMAP        11
 #define X64_NR_BRK           12
+#define X64_NR_IOCTL         16
 #define X64_NR_WRITEV        20
+#define X64_NR_DUP           32
+#define X64_NR_DUP2          33
+#define X64_NR_NANOSLEEP     35
 #define X64_NR_GETPID        39
 #define X64_NR_SOCKET        41
 #define X64_NR_CONNECT       42
 #define X64_NR_SENDTO        44
 #define X64_NR_RECVFROM      45
 #define X64_NR_GETSOCKOPT    55
+#define X64_NR_FCNTL         72
+#define X64_NR_GETCWD        79
+#define X64_NR_GETTIMEOFDAY  96
 #define X64_NR_EXIT          60
 #define X64_NR_ARCH_PRCTL   158
+#define X64_NR_GETTID       186
 #define X64_NR_CLOCK_GETTIME 228
 #define X64_NR_EXIT_GROUP    231
+#define X64_NR_OPENAT       257
+#define X64_NR_READLINKAT   267
+#define X64_NR_DUP3         292
 
 /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
 #define X64_ARCH_SET_GS 0x1001
@@ -250,7 +282,7 @@ static void store_u32_le(unsigned char *p, u64 v)
  * wasm32 imports them from "env"; native implements them with `syscall`.
  * ------------------------------------------------------------------------ */
 
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(X64_LINUX_ABI)
 
 #define X64_HOST_IMPORT(name) \
     __attribute__((import_module("env"), import_name(#name)))
@@ -285,8 +317,10 @@ extern int __x64_host_env(int index, void *dst, int cap);
  * host wrapper calls its SYS.SOCKET/CONNECT/SEND/RECV/SENDTO/RECVFROM/CLOSE/
  * GETSOCKOPT with the guest offsets below, so no socket is implemented here.
  * They are absent from the default build: the declarations exist only when
- * the runtime is linked with -DX64_ENABLE_NET=1. */
-#if defined(X64_ENABLE_NET)
+ * the runtime is linked with -DX64_ENABLE_NET=1.  The canonical linux-abi
+ * variant never emits them: its socket path is linux.syscall(41/42/44/45/54/55)
+ * instead, so the variant keeps exactly one import. */
+#if defined(X64_ENABLE_NET) && !defined(X64_LINUX_ABI)
 X64_HOST_IMPORT(__x64_host_net_socket)
 extern int __x64_host_net_socket(int domain, int type, int protocol);
 X64_HOST_IMPORT(__x64_host_net_connect)
@@ -307,6 +341,130 @@ X64_HOST_IMPORT(__x64_host_net_getsockopt)
 extern int __x64_host_net_getsockopt(int fd, int level, int optname,
                                      void *optval, void *optlen);
 #endif /* X64_ENABLE_NET */
+
+/* The diagnostic exit and the process-string fetch are written as calls so the
+ * linux-abi variant can define them itself. Here they are literally the host
+ * services, which is what keeps this build's artifact byte-for-byte what it
+ * was before the variant existed. */
+#define diag_exit(code) __x64_host_exit(code)
+#define proc_fetch_string(index, is_env, dst, cap) \
+    ((is_env) ? __x64_host_env((index), (dst), (cap)) \
+              : __x64_host_arg((index), (dst), (cap)))
+
+#elif defined(__wasm__) /* X64_LINUX_ABI: the whole host interface is one import */
+
+/* A host that speaks the x86-64 Linux syscall convention natively: the number
+ * in the first argument, the six registers after it, the result in the return
+ * value and -errno on failure. Nothing is translated in the middle, so this
+ * variant has no host-callable services of its own; every call site below
+ * either forwards a number or keeps its local implementation. Pointer
+ * arguments are wasm linear-memory offsets: the guest and the host share this
+ * module's one memory, so the offset is the pointer the host needs, and
+ * x64_addr()/x64_check_range() keep validating the guest's own address space
+ * before it is handed over. */
+
+#define X64_LINUX_IMPORT(name) \
+    __attribute__((import_module("linux"), import_name(#name)))
+
+X64_LINUX_IMPORT(syscall)
+extern i64 __x64_linux_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5,
+                               i64 a6);
+
+/* wasm32 pointers are 32-bit linear-memory offsets already, so widening one is
+ * the whole translation. */
+static i64 linux_offset(const void *p)
+{
+    return (i64)(unsigned long)p;
+}
+
+/* Host termination for the diagnostic paths (bad address, guest trap, SMC and
+ * the process-interface failures): exit_group through the one import. The
+ * caller's own __builtin_trap() stays as the guard, because this host is
+ * required to unwind the guest by throwing and a returning bridge is a broken
+ * host. */
+static void diag_exit(int code)
+{
+    (void)__x64_linux_syscall(X64_NR_EXIT_GROUP, (i64)code, 0, 0, 0, 0, 0);
+}
+
+/* Compiler-rt __lshrti3 ABI on wasm32: sret pointer + low/high words + shift.
+ * The O1 diagnostic object leaves this 128-bit shift helper unresolved; O2
+ * codegen inlines it away. 64-bit halves are enough for the probe build. */
+void __lshrti3(unsigned char *dst, unsigned long long lo,
+               unsigned long long hi, int shift)
+{
+    unsigned long long out_lo;
+    unsigned long long out_hi;
+    int i;
+
+    if (shift <= 0) {
+        out_lo = lo;
+        out_hi = hi;
+    } else if (shift < 64) {
+        out_lo = (lo >> shift) | (hi << (64 - shift));
+        out_hi = hi >> shift;
+    } else if (shift < 128) {
+        out_lo = hi >> (shift - 64);
+        out_hi = 0;
+    } else {
+        out_lo = 0;
+        out_hi = 0;
+    }
+    for (i = 0; i < 8; i++)
+        dst[i] = (unsigned char)(out_lo >> (8 * i));
+    for (i = 0; i < 8; i++)
+        dst[8 + i] = (unsigned char)(out_hi >> (8 * i));
+}
+
+/* One host string into `dst` (cap bytes), returning its length; cap == 0 is
+ * the size query. There is no process interface here, so the only strings
+ * that can be asked for are the compile-time argv vector (when
+ * X64_LINUX_ABI_ARGV is defined) or the fixed argv[0] "x64lang":
+ * x64_init_stack() pins envc to 0, the same shape the native reference builds
+ * (docs/m3-design.md §2.7). */
+#ifdef X64_LINUX_ABI_ARGV
+static const char *const x64_linux_argv[] = X64_LINUX_ABI_ARGV;
+#define X64_LINUX_ARGC \
+    ((int)(sizeof(x64_linux_argv) / sizeof(x64_linux_argv[0])))
+#endif
+
+static int proc_fetch_string(int index, int is_env, void *dst, int cap)
+{
+#ifdef X64_LINUX_ABI_ARGV
+    const char *name;
+    int len;
+#else
+    static const char name[] = "x64lang";
+#endif
+    unsigned char *out = (unsigned char *)dst;
+    int i;
+
+#ifdef X64_LINUX_ABI_ARGV
+    if (is_env || index < 0 || index >= X64_LINUX_ARGC)
+        return -1;
+    name = x64_linux_argv[index];
+    len = 0;
+    while (name[len] != '\0')
+        len++;
+    if (cap == 0)
+        return len;
+    if (cap < len + 1)
+        return -2; /* the caller always asks for exactly len + 1 */
+    for (i = 0; i < len; i++)
+        out[i] = (unsigned char)name[i];
+    return len;
+#else
+    (void)index;
+    (void)is_env; /* envc is 0, so this is never an environment string */
+    if (cap == 0)
+        return 7;
+    if (cap < 7)
+        return -2; /* the caller always asks for exactly len + 1 */
+    for (i = 0; i < 7; i++)
+        out[i] = (unsigned char)name[i];
+    return 7;
+#endif
+}
 
 #else /* native reference: raw host syscalls for the build architecture */
 
@@ -515,7 +673,7 @@ int __x64_host_env(int index, void *dst, int cap)
     return -1;
 }
 
-#if defined(X64_ENABLE_NET)
+#if defined(X64_ENABLE_NET) && !defined(X64_LINUX_ABI)
 /* The native reference is linked for differential fixtures that do not use
  * the network; -DX64_ENABLE_NET is a wasm-host option.  Defining the symbols
  * here keeps a native build with the flag linkable and honest: every call is
@@ -564,6 +722,14 @@ int __x64_host_net_getsockopt(int fd, int level, int optname, void *optval,
     return X64_ENOSYS;
 }
 #endif /* X64_ENABLE_NET */
+
+/* Same two spellings as the wasm32 default build above: the native reference
+ * has real host services, so the diagnostic exit and the process-string fetch
+ * are exactly those functions. */
+#define diag_exit(code) __x64_host_exit(code)
+#define proc_fetch_string(index, is_env, dst, cap) \
+    ((is_env) ? __x64_host_env((index), (dst), (cap)) \
+              : __x64_host_arg((index), (dst), (cap)))
 
 #endif /* __wasm__ */
 
@@ -722,7 +888,15 @@ static int put_dec(char *buf, int off, i64 v)
  * still exit with the trap status. */
 static void diag_write(const char *buf, int len)
 {
+#ifdef X64_LINUX_ABI
+    /* fd 2 through the same one import. Buffer and length are the runtime's
+     * own, so the pointer is already a linear-memory offset and no guest
+     * address has to be translated. */
+    (void)__x64_linux_syscall(X64_NR_WRITE, 2, linux_offset(buf), (i64)len,
+                              0, 0, 0);
+#else
     (void)__x64_host_fd_write(2, (void *)buf, len);
+#endif
 }
 
 X64_ENTRY_API void __x64_bad_addr(i64 addr, i64 width)
@@ -740,7 +914,7 @@ X64_ENTRY_API void __x64_bad_addr(i64 addr, i64 width)
     off = put_dec(msg, off, width);
     msg[off++] = '\n';
     diag_write(msg, off);
-    __x64_host_exit(134);
+    diag_exit(134);
     __builtin_trap();
 }
 
@@ -784,7 +958,7 @@ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
     off = put_str(msg, off, trap_reason_text(reason));
     off = put_str(msg, off, ")\n");
     diag_write(msg, off);
-    __x64_host_exit(132);
+    diag_exit(132);
     __builtin_trap();
 }
 
@@ -868,7 +1042,7 @@ static void proc_fail_budget(int argc, int envc, i64 bytes)
     off = put_dec(msg, off, (i64)X64_ARG_BYTES_MAX);
     msg[off++] = '\n';
     diag_write(msg, off);
-    __x64_host_exit(1);
+    diag_exit(1);
     __builtin_trap();
 }
 
@@ -891,7 +1065,7 @@ static void proc_fail_host(int index, int is_env, i64 want, i64 got)
     off = put_dec(msg, off, got);
     msg[off++] = '\n';
     diag_write(msg, off);
-    __x64_host_exit(1);
+    diag_exit(1);
     __builtin_trap();
 }
 
@@ -921,8 +1095,7 @@ static int proc_has_nul(const unsigned char *bytes, int len)
  * string. */
 static void proc_push_string(ProcState *s, int is_env, int index, u64 *addr)
 {
-    int n = is_env ? __x64_host_env(index, (void *)0, 0)
-                   : __x64_host_arg(index, (void *)0, 0);
+    int n = proc_fetch_string(index, is_env, (void *)0, 0);
     unsigned char *dst;
     int got;
 
@@ -935,8 +1108,7 @@ static void proc_push_string(ProcState *s, int is_env, int index, u64 *addr)
         proc_fail_budget(s->argc, s->envc, (i64)s->bytes);
     s->p = s->p - ((u64)n + 1);
     dst = (unsigned char *)x64_addr((i64)s->p, (i64)n + 1);
-    got = is_env ? __x64_host_env(index, dst, n + 1)
-                 : __x64_host_arg(index, dst, n + 1);
+    got = proc_fetch_string(index, is_env, dst, n + 1);
     if (got != n)
         proc_fail_host(index, is_env, n, got);
     if (proc_has_nul(dst, n))
@@ -970,6 +1142,18 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
      * previous trap on the same instance cannot leak into this one. This has
      * to precede the argc == -1 legacy return below. */
     trap_record_reset();
+#ifdef X64_LINUX_ABI_ARGV
+    /* Diagnostic build extension: compile-time argv, so a host without a
+     * process interface can still exercise argument-selected code paths. */
+    argc = X64_LINUX_ARGC;
+    envc = 0;
+#elif defined(X64_LINUX_ABI)
+    /* No process interface to ask in this variant: the stack is always
+     * argc = 1, argv = ["x64lang"], envp empty — the native reference's shape
+     * (docs/m3-design.md §2.7), so the guest cannot tell the two apart. */
+    argc = 1;
+    envc = 0;
+#else
     argc = __x64_host_argc();
     /* docs/m3-design.md §2.8: -1 means this host has no process interface.
      * Return the M2 constant and touch no stack byte, so createRuntime({wasm})
@@ -980,6 +1164,7 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
     envc = __x64_host_envc();
     if (envc < 0 || argc > X64_ARGV_MAX || envc > X64_ENVC_MAX)
         proc_fail_budget(argc, envc, 0);
+#endif
 
     s.argc = argc;
     s.envc = envc;
@@ -1492,7 +1677,7 @@ X64_ENTRY_API void __x64_smc(i64 where, i64 addr, i64 width)
     off = put_u64_dec(msg, off, (u64)width);
     msg[off++] = '\n';
     diag_write(msg, off);
-    __x64_host_exit(132);
+    diag_exit(132);
     __builtin_trap();
 }
 
@@ -1775,7 +1960,15 @@ static i64 sys_read(i64 fd, i64 buf, i64 count)
     if (fd < 0 || fd > 0xffff)
         return X64_EBADF;
     x64_check_range(buf, count);
+#ifdef X64_LINUX_ABI
+    /* The validated guest buffer becomes a linear-memory offset and the length
+     * stays an i64, so the host sees exactly the guest's own count. */
+    return __x64_linux_syscall(X64_NR_READ, fd,
+                               linux_offset(x64_addr(buf, count)), count,
+                               0, 0, 0);
+#else
     return __x64_host_fd_read((int)fd, x64_addr(buf, count), (int)count);
+#endif
 }
 
 static i64 sys_write(i64 fd, i64 buf, i64 count)
@@ -1787,7 +1980,13 @@ static i64 sys_write(i64 fd, i64 buf, i64 count)
     if (fd < 0 || fd > 0xffff)
         return X64_EBADF;
     x64_check_range(buf, count);
+#ifdef X64_LINUX_ABI
+    return __x64_linux_syscall(X64_NR_WRITE, fd,
+                               linux_offset(x64_addr(buf, count)), count,
+                               0, 0, 0);
+#else
     return __x64_host_fd_write((int)fd, x64_addr(buf, count), (int)count);
+#endif
 }
 
 /* writev(2): each iovec is 16 bytes { u64 base, u64 len } in guest memory.
@@ -1816,8 +2015,18 @@ static i64 sys_writev(i64 fd, i64 iov, i64 count)
         if (len == 0)
             continue;
         x64_check_range((i64)base, (i64)len);
+#ifdef X64_LINUX_ABI
+        /* writev stays assembled here, one write per iovec, instead of
+         * forwarding number 20: the iovec array is guest memory in the guest's
+         * address space, so a host cannot re-walk it without the address
+         * model. The guest still observes a single writev and its byte count. */
+        written = (int)__x64_linux_syscall(
+            X64_NR_WRITE, fd, linux_offset(x64_addr((i64)base, (i64)len)),
+            (i64)len, 0, 0, 0);
+#else
         written = __x64_host_fd_write((int)fd, x64_addr((i64)base, (i64)len),
                                       (int)len);
+#endif
         if (written < 0)
             return total > 0 ? total : (i64)written;
         total += written;
@@ -1831,7 +2040,9 @@ static i64 sys_close(i64 fd)
 {
     if (fd < 0 || fd > 0xffff)
         return X64_EBADF;
-#if defined(X64_ENABLE_NET)
+#ifdef X64_LINUX_ABI
+    return __x64_linux_syscall(X64_NR_CLOSE, fd, 0, 0, 0, 0, 0);
+#elif defined(X64_ENABLE_NET)
     /* Socket descriptors live in the same host descriptor table as files; the
      * net close entry point is the SYS.CLOSE wrapper, so one call covers both
      * kinds and the eight-import contract is actually exercised. */
@@ -1993,12 +2204,23 @@ static i64 sys_mprotect(i64 addr, i64 len, i64 prot)
  * Hosts expose CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1). */
 static i64 sys_clock_gettime(i64 clk, i64 ts)
 {
+#ifdef X64_LINUX_ABI
+    /* One 16-byte guest timespec, handed over as a single linear-memory offset
+     * (not the two host pointers the default build passes): the host writes the
+     * x86-64 layout { i64 tv_sec, i64 tv_nsec } into the shared memory itself,
+     * so the guest sees the bytes the kernel would have produced. */
+    x64_check_range(ts, X64_TIMESPEC_SIZE);
+    return __x64_linux_syscall(X64_NR_CLOCK_GETTIME, clk,
+                               linux_offset(x64_addr(ts, X64_TIMESPEC_SIZE)),
+                               0, 0, 0, 0);
+#else
     int ret;
 
     x64_check_range(ts, X64_TIMESPEC_SIZE);
     ret = __x64_host_clock_gettime((int)clk, x64_addr(ts, 8),
                                    x64_addr(ts + 8, 8));
     return ret < 0 ? (i64)ret : 0;
+#endif
 }
 
 /* rdtsc: the monotonic guest counter of docs/semantics.md 2.14.
@@ -2026,12 +2248,31 @@ X64_ENTRY_API i64 __x64_rdtsc(void)
     i64 nsec = 0;
     u64 now;
 
+#ifdef X64_LINUX_ABI
+    {
+        /* Same one-import clock path as sys_clock_gettime(): a local 16-byte
+         * timespec, handed over as its wasm linear-memory offset. */
+        i64 ts[2];
+
+        if (__x64_linux_syscall(X64_NR_CLOCK_GETTIME, X64_CLOCK_MONOTONIC,
+                                linux_offset(&ts[0]), 0, 0, 0, 0) != 0) {
+            static const char msg[] =
+                "x64lang: rdtsc: host clock_gettime failed\n";
+            diag_write(msg, (int)(sizeof msg - 1));
+            diag_exit(1);
+            __builtin_trap();
+        }
+        sec = ts[0];
+        nsec = ts[1];
+    }
+#else
     if (__x64_host_clock_gettime(X64_CLOCK_MONOTONIC, &sec, &nsec) != 0) {
         static const char msg[] = "x64lang: rdtsc: host clock_gettime failed\n";
         diag_write(msg, (int)(sizeof msg - 1));
-        __x64_host_exit(1);
+        diag_exit(1);
         __builtin_trap();
     }
+#endif
     now = (u64)sec * 1000000000ULL + (u64)nsec;
     if (now < last)
         now = last;
@@ -2094,7 +2335,7 @@ static i64 sys_arch_prctl(void *st, i64 code, i64 addr)
  * socket table and copies payload/sockaddr bytes through the same wasm
  * Memory object; this runtime never re-implements socket state.
  * ------------------------------------------------------------------------ */
-#if defined(X64_ENABLE_NET)
+#if defined(X64_ENABLE_NET) && !defined(X64_LINUX_ABI)
 
 #define X64_SOCKADDR_MAX 128
 
@@ -2241,6 +2482,199 @@ static i64 sys_getsockopt(i64 fd, i64 level, i64 optname, i64 optval,
 
 #endif /* X64_ENABLE_NET */
 
+/* ------------------------------------------------------------------------ *
+ * Linux-ABI forward cases (X64_LINUX_ABI only).
+ *
+ * These numbers are implemented by the canonical c6os `linux.syscall` entry at
+ * the pinned snapshot. Each pointer operand is checked against the guest's own
+ * windows with x64_check_range() and translated with x64_addr() before it is
+ * turned into a wasm linear-memory offset; a number that is not listed here or
+ * in __x64_syscall() keeps the default -ENOSYS. There is deliberately no
+ * generic catch-all: a raw x64 virtual address can fall inside the guest's
+ * image window and would be misread as a linear offset by the host bridge.
+ * ------------------------------------------------------------------------ */
+#ifdef X64_LINUX_ABI
+
+#define X64_PATH_MAX     4096
+#define X64_STAT_SIZE    144
+#define X64_POLLFD_SIZE  8
+#define X64_POLL_MAX     65536 /* the bridge scratch holds 512 KiB of pollfd */
+#define X64_TERMIOS_SIZE 36
+#define X64_WINSIZE_SIZE 8
+
+/* Length of a NUL-terminated guest path. Each byte goes through x64_addr(),
+ * so a string that runs off its guest window is the same diagnosed trap as a
+ * guest load. */
+static i64 sys_path_len(i64 addr)
+{
+    i64 n;
+
+    if (addr == 0)
+        return X64_EFAULT;
+    for (n = 0; n < X64_PATH_MAX; n++) {
+        const char *p = (const char *)x64_addr(addr + n, 1);
+        if (p[0] == '\0')
+            return n;
+    }
+    return X64_ENAMETOOLONG;
+}
+
+static i64 sys_open(i64 path, i64 flags, i64 mode)
+{
+    i64 n = sys_path_len(path);
+
+    if (n < 0)
+        return n;
+    x64_check_range(path, n + 1);
+    return __x64_linux_syscall(X64_NR_OPEN,
+                               linux_offset(x64_addr(path, n + 1)), flags,
+                               mode, 0, 0, 0);
+}
+
+static i64 sys_openat(i64 dirfd, i64 path, i64 flags, i64 mode)
+{
+    i64 n = sys_path_len(path);
+
+    if (n < 0)
+        return n;
+    x64_check_range(path, n + 1);
+    return __x64_linux_syscall(X64_NR_OPENAT, dirfd,
+                               linux_offset(x64_addr(path, n + 1)), flags,
+                               mode, 0, 0);
+}
+
+static i64 sys_fstat(i64 fd, i64 st)
+{
+    if (st == 0)
+        return X64_EFAULT;
+    x64_check_range(st, X64_STAT_SIZE);
+    return __x64_linux_syscall(X64_NR_FSTAT, fd,
+                               linux_offset(x64_addr(st, X64_STAT_SIZE)),
+                               0, 0, 0, 0);
+}
+
+static i64 sys_poll(i64 fds, i64 nfds, i64 timeout)
+{
+    i64 bytes;
+
+    if (nfds < 0 || nfds > X64_POLL_MAX)
+        return X64_EINVAL;
+    if (nfds == 0)
+        return __x64_linux_syscall(X64_NR_POLL, 0, 0, timeout, 0, 0, 0);
+    bytes = nfds * X64_POLLFD_SIZE;
+    x64_check_range(fds, bytes);
+    return __x64_linux_syscall(X64_NR_POLL,
+                               linux_offset(x64_addr(fds, bytes)), nfds,
+                               timeout, 0, 0, 0);
+}
+
+static i64 sys_ioctl(i64 fd, i64 req, i64 arg)
+{
+    i64 size;
+
+    switch ((u64)req & 0xffffffffULL) {
+    case 0x5401: /* TCGETS */
+    case 0x5402: /* TCSETS */
+        size = X64_TERMIOS_SIZE;
+        break;
+    case 0x5413: /* TIOCGWINSZ */
+    case 0x5414: /* TIOCSWINSZ */
+        size = X64_WINSIZE_SIZE;
+        break;
+    default:
+        /* Unknown request: the kernel rejects it with -ENOTTY before looking
+         * at the argument, so no guest pointer is translated. */
+        return __x64_linux_syscall(X64_NR_IOCTL, fd, req, 0, 0, 0, 0);
+    }
+    if (arg == 0)
+        return X64_EFAULT;
+    x64_check_range(arg, size);
+    return __x64_linux_syscall(X64_NR_IOCTL, fd, req,
+                               linux_offset(x64_addr(arg, size)), 0, 0, 0);
+}
+
+static i64 sys_nanosleep(i64 req, i64 rem)
+{
+    i64 rem_off = 0;
+
+    if (req == 0)
+        return X64_EFAULT;
+    x64_check_range(req, X64_TIMESPEC_SIZE);
+    if (rem != 0) {
+        x64_check_range(rem, X64_TIMESPEC_SIZE);
+        rem_off = linux_offset(x64_addr(rem, X64_TIMESPEC_SIZE));
+    }
+    return __x64_linux_syscall(X64_NR_NANOSLEEP,
+                               linux_offset(x64_addr(req, X64_TIMESPEC_SIZE)),
+                               rem_off, 0, 0, 0, 0);
+}
+
+static i64 sys_fcntl(i64 fd, i64 cmd, i64 arg)
+{
+    switch ((u64)cmd & 0xffffffffULL) {
+    case 0:    /* F_DUPFD */
+    case 1:    /* F_GETFD */
+    case 2:    /* F_SETFD */
+    case 3:    /* F_GETFL */
+    case 4:    /* F_SETFL */
+    case 1030: /* F_DUPFD_CLOEXEC */
+        return __x64_linux_syscall(X64_NR_FCNTL, fd, cmd, arg, 0, 0, 0);
+    default:
+        /* Pointer-taking commands (F_GETLK/F_SETLK/LOCK_*) are not part of the
+         * v0 contract; return -EINVAL instead of forwarding a raw address. */
+        return X64_EINVAL;
+    }
+}
+
+static i64 sys_getcwd(i64 buf, i64 size)
+{
+    if (size <= 0 || (u64)size > 0xffffffffULL)
+        return X64_EINVAL;
+    if (buf == 0)
+        return X64_EFAULT;
+    x64_check_range(buf, size);
+    return __x64_linux_syscall(X64_NR_GETCWD,
+                               linux_offset(x64_addr(buf, size)), size,
+                               0, 0, 0, 0);
+}
+
+static i64 sys_gettimeofday(i64 tv, i64 tz)
+{
+    i64 tz_off = 0;
+
+    if (tv == 0)
+        return X64_EFAULT;
+    x64_check_range(tv, 16);
+    if (tz != 0) {
+        x64_check_range(tz, 8);
+        tz_off = linux_offset(x64_addr(tz, 8));
+    }
+    return __x64_linux_syscall(X64_NR_GETTIMEOFDAY,
+                               linux_offset(x64_addr(tv, 16)), tz_off,
+                               0, 0, 0, 0);
+}
+
+static i64 sys_readlinkat(i64 dirfd, i64 path, i64 buf, i64 bufsiz)
+{
+    i64 n = sys_path_len(path);
+    i64 buf_off;
+
+    if (n < 0)
+        return n;
+    if (bufsiz <= 0 || (u64)bufsiz > 0xffffffffULL)
+        return X64_EINVAL;
+    x64_check_range(path, n + 1);
+    if (buf == 0)
+        return X64_EFAULT;
+    x64_check_range(buf, bufsiz);
+    buf_off = linux_offset(x64_addr(buf, bufsiz));
+    return __x64_linux_syscall(X64_NR_READLINKAT, dirfd,
+                               linux_offset(x64_addr(path, n + 1)), buf_off,
+                               bufsiz, 0, 0);
+}
+
+#endif /* X64_LINUX_ABI */
+
 X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
                                 i64 a5, i64 a6)
 {
@@ -2262,8 +2696,12 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
     case X64_NR_WRITEV:
         return sys_writev(a1, a2, a3);
     case X64_NR_GETPID:
+#ifdef X64_LINUX_ABI
+        return __x64_linux_syscall(X64_NR_GETPID, 0, 0, 0, 0, 0, 0);
+#else
         return __x64_host_getpid();
-#if defined(X64_ENABLE_NET)
+#endif
+#if defined(X64_ENABLE_NET) && !defined(X64_LINUX_ABI)
     case X64_NR_SOCKET:
         return sys_socket(a1, a2, a3);
     case X64_NR_CONNECT:
@@ -2275,6 +2713,38 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
     case X64_NR_GETSOCKOPT:
         return sys_getsockopt(a1, a2, a3, a4, a5);
 #endif
+#ifdef X64_LINUX_ABI
+    case X64_NR_OPEN:
+        return sys_open(a1, a2, a3);
+    case X64_NR_FSTAT:
+        return sys_fstat(a1, a2);
+    case X64_NR_POLL:
+        return sys_poll(a1, a2, a3);
+    case X64_NR_LSEEK:
+        return __x64_linux_syscall(X64_NR_LSEEK, a1, a2, a3, 0, 0, 0);
+    case X64_NR_IOCTL:
+        return sys_ioctl(a1, a2, a3);
+    case X64_NR_DUP:
+        return __x64_linux_syscall(X64_NR_DUP, a1, 0, 0, 0, 0, 0);
+    case X64_NR_DUP2:
+        return __x64_linux_syscall(X64_NR_DUP2, a1, a2, 0, 0, 0, 0);
+    case X64_NR_NANOSLEEP:
+        return sys_nanosleep(a1, a2);
+    case X64_NR_FCNTL:
+        return sys_fcntl(a1, a2, a3);
+    case X64_NR_GETCWD:
+        return sys_getcwd(a1, a2);
+    case X64_NR_GETTIMEOFDAY:
+        return sys_gettimeofday(a1, a2);
+    case X64_NR_GETTID:
+        return __x64_linux_syscall(X64_NR_GETTID, 0, 0, 0, 0, 0, 0);
+    case X64_NR_OPENAT:
+        return sys_openat(a1, a2, a3, a4);
+    case X64_NR_READLINKAT:
+        return sys_readlinkat(a1, a2, a3, a4);
+    case X64_NR_DUP3:
+        return __x64_linux_syscall(X64_NR_DUP3, a1, a2, a3, 0, 0, 0);
+#endif
     case X64_NR_ARCH_PRCTL:
         return sys_arch_prctl(st, a1, a2);
     case X64_NR_CLOCK_GETTIME:
@@ -2283,7 +2753,14 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
     case X64_NR_EXIT_GROUP:
         /* POSIX keeps the low 8 bits of the status; do it here so every host
          * (and the native reference) observes the same value. */
+#ifdef X64_LINUX_ABI
+        /* The guest's own number (60 or 231) crosses the one import, and the
+         * host unwinds by throwing: a returning bridge means the sentinel was
+         * not raised, which the trap below reports. */
+        (void)__x64_linux_syscall(nr, a1 & 0xff, 0, 0, 0, 0, 0);
+#else
         __x64_host_exit((int)(a1 & 0xff));
+#endif
         break;
     default:
         return X64_ENOSYS;

@@ -8,6 +8,7 @@
 #   scripts/build-wasm.sh --native <input.elf> <output> [--target <triple>]
 #                         [--lib <path>]... [--lib-path <dir>]...
 #                         [extra cc flags...]
+#   scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm> [extra cc flags...]
 #
 # The first form lifts the ELF with build/x64lang, then links the emitted IR
 # with wasm/x64_runtime.c for wasm32 and records the SHA-256 of the artifact in
@@ -25,6 +26,13 @@
 # ignored or repeated. Without it the native link is exactly the host x86-64
 # command it has always been.
 #
+# --linux-abi is the opt-in wasm32 variant of docs/x64lang-c6os-contract.md:
+# it only appends -DX64_LINUX_ABI=1 to the wasm32 compile bucket, which turns
+# the ten env.__x64_host_* imports into the single canonical `linux.syscall`
+# import. The default build never sees the macro and keeps its ten imports
+# byte-for-byte; the native reference is refused because it already uses the
+# host OS.
+#
 # This script never rebuilds the compiler: run ./build.sh first. Override the
 # toolchain with CLANG=/path/to/clang.
 set -eu
@@ -38,6 +46,7 @@ CLANG=${CLANG:-clang}
 # X64_WASM_OPT=-O2 restores the old wasm link.
 X64_WASM_OPT=${X64_WASM_OPT:--Oz}
 NATIVE=0
+LINUX_ABI=0
 TARGET=
 TARGET_SET=
 INPUT=
@@ -55,9 +64,13 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
        scripts/build-wasm.sh --native <input.elf> <output> [--target <triple>]
                              [--lib <path>]... [--lib-path <dir>]...
                              [extra cc flags...]
+       scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm>
+                             [extra cc flags...]
 
   <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file
   <output>      wasm32 module (default) or native executable (--native)
+  --linux-abi   wasm32-only variant with one import: linux.syscall
+                (replaces the ten env.__x64_host_* services; needs no host)
   --target <triple>
                 cross-link the native reference (needs --native), e.g.
                 aarch64-linux-gnu or riscv64-linux-gnu
@@ -118,6 +131,10 @@ while [ $# -gt 0 ]; do
         NATIVE=1
         shift
         ;;
+    --linux-abi)
+        LINUX_ABI=1
+        shift
+        ;;
     --target)
         if [ $# -lt 2 ]; then
             echo "build-wasm.sh: --target needs a triple" >&2
@@ -171,6 +188,18 @@ done
 if [ -n "$TARGET_SET" ] && [ "$NATIVE" -ne 1 ]; then
     echo "build-wasm.sh: --target is only meaningful with --native" >&2
     exit 2
+fi
+
+# The canonical Linux-ABI variant is a wasm32 contract: it replaces the env
+# host services with the `linux.syscall` import. A native link already talks to
+# the host OS directly, so the combination would silently be a different
+# program; refuse it instead.
+if [ "$LINUX_ABI" -eq 1 ] && [ "$NATIVE" -eq 1 ]; then
+    echo "build-wasm.sh: --linux-abi cannot be combined with --native" >&2
+    exit 2
+fi
+if [ "$LINUX_ABI" -eq 1 ]; then
+    add_cc -DX64_LINUX_ABI=1
 fi
 
 if [ "$NPOS" -lt 2 ]; then
@@ -230,8 +259,12 @@ if [ "$NATIVE" -eq 1 ]; then
         run_clang --target="$TARGET" -fuse-ld=lld -O2 -Wno-override-module \
             -fno-builtin -nostdlib -static -Wl,-e,_start
     else
+        # Native x86-64 uses a tiny entry wrapper that captures the real Linux
+        # initial stack before calling the lifted @_start. The M3 fixtures have
+        # no command-line arguments, so their documented argv=[x64lang]
+        # fallback is unchanged; a real invocation can pass --help through.
         run_clang -O2 -Wno-override-module -fno-builtin -nostdlib -static \
-            -Wl,-e,_start
+            -Wl,-e,x64_native_entry
     fi
     echo "build-wasm.sh: built native executable $OUTPUT"
     exit 0
