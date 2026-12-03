@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* wasm/x64_runtime.c — syscall runtime shared by wasm32 and native x86-64. */
+#if defined(__wasm32__)
+/* The delivered wasm artifact has an 8 KiB hello budget (docs/m3-design.md
+ * §7.8); minsize keeps the M3 initial-stack code from duplicating helpers at
+ * -O2. Native keeps the -O2 differential reference. */
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 
 /*
  * One source, two builds:
@@ -20,9 +26,13 @@
  * change in docs/m1-design.md §2 is a one-place change in the lifter.
  *
  * Syscall convention is Linux x86-64: rax holds the result and failures are
- * -errno. Implemented: read, write, writev, close, brk, mmap, munmap,
- * clock_gettime, getpid, exit, exit_group. Every other number returns
- * -ENOSYS, which is the Linux answer for "this kernel does not implement it".
+ * -errno. __x64_syscall takes the lifted context's %x64.state pointer first
+ * (arch_prctl is defined on its per-context FS/GS base), then nr and the six
+ * arguments. Implemented: read, write, writev, close, brk, mmap, munmap,
+ * mprotect (validated, but a no-op: see sys_mprotect), clock_gettime, getpid,
+ * arch_prctl (FS/GS bases only), exit, exit_group.
+ * Every other number returns -ENOSYS, which is the Linux answer for "this
+ * kernel does not implement it".
  *
  * Guest buffers are validated with x64_check_range() and translated with
  * x64_addr() before any host service sees them. A zero-length transfer touches
@@ -34,6 +44,10 @@
  * diagnostic of §9. The module metadata and export table they read are
  * emitted by the multi-module lifter and declared weak here, so M1 modules
  * (which define neither) still link against this file.
+ *
+ * The SSE/rdtsc addition adds __x64_rdtsc: the monotonic nanosecond counter
+ * behind RDTSC (docs/semantics.md 2.14). Like the other runtime services it is
+ * per instance; it never reads the host's TSC.
  *
  * M3 ABI 3 adds the process interface of docs/m3-design.md §2: four host
  * imports that expose argc/envc and the argv/env strings, and
@@ -101,6 +115,17 @@ static void trap_record_fill(u64 kind, u64 where, u64 addr, u64 value);
  * diagnosed trap. `width` is the access width in bytes. */
 extern void *x64_addr(i64 addr, i64 width);
 extern void x64_check_range(i64 addr, i64 len);
+/* Non-trapping window test (@x64_probe in src/x64/lift.c6): 1 when the whole
+ * [addr, addr+width) lies in one guest window, 0 otherwise. arch_prctl's
+ * ARCH_GET_FS/ARCH_GET_GS need it because an unmapped user pointer is
+ * -EFAULT there, not the trap a real guest access raises. */
+extern i64 x64_probe(i64 addr, i64 width);
+/* The per-context FS/GS base of the %x64.state the lifted code passed in.
+ * `which` is 1 for FS and 2 for GS -- the same numbering the 0x64/0x65 segment
+ * prefixes decode to. The lifter owns the state layout; these two accessors are
+ * the only place it becomes visible outside the lifted module. */
+extern i64 x64_state_seg_base(void *st, i64 which);
+extern void x64_state_set_seg_base(void *st, i64 which, i64 base);
 
 /* Layout constants emitted by the lifter (docs/m1-design.md §2). */
 extern u64 x64_image_base;
@@ -112,9 +137,20 @@ extern u64 x64_heap_size;
 extern u64 x64_mmap_base;
 extern u64 x64_mmap_size;
 
+/* Main-image metadata emitted by the lifter for AT_PHDR/AT_PHENT/AT_PHNUM/
+ * AT_ENTRY. The weak zero definitions keep hand-written M1/M2 test modules
+ * (which have no process interface and never call x64_init_stack's process
+ * path) linkable; every real lift provides the strong globals. */
+__attribute__((weak)) u64 x64_image_phoff;
+__attribute__((weak)) u64 x64_image_phnum;
+__attribute__((weak)) u64 x64_image_phentsize;
+__attribute__((weak)) u64 x64_image_entry;
+
 /* errno values used by the syscalls below (Linux generic numbers). */
+#define X64_EPERM   (-1)
 #define X64_EBADF   (-9)
 #define X64_ENOMEM  (-12)
+#define X64_EFAULT  (-14)
 #define X64_ENODEV  (-19)
 #define X64_EINVAL  (-22)
 #define X64_ENOSYS  (-38)
@@ -124,16 +160,39 @@ extern u64 x64_mmap_size;
 #define X64_NR_WRITE          1
 #define X64_NR_CLOSE          3
 #define X64_NR_MMAP           9
+#define X64_NR_MPROTECT      10
 #define X64_NR_MUNMAP        11
 #define X64_NR_BRK           12
 #define X64_NR_WRITEV        20
 #define X64_NR_GETPID        39
+#define X64_NR_SOCKET        41
+#define X64_NR_CONNECT       42
+#define X64_NR_SENDTO        44
+#define X64_NR_RECVFROM      45
+#define X64_NR_GETSOCKOPT    55
 #define X64_NR_EXIT          60
+#define X64_NR_ARCH_PRCTL   158
 #define X64_NR_CLOCK_GETTIME 228
 #define X64_NR_EXIT_GROUP    231
 
+/* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
+#define X64_ARCH_SET_GS 0x1001
+#define X64_ARCH_SET_FS 0x1002
+#define X64_ARCH_GET_FS 0x1003
+#define X64_ARCH_GET_GS 0x1004
+
+/* Largest address Linux accepts as a segment base: TASK_SIZE_MAX, the
+ * 47-bit user limit on x86-64. A base at or above it is -EPERM, exactly what
+ * the host kernel answers, so the lifted guest cannot install a base the real
+ * machine would refuse. */
+#define X64_TASK_SIZE_MAX 0x0000800000000000ULL
+
 /* Guest timespec: { i64 tv_sec, i64 tv_nsec }, 16 bytes. */
 #define X64_TIMESPEC_SIZE 16
+
+/* The clock rdtsc is derived from. CLOCK_MONOTONIC is the one clock every
+ * host supports and that never steps; docs/semantics.md 2.14. */
+#define X64_CLOCK_MONOTONIC 1
 
 /* Guest iovec: { u64 base, u64 len }, 16 bytes, as in <sys/uio.h>. */
 #define X64_IOVEC_SIZE 16
@@ -152,6 +211,38 @@ static u64 load_u64_le(const unsigned char *p)
     v |= (u64)p[6] << 48;
     v |= (u64)p[7] << 56;
     return v;
+}
+
+/* 32-bit companion for socklen_t fields (the net syscalls below). */
+static u64 load_u32_le(const unsigned char *p)
+{
+    u64 v = (u64)p[0];
+    v |= (u64)p[1] << 8;
+    v |= (u64)p[2] << 16;
+    v |= (u64)p[3] << 24;
+    return v;
+}
+
+/* Store one guest-width little-endian scalar byte by byte, for the same reason
+ * load_u64_le builds from bytes: no alignment requirement on guest memory. */
+static void store_u64_le(unsigned char *p, u64 v)
+{
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+    p[4] = (unsigned char)((v >> 32) & 0xff);
+    p[5] = (unsigned char)((v >> 40) & 0xff);
+    p[6] = (unsigned char)((v >> 48) & 0xff);
+    p[7] = (unsigned char)((v >> 56) & 0xff);
+}
+
+static void store_u32_le(unsigned char *p, u64 v)
+{
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
 }
 
 /* ------------------------------------------------------------------------ *
@@ -187,6 +278,35 @@ X64_HOST_IMPORT(__x64_host_arg)
 extern int __x64_host_arg(int index, void *dst, int cap);
 X64_HOST_IMPORT(__x64_host_env)
 extern int __x64_host_env(int index, void *dst, int cap);
+
+/* Optional network interface (X64_ENABLE_NET).  These eight imports are a
+ * thin, pointer-preserving door into the same synchronous host syscall table
+ * the guest would otherwise reach through a generic wasm syscall bridge: the
+ * host wrapper calls its SYS.SOCKET/CONNECT/SEND/RECV/SENDTO/RECVFROM/CLOSE/
+ * GETSOCKOPT with the guest offsets below, so no socket is implemented here.
+ * They are absent from the default build: the declarations exist only when
+ * the runtime is linked with -DX64_ENABLE_NET=1. */
+#if defined(X64_ENABLE_NET)
+X64_HOST_IMPORT(__x64_host_net_socket)
+extern int __x64_host_net_socket(int domain, int type, int protocol);
+X64_HOST_IMPORT(__x64_host_net_connect)
+extern int __x64_host_net_connect(int fd, void *addr, int addrlen);
+X64_HOST_IMPORT(__x64_host_net_send)
+extern int __x64_host_net_send(int fd, void *buf, int len, int flags);
+X64_HOST_IMPORT(__x64_host_net_recv)
+extern int __x64_host_net_recv(int fd, void *buf, int len, int flags);
+X64_HOST_IMPORT(__x64_host_net_sendto)
+extern int __x64_host_net_sendto(int fd, void *buf, int len, int flags,
+                                void *addr, int addrlen);
+X64_HOST_IMPORT(__x64_host_net_recvfrom)
+extern int __x64_host_net_recvfrom(int fd, void *buf, int len, int flags,
+                                  void *addr, void *addrlen);
+X64_HOST_IMPORT(__x64_host_net_close)
+extern int __x64_host_net_close(int fd);
+X64_HOST_IMPORT(__x64_host_net_getsockopt)
+extern int __x64_host_net_getsockopt(int fd, int level, int optname,
+                                     void *optval, void *optlen);
+#endif /* X64_ENABLE_NET */
 
 #else /* native reference: raw host syscalls for the build architecture */
 
@@ -300,8 +420,14 @@ void __x64_host_exit(int code)
     __builtin_trap();
 }
 
-/* M3 native process interface: always process mode, with the reference
- * argv = ["x64lang"] and no environment (docs/m3-design.md §2.7). */
+/* M3 native process interface.  The default is the frozen reference
+ * argv = ["x64lang"] and an empty environment (docs/m3-design.md §2.7): the
+ * M3 differential fixtures are invoked with no arguments, so they keep that
+ * exact output.  When the native executable is invoked with real arguments,
+ * `x64_native_entry` below captures the Linux initial stack and this interface
+ * exposes them; argv[0] remains the documented "x64lang" so `--help`-style
+ * verification does not depend on the host path.  The environment stays empty:
+ * native remains the hermetic reference, matching the fixtures. */
 static int host_copy_literal(const char *src, int len, void *dst, int cap)
 {
     int i;
@@ -315,8 +441,45 @@ static int host_copy_literal(const char *src, int len, void *dst, int cap)
     return len;
 }
 
+static int host_copy_cstr(const char *src, void *dst, int cap)
+{
+    int len = 0;
+
+    while (src[len] != '\0')
+        len++;
+    return host_copy_literal(src, len, dst, cap);
+}
+
+#if defined(__x86_64__)
+/* The lifted @_start is a C function: the kernel's initial %rsp is 16-byte
+ * aligned, but a call-shaped entry expects 8 mod 16.  This small entry wrapper
+ * runs before @_start, hands the untouched Linux initial stack to the process
+ * interface, then calls @_start; a return is turned into exit_group. */
+static const u64 *x64_native_initial_sp;
+
+X64_ENTRY_API void x64_native_capture_stack(void *sp)
+{
+    x64_native_initial_sp = (const u64 *)sp;
+}
+
+__attribute__((naked, noreturn)) void x64_native_entry(void)
+{
+    __asm__ volatile (
+        "mov %rsp, %rdi\n\t"
+        "call x64_native_capture_stack\n\t"
+        "call _start\n\t"
+        "mov %eax, %edi\n\t"
+        "mov $60, %eax\n\t"
+        "syscall\n\t");
+}
+#endif
+
 int __x64_host_argc(void)
 {
+#if defined(__x86_64__)
+    if (x64_native_initial_sp != 0 && x64_native_initial_sp[0] > 1)
+        return (int)x64_native_initial_sp[0];
+#endif
     return 1;
 }
 
@@ -329,6 +492,16 @@ int __x64_host_arg(int index, void *dst, int cap)
 {
     static const char name[] = "x64lang";
 
+#if defined(__x86_64__)
+    if (x64_native_initial_sp != 0 && x64_native_initial_sp[0] > 1) {
+        if (index < 0 || (u64)index >= x64_native_initial_sp[0])
+            return -1;
+        if (index == 0)
+            return host_copy_literal(name, 7, dst, cap);
+        return host_copy_cstr((const char *)x64_native_initial_sp[1 + index],
+                              dst, cap);
+    }
+#endif
     if (index != 0)
         return -1;
     return host_copy_literal(name, 7, dst, cap);
@@ -341,6 +514,56 @@ int __x64_host_env(int index, void *dst, int cap)
     (void)cap;
     return -1;
 }
+
+#if defined(X64_ENABLE_NET)
+/* The native reference is linked for differential fixtures that do not use
+ * the network; -DX64_ENABLE_NET is a wasm-host option.  Defining the symbols
+ * here keeps a native build with the flag linkable and honest: every call is
+ * -ENOSYS instead of an accidental host socket. */
+int __x64_host_net_socket(int domain, int type, int protocol)
+{
+    (void)domain; (void)type; (void)protocol;
+    return X64_ENOSYS;
+}
+int __x64_host_net_connect(int fd, void *addr, int addrlen)
+{
+    (void)fd; (void)addr; (void)addrlen;
+    return X64_ENOSYS;
+}
+int __x64_host_net_send(int fd, void *buf, int len, int flags)
+{
+    (void)fd; (void)buf; (void)len; (void)flags;
+    return X64_ENOSYS;
+}
+int __x64_host_net_recv(int fd, void *buf, int len, int flags)
+{
+    (void)fd; (void)buf; (void)len; (void)flags;
+    return X64_ENOSYS;
+}
+int __x64_host_net_sendto(int fd, void *buf, int len, int flags, void *addr,
+                          int addrlen)
+{
+    (void)fd; (void)buf; (void)len; (void)flags; (void)addr; (void)addrlen;
+    return X64_ENOSYS;
+}
+int __x64_host_net_recvfrom(int fd, void *buf, int len, int flags, void *addr,
+                            void *addrlen)
+{
+    (void)fd; (void)buf; (void)len; (void)flags; (void)addr; (void)addrlen;
+    return X64_ENOSYS;
+}
+int __x64_host_net_close(int fd)
+{
+    (void)fd;
+    return X64_ENOSYS;
+}
+int __x64_host_net_getsockopt(int fd, int level, int optname, void *optval,
+                              void *optlen)
+{
+    (void)fd; (void)level; (void)optname; (void)optval; (void)optlen;
+    return X64_ENOSYS;
+}
+#endif /* X64_ENABLE_NET */
 
 #endif /* __wasm__ */
 
@@ -362,6 +585,94 @@ X64_ENTRY_API void *memset(void *dst, int c, x64_size n)
     for (x64_size i = 0; i < n; i++)
         d[i] = (unsigned char)c;
     return dst;
+}
+
+/* ------------------------------------------------------------------------ *
+ * 128-bit integer libcalls (the compiler-rt builtins LLVM asks for).
+ *
+ * x86-64 has a 64x64->128 multiply (`mulq`), and the lifter models it -- like
+ * any guest 128-bit arithmetic -- as LLVM i128 operations. wasm32 has no
+ * 128-bit integer instruction, so clang lowers a general i128 multiply into a
+ * call to the compiler-rt helper __multi3. This runtime is deliberately linked
+ * with -nostdlib, and the clang on this host ships only the x86-64/i386
+ * libclang_rt.builtins archives: there is no libclang_rt.builtins-wasm32.a for
+ * `-rtlib=compiler-rt` to find. With -Wl,--allow-undefined the unresolved
+ * helper becomes an "env" import and instantiation fails with
+ *
+ *   Import #0 "env" "__multi3": function import requires a callable
+ *
+ * before the guest executes a single instruction. A JavaScript stub is not a
+ * fix either: the result is 128 bits wide, so faking it or truncating it to
+ * 64 bits would silently corrupt guest arithmetic.
+ *
+ * __multi3 below is the real compiler-rt algorithm (LLVM compiler-rt
+ * lib/builtins/multi3.c) re-expressed in this file's no-libc style: unsigned
+ * 64-bit arithmetic only, and no __int128 *operator* in the body, because a
+ * 128-bit operation here would call the very helper being defined. __int128
+ * appears only in the exported ABI, which is the exact type clang expects at
+ * a call site.
+ *
+ * __multi3 is the whole set: the lift model produces `mul i128` only. Guest
+ * 128-bit division is lowered by src/x64/lower/m1.c6 as an i64 restoring loop
+ * (it deliberately never emits `udiv i128`), and shld/shrd are composed from
+ * i64 shifts, so lifted code never asks for __divti3/__udivti3/... or the
+ * __ashlti3 family. The real uya-agent build confirms it: at -O0 the only
+ * unresolved compiler-rt helper is __multi3. All supported backends (x86-64,
+ * aarch64, riscv64, wasm32) are little-endian, which is what the union below
+ * relies on.
+ * ------------------------------------------------------------------------ */
+
+/* One 128-bit value as an ABI value and as its two 64-bit halves. The union is
+ * the same type-pun compiler-rt uses (int_lib.h's twords): assigning .all from
+ * an argument is a plain copy, never arithmetic. */
+typedef union X64Tword {
+    __int128 all;
+    struct {
+        u64 lo;
+        u64 hi;
+    } w;
+} X64Tword;
+
+_Static_assert(sizeof(X64Tword) == 16,
+               "a 128-bit builtin operates on 16 bytes");
+_Static_assert(sizeof(__int128) == 16,
+               "the builtin ABI needs a real 128-bit integer type");
+
+/* Full unsigned 64x64->128 product, built from four 32x32->64 products so no
+ * 128-bit operator is formed (compiler-rt multi3.c's __mulddi3). */
+static X64Tword tw_mul64(u64 a, u64 b)
+{
+    const u64 mask = 0xffffffffULL;
+    u64 al = a & mask;
+    u64 ah = a >> 32;
+    u64 bl = b & mask;
+    u64 bh = b >> 32;
+    u64 ll = al * bl;
+    u64 lh = al * bh;
+    u64 hl = ah * bl;
+    u64 mid = (ll >> 32) + (lh & mask) + (hl & mask);
+    X64Tword r;
+
+    /* (mid << 32) keeps only mid's low 32 bits in the low word; its high
+     * bits are added to the high word, so unsigned wraparound is intended. */
+    r.w.lo = (mid << 32) | (ll & mask);
+    r.w.hi = ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+    return r;
+}
+
+__int128 __multi3(__int128 a, __int128 b)
+{
+    X64Tword x;
+    X64Tword y;
+    X64Tword r;
+
+    x.all = a;
+    y.all = b;
+    r = tw_mul64(x.w.lo, y.w.lo);
+    /* The high half of the low product plus the two cross products; only the
+     * low 64 bits of each term survive, exactly as in compiler-rt. */
+    r.w.hi += x.w.hi * y.w.lo + x.w.lo * y.w.hi;
+    return r.all;
 }
 
 /* ------------------------------------------------------------------------ *
@@ -444,6 +755,14 @@ static const char *trap_reason_text(i64 reason)
         return "undefined instruction";
     case 4:
         return "unknown control-flow target";
+    case 5:
+        return "privileged instruction";
+    case 6:
+        return "misaligned SSE memory operand";
+    case 7:
+        return "misaligned guest call stack";
+    case 8:
+        return "guest return address mismatch";
     default:
         return "unknown reason";
     }
@@ -473,9 +792,10 @@ X64_ENTRY_API void __x64_trap(i64 where, i64 reason)
  * M3 ABI 3 process interface: the Linux-shaped initial stack.
  *
  * docs/m3-design.md §2.3: strings from the top of the stack window downwards,
- * then the argc/argv/NULL/envp/NULL pointer block and four auxv pairs, with
- * rsp 16-byte aligned. The host only ever hands back string lengths and bytes;
- * the runtime owns the guest addresses and writes them through x64_addr().
+ * then the argc/argv/NULL/envp/NULL pointer block and the ten auxv value pairs
+ * plus AT_NULL, with rsp 16-byte aligned. The host only ever hands back string
+ * lengths and bytes; the runtime owns the guest addresses and writes them
+ * through x64_addr().
  * ------------------------------------------------------------------------ */
 
 /* Hard limits from docs/m3-design.md §2.6. Nothing here is truncated: a
@@ -485,14 +805,45 @@ enum ProcLimits {
     X64_ENVC_MAX       = 256,
     X64_ARG_ONE_MAX    = 8192,  /* bytes including the NUL */
     X64_ARG_BYTES_MAX  = 49152, /* all strings, including NULs */
-    X64_PROC_BLOCK_MAX = 4184   /* (1+256+1+256+1+8) * 8 */
+    X64_PROC_BLOCK_MAX = 4296   /* (1+256+1+256+1+22) * 8 */
 };
 
-/* The four auxv pairs §2.3 requires; AT_NULL terminates the vector. */
-#define X64_AT_PAGESZ 6
-#define X64_AT_CLKTCK 17
-#define X64_AT_SECURE 23
-#define X64_AT_NULL   0
+/* The auxv value pairs §2.3 requires; AT_NULL terminates the vector. AT_RANDOM
+ * is the x86-64 number (25): its value is a guest pointer to 16 readable bytes
+ * that live for the whole process (docs/m3-design.md §2.6). The image entries
+ * come from the lifter's main-image metadata: AT_PHDR is image_base+e_phoff,
+ * AT_PHENT/AT_PHNUM are the ELF header sizes, AT_ENTRY is e_entry and AT_BASE
+ * is zero for this static, interpreter-less model. */
+#define X64_AT_PHDR        3
+#define X64_AT_PHENT       4
+#define X64_AT_PHNUM       5
+#define X64_AT_PAGESZ      6
+#define X64_AT_BASE        7
+#define X64_AT_ENTRY       9
+#define X64_AT_CLKTCK      17
+#define X64_AT_SECURE      23
+#define X64_AT_RANDOM      25
+#define X64_AT_EXECFN      31
+#define X64_AT_NULL        0
+#define X64_AT_RANDOM_LEN  16
+#define X64_AT_PAIRS       10
+#define X64_AT_WORDS       (2 * (X64_AT_PAIRS + 1)) /* value pairs + AT_NULL */
+/* This user-mode model has no entropy source. The 16 AT_RANDOM bytes below
+ * are one documented constant -- the x86-64 `AT_RANDOM` glibc reads through
+ * `_dl_random` to seed its stack canary and pointer guard -- and are NOT
+ * cryptographic randomness. Two little-endian copies make the full 16 bytes
+ * non-zero, so a zero-initialised window cannot masquerade as a seeded one. */
+#define X64_AT_RANDOM_SEED 0x9e3779b97f4a7c15ULL
+
+/* docs/m2-design.md 附录 B: the frozen rt window layout. The lifter emits
+ * @x64_rt_base; the constants keep the dlerror buffer and the AT_RANDOM bytes
+ * addressable in a build that was linked without metadata. */
+#define X64_RT_BASE        0x06000000ULL
+#define X64_RT_RANDOM_OFF  0x2100ULL /* 16 bytes; after the 256-byte dlerror buf */
+#define X64_RT_DLERROR_OFF 0x2000
+#define X64_DLERROR_MAX    256
+#define X64_MODULE_MAX     16
+#define X64_NAME_MAX       256
 
 typedef struct ProcState {
     int argc;
@@ -544,15 +895,13 @@ static void proc_fail_host(int index, int is_env, i64 want, i64 got)
     __builtin_trap();
 }
 
-/* Little-endian u64 store into the guest stack, translated and bounds-checked
- * by the lifted module's @x64_addr. */
-static void proc_store_u64(u64 guest_addr, u64 value)
+/* Little-endian u64 store into an already translated guest buffer. The
+ * builtin compiles to one unaligned store on every supported backend (x86-64
+ * and wasm32 are both little-endian), and keeps the byte-wise definition
+ * without a hand-written shift loop. */
+static void proc_store_le(unsigned char *dst, u64 value)
 {
-    unsigned char *dst = (unsigned char *)x64_addr((i64)guest_addr, 8);
-    int shift;
-
-    for (shift = 0; shift < 64; shift += 8)
-        dst[shift >> 3] = (unsigned char)(value >> shift);
+    __builtin_memcpy(dst, &value, sizeof(value));
 }
 
 static int proc_has_nul(const unsigned char *bytes, int len)
@@ -608,6 +957,11 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
     u64 words;
     u64 envp;
     u64 auxv;
+    u64 phdr;
+    u64 execfn;
+    unsigned char *pb;
+    unsigned char *av;
+    unsigned char *rnd;
     int argc;
     int envc;
     int i;
@@ -644,7 +998,7 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
         i--;
     }
 
-    words = (u64)(1 + argc + 1 + envc + 1 + 8);
+    words = (u64)(1 + argc + 1 + envc + 1) + (u64)X64_AT_WORDS;
     block = words * 8;
     if (block > (u64)X64_PROC_BLOCK_MAX || s.p < x64_stack_base + block)
         proc_fail_budget(argc, envc, (i64)s.bytes);
@@ -654,26 +1008,61 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
 
     /* The 0..15-byte hole between the aligned rsp and the strings stays zero:
      * the stack window starts zeroed and nothing else has written it. */
-
-    proc_store_u64(rsp, (u64)argc);
+    pb = (unsigned char *)x64_addr((i64)rsp, (i64)block);
+    proc_store_le(pb, (u64)argc);
     for (i = 0; i < argc; i++)
-        proc_store_u64(rsp + 8 + (u64)i * 8, arg_addr[i]);
-    proc_store_u64(rsp + 8 + (u64)argc * 8, 0);
+        proc_store_le(pb + 8 + (u64)i * 8, arg_addr[i]);
+    proc_store_le(pb + 8 + (u64)argc * 8, 0);
 
     envp = rsp + 16 + (u64)argc * 8;
     for (i = 0; i < envc; i++)
-        proc_store_u64(envp + (u64)i * 8, env_addr[i]);
-    proc_store_u64(envp + (u64)envc * 8, 0);
+        proc_store_le(pb + 16 + (u64)argc * 8 + (u64)i * 8, env_addr[i]);
+    proc_store_le(pb + 16 + (u64)argc * 8 + (u64)envc * 8, 0);
 
+    /* docs/m3-design.md §2.3/§2.6: AT_RANDOM's 16 bytes live in the frozen rt
+     * window, not in the initial stack, so argc/argv/envp/auxv keep the exact
+     * §2.4 layout and the bytes stay readable for the whole process. The whole
+     * eleven-pair vector (ten value pairs plus AT_NULL) is inside the checked
+     * pointer block; the seed pair is written before the auxv pair that points
+     * at it. Deterministic on purpose: see X64_AT_RANDOM_SEED above. @x64_addr
+     * traps on an out-of-window address, so a bad layout is a diagnosed trap,
+     * never a host pointer. */
     auxv = envp + (u64)envc * 8 + 8;
-    proc_store_u64(auxv, X64_AT_PAGESZ);
-    proc_store_u64(auxv + 8, 4096);
-    proc_store_u64(auxv + 16, X64_AT_CLKTCK);
-    proc_store_u64(auxv + 24, 100);
-    proc_store_u64(auxv + 32, X64_AT_SECURE);
-    proc_store_u64(auxv + 40, 0);
-    proc_store_u64(auxv + 48, X64_AT_NULL);
-    proc_store_u64(auxv + 56, 0);
+    av = pb + 16 + (u64)argc * 8 + (u64)envc * 8 + 8;
+    rnd = (unsigned char *)x64_addr((i64)(X64_RT_BASE + X64_RT_RANDOM_OFF),
+                                    X64_AT_RANDOM_LEN);
+    proc_store_le(rnd, X64_AT_RANDOM_SEED);
+    proc_store_le(rnd + 8, X64_AT_RANDOM_SEED);
+
+    /* The main image was loaded before this call, so the lifter's metadata
+     * describes the exact program header table the guest can read. AT_PHDR is
+     * image_base + e_phoff; AT_PHENT/AT_PHNUM come from the same ELF header.
+     * AT_BASE is zero: this model has no interpreter and no dynamic loader.
+     * AT_EXECFN is the documented argv[0] pointer. */
+    phdr = x64_image_base + x64_image_phoff;
+    execfn = (argc > 0) ? arg_addr[0] : 0;
+    proc_store_le(av, X64_AT_PHDR);
+    proc_store_le(av + 8, phdr);
+    proc_store_le(av + 16, X64_AT_PHENT);
+    proc_store_le(av + 24, x64_image_phentsize);
+    proc_store_le(av + 32, X64_AT_PHNUM);
+    proc_store_le(av + 40, x64_image_phnum);
+    proc_store_le(av + 48, X64_AT_PAGESZ);
+    proc_store_le(av + 56, 4096);
+    proc_store_le(av + 64, X64_AT_BASE);
+    proc_store_le(av + 72, 0);
+    proc_store_le(av + 80, X64_AT_ENTRY);
+    proc_store_le(av + 88, x64_image_entry);
+    proc_store_le(av + 96, X64_AT_CLKTCK);
+    proc_store_le(av + 104, 100);
+    proc_store_le(av + 112, X64_AT_SECURE);
+    proc_store_le(av + 120, 0);
+    proc_store_le(av + 128, X64_AT_RANDOM);
+    proc_store_le(av + 136, X64_RT_BASE + X64_RT_RANDOM_OFF);
+    proc_store_le(av + 144, X64_AT_EXECFN);
+    proc_store_le(av + 152, execfn);
+    proc_store_le(av + 160, X64_AT_NULL);
+    proc_store_le(av + 168, 0);
     return rsp;
 }
 
@@ -688,11 +1077,10 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
  * boundaries of docs/m2-design.md §8.
  * ------------------------------------------------------------------------ */
 
-/* docs/m2-design.md §3.1 / 附录 B: the frozen rt window layout. The lifter
- * emits @x64_rt_base; the constants keep the dlerror buffer addressable in a
- * build that was linked without metadata. */
-#define X64_RT_BASE        0x06000000ULL
-#define X64_RT_DLERROR_OFF 0x2000
+/* docs/m2-design.md §3.1 / 附录 B: X64_RT_BASE, X64_RT_RANDOM_OFF and
+ * X64_RT_DLERROR_OFF live next to the initial-stack constants above, because
+ * x64_init_stack() seeds AT_RANDOM there and this section only reads the same
+ * frozen layout. */
 #define X64_DLERROR_MAX    256
 #define X64_MODULE_MAX     16
 #define X64_NAME_MAX       256
@@ -1127,7 +1515,12 @@ X64_ENTRY_API void __x64_smc(i64 where, i64 addr, i64 width)
 #define X64_TRAP_VERSION 1ULL
 #define X64_TRAP_BYTES   16
 #define X64_TRAP_NAME    64
-#define X64_DIAG_FN_MAX  512 /* docs/m3-design.md §6.3: MAX_FUNCS_TOTAL */
+/* Pair of x64.lift's LF_MAX_FUNCS_TOTAL (docs/m3-design.md §6.3): the lifter
+ * now emits one entry per lifted function up to that bound, so the runtime
+ * must accept the same count. A smaller value here would silently hide the
+ * names of later functions (the lookup would clamp), which is exactly the
+ * kind of quiet degradation the lifter's hard limits exist to avoid. */
+#define X64_DIAG_FN_MAX  65536
 
 struct X64TrapRecord {
     u64 magic;
@@ -1438,7 +1831,14 @@ static i64 sys_close(i64 fd)
 {
     if (fd < 0 || fd > 0xffff)
         return X64_EBADF;
+#if defined(X64_ENABLE_NET)
+    /* Socket descriptors live in the same host descriptor table as files; the
+     * net close entry point is the SYS.CLOSE wrapper, so one call covers both
+     * kinds and the eight-import contract is actually exercised. */
+    return __x64_host_net_close((int)fd);
+#else
     return __x64_host_fd_close((int)fd);
+#endif
 }
 
 /* brk(2): the break starts at x64_heap_base and may move anywhere inside
@@ -1553,6 +1953,42 @@ static i64 sys_munmap(i64 addr, i64 len)
     return X64_EINVAL;
 }
 
+/* mprotect(2): argument validation only. This model has no MMU -- the guest
+ * windows are host buffers and there is no page table -- so protection is
+ * not enforced: an accepted call returns 0 and changes nothing. That is a
+ * documented no-op, not page protection; the guest can still read, write and
+ * execute whatever the window model allows (docs/semantics.md §7).
+ *
+ * The contract:
+ *   - addr must be 4 KiB aligned;
+ *   - len == 0 is accepted without touching anything;
+ *   - a negative length or an addr+len that wraps 64 bits is -EINVAL (the
+ *     model's documented answer; Linux 6.12 reports -ENOMEM for such a range,
+ *     which is why the native fixture substitutes this documented result for
+ *     that one record);
+ *   - only PROT_NONE/PROT_READ/PROT_WRITE/PROT_EXEC and the two growth bits
+ *     are accepted; any other bit, including every bit above 32, is -EINVAL.
+ *     PROT_SEM is deliberately not accepted: this model has no semaphores.
+ *
+ * No host mprotect() is called: the native reference would otherwise change
+ * its own process memory and could not be a differential for the guest. */
+#define X64_MPROTECT_ALLOWED 0x03000007ULL /* READ|WRITE|EXEC|GROWSDOWN|GROWSUP */
+
+static i64 sys_mprotect(i64 addr, i64 len, i64 prot)
+{
+    if (((u64)addr & (X64_PAGE_SIZE - 1)) != 0)
+        return X64_EINVAL;
+    if (len == 0)
+        return 0;
+    if (len < 0)
+        return X64_EINVAL;
+    if ((u64)len > ~0ULL - (u64)addr)
+        return X64_EINVAL;
+    if ((u64)prot & ~X64_MPROTECT_ALLOWED)
+        return X64_EINVAL;
+    return 0; /* documented no-op: this model has no MMU to program */
+}
+
 /* clock_gettime(2): the guest timespec is { i64 sec, i64 nsec } (16 bytes).
  * Hosts expose CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1). */
 static i64 sys_clock_gettime(i64 clk, i64 ts)
@@ -1565,7 +2001,248 @@ static i64 sys_clock_gettime(i64 clk, i64 ts)
     return ret < 0 ? (i64)ret : 0;
 }
 
-X64_ENTRY_API i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
+/* rdtsc: the monotonic guest counter of docs/semantics.md 2.14.
+ *
+ * This is deliberately *not* the host's time-stamp counter. The value is
+ * CLOCK_MONOTONIC converted to nanoseconds and clamped against the previous
+ * answer, so it is non-decreasing across calls even if the host's clock
+ * service has a coarse or stepping granularity. Consequences, all documented
+ * for the guest rather than hidden:
+ *
+ *   - the rate is 1 GHz by construction, not the host TSC frequency;
+ *   - it is not serializing (nothing here orders surrounding guest loads and
+ *     stores beyond the host call itself), and it is not the RDTSCP form;
+ *   - a host that cannot answer the clock is a broken host service, reported
+ *     like the runtime's other host-interface violations instead of returning
+ *     a fabricated constant.
+ *
+ * The static previous value is per runtime instance (per wasm instance), which
+ * matches the single-threaded guest model; it is not shared between guests.
+ */
+X64_ENTRY_API i64 __x64_rdtsc(void)
+{
+    static u64 last;
+    i64 sec = 0;
+    i64 nsec = 0;
+    u64 now;
+
+    if (__x64_host_clock_gettime(X64_CLOCK_MONOTONIC, &sec, &nsec) != 0) {
+        static const char msg[] = "x64lang: rdtsc: host clock_gettime failed\n";
+        diag_write(msg, (int)(sizeof msg - 1));
+        __x64_host_exit(1);
+        __builtin_trap();
+    }
+    now = (u64)sec * 1000000000ULL + (u64)nsec;
+    if (now < last)
+        now = last;
+    last = now;
+    return (i64)now;
+}
+
+/* arch_prctl(2): the FS/GS segment bases.
+ *
+ * These are the two segment registers x86-64 keeps useful, and they are how a
+ * static glibc/musl program finds its thread pointer and its stack canary
+ * (`mov %fs:0x28,%rax`). The base lives in the per-context %x64.state that the
+ * lifted code passed in, so a future thread or fork with its own state gets its
+ * own FS/GS pair; the runtime never keeps a "current state" of its own.
+ *
+ *   ARCH_SET_FS/ARCH_SET_GS  write the base; -EPERM at or above TASK_SIZE_MAX
+ *   ARCH_GET_FS/ARCH_GET_GS  write the 8-byte base through `addr`; -EFAULT when
+ *                            that pointer is not a valid guest range
+ *   anything else            -EINVAL
+ *
+ * The GET result goes through x64_probe first because Linux answers an
+ * unmapped user pointer with -EFAULT, while @x64_addr on an invalid guest
+ * address traps by design (that is what a real guest access must do). */
+static i64 sys_arch_prctl(void *st, i64 code, i64 addr)
+{
+    i64 which;
+
+    switch (code) {
+    case X64_ARCH_SET_FS:
+    case X64_ARCH_SET_GS:
+        if ((u64)addr >= X64_TASK_SIZE_MAX)
+            return X64_EPERM;
+        which = (code == X64_ARCH_SET_FS) ? 1 : 2;
+        x64_state_set_seg_base(st, which, addr);
+        return 0;
+    case X64_ARCH_GET_FS:
+    case X64_ARCH_GET_GS:
+        if (x64_probe(addr, 8) == 0)
+            return X64_EFAULT;
+        which = (code == X64_ARCH_GET_FS) ? 1 : 2;
+        store_u64_le((unsigned char *)x64_addr(addr, 8),
+                     (u64)x64_state_seg_base(st, which));
+        return 0;
+    default:
+        return X64_EINVAL;
+    }
+}
+
+/* ------------------------------------------------------------------------ *
+ * Optional network syscalls (X64_ENABLE_NET).
+ *
+ * x86-64 numbers: socket=41, connect=42, sendto=44, recvfrom=45,
+ * getsockopt=55.  There are no separate send/recv numbers on this ABI:
+ * libc's send() is sendto(fd, buf, len, flags, NULL, 0) and recv() is
+ * recvfrom(fd, buf, len, flags, NULL, NULL), so the null-address form of each
+ * dispatches to the host's SEND/RECV entry points.
+ *
+ * All host calls below receive guest linear-memory offsets, exactly as the
+ * pointer arguments arrived from the lifted code.  The host side owns the
+ * socket table and copies payload/sockaddr bytes through the same wasm
+ * Memory object; this runtime never re-implements socket state.
+ * ------------------------------------------------------------------------ */
+#if defined(X64_ENABLE_NET)
+
+#define X64_SOCKADDR_MAX 128
+
+/* Non-trapping pointer gate.  @x64_addr traps on an invalid guest address
+ * (that is what a real guest load/store must do), but a syscall answers a bad
+ * user pointer with -EFAULT.  x64_probe is the same window test arch_prctl
+ * uses; the accepted pointer is still translated by x64_addr so the actual
+ * host access goes through the one range helper. */
+static i64 net_ptr(i64 addr, i64 len)
+{
+    if (len == 0)
+        return 0;
+    if (addr == 0)
+        return X64_EFAULT;
+    if (x64_probe(addr, len) == 0)
+        return X64_EFAULT;
+    x64_check_range(addr, len);
+    return 0;
+}
+
+static i64 sys_socket(i64 domain, i64 type, i64 protocol)
+{
+    if (domain < 0 || type < 0 || protocol < 0)
+        return X64_EINVAL;
+    return __x64_host_net_socket((int)domain, (int)type, (int)protocol);
+}
+
+static i64 sys_connect(i64 fd, i64 addr, i64 addrlen)
+{
+    i64 ret;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (addrlen < 2 || addrlen > X64_SOCKADDR_MAX)
+        return X64_EINVAL;
+    ret = net_ptr(addr, addrlen);
+    if (ret != 0)
+        return ret;
+    return __x64_host_net_connect((int)fd, x64_addr(addr, addrlen),
+                                  (int)addrlen);
+}
+
+/* sendto(44): also the ABI behind libc send() when addr/addrlen are zero. */
+static i64 sys_sendto(i64 fd, i64 buf, i64 len, i64 flags, i64 addr, i64 addrlen)
+{
+    i64 ret;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (len < 0)
+        return X64_EINVAL;
+    if (len == 0)
+        return 0;
+    ret = net_ptr(buf, len);
+    if (ret != 0)
+        return ret;
+    if (addr == 0) {
+        if (addrlen != 0)
+            return X64_EFAULT;
+        return __x64_host_net_send((int)fd, x64_addr(buf, len), (int)len,
+                                   (int)flags);
+    }
+    if (addrlen < 2 || addrlen > X64_SOCKADDR_MAX)
+        return X64_EINVAL;
+    ret = net_ptr(addr, addrlen);
+    if (ret != 0)
+        return ret;
+    return __x64_host_net_sendto((int)fd, x64_addr(buf, len), (int)len,
+                                 (int)flags, x64_addr(addr, addrlen),
+                                 (int)addrlen);
+}
+
+/* recvfrom(45): the null-source form is libc recv().  A non-null source
+ * address uses a runtime scratch sockaddr so the host's fixed 16-byte IPv4
+ * write cannot overrun a caller that followed the kernel's 16-byte
+ * sockaddr_in contract; the requested prefix is copied out afterwards. */
+static i64 sys_recvfrom(i64 fd, i64 buf, i64 len, i64 flags, i64 addr,
+                        i64 addrlenp)
+{
+    unsigned char sa[X64_SOCKADDR_MAX];
+    u64 want;
+    i64 ret;
+    int i;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (len < 0)
+        return X64_EINVAL;
+    if (len == 0)
+        return 0;
+    ret = net_ptr(buf, len);
+    if (ret != 0)
+        return ret;
+    if (addr == 0)
+        return __x64_host_net_recv((int)fd, x64_addr(buf, len), (int)len,
+                                   (int)flags);
+    if (addrlenp == 0)
+        return X64_EFAULT;
+    ret = net_ptr(addrlenp, 4);
+    if (ret != 0)
+        return ret;
+    want = load_u32_le((const unsigned char *)x64_addr(addrlenp, 4));
+    if (want < 2 || want > X64_SOCKADDR_MAX)
+        return X64_EINVAL;
+    for (i = 0; i < (int)sizeof(sa); i++)
+        sa[i] = 0;
+    {
+        unsigned int got = (unsigned int)want;
+        ret = __x64_host_net_recvfrom((int)fd, x64_addr(buf, len), (int)len,
+                                      (int)flags, sa, &got);
+        if (ret >= 0) {
+            unsigned char *dst = (unsigned char *)x64_addr(addr, (i64)want);
+            unsigned int n = got;
+            if (n > (unsigned int)want)
+                n = (unsigned int)want;
+            for (i = 0; i < (int)n; i++)
+                dst[i] = sa[i];
+            store_u32_le((unsigned char *)x64_addr(addrlenp, 4), (u64)got);
+        }
+    }
+    return ret;
+}
+
+/* getsockopt(55): the host shim implements SOL_SOCKET/SO_ERROR (1/4), which
+ * is the option the agent and libc use to complete a non-blocking connect. */
+static i64 sys_getsockopt(i64 fd, i64 level, i64 optname, i64 optval,
+                          i64 optlenp)
+{
+    i64 ret;
+
+    if (fd < 0 || fd > 0xffff)
+        return X64_EBADF;
+    if (optval == 0 || optlenp == 0)
+        return X64_EFAULT;
+    ret = net_ptr(optval, 4);
+    if (ret != 0)
+        return ret;
+    ret = net_ptr(optlenp, 4);
+    if (ret != 0)
+        return ret;
+    return __x64_host_net_getsockopt((int)fd, (int)level, (int)optname,
+                                     x64_addr(optval, 4), x64_addr(optlenp, 4));
+}
+
+#endif /* X64_ENABLE_NET */
+
+X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+                                i64 a5, i64 a6)
 {
     switch (nr) {
     case X64_NR_READ:
@@ -1576,6 +2253,8 @@ X64_ENTRY_API i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, 
         return sys_close(a1);
     case X64_NR_MMAP:
         return sys_mmap(a1, a2, a3, a4, a5, a6);
+    case X64_NR_MPROTECT:
+        return sys_mprotect(a1, a2, a3);
     case X64_NR_MUNMAP:
         return sys_munmap(a1, a2);
     case X64_NR_BRK:
@@ -1584,6 +2263,20 @@ X64_ENTRY_API i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, 
         return sys_writev(a1, a2, a3);
     case X64_NR_GETPID:
         return __x64_host_getpid();
+#if defined(X64_ENABLE_NET)
+    case X64_NR_SOCKET:
+        return sys_socket(a1, a2, a3);
+    case X64_NR_CONNECT:
+        return sys_connect(a1, a2, a3);
+    case X64_NR_SENDTO:
+        return sys_sendto(a1, a2, a3, a4, a5, a6);
+    case X64_NR_RECVFROM:
+        return sys_recvfrom(a1, a2, a3, a4, a5, a6);
+    case X64_NR_GETSOCKOPT:
+        return sys_getsockopt(a1, a2, a3, a4, a5);
+#endif
+    case X64_NR_ARCH_PRCTL:
+        return sys_arch_prctl(st, a1, a2);
     case X64_NR_CLOCK_GETTIME:
         return sys_clock_gettime(a1, a2);
     case X64_NR_EXIT:
@@ -1599,3 +2292,7 @@ X64_ENTRY_API i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, 
     __builtin_trap();
     return X64_ENOSYS;
 }
+
+#if defined(__wasm32__)
+#pragma clang attribute pop
+#endif
