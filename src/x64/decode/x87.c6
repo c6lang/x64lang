@@ -419,10 +419,15 @@ test "x87 的算术与整数形式解码成命名形式，运行期才 trap" {
     u8[:] v5 = {faddp, 2};
     if (x87_tier2_case(v5, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 50) != 0)
         return err(50, "de c1 是 faddp，de 组也是寄存器算术");
+    /* da c1 used to be folded into X87_ARITH_REG; the fcmovcc spellings now
+     * have their own X87Op because the lifter models them (an 80-bit select on
+     * an EFLAGS predicate, docs/semantics.md 2.27). The coarser group is still
+     * pinned by de c1 above, which is the same ModRM byte in a group that
+     * really does trap. */
     u8 fcmov[2] = {0xda, 0xc1};                     /* fcmovb %st(1),%st */
     u8[:] v6 = {fcmov, 2};
-    if (x87_tier2_case(v6, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 60) != 0)
-        return err(60, "da c1 是 fcmovb，不能当成内存形式");
+    if (x87_tier2_case(v6, (int)x64.decode.X87_FCMOV_IF, 0xc1, 0, 60) != 0)
+        return err(60, "da c1 是 fcmovb，必须成 FCMOV_IF 而不是笼统的寄存器组");
     /* The integer load/store group. The width comes from the escape byte and
      * the /digit: db is m32int, df /0../3 are m16int and df /5,/7 are
      * m64int. A decoder that gives all of df the m64 width reads past the
@@ -477,12 +482,21 @@ test "x87 中仍未建模的形式按名字拒绝，不落到相邻指令" {
      * which family is missing. */
     u8 fld1[2] = {0xd9, 0xe8};
     u8[:] v5 = {fld1, 2};
-    if (expect_msg(v5, 0x402300, (int)x64.decode.OPCODE, "fld constant") != 0)
-        return err(10, "d9 e8 (fld1) 必须按名字拒绝：常数装载不建模");
+    /* d9 e8 was refused by name before the dynamic-musl work; it is now a
+     * modelled constant push (X87_FLDCONST, docs/semantics.md 2.27). The
+     * constant family still has a refused member: d9 ef is reserved. */
+    if (x87_tier2_case(v5, (int)x64.decode.X87_FLDCONST, 0, 0, 5) != 0)
+        return err(10, "d9 e8 必须是 fld1（X87_FLDCONST，常量 0）");
+    u8 fldef[2] = {0xd9, 0xef};
+    u8[:] v5b = {fldef, 2};
+    if (expect_msg(v5b, 0x402301, (int)x64.decode.OPCODE, "d9 ef") != 0)
+        return err(11, "d9 ef 是保留常数编码，必须按名字拒绝");
     u8 fldm32[2] = {0xd9, 0x00};                    /* fld m32 */
     u8[:] v7 = {fldm32, 2};
-    if (expect_msg(v7, 0x402302, (int)x64.decode.OPCODE, "m32") != 0)
-        return err(20, "d9 /0 (fld m32) 必须按名字拒绝");
+    /* Same story: d9 /0,/2,/3 decode exactly and trap when executed
+     * (X87_M32_MEM); they are not a refusal any more. */
+    if (x87_tier2_case(v7, (int)x64.decode.X87_M32_MEM, 0, 4, 20) != 0)
+        return err(20, "d9 /0 (fld m32) 必须解码成 X87_M32_MEM，宽度 4");
     u8 stsw[2] = {0xdd, 0x38};                      /* fnstsw m16 */
     u8[:] v9 = {stsw, 2};
     if (expect_msg(v9, 0x402304, (int)x64.decode.OPCODE, "fnstsw m16") != 0)

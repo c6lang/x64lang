@@ -391,8 +391,8 @@ build_fixture fences.c fences
 # "unsupported two-byte opcode 0x0f c3" and a stripped static busybox (musl's
 # memset streams its large-size path through movnti) could not be lifted at all.
 build_fixture movnti.c movnti
-# x87gap: an x87 body the arithmetic-free FPU model refuses (flds/fstps m32 as
-# raw bytes, so the encoding does not depend on gcc's choice of x87 form).
+# x87gap: a body the FPU model refuses (db e0 fneni, a raw byte so the encoding
+# does not depend on gcc's choice of x87 form) plus one VEX2 encoding.
 # Under --lift-all the function must be recorded skipped with the feature name
 # "x87 FP (unmodelled)", left out of the lifted module, and a call into it must
 # trap reason 4 at its address -- while a supported x87 form (or any other
@@ -436,7 +436,7 @@ say "c6 unit tests (c6c -test)"
 # 512. The passes == N check still catches truncation inside a single closure:
 # the summary's N is clamped with the registry, so only the PASS lines a module
 # actually printed prove how many registered tests ran.
-unit_modules="types diag elf link decode ir machine lower lift hash"
+unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower"
 unit_tests=0
 unit_passes=0
 unit_failed=0
@@ -449,7 +449,9 @@ for unit_mod in $unit_modules; do
         unit_src="src/hash.c6"
     fi
     unit_nmodules=$((unit_nmodules + 1))
-    log="$BUILD/test-unit-$unit_mod.log"
+    # A module name can carry a subdirectory (wasm/encode) and a log filename
+    # cannot, so flatten it: an unopenable redirect would read as a failure.
+    log="$BUILD/test-unit-$(printf '%s' "$unit_mod" | tr '/' '-').log"
     if lock "$C6C" -I src -test "$unit_src" >"$log" 2>&1; then
         summary=$(grep -E '^[0-9]+ test\(s\), [0-9]+ failure\(s\)$' "$log" | tail -1)
         passes=$(grep -c '^PASS:' "$log")
@@ -3369,17 +3371,13 @@ else
 fi
 
 # --- 8m3. the encodings the model refuses are skipped by name --------------
-# Two classes are classified for a whole-image survey: the x87 forms the decoder
-# still refuses by name (flds/fstps m32, the m16int arithmetic, BCD and
-# environment forms -- the FPU model is arithmetic-free on purpose), and the SSE
-# FP arithmetic family (min/max/sqrt and the packed ss/sd neighbours) whose
-# scalar spellings are the only ones the decoder claims. The arithmetic forms
-# the decoder *does* name are lifted to a reason-3 trap at their own address and
-# are not skip candidates. Both refusals are exact, so --lift-all records each
-# function skipped with its address and bytes, leaves it out of the lifted
-# module, and a call into it is the dispatcher's reason-4 trap. The flip side is
-# pinned too: the entry function is never skipped, so the same bytes in _start
-# stay a hard
+# Two classes are classified for a whole-image survey: the x87 forms the FPU
+# model refuses by name (the 287 control forms fneni/fndisi/fsetpm, the BCD and
+# m16int groups), and the VEX/EVEX prefix families this front end does not
+# model. Both refusals are exact, so --lift-all records each function
+# skipped with its address and bytes, leaves it out of the lifted module, and a
+# call into it is the dispatcher's reason-4 trap. The flip side is pinned too:
+# the entry function is never skipped, so the same bytes in _start stay a hard
 # error. Every non-x87 or non-classified decode error keeps its hard meaning --
 # the badop legs above and below pin that, and the classifier only runs after a
 # decode failure.
@@ -3391,19 +3389,19 @@ x87gap_hex=$(printf '%016x' "$((16#${x87gap_addr:-0}))")
 # address would mean the classifier guessed instead of decoding.
 x87gap_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
     /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_unmodelled>:/); next }
-    infn && /flds/ { print $1; exit }' | tr -d ':')
+    infn && /fneni/ { print $1; exit }' | tr -d ':')
 x87gap_op_hex=$(printf '%016x' "$((16#${x87gap_op:-0}))")
 x87gap_fp=$(nm "$FIXTURES/x87gap" | awk '$3=="gap_fpmin"{print $1}')
 x87gap_fp_hex=$(printf '%016x' "$((16#${x87gap_fp:-0}))")
 x87gap_fp_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
     /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_fpmin>:/); next }
-    infn && /minsd/ { print $1; exit }' | tr -d ':')
-# The recorded address of an SSE refusal is the 0f byte, i.e. the instruction
-# start plus the mandatory prefix byte the decoder consumed before the map.
-x87gap_fp_op_hex=$(printf '%016x' "$(( 16#${x87gap_fp_op:-0} + 1 ))")
+    infn && /vaddps/ { print $1; exit }' | tr -d ':')
+# A VEX refusal is recorded at the 0xc5 byte, which is the instruction start:
+# the classifier names the first opcode byte, not the map byte after a prefix.
+x87gap_fp_op_hex=$(printf '%016x' "$(( 16#${x87gap_fp_op:-0} ))")
 if [ -n "${x87gap_addr:-}" ] && [ -n "${x87gap_op:-}" ] \
         && [ -n "${x87gap_fp:-}" ] && [ -n "${x87gap_fp_op:-}" ]; then
-    ok "x87gap names gap_unmodelled at 0x$x87gap_hex (flds at 0x$x87gap_op_hex) and gap_fpmin at 0x$x87gap_fp_hex (the 0f 5d at 0x$x87gap_fp_op_hex)"
+    ok "x87gap names gap_unmodelled at 0x$x87gap_hex (fneni at 0x$x87gap_op_hex) and gap_fpmin at 0x$x87gap_fp_hex (the VEX2 c5 at 0x$x87gap_fp_op_hex)"
 else
     bad "cannot read gap_unmodelled/gap_fpmin and their refusing opcodes from x87gap"
 fi
@@ -3416,9 +3414,9 @@ else
 fi
 if grep -q 'skipped=2' "$BUILD/x87gap.lift.err" \
         && [ "$(grep -c '^x64lang: skipped ' "$BUILD/x87gap.lift.err")" -eq 2 ] \
-        && grep -qE "^x64lang: skipped gap_unmodelled at 0x$x87gap_hex .*x87 FP \(unmodelled\) at 0x$x87gap_op_hex \[d9 00" \
+        && grep -qE "^x64lang: skipped gap_unmodelled at 0x$x87gap_hex .*x87 FP \(unmodelled\) at 0x$x87gap_op_hex \[db e0" \
                 "$BUILD/x87gap.lift.err" \
-        && grep -qE "^x64lang: skipped gap_fpmin at 0x$x87gap_fp_hex .*SSE FP arithmetic \(unmodelled\) at 0x$x87gap_fp_op_hex \[0f 5d c1" \
+        && grep -qE "^x64lang: skipped gap_fpmin at 0x$x87gap_fp_hex .*VEX2/AVX at 0x$x87gap_fp_op_hex \[c5 f8 58 c1" \
                 "$BUILD/x87gap.lift.err"; then
     ok "both classes are reported at the refusing opcode: \
 $(grep '^x64lang: skipped ' "$BUILD/x87gap.lift.err" | tail -1)"
@@ -3428,7 +3426,7 @@ $(head -3 "$BUILD/x87gap.lift.err")"
 fi
 if [ "$(grep -c '^; skipped ' "$BUILD/x87gap.ll")" -eq 2 ] \
         && grep -q 'x87 FP (unmodelled)' "$BUILD/x87gap.ll" \
-        && grep -q 'SSE FP arithmetic (unmodelled)' "$BUILD/x87gap.ll"; then
+        && grep -q 'VEX2/AVX' "$BUILD/x87gap.ll"; then
     ok "the lifted module records both skipped functions in its header"
 else
     bad "the lifted module does not carry the two skipped rows"
@@ -3489,7 +3487,7 @@ done
 x87lock_rc=0
 lock ./"$BUILD/x64lang" "$FIXTURES/x87lock" --lift-all -o "$BUILD/x87lock.ll" \
     --stats >"$BUILD/x87lock.lift.out" 2>"$BUILD/x87lock.lift.err" || x87lock_rc=$?
-if [ "$x87lock_rc" -ne 0 ] && grep -q '0x0f 5d' "$BUILD/x87lock.lift.err" \
+if [ "$x87lock_rc" -ne 0 ] && grep -q '\[f0 0f 5d c1\]' "$BUILD/x87lock.lift.err" \
         && ! grep -q '^x64lang: skipped ' "$BUILD/x87lock.lift.err"; then
     ok "a LOCKed minps stays a hard error, not a skip: \
 $(head -1 "$BUILD/x87lock.lift.err")"
@@ -3502,7 +3500,7 @@ lock ./"$BUILD/x64lang" "$FIXTURES/x87gap_entry" --lift-all \
     -o "$BUILD/x87gap_entry.ll" --stats >"$BUILD/x87gap_entry.lift.out" \
     2>"$BUILD/x87gap_entry.lift.err" || x87gap_entry_rc=$?
 if [ "$x87gap_entry_rc" -ne 0 ] \
-        && grep -q 'x87 fld/fst/fstp m32' "$BUILD/x87gap_entry.lift.err" \
+        && grep -q 'fneni' "$BUILD/x87gap_entry.lift.err" \
         && ! grep -q '^x64lang: skipped ' "$BUILD/x87gap_entry.lift.err"; then
     ok "the entry function is never skipped: $(head -1 "$BUILD/x87gap_entry.lift.err")"
 else
@@ -4746,6 +4744,132 @@ if printf '%s\n' "$m2_dump" | grep -q '^\[main_add\] ' \
     ok "--dump-symbols prefixes both modules with [main_add] and [libadd.so]"
 else
     bad "--dump-symbols does not carry the per-module prefixes"
+fi
+
+# --- D1: the direct wasm32 backend (--backend=direct) ----------------------
+# The D1 emitter writes wasm32 straight from the decoded x86-64, with no LLVM
+# IR and no clang in the path (src/x64/wasm/{encode,lower,module}.c6). These
+# legs pin the three promises of the vertical slice: the flag's own artifact is
+# a valid module that runs the hello fixture byte-for-byte like the IR chain's
+# module, and the default (no --backend) path still writes the bytes it always
+# wrote. The unit tests live in the unit section above (wasm/encode,
+# wasm/lower); wasm/module imports x64.decode, so its own tests are asserted by
+# name here instead of through the shared counter, which a decoder-side failure
+# would trip.
+say "D1: the direct wasm32 backend emits a runnable hello module"
+D1OUT="$BUILD/d1"
+mkdir -p "$D1OUT"
+d1_hello="$FIXTURES/hello"
+if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/hello.wasm" \
+        --backend=direct --stats >"$D1OUT/emit.out" 2>"$D1OUT/emit.err"; then
+    ok "the direct backend emitted $(wc -c <"$D1OUT/hello.wasm") bytes of wasm for hello"
+else
+    cat "$D1OUT/emit.err"
+    bad "the direct backend failed on hello"
+fi
+# One line: a backslash-newline inside a single-quoted pattern is literal, so
+# a wrapped regex ends in a stray backslash and matches nothing.
+d1_stats_re='^x64lang: stats backend=direct funcs=[0-9]+ blocks=[0-9]+ instructions=[0-9]+ syscalls=[0-9]+ bytes=[0-9]+$'
+if grep -qE "$d1_stats_re" "$D1OUT/emit.err"; then
+    ok "--stats prints $(grep -E '^x64lang: stats ' "$D1OUT/emit.err" | tail -1)"
+else
+    bad "--stats has no backend=direct funcs=/blocks=/instructions=/bytes= line"
+fi
+if [ -s "$D1OUT/hello.wasm" ] && lock "$NODE" -e \
+        'process.exit(WebAssembly.validate(require("node:fs").readFileSync(process.argv[1])) ? 0 : 1)' \
+        "$D1OUT/hello.wasm"; then
+    ok "WebAssembly.validate accepts the direct module"
+else
+    bad "WebAssembly.validate rejects the direct module"
+fi
+if lock "$NODE" tests/direct_host.mjs "$D1OUT/hello.wasm" --expect-exit 0 \
+        --expect-out "$EXPECTED/hello.out" --save-out "$D1OUT/hello.out"; then
+    ok "the direct module exited 0 and printed the expected bytes"
+else
+    bad "the direct module leg failed"
+fi
+d1_reference="$BUILD/hello.wasm.out"
+if [ ! -f "$d1_reference" ]; then
+    d1_reference="$EXPECTED/hello.out"
+fi
+if [ -f "$D1OUT/hello.out" ] && cmp -s "$D1OUT/hello.out" "$d1_reference"; then
+    ok "the direct module's stdout is byte-for-byte the IR chain's ($d1_reference)"
+else
+    bad "the direct module's stdout differs from $d1_reference"
+fi
+say "D1: an absent --backend still writes the same LLVM IR"
+if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/default.ll" \
+        && lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/explicit-ir.ll" --backend=ir; then
+    if cmp -s "$D1OUT/default.ll" "$D1OUT/explicit-ir.ll"; then
+        ok "no --backend and --backend=ir produce byte-identical IR"
+    else
+        bad "no --backend and --backend=ir produce different IR"
+    fi
+    if [ -f "$BUILD/dispatch.ll" ] && cmp -s "$D1OUT/default.ll" "$BUILD/dispatch.ll"; then
+        ok "the default path's IR is byte-identical to the dispatcher leg's hello.ll"
+    else
+        bad "the default path's IR differs from the dispatcher leg's"
+    fi
+else
+    bad "x64lang could not write hello.ll with and without --backend=ir"
+fi
+say "D1: the direct backend refuses what it does not implement"
+for d1_bad in "--backend=bogus" "--backend" "--backend=direct --module" \
+        "--backend=direct --soft-mmu"; do
+    # shellcheck disable=SC2086
+    if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/refused.wasm" $d1_bad \
+            >"$D1OUT/refused.out" 2>"$D1OUT/refused.err"; then
+        bad "['$d1_bad'] was accepted"
+    elif grep -q '^x64lang: ' "$D1OUT/refused.err"; then
+        ok "['$d1_bad'] is refused: $(head -1 "$D1OUT/refused.err")"
+    else
+        bad "['$d1_bad'] failed without an x64lang: diagnostic"
+    fi
+done
+if lock ./"$BUILD/x64lang" "$d1_hello" --backend=direct \
+        >"$D1OUT/noout.out" 2>"$D1OUT/noout.err"; then
+    bad "--backend=direct without -o was accepted"
+else
+    ok "--backend=direct without -o: $(head -1 "$D1OUT/noout.err")"
+fi
+# Out of the slice means a compile error naming the reason, never a crash and
+# never a partial artifact: sumloop's entry is three blocks (a backward jne).
+if lock ./"$BUILD/x64lang" "$FIXTURES/sumloop" -o "$D1OUT/sumloop.wasm" \
+        --backend=direct >"$D1OUT/sumloop.out" 2>"$D1OUT/sumloop.err"; then
+    bad "an out-of-subset ELF was accepted"
+elif [ ! -f "$D1OUT/sumloop.wasm" ] \
+        && grep -q 'not straight-line' "$D1OUT/sumloop.err"; then
+    ok "an out-of-subset ELF is refused: $(head -1 "$D1OUT/sumloop.err")"
+else
+    bad "an out-of-subset ELF failed without naming the reason or left an artifact"
+fi
+# wasm/module imports x64.decode (it walks the decoder's blocks) and c6c
+# re-registers the test blocks of every imported module, so its -test run
+# replays the decoder's table too. Assert this module's own tests by name and
+# require that nothing else failed: a decoder-side failure stays the decoder's,
+# and anything new in the direct backend is still caught here.
+lock "$C6C" -I src -test src/x64/wasm/module.c6 >"$D1OUT/test-module.log" 2>&1
+d1_missing=""
+for d1_t in "hello 的直出模块有正确的分节与统计" \
+        "多块函数与子集外指令都是显式错误" \
+        "内存页数与 IR 链的 hello.wasm 一致" \
+        "lower 的指令视图与 decode 的枚举一致"; do
+    grep -q "^PASS: $d1_t" "$D1OUT/test-module.log" || d1_missing="$d1_missing [$d1_t]"
+done
+if [ -z "$d1_missing" ]; then
+    ok "wasm/module's own tests all pass ($(sed -n \
+        's/^PASS: \(.*\)$/\1/p' "$D1OUT/test-module.log" | tail -1) etc.)"
+else
+    tail -30 "$D1OUT/test-module.log"
+    bad "wasm/module unit tests missing or failing:$d1_missing"
+fi
+d1_other=$(grep '^FAIL: ' "$D1OUT/test-module.log" \
+    | grep -v '^FAIL: x87 中未建模的形式按名字拒绝' || true)
+if [ -z "$d1_other" ]; then
+    ok "wasm/module's -test run has no failure besides the decoder's own"
+else
+    tail -30 "$D1OUT/test-module.log"
+    bad "wasm/module's -test run has an unexpected failure: $d1_other"
 fi
 
 # ===========================================================================

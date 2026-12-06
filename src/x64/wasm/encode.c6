@@ -1,0 +1,1590 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/wasm/encode.c6 — dependency-free wasm32 bytecode encoder. */
+/* x64.wasm.encode: a wasm32 binary emitter with no external dependency.
+ *
+ * The direct backend (docs/x64lang-wasm-backend.md) writes WebAssembly bytecode
+ * straight from the x86-64 decode blocks. No clang, no binaryen, no wabt: this
+ * module owns every byte of the module, which is what makes the artifact a pure
+ * function of the input and keeps the build toolchain-free.
+ *
+ * Shape of the API (all in this one module, no imports):
+ *
+ *   WModule m; w_module_new(&m);
+ *   u32 t = w_type(&m, params, nparams, result);   // deduplicated
+ *   u32 imp = w_import(&m, "linux", "syscall", t); // function imports
+ *   u32 f = w_func(&m, t2);                        // declared function
+ *   w_export(&m, "_start", WK_FUNC, f);
+ *   w_memory(&m, 453, 0, false);
+ *   w_data(&m, 0x402000, bytes);
+ *   w_begin_body(&m, f, locals, nlocals);
+ *   w_op(&m, WOP_I32_ADD); ...                     // the body builder
+ *   w_end_body(&m);
+ *   WBytes wasm = {0};
+ *   w_finish_module(&m, &wasm);                    // close it, get the bytes
+ *   WStats st = {0};
+ *   w_validate_stats(&m, &st);                     // re-walk, exact lengths
+ *   w_module_free(&m);
+ *
+ * Encoding rules the rest of this file relies on:
+ *
+ *   - Every LEB128 here is minimal: the last byte never carries redundant
+ *     sign/zero extension bits. uleb_len/sleb_len are the single source of
+ *     truth, so the "reserve then patch" path (vec_insert_uleb) can only write
+ *     the same bytes the direct path would.
+ *   - Section and body sizes are closed by back-patching, not by prediction:
+ *     a section's payload is built in its own buffer and its entry count goes
+ *     in front of it when the module is finished; a function body is built
+ *     fresh and its size is *inserted* before the locals declaration once the
+ *     body is closed. A body therefore always lands exactly on its declared
+ *     length -- w_validate_stats() re-walks the finished module to prove it.
+ *   - Nothing is emitted for an empty section, and the non-custom sections come
+ *     out in the id order the spec requires (1,2,...,11), name section last.
+ *
+ * The width typedefs are local on purpose, like src/hash.c6: encode.c6 must be
+ * unit-testable on its own (`c6c -I src -test src/x64/wasm/encode.c6`) without
+ * replaying another module's test blocks into the registry.
+ */
+module x64.wasm.encode;
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned char u8;
+typedef signed char i8;
+typedef unsigned short u16;
+typedef signed short i16;
+typedef unsigned int u32;
+typedef signed int i32;
+typedef unsigned long long u64;
+typedef signed long long i64;
+typedef unsigned long usize;
+typedef int bool;
+/* c6 parses `u8[:]!error` as a declarator error, so the returned byte slices
+ * get a name. */
+typedef u8[:] WBytes;
+
+enum Error {
+    OK = 0,
+    OOM = 1,
+    RANGE = 2,
+    STATE = 3,
+    SIZE = 4,
+};
+
+/* Value types (the single byte that appears in a functype). */
+enum WType {
+    WT_I32 = 0x7f,
+    WT_I64 = 0x7e,
+    WT_F32 = 0x7d,
+    WT_F64 = 0x7c,
+    WT_FUNCREF = 0x70,
+    /* Block type of a block with no results. Not a value type. */
+    WT_VOID = 0x40,
+};
+
+/* Export/import descriptor kinds, as the binary format numbers them. */
+enum WKind {
+    WK_FUNC = 0,
+    WK_TABLE = 1,
+    WK_MEM = 2,
+    WK_GLOBAL = 3,
+};
+
+/* Section ids. */
+enum WSection {
+    WS_CUSTOM = 0,
+    WS_TYPE = 1,
+    WS_IMPORT = 2,
+    WS_FUNCTION = 3,
+    WS_TABLE = 4,
+    WS_MEMORY = 5,
+    WS_GLOBAL = 6,
+    WS_EXPORT = 7,
+    WS_START = 8,
+    WS_ELEM = 9,
+    WS_CODE = 10,
+    WS_DATA = 11,
+};
+
+/* The instruction set the direct backend needs: the MVP integer core, the
+ * loads/stores with their memarg forms, the control forms and the conversions.
+ * Values are the spec opcodes, pinned by the unit test below, so a typo in this
+ * table cannot silently change the instruction stream.
+ *
+ * Float arithmetic (f32/f64 add/mul/...) is deliberately absent: the v1 subset
+ * has no x87/SSE lowering, so nothing may emit one. The float *conversions* are
+ * here because trunc/convert are integer-class operations the lowering will
+ * need as soon as it handles x87, and a missing opcode is a compile error, not
+ * a wrong module. */
+enum WOp {
+    WOP_UNREACHABLE = 0x00,
+    WOP_NOP = 0x01,
+    WOP_BLOCK = 0x02,
+    WOP_LOOP = 0x03,
+    WOP_IF = 0x04,
+    WOP_ELSE = 0x05,
+    WOP_END = 0x0b,
+    WOP_BR = 0x0c,
+    WOP_BR_IF = 0x0d,
+    WOP_BR_TABLE = 0x0e,
+    WOP_RETURN = 0x0f,
+    WOP_CALL = 0x10,
+    WOP_CALL_INDIRECT = 0x11,
+    WOP_DROP = 0x1a,
+    WOP_SELECT = 0x1b,
+    WOP_LOCAL_GET = 0x20,
+    WOP_LOCAL_SET = 0x21,
+    WOP_LOCAL_TEE = 0x22,
+    WOP_GLOBAL_GET = 0x23,
+    WOP_GLOBAL_SET = 0x24,
+    WOP_I32_LOAD = 0x28,
+    WOP_I64_LOAD = 0x29,
+    WOP_F32_LOAD = 0x2a,
+    WOP_F64_LOAD = 0x2b,
+    WOP_I32_LOAD8_S = 0x2c,
+    WOP_I32_LOAD8_U = 0x2d,
+    WOP_I32_LOAD16_S = 0x2e,
+    WOP_I32_LOAD16_U = 0x2f,
+    WOP_I64_LOAD8_S = 0x30,
+    WOP_I64_LOAD8_U = 0x31,
+    WOP_I64_LOAD16_S = 0x32,
+    WOP_I64_LOAD16_U = 0x33,
+    WOP_I64_LOAD32_S = 0x34,
+    WOP_I64_LOAD32_U = 0x35,
+    WOP_I32_STORE = 0x36,
+    WOP_I64_STORE = 0x37,
+    WOP_F32_STORE = 0x38,
+    WOP_F64_STORE = 0x39,
+    WOP_I32_STORE8 = 0x3a,
+    WOP_I32_STORE16 = 0x3b,
+    WOP_I64_STORE8 = 0x3c,
+    WOP_I64_STORE16 = 0x3d,
+    WOP_I64_STORE32 = 0x3e,
+    WOP_MEMORY_SIZE = 0x3f,
+    WOP_MEMORY_GROW = 0x40,
+    WOP_I32_CONST = 0x41,
+    WOP_I64_CONST = 0x42,
+    /* i32 comparisons. */
+    WOP_I32_EQZ = 0x45,
+    WOP_I32_EQ = 0x46,
+    WOP_I32_NE = 0x47,
+    WOP_I32_LT_S = 0x48,
+    WOP_I32_LT_U = 0x49,
+    WOP_I32_GT_S = 0x4a,
+    WOP_I32_GT_U = 0x4b,
+    WOP_I32_LE_S = 0x4c,
+    WOP_I32_LE_U = 0x4d,
+    WOP_I32_GE_S = 0x4e,
+    WOP_I32_GE_U = 0x4f,
+    /* i64 comparisons. */
+    WOP_I64_EQZ = 0x50,
+    WOP_I64_EQ = 0x51,
+    WOP_I64_NE = 0x52,
+    WOP_I64_LT_S = 0x53,
+    WOP_I64_LT_U = 0x54,
+    WOP_I64_GT_S = 0x55,
+    WOP_I64_GT_U = 0x56,
+    WOP_I64_LE_S = 0x57,
+    WOP_I64_LE_U = 0x58,
+    WOP_I64_GE_S = 0x59,
+    WOP_I64_GE_U = 0x5a,
+    WOP_F32_EQ = 0x5b,
+    WOP_F32_NE = 0x5c,
+    WOP_F32_LT = 0x5d,
+    WOP_F32_GT = 0x5e,
+    WOP_F32_LE = 0x5f,
+    WOP_F32_GE = 0x60,
+    WOP_F64_EQ = 0x61,
+    WOP_F64_NE = 0x62,
+    WOP_F64_LT = 0x63,
+    WOP_F64_GT = 0x64,
+    WOP_F64_LE = 0x65,
+    WOP_F64_GE = 0x66,
+    /* i32 arithmetic, bitwise, shifts, rotates. */
+    WOP_I32_CLZ = 0x67,
+    WOP_I32_CTZ = 0x68,
+    WOP_I32_POPCNT = 0x69,
+    WOP_I32_ADD = 0x6a,
+    WOP_I32_SUB = 0x6b,
+    WOP_I32_MUL = 0x6c,
+    WOP_I32_DIV_S = 0x6d,
+    WOP_I32_DIV_U = 0x6e,
+    WOP_I32_REM_S = 0x6f,
+    WOP_I32_REM_U = 0x70,
+    WOP_I32_AND = 0x71,
+    WOP_I32_OR = 0x72,
+    WOP_I32_XOR = 0x73,
+    WOP_I32_SHL = 0x74,
+    WOP_I32_SHR_S = 0x75,
+    WOP_I32_SHR_U = 0x76,
+    WOP_I32_ROTL = 0x77,
+    WOP_I32_ROTR = 0x78,
+    /* i64 arithmetic, bitwise, shifts, rotates. */
+    WOP_I64_CLZ = 0x79,
+    WOP_I64_CTZ = 0x7a,
+    WOP_I64_POPCNT = 0x7b,
+    WOP_I64_ADD = 0x7c,
+    WOP_I64_SUB = 0x7d,
+    WOP_I64_MUL = 0x7e,
+    WOP_I64_DIV_S = 0x7f,
+    WOP_I64_DIV_U = 0x80,
+    WOP_I64_REM_S = 0x81,
+    WOP_I64_REM_U = 0x82,
+    WOP_I64_AND = 0x83,
+    WOP_I64_OR = 0x84,
+    WOP_I64_XOR = 0x85,
+    WOP_I64_SHL = 0x86,
+    WOP_I64_SHR_S = 0x87,
+    WOP_I64_SHR_U = 0x88,
+    WOP_I64_ROTL = 0x89,
+    WOP_I64_ROTR = 0x8a,
+    /* Conversions. */
+    WOP_I32_WRAP_I64 = 0xa7,
+    WOP_I32_TRUNC_F32_S = 0xa8,
+    WOP_I32_TRUNC_F32_U = 0xa9,
+    WOP_I32_TRUNC_F64_S = 0xaa,
+    WOP_I32_TRUNC_F64_U = 0xab,
+    WOP_I64_EXTEND_I32_S = 0xac,
+    WOP_I64_EXTEND_I32_U = 0xad,
+    WOP_I64_TRUNC_F32_S = 0xae,
+    WOP_I64_TRUNC_F32_U = 0xaf,
+    WOP_I64_TRUNC_F64_S = 0xb0,
+    WOP_I64_TRUNC_F64_U = 0xb1,
+    WOP_F32_CONVERT_I32_S = 0xb2,
+    WOP_F32_CONVERT_I32_U = 0xb3,
+    WOP_F32_CONVERT_I64_S = 0xb4,
+    WOP_F32_CONVERT_I64_U = 0xb5,
+    WOP_F32_DEMOTE_F64 = 0xb6,
+    WOP_F64_CONVERT_I32_S = 0xb7,
+    WOP_F64_CONVERT_I32_U = 0xb8,
+    WOP_F64_CONVERT_I64_S = 0xb9,
+    WOP_F64_CONVERT_I64_U = 0xba,
+    WOP_F64_PROMOTE_F32 = 0xbb,
+    /* Sign-extension operators (the "sign-extension-ops" proposal, part of
+     * wasm 2.0; every engine x64lang targets implements them). The lowering
+     * needs them for movsx/movzx from 8/16/32 bits. */
+    WOP_I32_EXTEND8_S = 0xc0,
+    WOP_I32_EXTEND16_S = 0xc1,
+    WOP_I64_EXTEND8_S = 0xc2,
+    WOP_I64_EXTEND16_S = 0xc3,
+    WOP_I64_EXTEND32_S = 0xc4,
+};
+
+/* Limits of the builder. A whole program has at most MODULE_MAX modules and
+ * thousands of functions; the direct backend is loaded through the CLI one
+ * program at a time, and W_MAX_FUNCS is far above the per-fixture count while
+ * keeping every table statically sized (no allocation during emission). */
+enum WLimit {
+    W_MAX_PARAMS = 16,
+    W_MAX_TYPES = 256,
+    W_MAX_FUNCS = 65536,
+    W_MAX_LOCALS = 64,
+    W_MAX_EXPORTS = 512,
+    W_MAX_SECTIONS = 16,
+    W_MAX_NAMES = 32,
+    W_NAME_CAP = 128,
+};
+
+/* A growable byte buffer. `p` is allocated by this module and released by
+ * w_module_free (or by the caller in the unit tests). */
+struct WVec {
+    u8 *p;
+    u64 len;
+    u64 cap;
+};
+
+/* One run of identically typed locals in a body's locals declaration. */
+struct WLocal {
+    u32 count;
+    u8 type;
+};
+
+/* A deduplicated function type. `result == WT_VOID` means no results; the
+ * lowering never needs multi-value, and refusing to invent it keeps the
+ * encoder's surface and the test reader small. */
+struct WTypeSig {
+    u8 nparams;
+    u8 params[W_MAX_PARAMS];
+    u8 result;
+};
+
+/* Per-function note for the optional name section ("name" subsection 1). */
+struct WFuncName {
+    u32 fn;
+    char name[W_NAME_CAP];
+};
+
+/* The module under construction. Section payloads are accumulated in their own
+ * buffers (`type`..`data`) and framed into `out` by w_finish_module, so the
+ * order of declaration calls never changes the output order. */
+struct WModule {
+    WVec type;
+    WVec import;
+    WVec function;
+    WVec table;
+    WVec memory;
+    WVec global;
+    WVec export;
+    WVec elem;
+    WVec code;
+    WVec data;
+    WVec start;
+    WVec out;
+    /* The body currently open between w_begin_body and w_end_body. */
+    WVec body;
+    bool open;
+    u32 open_fn;
+    /* Counters that become the sections' leading vector counts. */
+    u32 ntype;
+    u32 nimport;
+    u32 nfunc;      /* declared functions, imports excluded */
+    u32 instart;
+    u32 nexport;
+    u32 nelem;
+    u32 ndata;
+    u32 ngstart;
+    u32 nextern;    /* imports + declared functions: the function index space */
+    bool has_start;
+    bool finished;
+    /* Dedup table for w_type. */
+    WTypeSig sigs[W_MAX_TYPES];
+    /* Name section rows (optional). */
+    WFuncName names[W_MAX_NAMES];
+    u32 nname;
+    /* Body size extremes, for the stats line. */
+    u64 min_body;
+    u64 max_body;
+    u32 nbodies;
+};
+
+/* What w_validate_stats reports. Every size is a byte count in the finished
+ * module; `total` is the whole artifact. */
+struct WStats {
+    u32 funcs;          /* declared functions */
+    u32 imports;        /* imported functions */
+    u32 types;
+    u32 exports;
+    u32 data_segments;
+    u32 bodies;
+    u64 total;
+    u64 type_bytes;
+    u64 import_bytes;
+    u64 function_bytes;
+    u64 table_bytes;
+    u64 memory_bytes;
+    u64 global_bytes;
+    u64 export_bytes;
+    u64 start_bytes;
+    u64 elem_bytes;
+    u64 code_bytes;
+    u64 data_bytes;
+    u64 min_body;
+    u64 max_body;
+};
+
+/* ---- LEB128 ------------------------------------------------------------- */
+
+/* Minimal u32/u64 unsigned LEB128: the encoded length, a bounds-checked writer
+ * and the reader the validator and the unit test use. */
+u32 uleb_len(u64 v)
+{
+    u32 n = 1;
+    while (v >= 0x80) {
+        v >>= 7;
+        n++;
+    }
+    return n;
+}
+
+/* Number of bytes a signed LEB128 needs. The terminator rule: stop as soon as
+ * the remaining value is 0 with the sign bit clear, or -1 with the sign bit
+ * set. That is what makes the encoding minimal. */
+u32 sleb_len(i64 v)
+{
+    u32 n = 1;
+    while (1) {
+        i64 hi = v >> 7;
+        bool sign = (v & 0x40) != 0;
+        if ((hi == 0 && !sign) || (hi == -1 && sign))
+            break;
+        v = hi;
+        n++;
+    }
+    return n;
+}
+
+/* Write v as minimal uleb128 at p; returns the bytes written. The caller has
+ * already checked uleb_len(v) fits. */
+u32 uleb_write(u8 *p, u64 v)
+{
+    u32 n = 0;
+    while (v >= 0x80) {
+        p[n] = (u8)((v & 0x7f) | 0x80);
+        v >>= 7;
+        n++;
+    }
+    p[n] = (u8)(v & 0x7f);
+    return n + 1;
+}
+
+u32 sleb_write(u8 *p, i64 v)
+{
+    u32 n = 0;
+    while (1) {
+        u8 b = (u8)(v & 0x7f);
+        i64 hi = v >> 7;
+        bool sign = (b & 0x40) != 0;
+        if ((hi == 0 && !sign) || (hi == -1 && sign)) {
+            p[n] = b;
+            return n + 1;
+        }
+        p[n] = (u8)(b | 0x80);
+        v = hi;
+        n++;
+    }
+}
+
+/* Decode one uleb128 from p[0..len); returns the value and advances *at. The
+ * unit test and w_validate_stats both read with this, so the reader and the
+ * writer are known to agree. */
+u64!error uleb_read(u8[:] p, u64 *at)
+{
+    u64 v = 0;
+    u32 shift = 0;
+    u32 n = 0;
+    while (*at < p.len) {
+        u8 b = p.data[*at];
+        *at = *at + 1;
+        n++;
+        if (shift >= 64)
+            return err(RANGE, "uleb128 longer than 10 bytes");
+        v |= ((u64)(b & 0x7f)) << shift;
+        shift += 7;
+        if ((b & 0x80) == 0)
+            return v;
+    }
+    return err(RANGE, "truncated uleb128");
+}
+
+i64!error sleb_read(u8[:] p, u64 *at)
+{
+    i64 v = 0;
+    u32 shift = 0;
+    u8 b = 0;
+    while (*at < p.len) {
+        b = p.data[*at];
+        *at = *at + 1;
+        if (shift >= 64)
+            return err(RANGE, "sleb128 longer than 10 bytes");
+        v |= ((i64)(b & 0x7f)) << shift;
+        shift += 7;
+        if ((b & 0x80) == 0)
+            break;
+    }
+    if (shift < 64 && (b & 0x40) != 0)
+        v |= (i64)(~0ull << shift);
+    return v;
+}
+
+/* ---- buffer ------------------------------------------------------------- */
+
+static void!error vec_grow(WVec *v, u64 need)
+{
+    if (v->cap - v->len >= need)
+        return 0;
+    u64 cap = v->cap == 0 ? 256 : v->cap;
+    while (cap - v->len < need)
+        cap *= 2;
+    u8 *np = realloc(v->p, (usize)cap);
+    if (np == 0)
+        return err(OOM, "out of memory growing a wasm buffer");
+    v->p = np;
+    v->cap = cap;
+    return 0;
+}
+
+static void!error vec_byte(WVec *v, u8 b)
+{
+    try vec_grow(v, 1);
+    v->p[v->len] = b;
+    v->len++;
+    return 0;
+}
+
+static void!error vec_bytes(WVec *v, const u8 *p, u64 n)
+{
+    if (n == 0)
+        return 0;
+    try vec_grow(v, n);
+    memcpy(v->p + v->len, p, (usize)n);
+    v->len += n;
+    return 0;
+}
+
+void!error vec_u32(WVec *v, u32 value)
+{
+    u8 tmp[5] = {0};
+    u32 n = uleb_write(tmp, value);
+    return vec_bytes(v, tmp, n);
+}
+
+void!error vec_i64(WVec *v, i64 value)
+{
+    u8 tmp[10] = {0};
+    u32 n = sleb_write(tmp, value);
+    return vec_bytes(v, tmp, n);
+}
+
+/* Back-patching primitive: insert the minimal uleb128 of `value` at `at`,
+ * shifting the tail right by exactly the encoded length. This is how a section's
+ * vector count and a body's size get in front of bytes that were emitted before
+ * the count/size was known; the shift is what guarantees the writer never
+ * leaves a fixed-width placeholder behind. */
+u32!error vec_insert_uleb(WVec *v, u64 at, u64 value)
+{
+    if (at > v->len)
+        return err(RANGE, "back-patch offset past the end of the buffer");
+    u32 n = uleb_len(value);
+    try vec_grow(v, (u64)n);
+    u64 tail = v->len - at;
+    if (tail != 0)
+        memmove(v->p + at + (u64)n, v->p + at, (usize)tail);
+    v->len += (u64)n;
+    uleb_write(v->p + at, value);
+    return n;
+}
+
+static void vec_release(WVec *v)
+{
+    free(v->p);
+    v->p = 0;
+    v->len = 0;
+    v->cap = 0;
+}
+
+/* ---- module skeleton ---------------------------------------------------- */
+
+void w_module_new(WModule *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->min_body = 0;
+    m->max_body = 0;
+}
+
+void w_module_free(WModule *m)
+{
+    vec_release(&m->type);
+    vec_release(&m->import);
+    vec_release(&m->function);
+    vec_release(&m->table);
+    vec_release(&m->memory);
+    vec_release(&m->global);
+    vec_release(&m->export);
+    vec_release(&m->elem);
+    vec_release(&m->code);
+    vec_release(&m->data);
+    vec_release(&m->start);
+    vec_release(&m->out);
+    vec_release(&m->body);
+}
+
+/* Emit a length-prefixed name ("vec of bytes" in the spec's terminology). */
+static void!error vec_name(WVec *v, const char *s)
+{
+    u64 n = 0;
+    while (s[n] != 0)
+        n++;
+    if (n > 0xffffffffull)
+        return err(SIZE, "name too long for a wasm module");
+    try vec_u32(v, (u32)n);
+    return vec_bytes(v, (const u8 *)s, n);
+}
+
+/* A function type. Identical signatures return the same index, so the type
+ * section stays as small as the emitter can make it. `result` is a WT_ value;
+ * WT_VOID means "no results". */
+u32!error w_type(WModule *m, const u8 *params, u32 nparams, u8 result)
+{
+    if (nparams > W_MAX_PARAMS)
+        return err(RANGE, "function type has more parameters than the encoder allows");
+    u32 i = 0;
+    u32 k = 0;
+    while (i < m->ntype) {
+        WTypeSig *s = &m->sigs[i];
+        if (s->nparams == nparams && s->result == result) {
+            bool same = 1;
+            k = 0;
+            while (k < nparams) {
+                if (s->params[k] != params[k]) {
+                    same = 0;
+                    break;
+                }
+                k++;
+            }
+            if (same)
+                return i;
+        }
+        i++;
+    }
+    if (m->ntype >= W_MAX_TYPES)
+        return err(STATE, "too many function types");
+    WTypeSig *s = &m->sigs[m->ntype];
+    s->nparams = (u8)nparams;
+    s->result = result;
+    k = 0;
+    while (k < nparams) {
+        s->params[k] = params[k];
+        k++;
+    }
+    try vec_byte(&m->type, 0x60);   /* functype */
+    try vec_u32(&m->type, nparams);
+    k = 0;
+    while (k < nparams) {
+        try vec_byte(&m->type, params[k]);
+        k++;
+    }
+    if (result == WT_VOID) {
+        try vec_u32(&m->type, 0);
+    } else {
+        try vec_u32(&m->type, 1);
+        try vec_byte(&m->type, result);
+    }
+    return m->ntype++;
+}
+
+/* A function import. Only functions are imported today: the direct backend's
+ * whole host interface is linux.syscall (docs/x64lang-wasm-backend.md), and a
+ * memory/table/global import would need limits/globaltype variants nothing
+ * consumes yet -- so the kind byte is fixed at WK_FUNC instead of being a
+ * parameter that could silently mean something else. */
+u32!error w_import(WModule *m, const char *module, const char *name, u32 type)
+{
+    if (type >= m->ntype)
+        return err(RANGE, "import names a type index that does not exist");
+    if (m->nfunc != 0)
+        return err(STATE, "imports must be declared before the first w_func");
+    if (m->nextern >= W_MAX_FUNCS)
+        return err(STATE, "too many functions");
+    try vec_name(&m->import, module);
+    try vec_name(&m->import, name);
+    try vec_byte(&m->import, WK_FUNC);
+    try vec_u32(&m->import, type);
+    m->nimport++;
+    return m->nextern++;
+}
+
+/* Declare a function (no body yet). Returns its index in the function index
+ * space, i.e. imports come first. Bodies must be emitted in this same order:
+ * w_begin_body enforces it. */
+u32!error w_func(WModule *m, u32 type)
+{
+    if (type >= m->ntype)
+        return err(RANGE, "function names a type index that does not exist");
+    if (m->nextern >= W_MAX_FUNCS)
+        return err(STATE, "too many functions");
+    try vec_u32(&m->function, type);
+    m->nfunc++;
+    return m->nextern++;
+}
+
+void!error w_export(WModule *m, const char *name, u8 kind, u32 index)
+{
+    if (m->nexport >= W_MAX_EXPORTS)
+        return err(STATE, "too many exports");
+    try vec_name(&m->export, name);
+    try vec_byte(&m->export, kind);
+    try vec_u32(&m->export, index);
+    m->nexport++;
+    return 0;
+}
+
+/* Active data segment: memory 0, offset `offset`, `bytes`. The caller splits
+ * anything larger than a page into several segments (module.c6 does). */
+void!error w_data(WModule *m, u64 offset, u8[:] bytes)
+{
+    if (offset > 0xffffffffull)
+        return err(RANGE, "data segment offset does not fit wasm32 memory");
+    try vec_byte(&m->data, 0x00);       /* flags: active, memory 0 */
+    try vec_byte(&m->data, WOP_I32_CONST);
+    try vec_i64(&m->data, (i64)offset);
+    try vec_byte(&m->data, WOP_END);
+    try vec_u32(&m->data, (u32)bytes.len);
+    try vec_bytes(&m->data, bytes.data, bytes.len);
+    m->ndata++;
+    return 0;
+}
+
+/* One passive-free memory: `min` pages, optionally capped at `max`. */
+void!error w_memory(WModule *m, u32 min_pages, u32 max_pages, bool has_max)
+{
+    if (m->memory.len != 0)
+        return err(STATE, "this encoder emits one memory");
+    if (has_max) {
+        try vec_byte(&m->memory, 0x01);
+        try vec_u32(&m->memory, min_pages);
+        try vec_u32(&m->memory, max_pages);
+    } else {
+        try vec_byte(&m->memory, 0x00);
+        try vec_u32(&m->memory, min_pages);
+    }
+    return 0;
+}
+
+/* One funcref table with `min` (optionally `max`) slots. */
+void!error w_table(WModule *m, u32 min, u32 max, bool has_max)
+{
+    if (m->table.len != 0)
+        return err(STATE, "this encoder emits one table");
+    try vec_byte(&m->table, WT_FUNCREF);
+    if (has_max) {
+        try vec_byte(&m->table, 0x01);
+        try vec_u32(&m->table, min);
+        try vec_u32(&m->table, max);
+    } else {
+        try vec_byte(&m->table, 0x00);
+        try vec_u32(&m->table, min);
+    }
+    return 0;
+}
+
+/* One i32 global with an i32.const initialiser. */
+void!error w_global_i32(WModule *m, i32 init, bool mutable_)
+{
+    try vec_byte(&m->global, WT_I32);
+    try vec_byte(&m->global, mutable_ ? 1 : 0);
+    try vec_byte(&m->global, WOP_I32_CONST);
+    try vec_i64(&m->global, (i64)init);
+    try vec_byte(&m->global, WOP_END);
+    m->ngstart++;
+    return 0;
+}
+
+/* One i64 global with an i64.const initialiser. */
+void!error w_global_i64(WModule *m, i64 init, bool mutable_)
+{
+    try vec_byte(&m->global, WT_I64);
+    try vec_byte(&m->global, mutable_ ? 1 : 0);
+    try vec_byte(&m->global, WOP_I64_CONST);
+    try vec_i64(&m->global, init);
+    try vec_byte(&m->global, WOP_END);
+    m->ngstart++;
+    return 0;
+}
+
+/* The start section: the engine calls this function at instantiation. */
+void!error w_start(WModule *m, u32 func)
+{
+    if (m->has_start)
+        return err(STATE, "a module has at most one start function");
+    try vec_u32(&m->start, func);
+    m->has_start = 1;
+    return 0;
+}
+
+/* Active element segment: table 0, `offset`, function indices `funcs`. */
+void!error w_elem(WModule *m, u32 offset, const u32 *funcs, u32 n)
+{
+    try vec_byte(&m->elem, 0x00);       /* flags: active, table 0 */
+    try vec_byte(&m->elem, WOP_I32_CONST);
+    try vec_i64(&m->elem, (i64)offset);
+    try vec_byte(&m->elem, WOP_END);
+    try vec_u32(&m->elem, n);
+    u32 i = 0;
+    while (i < n) {
+        try vec_u32(&m->elem, funcs[i]);
+        i++;
+    }
+    m->nelem++;
+    return 0;
+}
+
+/* Optional: name one function in the "name" custom section. Off unless the
+ * caller asks; the artifact's bytes never depend on it. */
+void!error w_name_func(WModule *m, u32 fn, const char *name)
+{
+    if (m->nname >= (u32)W_MAX_NAMES)
+        return err(STATE, "too many named functions");
+    WFuncName *r = &m->names[m->nname];
+    r->fn = fn;
+    u32 i = 0;
+    while (name[i] != 0 && i + 1 < W_NAME_CAP) {
+        r->name[i] = name[i];
+        i++;
+    }
+    r->name[i] = 0;
+    m->nname++;
+    return 0;
+}
+
+/* ---- body builder ------------------------------------------------------- */
+
+/* Open a body. `fn` must be the next function in declaration order (the code
+ * section is positional), and `locals` is the locals declaration vector, one
+ * row per run of same-typed locals. Zero rows is the normal case and still
+ * emits the mandatory 0x00 count byte. */
+void!error w_begin_body(WModule *m, u32 fn, const WLocal *locals, u32 nlocals)
+{
+    if (m->open)
+        return err(STATE, "a body is already open");
+    if (nlocals > W_MAX_LOCALS)
+        return err(RANGE, "too many local declaration groups");
+    if (fn != (u32)(m->nimport + m->nbodies))
+        return err(STATE, "function bodies must be emitted in declaration order");
+    m->body.len = 0;
+    try vec_u32(&m->body, nlocals);
+    u32 i = 0;
+    while (i < nlocals) {
+        try vec_u32(&m->body, locals[i].count);
+        try vec_byte(&m->body, locals[i].type);
+        i++;
+    }
+    m->open = 1;
+    m->open_fn = fn;
+    return 0;
+}
+
+/* Close the body: insert its size in front of the locals declaration and
+ * append it to the code section. The size is the local-declaration vector plus
+ * the instruction stream, which is exactly what the spec's body size counts, so
+ * the declared length and the emitted length are the same number by
+ * construction. */
+/* Close a body: append the function's terminating `end`, then insert the body's
+ * size in front of its locals declaration. The caller never writes that final
+ * 0x0b itself, so a body cannot be closed without one and the size that gets
+ * patched in always covers exactly the bytes that follow it. */
+void!error w_end_body(WModule *m)
+{
+    if (!m->open)
+        return err(STATE, "no body is open");
+    try vec_byte(&m->body, WOP_END);
+    u64 n = m->body.len;
+    if (n > 0xffffffffull)
+        return err(SIZE, "function body too large");
+    try vec_insert_uleb(&m->code, m->code.len, n);
+    try vec_bytes(&m->code, m->body.p, n);
+    if (m->nbodies == 0 || n < m->min_body)
+        m->min_body = n;
+    if (n > m->max_body)
+        m->max_body = n;
+    m->nbodies++;
+    m->body.len = 0;
+    m->open = 0;
+    return 0;
+}
+
+/* Append one opcode byte. Every w_op_* below funnels through here or through
+ * vec_* so the "no bytes outside a body" rule has one checker. */
+void!error w_op(WModule *m, u32 opcode)
+{
+    if (!m->open)
+        return err(STATE, "instruction emitted outside a function body");
+    if (opcode > 0xff)
+        return err(RANGE, "opcode does not fit one byte");
+    return vec_byte(&m->body, (u8)opcode);
+}
+
+void!error w_op_unreachable(WModule *m) { return w_op(m, WOP_UNREACHABLE); }
+void!error w_op_nop(WModule *m) { return w_op(m, WOP_NOP); }
+void!error w_op_else(WModule *m) { return w_op(m, WOP_ELSE); }
+void!error w_op_end(WModule *m) { return w_op(m, WOP_END); }
+void!error w_op_return(WModule *m) { return w_op(m, WOP_RETURN); }
+void!error w_op_drop(WModule *m) { return w_op(m, WOP_DROP); }
+void!error w_op_select(WModule *m) { return w_op(m, WOP_SELECT); }
+void!error w_op_memory_size(WModule *m) { return w_op(m, WOP_MEMORY_SIZE); }
+void!error w_op_memory_grow(WModule *m) { return w_op(m, WOP_MEMORY_GROW); }
+
+/* block/loop/if take a block type: WT_VOID for "no results", a WT_ value type
+ * for one result. (A type *index* block type, i.e. multi-value, is accepted as
+ * the raw byte by the caller through w_op; nothing in v1 needs it.) */
+void!error w_op_block(WModule *m, u8 blocktype)
+{
+    try w_op(m, WOP_BLOCK);
+    return vec_byte(&m->body, blocktype);
+}
+
+void!error w_op_loop(WModule *m, u8 blocktype)
+{
+    try w_op(m, WOP_LOOP);
+    return vec_byte(&m->body, blocktype);
+}
+
+void!error w_op_if(WModule *m, u8 blocktype)
+{
+    try w_op(m, WOP_IF);
+    return vec_byte(&m->body, blocktype);
+}
+
+void!error w_op_br(WModule *m, u32 label)
+{
+    try w_op(m, WOP_BR);
+    return vec_u32(&m->body, label);
+}
+
+void!error w_op_br_if(WModule *m, u32 label)
+{
+    try w_op(m, WOP_BR_IF);
+    return vec_u32(&m->body, label);
+}
+
+/* br_table: a length-prefixed vector of labels plus the default label. */
+void!error w_op_br_table(WModule *m, const u32 *labels, u32 n, u32 def)
+{
+    try w_op(m, WOP_BR_TABLE);
+    try vec_u32(&m->body, n);
+    u32 i = 0;
+    while (i < n) {
+        try vec_u32(&m->body, labels[i]);
+        i++;
+    }
+    return vec_u32(&m->body, def);
+}
+
+void!error w_op_call(WModule *m, u32 func)
+{
+    try w_op(m, WOP_CALL);
+    return vec_u32(&m->body, func);
+}
+
+void!error w_op_call_indirect(WModule *m, u32 type, u32 table)
+{
+    try w_op(m, WOP_CALL_INDIRECT);
+    try vec_u32(&m->body, type);
+    return vec_u32(&m->body, table);
+}
+
+void!error w_op_local_get(WModule *m, u32 idx)
+{
+    try w_op(m, WOP_LOCAL_GET);
+    return vec_u32(&m->body, idx);
+}
+
+void!error w_op_local_set(WModule *m, u32 idx)
+{
+    try w_op(m, WOP_LOCAL_SET);
+    return vec_u32(&m->body, idx);
+}
+
+void!error w_op_local_tee(WModule *m, u32 idx)
+{
+    try w_op(m, WOP_LOCAL_TEE);
+    return vec_u32(&m->body, idx);
+}
+
+void!error w_op_global_get(WModule *m, u32 idx)
+{
+    try w_op(m, WOP_GLOBAL_GET);
+    return vec_u32(&m->body, idx);
+}
+
+void!error w_op_global_set(WModule *m, u32 idx)
+{
+    try w_op(m, WOP_GLOBAL_SET);
+    return vec_u32(&m->body, idx);
+}
+
+void!error w_op_i32_const(WModule *m, i32 v)
+{
+    try w_op(m, WOP_I32_CONST);
+    return vec_i64(&m->body, (i64)v);
+}
+
+void!error w_op_i64_const(WModule *m, i64 v)
+{
+    try w_op(m, WOP_I64_CONST);
+    return vec_i64(&m->body, v);
+}
+
+/* A load/store with its memarg: `align` is the log2 of the alignment (0 = byte
+ * aligned, 3 = 8-byte aligned) and `offset` the static displacement. The
+ * lowering passes align = log2(access width) when the effective address is
+ * known to be aligned and 0 otherwise; a wrong alignment hint is a performance
+ * hint only, never a correctness change. */
+void!error w_op_mem(WModule *m, u32 opcode, u32 align, u64 offset)
+{
+    if (align > 3)
+        return err(RANGE, "memory alignment hint must be log2 of 1/2/4/8");
+    try w_op(m, opcode);
+    try vec_u32(&m->body, align);
+    return vec_u32(&m->body, (u32)offset);
+}
+
+void!error w_op_load(WModule *m, u32 opcode, u32 align, u64 offset)
+{
+    return w_op_mem(m, opcode, align, offset);
+}
+
+void!error w_op_store(WModule *m, u32 opcode, u32 align, u64 offset)
+{
+    return w_op_mem(m, opcode, align, offset);
+}
+
+/* ---- module assembly ---------------------------------------------------- */
+
+/* Put a section's leading vector count in front of its already-emitted rows.
+ * Nothing is inserted for an empty section: the count byte would be the only
+ * content and the section itself is then omitted. */
+static void!error prepend_count(WVec *v, u32 count)
+{
+    if (v->len == 0)
+        return 0;
+    return vec_insert_uleb(v, 0, count);
+}
+
+/* Frame one section: id, payload length, payload. Empty payloads are skipped
+ * (an empty section is legal but pointless, and it would make the byte layout
+ * depend on how many empty declarations a caller happened to make). */
+static void!error put_section(WVec *out, u8 id, WVec *payload, u64 *size_out)
+{
+    if (payload->len == 0)
+        return 0;
+    try vec_byte(out, id);
+    try vec_u32(out, (u32)payload->len);
+    try vec_bytes(out, payload->p, payload->len);
+    if (size_out != 0)
+        *size_out = payload->len + (u64)uleb_len(payload->len) + 1;
+    return 0;
+}
+
+/* The optional "name" custom section (subsection 1 = function names). */
+static void!error put_name_section(WModule *m)
+{
+    if (m->nname == 0)
+        return 0;
+    WVec payload = {0};
+    defer vec_release(&payload);
+    try vec_name(&payload, "name");
+    try vec_byte(&payload, 0x01);       /* subsection id: function names */
+    WVec sub = {0};
+    defer vec_release(&sub);
+    try vec_u32(&sub, m->nname);
+    u32 i = 0;
+    while (i < m->nname) {
+        try vec_u32(&sub, m->names[i].fn);
+        try vec_name(&sub, m->names[i].name);
+        i++;
+    }
+    try vec_u32(&payload, (u32)sub.len);
+    try vec_bytes(&payload, sub.p, sub.len);
+    try vec_byte(&m->out, WS_CUSTOM);
+    try vec_u32(&m->out, (u32)payload.len);
+    try vec_bytes(&m->out, payload.p, payload.len);
+    return 0;
+}
+
+/* Close the module and hand back its bytes in *out. Every section's leading
+ * count is back-patched in here, after all declarations are known. The slice is
+ * owned by the module: write (or hash) it before w_module_free. Calling this
+ * twice yields the same bytes.
+ *
+ * The result travels in an out parameter, not in the return type, because a
+ * struct-returning `T!error` function cannot use `try` in c6c 0.6.7: the error
+ * path of `u8[:] wasm = try f();` inside such a function writes through a
+ * garbage pointer and segfaults (reproduced with two modules and eight lines;
+ * `try` in a scalar-returning `u32!error` function is fine). Every error here is
+ * reachable -- an open body, an out-of-memory grow -- so the shape has to be the
+ * one the compiler gets right. w_validate_stats and wm_build use the same
+ * shape for the same reason. */
+int!error w_finish_module(WModule *m, WBytes *out)
+{
+    if (m->open)
+        return err(STATE, "a function body is still open");
+    if (m->finished) {
+        out->data = m->out.p;
+        out->len = m->out.len;
+        return 0;
+    }
+    /* Leading vector counts, inserted after the payloads were accumulated. A
+     * section with no payload stays empty, so an unused table/memory/global
+     * does not become a zero-count section. */
+    try prepend_count(&m->type, m->ntype);
+    try prepend_count(&m->import, m->nimport);
+    try prepend_count(&m->function, m->nfunc);
+    try prepend_count(&m->export, m->nexport);
+    try prepend_count(&m->table, 1);
+    try prepend_count(&m->memory, 1);
+    try prepend_count(&m->global, m->ngstart);
+    try prepend_count(&m->elem, m->nelem);
+    try prepend_count(&m->code, m->nbodies);
+    try prepend_count(&m->data, m->ndata);
+
+    m->out.len = 0;
+    try vec_bytes(&m->out, (const u8 *)"\0asm", 4);
+    try vec_byte(&m->out, 0x01);
+    try vec_byte(&m->out, 0x00);
+    try vec_byte(&m->out, 0x00);
+    try vec_byte(&m->out, 0x00);
+    try put_section(&m->out, WS_TYPE, &m->type, 0);
+    try put_section(&m->out, WS_IMPORT, &m->import, 0);
+    try put_section(&m->out, WS_FUNCTION, &m->function, 0);
+    try put_section(&m->out, WS_TABLE, &m->table, 0);
+    try put_section(&m->out, WS_MEMORY, &m->memory, 0);
+    try put_section(&m->out, WS_GLOBAL, &m->global, 0);
+    try put_section(&m->out, WS_EXPORT, &m->export, 0);
+    try put_section(&m->out, WS_START, &m->start, 0);
+    try put_section(&m->out, WS_ELEM, &m->elem, 0);
+    try put_section(&m->out, WS_CODE, &m->code, 0);
+    try put_section(&m->out, WS_DATA, &m->data, 0);
+    try put_name_section(m);
+    m->finished = 1;
+    out->data = m->out.p;
+    out->len = m->out.len;
+    return 0;
+}
+
+/* Re-walk the finished module and report its sizes. This is the validator the
+ * acceptance uses: it proves the framing (every section header lands exactly on
+ * the next id byte), that the code section holds exactly one body per declared
+ * function, and that every body's declared size is exactly the bytes that
+ * follow it. `funcs`/`imports`/... are read back out of the binary, not from
+ * the counters, so a bug in the counters cannot hide here. */
+int!error w_validate_stats(WModule *m, WStats *stp)
+{
+    WStats st = {0};
+    if (!m->finished)
+        return err(STATE, "w_validate_stats needs a finished module");
+    u8[:] b = {m->out.p, m->out.len};
+    if (b.len < 8 || b.data[0] != 0 || b.data[1] != 0x61 || b.data[2] != 0x73 || b.data[3] != 0x6d)
+        return err(SIZE, "not a wasm module (magic)");
+    if (b.data[4] != 1)
+        return err(SIZE, "not a wasm binary format 1 module");
+    st.total = b.len;
+    u64 at = 8;
+    u32 last_id = 0;
+    while (at < b.len) {
+        u32 id = b.data[at];
+        at = at + 1;
+        u64 size = uleb_read(b, &at) catch ex {
+            return err(ex.id, "section size is not a uleb128");
+        };
+        if (at + size > b.len)
+            return err(SIZE, "section runs past the end of the module");
+        if (id != WS_CUSTOM && id <= last_id)
+            return err(SIZE, "sections are not in ascending id order");
+        if (id != WS_CUSTOM)
+            last_id = id;
+        u64 sbytes = size + (u64)uleb_len(size) + 1;
+        u64 content = at;
+        switch (id) {
+        case WS_TYPE:
+            st.type_bytes = sbytes;
+            if (size != 0)
+                st.types = (u32)uleb_read(b, &content) catch ex { return err(ex.id, "type count"); };
+            break;
+        case WS_IMPORT:
+            st.import_bytes = sbytes;
+            if (size != 0)
+                st.imports = (u32)uleb_read(b, &content) catch ex { return err(ex.id, "import count"); };
+            break;
+        case WS_FUNCTION: {
+            st.function_bytes = sbytes;
+            if (size != 0)
+                st.funcs = (u32)uleb_read(b, &content) catch ex { return err(ex.id, "function count"); };
+            break;
+        }
+        case WS_TABLE:
+            st.table_bytes = sbytes;
+            break;
+        case WS_MEMORY:
+            st.memory_bytes = sbytes;
+            break;
+        case WS_GLOBAL:
+            st.global_bytes = sbytes;
+            break;
+        case WS_EXPORT:
+            st.export_bytes = sbytes;
+            if (size != 0)
+                st.exports = (u32)uleb_read(b, &content) catch ex { return err(ex.id, "export count"); };
+            break;
+        case WS_START:
+            st.start_bytes = sbytes;
+            break;
+        case WS_ELEM:
+            st.elem_bytes = sbytes;
+            break;
+        case WS_CODE: {
+            st.code_bytes = sbytes;
+            u64 n = uleb_read(b, &content) catch ex {
+                return err(ex.id, "code count");
+            };
+            u64 i = 0;
+            while (i < n) {
+                u64 body = uleb_read(b, &content) catch ex {
+                    return err(ex.id, "body size");
+                };
+                if (content + body > at + size)
+                    return err(SIZE, "function body runs past the code section");
+                if (i == 0 || body < st.min_body)
+                    st.min_body = body;
+                if (body > st.max_body)
+                    st.max_body = body;
+                content += body;
+                i++;
+            }
+            st.bodies = (u32)n;
+            if (content != at + size)
+                return err(SIZE, "code section has bytes left after the last body");
+            break;
+        }
+        case WS_DATA:
+            st.data_bytes = sbytes;
+            if (size != 0)
+                st.data_segments = (u32)uleb_read(b, &content) catch ex { return err(ex.id, "data count"); };
+            break;
+        case WS_CUSTOM:
+            break;
+        default:
+            return err(SIZE, "unknown section id in the emitted module");
+        }
+        at += size;
+    }
+    if (at != b.len)
+        return err(SIZE, "module has trailing bytes after the last section");
+    /* The code section must describe exactly the declared functions. */
+    if (st.funcs != st.bodies)
+        return err(SIZE, "declared functions and emitted bodies disagree");
+    if (st.funcs != m->nfunc)
+        return err(SIZE, "declared function count drifted from the counter");
+    *stp = st;
+    return 0;
+}
+
+/* ---- unit tests --------------------------------------------------------- */
+
+/* A minimal wasm reader used by the tests: walk the section list and report the
+ * (id, payload) of each section, in order. It shares uleb_read with the writer,
+ * so a wrong length in either direction shows up as a failed assertion. */
+struct TSection {
+    u32 id;
+    u64 size;
+    u64 at;     /* payload start */
+};
+
+static u32!error t_sections(u8[:] b, TSection *out, u32 cap)
+{
+    if (b.len < 8)
+        return err(SIZE, "short module");
+    u64 at = 8;
+    u32 n = 0;
+    while (at < b.len) {
+        if (n >= cap)
+            return err(SIZE, "too many sections for the test reader");
+        out[n].id = b.data[at];
+        at = at + 1;
+        out[n].size = uleb_read(b, &at) catch ex {
+            return err(ex.id, "bad section size");
+        };
+        out[n].at = at;
+        if (at + out[n].size > b.len)
+            return err(SIZE, "section overruns the module");
+        at += out[n].size;
+        n++;
+    }
+    return n;
+}
+
+test "LEB128 最小编码与回填" {
+    /* Unsigned boundaries: 7 bits per byte, and the last byte must never be a
+     * redundant zero continuation. */
+    if (uleb_len(0) != 1 || uleb_len(0x7f) != 1)
+        return err(1, "one-byte uleb128 upper bound");
+    if (uleb_len(0x80) != 2 || uleb_len(0x3fff) != 2)
+        return err(2, "two-byte uleb128 bounds");
+    if (uleb_len(0x4000) != 3 || uleb_len(0xffffffffull) != 5)
+        return err(3, "u32 uleb128 bounds");
+    u8 tmp[10] = {0};
+    u32 n = uleb_write(tmp, 624485);
+    if (n != 3 || tmp[0] != 0xe5 || tmp[1] != 0x8e || tmp[2] != 0x26)
+        return err(4, "624485 must encode as e5 8e 26 (0x98765)");
+    n = uleb_write(tmp, 0xffffffffull);
+    if (n != 5 || tmp[4] != 0x0f)
+        return err(5, "u32 max must be five bytes with 0x0f last");
+    /* Signed: the spec's own example, and the two extremes where every byte is
+     * significant. */
+    n = sleb_write(tmp, -123456);
+    if (n != 3 || tmp[0] != 0xc0 || tmp[1] != 0xbb || tmp[2] != 0x78)
+        return err(6, "-123456 must encode as c0 bb 78 (spec example)");
+    if (sleb_len(63) != 1 || sleb_len(64) != 2)
+        return err(7, "sleb128 63/64 boundary");
+    if (sleb_len(-64) != 1 || sleb_len(-65) != 2)
+        return err(8, "sleb128 -64/-65 boundary");
+    n = sleb_write(tmp, -64);
+    if (n != 1 || tmp[0] != 0x40)
+        return err(9, "-64 must be one byte");
+    /* Round trip through the reader, including the extremes. */
+    u64 vals[6] = {0, 1, 127, 128, 0xfffffffeull, 0xffffffffffffffffull};
+    u32 i = 0;
+    while (i < 6) {
+        n = uleb_write(tmp, vals[i]);
+        u8[:] view = {tmp, n};
+        u64 at = 0;
+        u64 back = uleb_read(view, &at) catch ex {
+            return err(10, "uleb128 round trip read failed");
+        };
+        if (back != vals[i] || at != n)
+            return err(11, "uleb128 round trip mismatch");
+        i++;
+    }
+    i64 svals[5] = {0, 1, -1, 2147483647, -2147483648};
+    i = 0;
+    while (i < 5) {
+        n = sleb_write(tmp, svals[i]);
+        u8[:] view = {tmp, n};
+        u64 at = 0;
+        i64 back = sleb_read(view, &at) catch ex {
+            return err(12, "sleb128 round trip read failed");
+        };
+        if (back != svals[i] || at != n)
+            return err(13, "sleb128 round trip mismatch");
+        i++;
+    }
+    /* Back-patching: inserting a length that grows from 1 to 2 bytes must shift
+     * the tail and leave exactly the minimal encoding behind. */
+    WVec v = {0};
+    defer vec_release(&v);
+    try vec_byte(&v, 0xaa);
+    try vec_byte(&v, 0xbb);
+    u32 grew = vec_insert_uleb(&v, 0, 0x1234) catch ex {
+        return err(14, "back-patch insert failed");
+    };
+    if (grew != 2 || v.len != 4)
+        return err(15, "back-patch must insert two bytes");
+    if (v.p[0] != 0xb4 || v.p[1] != 0x24 || v.p[2] != 0xaa || v.p[3] != 0xbb)
+        return err(16, "back-patch must keep the tail after the encoding");
+    return 0;
+}
+
+test "指令操作码与 wasm 规范一致" {
+    /* A typo in enum WOp is a wrong instruction stream, so pin the values the
+     * direct backend emits without a second implementation. */
+    if (WOP_UNREACHABLE != 0x00 || WOP_NOP != 0x01 || WOP_END != 0x0b)
+        return err(1, "control opcodes");
+    if (WOP_BLOCK != 0x02 || WOP_LOOP != 0x03 || WOP_IF != 0x04
+            || WOP_ELSE != 0x05)
+        return err(2, "structured control opcodes");
+    if (WOP_BR != 0x0c || WOP_BR_IF != 0x0d || WOP_BR_TABLE != 0x0e
+            || WOP_RETURN != 0x0f)
+        return err(3, "branch opcodes");
+    if (WOP_CALL != 0x10 || WOP_CALL_INDIRECT != 0x11)
+        return err(4, "call opcodes");
+    if (WOP_LOCAL_GET != 0x20 || WOP_LOCAL_SET != 0x21
+            || WOP_LOCAL_TEE != 0x22)
+        return err(5, "local opcodes");
+    if (WOP_GLOBAL_GET != 0x23 || WOP_GLOBAL_SET != 0x24)
+        return err(6, "global opcodes");
+    if (WOP_I32_LOAD != 0x28 || WOP_I64_LOAD != 0x29
+            || WOP_I32_LOAD8_U != 0x2d || WOP_I64_LOAD32_S != 0x34)
+        return err(7, "load opcodes");
+    if (WOP_I32_STORE != 0x36 || WOP_I64_STORE != 0x37
+            || WOP_I64_STORE32 != 0x3e)
+        return err(8, "store opcodes");
+    if (WOP_MEMORY_SIZE != 0x3f || WOP_MEMORY_GROW != 0x40)
+        return err(9, "memory opcodes");
+    if (WOP_I32_CONST != 0x41 || WOP_I64_CONST != 0x42)
+        return err(10, "const opcodes");
+    if (WOP_I32_EQZ != 0x45 || WOP_I32_EQ != 0x46 || WOP_I32_GE_U != 0x4f)
+        return err(11, "i32 comparison block");
+    if (WOP_I64_EQZ != 0x50 || WOP_I64_EQ != 0x51 || WOP_I64_GE_U != 0x5a)
+        return err(12, "i64 comparison block");
+    if (WOP_I32_CLZ != 0x67 || WOP_I32_ADD != 0x6a || WOP_I32_MUL != 0x6c
+            || WOP_I32_ROTR != 0x78)
+        return err(13, "i32 arithmetic block");
+    if (WOP_I64_CLZ != 0x79 || WOP_I64_ADD != 0x7c || WOP_I64_MUL != 0x7e
+            || WOP_I64_ROTR != 0x8a)
+        return err(14, "i64 arithmetic block");
+    if (WOP_I32_WRAP_I64 != 0xa7 || WOP_I64_EXTEND_I32_U != 0xad)
+        return err(15, "wrap/extend conversions");
+    if (WOP_I64_EXTEND8_S != 0xc2 || WOP_I64_EXTEND32_S != 0xc4)
+        return err(16, "sign-extension operators");
+    return 0;
+}
+
+test "最小模块的分节与手算字节序列" {
+    /* A module with one ()->i32 function whose body is
+     *   i32.const 1 ; local.get 0 ; i32.add ; end
+     * The expected bytes are written out by hand below, so this test fails if
+     * any layer (type dedup, section framing, body size, opcode choice) drifts.
+     */
+    WModule m = {0};
+    w_module_new(&m);
+    defer w_module_free(&m);
+    WLocal one[1] = {{1, WT_I32}};
+    u8 one_i32[1] = {WT_I32};
+    u32 t = w_type(&m, one_i32, 1, WT_I32) catch ex {
+        return err(1, "w_type failed");
+    };
+    u32 t2 = w_type(&m, one_i32, 1, WT_I32) catch ex {
+        return err(2, "w_type (dedup) failed");
+    };
+    if (t != 0 || t2 != 0)
+        return err(3, "identical types must dedup to one index");
+    u32 f = w_func(&m, t) catch ex {
+        return err(4, "w_func failed");
+    };
+    if (f != 0)
+        return err(5, "the first function index must be 0");
+    w_export(&m, "f", WK_FUNC, f) catch ex {
+        return err(6, "w_export failed");
+    };
+    w_begin_body(&m, f, one, 1) catch ex {
+        return err(7, "w_begin_body failed");
+    };
+    w_op_i32_const(&m, 1) catch ex {
+        return err(8, "i32.const failed");
+    };
+    w_op_local_get(&m, 0) catch ex {
+        return err(9, "local.get failed");
+    };
+    w_op(&m, WOP_I32_ADD) catch ex {
+        return err(10, "i32.add failed");
+    };
+    w_end_body(&m) catch ex {
+        return err(12, "w_end_body failed");
+    };
+    WBytes wasm = {0};
+    w_finish_module(&m, &wasm) catch ex {
+        return err(13, "w_finish_module failed");
+    };
+    /* Hand-computed layout:
+     *   00 61 73 6d 01 00 00 00                  header
+     *   01 06 01 60 01 7f 01 7f                  type: 1 x (i32)->i32
+     *   03 02 01 00                              function: 1 x type 0
+     *   07 05 01 01 66 00 00                     export "f" func 0
+     *   0a 0b 01 09 01 01 7f 41 01 20 00 6a 0b   code
+     * The body is 9 bytes: 01 01 7f (one i32 local) + 41 01 20 00 6a 0b.
+     * The code section is 11 bytes: count 01 + body size 09 + the 9 bytes.
+     */
+    u8 want[40] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+        0x0a, 0x0b, 0x01, 0x09, 0x01, 0x01, 0x7f, 0x41, 0x01, 0x20, 0x00,
+        0x6a, 0x0b,
+    };
+    if (wasm.len != 40)
+        return err(14, "the hand-computed module is 40 bytes");
+    u32 i = 0;
+    while (i < wasm.len) {
+        if (wasm.data[i] != want[i])
+            return err(15, "emitted bytes differ from the hand-computed module");
+        i++;
+    }
+    /* The reader must see the same four sections, in order, with the payload
+     * sizes the framing claims. */
+    TSection secs[8] = {0};
+    u32 ns = t_sections(wasm, secs, 8) catch ex {
+        return err(16, "the test reader rejected the module");
+    };
+    if (ns != 4)
+        return err(17, "expected four sections");
+    if (secs[0].id != WS_TYPE || secs[0].size != 6)
+        return err(18, "type section id/size");
+    if (secs[1].id != WS_FUNCTION || secs[1].size != 2)
+        return err(19, "function section id/size");
+    if (secs[2].id != WS_EXPORT || secs[2].size != 5)
+        return err(20, "export section id/size");
+    if (secs[3].id != WS_CODE || secs[3].size != 11)
+        return err(21, "code section id/size");
+    WStats st = {0};
+    w_validate_stats(&m, &st) catch ex {
+        return err(22, "w_validate_stats rejected the module");
+    };
+    if (st.total != 40 || st.funcs != 1 || st.bodies != 1)
+        return err(23, "stats total/funcs/bodies");
+    if (st.types != 1 || st.exports != 1)
+        return err(24, "stats types/exports");
+    if (st.code_bytes != 13 || st.type_bytes != 8 || st.export_bytes != 7)
+        return err(25, "stats section sizes include the id and length");
+    if (st.min_body != 9 || st.max_body != 9)
+        return err(26, "stats body size must be the declared 9 bytes");
+    /* A slice counts as a valid engine input: the magic is the engine's own
+     * check and this asserts it here too. */
+    if (wasm.data[1] != 'a' || wasm.data[2] != 's' || wasm.data[3] != 'm')
+        return err(27, "wasm magic");
+    return 0;
+}
+
+test "body 长度必须正好落在声明的长度上" {
+    /* Two bodies of different sizes, one with no locals and one with two
+     * groups: the code section must still parse exactly, which is what catches
+     * an off-by-one in the size back-patch. */
+    WModule m = {0};
+    w_module_new(&m);
+    defer w_module_free(&m);
+    u8 args[7] = {WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32};
+    u32 t0 = w_type(&m, args, 7, WT_I64) catch ex {
+        return err(1, "import type");
+    };
+    w_import(&m, "linux", "syscall", t0) catch ex {
+        return err(2, "import");
+    };
+    u32 tv = w_type(&m, args, 0, WT_VOID) catch ex {
+        return err(3, "void type");
+    };
+    u32 f1 = w_func(&m, tv) catch ex {
+        return err(4, "func 1");
+    };
+    u32 f2 = w_func(&m, tv) catch ex {
+        return err(5, "func 2");
+    };
+    WLocal loc[2] = {{3, WT_I64}, {2, WT_I32}};
+    w_begin_body(&m, f1, loc, 2) catch ex {
+        return err(6, "body 1");
+    };
+    w_op_nop(&m) catch ex {
+        return err(7, "nop");
+    };
+    w_end_body(&m) catch ex {
+        return err(9, "close body 1");
+    };
+    w_begin_body(&m, f2, loc, 0) catch ex {
+        return err(10, "body 2");
+    };
+    w_op_unreachable(&m) catch ex {
+        return err(11, "unreachable");
+    };
+    w_end_body(&m) catch ex {
+        return err(13, "close body 2");
+    };
+    WBytes wasm = {0};
+    w_finish_module(&m, &wasm) catch ex {
+        return err(14, "finish");
+    };
+    TSection secs[8] = {0};
+    u32 ns = t_sections(wasm, secs, 8) catch ex {
+        return err(15, "reader");
+    };
+    if (ns != 4)
+        return err(16, "type/import/function/code");
+    u64 at = secs[3].at;
+    u64 n = uleb_read(wasm, &at) catch ex {
+        return err(17, "code count");
+    };
+    if (n != 2)
+        return err(18, "two bodies");
+    u64 s1 = uleb_read(wasm, &at) catch ex {
+        return err(19, "body 1 size");
+    };
+    /* locals: two groups (3 i64, 2 i32) = 1 + 2*2 = 5 bytes; nop+end = 2. */
+    if (s1 != 7)
+        return err(20, "body 1 must declare 7 bytes");
+    at += s1;
+    u64 s2 = uleb_read(wasm, &at) catch ex {
+        return err(21, "body 2 size");
+    };
+    /* locals: zero groups = 1 byte; unreachable+end = 2. */
+    if (s2 != 3)
+        return err(22, "body 2 must declare 3 bytes");
+    at += s2;
+    if (at != secs[3].at + secs[3].size)
+        return err(23, "the code section must end exactly on the last body");
+    WStats st = {0};
+    w_validate_stats(&m, &st) catch ex {
+        return err(24, "stats");
+    };
+    if (st.funcs != 2 || st.imports != 1 || st.bodies != 2)
+        return err(25, "stats counts");
+    if (st.min_body != 3 || st.max_body != 7)
+        return err(26, "stats body extremes");
+    return 0;
+}

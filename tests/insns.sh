@@ -294,6 +294,43 @@ differential sse "M6 SSE" tests/fixtures/sse.c
 # round-up.
 differential cvtround "SSE2 cvt-to-int" tests/fixtures/cvtround.c
 
+# --- 1b0a. the packed interleave / psubd / bitwise / compare differential ---
+# 66 0f 14 and 66 0f 15 (unpcklpd/unpckhpd, one lane from each side), 66 0f fa
+# (psubd, four 32-bit lanes with no borrow between them), the packed bitwise
+# forms -- 0f 54/55/56 and 66 0f 54/55/56, including andnps/andnpd whose
+# ~dst & src operand order is visible in the bytes -- and the whole 0f c2 ib
+# compare family (cmpps/cmppd/cmpss/cmpsd) with all eight imm8 predicates,
+# each against an ordered and a quiet-NaN data set so the unordered predicates
+# are distinguishable from the ordered ones. Register and m128/m64/m32 forms.
+differential ssepack "SSE unpck/psubd/bitwise/cmp" tests/fixtures/ssepack.c
+
+# --- 1b0b. the packed floating-point arithmetic differential --------------
+# add/sub/mul/div in all four widths (0f 58/59/5c/5e and 66 0f ...), the
+# square roots (0f 51 in all four widths, lowered with llvm.sqrt because the
+# IEEE square root is defined as correctly rounded), min/max (0f 5d/0f 5f,
+# where a false comparison returns the second operand and so decides the NaN
+# and the equal +0/-0 rows), and shufps (0f c6 ib) with four different masks.
+# The packed forms take the legacy aligned m128 operand, which is why the
+# fixture's buffers are 16-byte aligned.
+differential ssefp2 "SSE packed FP arithmetic/sqrt/min-max/shufps" tests/fixtures/ssefp2.c
+
+# --- 1b0c. the packed double <-> integer conversion differential ----------
+# 66 0f e6 (cvttpd2dq, truncate) and f2 0f e6 (cvtpd2dq, round per MXCSR.RC),
+# both writing two 32-bit lanes and zeroing the upper 64 bits, plus f3 0f e6
+# (cvtdq2pd) from an m64 source. NaN, infinity and out-of-range values take the
+# 0x80000000 indefinite lane, and 2^31-0.4 vs 2^31-0.6 separate "round first,
+# then range check" from the other order.
+differential ssecvt2 "SSE2 packed double/integer convert" tests/fixtures/ssecvt2.c
+
+# --- 1b0d. the x87 constant and conditional-move differential -------------
+# d9 e8..ee push the seven architectural constants (fld1, fldl2t, fldl2e,
+# fldpi, fldlg2, fldln2, fldz) and each record stores the 80-bit payload back
+# with fstpt, so the exact encoding is the expected value -- no host long
+# double is involved. The da/db c0..df conditional moves are exercised with
+# every condition under three flag states (CF/ZF/PF from an integer compare),
+# which pins both the predicate and the inverted db spelling.
+differential x87const "x87 constants and fcmov" tests/fixtures/x87const.c
+
 # --- 1b1. the SSE bitwise xor differential --------------------------------
 # 0f 57 / 66 0f 57 in both operand forms. The fixture prints all 16 result
 # bytes, so the "low" and "high" data sets prove that both 64-bit halves are

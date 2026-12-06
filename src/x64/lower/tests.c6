@@ -1115,7 +1115,12 @@ test "ldmxcsr/stmxcsr 只搬 %x64.state 成员 10 的 32 位字" {
  * lifted function"), which would blame a control-flow bug that did not happen.
  *
  * The trap address must be the instruction's own address (0x401000 through
- * lower_setup), not the containing function's start. */
+ * lower_setup), not the containing function's start.
+ *
+ * `da c0..df` and `db c0..df` are deliberately absent: the fcmovcc spellings
+ * used to be folded into X87_ARITH_REG, and they are now modelled as a real
+ * 80-bit payload select (x87_fcmov, src/x64/lower/x87_forms.c6). The rest of
+ * the register groups still trap here. */
 static int x87_trap_case(u8[:] code, const char *form)
 {
     Insn ins = {0};
@@ -1171,10 +1176,6 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v3 = {faddp, 2};
     if (x87_trap_case(v3, "; x87 faddp %st,%st(i) (de c1)") != 0)
         return err(30, "de c1 必须以 faddp 命名并 trap");
-    u8 fcmov[2] = {0xda, 0xc1};                     /* fcmovb %st(1),%st */
-    u8[:] v4 = {fcmov, 2};
-    if (x87_trap_case(v4, "; x87 fcmovb %st(i),%st (da c1)") != 0)
-        return err(40, "da c1 必须以 fcmovb 命名并 trap");
     u8 fucompp[2] = {0xda, 0xe9};
     u8[:] v5 = {fucompp, 2};
     if (x87_trap_case(v5, "; x87 fucompp (da e9)") != 0)
@@ -1218,6 +1219,26 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v13 = {fstpl64, 2};
     if (x87_trap_case(v13, "; x87 fstp m64 (dd 18)") != 0)
         return err(130, "dd /3 必须命名为 fstp m64");
+
+    /* The two groups the dynamic-musl lift added to the same tier: the m32
+     * load/store (a rounding model away from exact) and the transcendental
+     * group (one member is not another). Both keep the contract above. */
+    u8 flds[2] = {0xd9, 0x00};                      /* fld m32fp (%rax) */
+    u8[:] v14 = {flds, 2};
+    if (x87_trap_case(v14, "; x87 fld m32fp (d9 00)") != 0)
+        return err(140, "d9 /0 必须命名为 fld m32fp，且不读 guest 内存");
+    u8 fstps[2] = {0xd9, 0x18};                     /* fstp m32fp (%rax) */
+    u8[:] v15 = {fstps, 2};
+    if (x87_trap_case(v15, "; x87 fstp m32fp (d9 18)") != 0)
+        return err(150, "d9 /3 必须命名为 fstp m32fp，且不写 guest 内存");
+    u8 fyl2xp1[2] = {0xd9, 0xf9};                   /* fyl2xp1 */
+    u8[:] v16 = {fyl2xp1, 2};
+    if (x87_trap_case(v16, "; x87 fyl2xp1 (d9 f9)") != 0)
+        return err(160, "d9 f9 必须命名成 fyl2xp1，不能落成相邻成员");
+    u8 fsqrt[2] = {0xd9, 0xfa};                     /* fsqrt */
+    u8[:] v17 = {fsqrt, 2};
+    if (x87_trap_case(v17, "; x87 fsqrt (d9 fa)") != 0)
+        return err(170, "d9 fa 必须命名成 fsqrt：x87 的平方根仍无舍入模型");
 }
 
 /* uya-agent's `je __libc_message.cold` at 0x8618b9 is a conditional branch
@@ -1308,5 +1329,6 @@ test "跨函数 jcc：未提升的目标是带地址与字节的硬错误" {
         return err(5, "the error must carry the exact instruction bytes");
     return 0;
 }
+
 
 

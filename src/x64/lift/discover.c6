@@ -570,7 +570,15 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
     }
     u8[:] code = x64.elf.bytes_of(e, sec);
     u64 off = start - sec->addr;
-    u64 limit = end - sec->addr;
+    /* `pos` is relative to `start` (decode reads code[off + pos] and reports
+     * start + pos), so the bound has to be relative to `start` as well. It used
+     * to be `end - sec->addr`, the section-relative frame: that is only the
+     * same number when the body starts at the section base, so a body anywhere
+     * else could walk past its symbol bound by its own section offset -- and a
+     * synthesised seed near the section base got a bound `off` bytes too small
+     * and was rejected. Both halves of that were wrong; the walk is bounded by
+     * the symbol/seed bound that lf_synth_bounds computed. */
+    u64 limit = end - start;
     u64 pos = 0;
     u64 need = 0;
     u32 ninsn = 0;
@@ -648,7 +656,13 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
         bool local = in_range && (mode == (u32)LF_BOUND_SYMBOL ||
                                   target <= here + (u64)LF_SYNTH_NEAR_MAX);
         bool term = 0;
-        if (ins.mnem == M_RET || ins.mnem == M_RET_IMM || ins.mnem == M_HLT) {
+        if (ins.mnem == M_RET || ins.mnem == M_RET_IMM || ins.mnem == M_HLT
+            || ins.mnem == M_UD2 || ins.mnem == M_INT3) {
+            /* ud2 and int3 raise #UD and #BP: control never falls through
+             * them, so a body that ends in one is complete -- musl's abort
+             * stubs (`mov 0x10,%rax; ud2`) and its `a_crash` shape are
+             * exactly that, and without this they could only be bounded by
+             * running into the next function. */
             term = 1;
         } else if (ins.mnem == M_JMP) {
             if (local) {
@@ -675,6 +689,19 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
             return 0;
         }
     }
+    /* A synthesised entry that consumes its bound exactly is complete: the
+     * body fills [start, end) instruction by instruction and every in-function
+     * branch target has been decoded (`pos > need`). That is the shape of a
+     * function whose tail is a call to a noreturn helper -- musl's
+     * pthread_cancel path ends with `call pthread_exit` at exactly its next
+     * symbol's entry -- and refusing it would mean either guessing a shorter
+     * size or borrowing the neighbour's bytes. The strict symbol rule below
+     * still refuses the same shape, because there the bound is the section and
+     * a body is expected to end in `ret` (tests/fixtures/fini_bad). */
+    if (mode == (u32)LF_BOUND_SYNTH && ninsn != 0 && pos == limit && pos > need) {
+        *size = pos;
+        return 0;
+    }
     snprintf(lf_msg, sizeof(lf_msg),
              "%s: %s in %s has no ret/hlt/jmp terminator before its bound "
              "0x%016llx; refusing to guess its size",
@@ -683,9 +710,19 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
 }
 
 /* Bound and linearly decode one zero-sized STT_FUNC that is not in .init/.fini
- * (the glibc `frame_dummy` shape): the next STT_FUNC symbol in the same
- * section -- or the section end -- is the bound, and lf_bound_linear decides
- * where the body really ends. */
+ * (the glibc `frame_dummy` shape, and -- in a stripped musl -- every dynsym
+ * function): the next STT_FUNC symbol in the same section -- or the section end
+ * -- is the bound, and lf_bound_linear decides where the body really ends.
+ *
+ * That bound is a *guess* (the neighbour's entry point), not a size the linker
+ * stated, so this walk uses the synthesised-entry rule (LF_BOUND_SYNTH): a
+ * loop-closing `jmp` to a label inside the body ends it once every in-function
+ * branch target has been decoded. musl's hand-written memset is exactly that
+ * shape -- it ends with `jmp` back into its own store loop -- and with the
+ * strict symbol rule the walk had to run on into `mkdtemp` to find a `ret`,
+ * which is how a zero-sized symbol borrowed its neighbour's bytes. The
+ * .init/.fini case (lf_bound_zero_entry) keeps the strict rule: there the
+ * bound is the section, and the body really is expected to end in `ret`. */
 static void!error lf_bound_zero_text_entry(LiftMod *m, Symbol *s, Section *sec,
                                            u64 *size)
 {
@@ -694,7 +731,7 @@ static void!error lf_bound_zero_text_entry(LiftMod *m, Symbol *s, Section *sec,
     snprintf(desc, sizeof(desc), "zero-sized %s at 0x%016llx", sym, s->value);
     u64 end = lf_zero_func_bound(m->elf, s, sec);
     try lf_bound_linear(m, s->value, sec, end, desc, "symbol bound",
-                        (u32)LF_BOUND_SYMBOL, 0, size, 0);
+                        (u32)LF_BOUND_SYNTH, 0, size, 0);
     return 0;
 }
 
@@ -2183,18 +2220,14 @@ static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
  *   - the x87 escape opcodes 0xd8..0xdf: this is a *semantics* gap rather than
  *     a CPU feature -- the FPU model is arithmetic-free on purpose (it carries
  *     the register moves, the compares, fldt/fstpt, the environment and
- *     control words, fxam and fxsave/fxrstor; docs/semantics.md 2.12). The
- *     arithmetic and integer-conversion forms a survey must step over
- *     (d8/dc/dd/da/db/df memory forms and the register groups) now *decode*
- *     to "trap if run" X87Op values, so a whole-image survey lifts the
- *     containing function and the trap fires only if one is executed. What is
- *     still a decode error -- and therefore reaches this classifier -- is the
- *     rest: flds/fstps m32, de m16int arithmetic, the BCD forms, frstor/fnsave
- *     and the remaining register/environment spellings. Those refusals are
- *     exact (the decoder names the form and the bytes), so they are classified
- *     here as "x87 FP (unmodelled)" instead of failing a whole-image survey,
- *     which is what musl's float printf path needs. A decoded x87 form never
- *     reaches this classifier, because it only runs after a decode failure.
+ *     control words, fxam and fxsave/fxrstor; docs/semantics.md 2.12) and
+ *     refuses every form that would need 80-bit rounding or a floating-point
+ *     memory conversion: flds/fstps/fild/fistp and the m32/m64 arithmetic
+ *     forms. The refusals are exact -- the decoder names the form and the
+ *     bytes -- so they are classified here as "x87 FP (unmodelled)" instead of
+ *     failing a whole-image survey, which is what musl's float printf path
+ *     needs. A supported x87 form decodes and never reaches this classifier,
+ *     because it only runs after a decode failure.
  *   - the SSE FP arithmetic family on the 0f map: 0f 51/58/59/5a/5c/5d/5e/5f
  *     (sqrt, add, mul, cvt, sub, min, div, max). The decoder implements the
  *     scalar ss/sd spellings of add/mul/sub/div and the two width conversions —
@@ -2238,10 +2271,9 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
         return "EVEX/AVX-512";
     /* The x87 escapes: in 64-bit mode 0xd8..0xdf can only be the FPU group (the
      * one-byte BCD/AAA opcodes those bytes spell in legacy modes are invalid
-     * here), and every member this decoder *refuses* is a missing-semantics
-     * form, not a mis-bounded function. The forms the decoder names but does
-     * not compute decode to "trap if run" X87Op values, so they never reach
-     * this classifier at all. */
+     * here), and every member this decoder refuses is a missing-semantics
+     * form, not a mis-bounded function. A supported x87 form decodes, so it
+     * never reaches this classifier. */
     if (b0 >= 0xd8 && b0 <= 0xdf)
         return eid == (int)x64.decode.OPCODE ? "x87 FP (unmodelled)" : 0;
     if (b0 != 0x0f)

@@ -1,17 +1,19 @@
 /* SPDX-License-Identifier: MIT */
-/* x87gap.c — the x87 forms the model refuses, under --lift-all.
+/* x87gap.c — the forms the model still refuses, under --lift-all.
  *
  * The x87 model is deliberately arithmetic-free: it carries the register moves,
  * the compares, fldt/fstpt, the environment and control words, fxam and
- * fxsave/fxrstor. The arithmetic forms a survey must step over are decoded and
- * named but lower to a deterministic reason-3 trap (docs/semantics.md 2.12);
- * what this fixture exercises is the other half, the forms still refused by
- * name (`flds`/`fstps` m32, the m16int arithmetic, the BCD and environment
- * forms). Those refusals are exact — the decoder names the form — so a
- * whole-image survey does not have to give up on such a function: --lift-all
- * records it skipped with the feature name "x87 FP (unmodelled)", leaves it out
- * of the lifted module, and a call into it becomes the dispatcher's reason-4
- * trap. No instruction is invented and a skipped function never runs.
+ * fxsave/fxrstor, and refuses the forms that would need 80-bit rounding
+ * (`fneni`/`fndisi`/`fsetpm`, the BCD and m16int groups; `flds`/`fstps` and
+ * the m32/m64 arithmetic forms decode and lower to a reason-3 trap at their own
+ * address, docs/semantics.md §2.12/§2.27). Those refusals are exact — the decoder
+ * names the form — so a whole-image survey does not have to give up on such a
+ * function: --lift-all records it skipped with the feature name "x87 FP
+ * (unmodelled)", leaves it out of the lifted module, and a call into it becomes
+ * the dispatcher's reason-4 trap. No instruction is invented and a skipped
+ * function never runs. The SSE half of the classifier is pinned with a VEX2
+ * encoding ("VEX2/AVX"), which is a CPU-feature refusal rather than a
+ * semantics gap.
  *
  * Three builds pin the three halves of that rule:
  *
@@ -73,32 +75,29 @@ static void odec(int v)
     oputc((unsigned int)('0' + v % 10));
 }
 
-/* d9 /0 and d9 /3: `flds` and `fstps`, the m32 load and store-with-conversion.
- * They are the first instruction in this function that does not decode, so the
- * whole function is exactly one skip row. The leading `lea` decodes: the row
- * must point at the x87 opcode, not at the function start. */
+/* db e0: `fneni`, one of the three 287 control forms the FPU model refuses by
+ * name. It is the first instruction in this function that does not decode, so
+ * the whole function is exactly one skip row. The leading `lea` decodes: the
+ * row must point at the x87 opcode, not at the function start. */
 __attribute__((noinline, used)) static int gap_unmodelled(void)
 {
     __asm__ volatile (
         "lea %[buf], %%rax\n\t"    /* modelled: rip-relative address materialisation */
-        ".byte 0xd9, 0x00\n\t"     /* flds (%rax)  -- unmodelled m32 load */
-        ".byte 0xd9, 0x18\n\t"     /* fstps (%rax) -- unmodelled m32 store */
+        ".byte 0xdb, 0xe0\n\t"     /* fneni -- refused 287 control form */
         : : [buf] "m"(gvals) : "rax", "memory");
     return 7;
 }
 
-/* f2 0f 5d c1 = minsd %xmm1,%xmm0. The SSE scalar/packed FP arithmetic family
- * is refused through the decoder's mandatory-prefix gate, so this function's
- * row exercises the *prefix* half of the classifier: only a 0x66/0xf2/0xf3
- * byte in front of the 0f map may be classified, and the row must point at the
- * 0f 5d opcode. */
+/* c5 f8 58 c1 = vaddps %xmm1,%xmm0,%xmm0. VEX is a CPU feature this front end
+ * does not model, so this function's row exercises the *prefix* half of the
+ * classifier: the row must point at the 0xc5 byte, the start of the encoding. */
 __attribute__((noinline, used)) static double gap_fpmin(double a, double b)
 {
     double r = 0.0;
     __asm__ volatile (
         "movsd %[a], %%xmm0\n\t"
         "movsd %[b], %%xmm1\n\t"
-        ".byte 0xf2, 0x0f, 0x5d, 0xc1\n\t"    /* minsd %xmm1,%xmm0 */
+        ".byte 0xc5, 0xf8, 0x58, 0xc1\n\t"    /* vaddps %xmm1,%xmm0,%xmm0 */
         "movsd %%xmm0, %[r]\n\t"
         : [r] "=m"(r) : [a] "m"(a), [b] "m"(b)
         : "xmm0", "xmm1", "memory");
@@ -120,10 +119,10 @@ int _start(void)
     int total = 41;
 #if X87GAP_ENTRY
     /* The same bytes, in the entry function: never a skip. The lift must fail
-     * with the decoder's diagnostic for the m32 form. */
+     * with the decoder's diagnostic for the refused 287 control form. */
     __asm__ volatile (
         "lea %[buf], %%rax\n\t"
-        ".byte 0xd9, 0x00\n\t"
+        ".byte 0xdb, 0xe0\n\t"
         : : [buf] "m"(gvals) : "rax", "memory");
 #endif
 #if X87GAP_CALL

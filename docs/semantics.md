@@ -610,23 +610,27 @@ CF-only 提交与 `atomicrmw` 形状。
 
 **范围**：分两级，都对编码诚实、都不做近似。
 
-- **实现级**：下表的每条形式都有真实下降（拷贝 80 位编码、清一位、搬状态字、
-  分类与比较）。语义精确到"不 round"这一条：本子集没有 x87 浮点算术语义。
-- **解码级（"trap if run"）**：整镜像扫描必须能**跨过**的算术/整数转换形式——`d8`/`dc`
-  的 m32fp/m64fp、`da` 的 m32int、`db`/`dd`/`df` 的整数载入/存储、`dd` 的 m64，
-  以及 `d8`/`dc`/`da`/`de` 的 mod=3 寄存器组——会被**解码并命名**成各自的
-  `X87Op`，但下降成一条**确定性 trap**：`reason 3`（模型 CPU 的 `#UD`，与
-  `xgetbv`/`xend`/`xtest` 同一个 reason），地址是这条指令自己的客户机地址，
-  trap 上方还有一行 IR 注释点出指令名与编码（见下表）。解码它们是为了让
-  `--lift-all` 不因为 `printf_core` 里存在、而启动路径不执行的 `fild`/`fimul`
-  丢掉整个函数；真执行到它时给精确诊断，而不是静默跳过、近似或截断。
+- **实现级**：下表与 §2.27 的每条形式都有真实下降（拷贝 80 位编码、清一位、搬
+  状态字、分类与比较、按 EFLAGS 条件在两个 80 位编码之间 select）。语义精确到
+  "不 round"这一条：本子集没有 x87 浮点算术语义。
+- **解码级（"trap if run"）**：整镜像扫描必须能**跨过**的算术/整数转换形式——
+  `d8`/`dc` 的 m32fp/m64fp、`da` 的 m32int、`db`/`dd`/`df` 的整数载入/存储、
+  `dd` 的 m64、`d9 /0,/2,/3` 的 m32 `fld`/`fst`/`fstp`、`d9 f0..ff` 的超越函数组，
+  以及 `d8`/`dc`/`da`/`de` 里仍未实现的那部分 mod=3 寄存器组——会被**解码并
+  命名**成各自的 `X87Op`，但下降成一条**确定性 trap**：`reason 3`（模型 CPU 的
+  `#UD`，与 `xgetbv`/`xend`/`xtest` 同一个 reason），地址是这条指令自己的客户机
+  地址，trap 上方还有一行 IR 注释点出指令名与编码。解码它们是为了让 `--lift-all`
+  不因为 `printf_core` 里存在、而启动路径不执行的 `fild`/`fimul` 丢掉整个函数；
+  真执行到它时给精确诊断，而不是静默跳过、近似或截断。
+- `da c0..df`/`db c0..df` 的 `fcmovcc` 两种拼写已经从"解码级"升到实现级
+  （§2.27）：它是两份 80 位编码之间的 select，不需要舍入模型。
 
-其余编码仍在**提升期**按名字拒绝并带精确地址与字节（`d9 /0,/2,/3` 的 m32
-`fld`/`fst`、`d9 e4` 的 `ftst`、`d9 e8..ed` 的常数装载、超越函数、`db /4,/6` 的
+其余编码仍在**提升期**按名字拒绝并带精确地址与字节（`d9 /1`、`d9 e4` 的 `ftst`、
+`d9 ef` 的保留常数、`db e0/e1/e4` 的 `fneni`/`fndisi`/`fsetpm`、`db /4,/6` 的
 保留编码、`df /4,/6` 的 `fbld`/`fbstp` m80BCD、`dd /4,/6` 的 `frstor`/`fnsave`、
-`dd /7` 的 `fnstsw m16`、`dd /5` 的保留编码、以及 `de /0../7` 的 m16int 算术）；`--lift-all`
-的 `x87 FP (unmodelled)` 分类把这些函数跳过并记录。不做 SSE 近似、不把 80 位
-截成 64 位。
+`dd /7` 的 `fnstsw m16`、`dd /5` 的保留编码、以及 `de /0../7` 的 m16int 算术）；
+`--lift-all` 的 `x87 FP (unmodelled)` 分类把这些函数跳过并记录。不做 SSE 近似、
+不把 80 位截成 64 位。
 
 **状态**（`%x64.state` 追加成员 6–9，前六个成员不动；MXCSR 是成员 10，见
 §2.12.1）：
@@ -648,8 +652,8 @@ CF-only 提交与 `atomicrmw` 形状。
   denormal）、11 empty。tag 不另行保存分类：每次 push/拷贝时按值重新分类，
   `fxrstor` 载入时也一样。
 - 起动状态：控制字 `0x037f`、状态字 0、标记字 `0xffff`——即 `fninit` 留给这
-  三个字的结果。`fninit` 本身不在清单里，所以不被建模；夹具用 `fldenv` 装
-  一份同样的环境来复位。
+  三个字的结果；`db e3` 的 `fninit` 本身也建模了（§2.27），夹具仍用 `fldenv`
+  装一份同样的环境来复位，两条路径互为对照。
 
 **清单**（每条都有单元测试与差分测试）：
 
@@ -660,7 +664,10 @@ CF-only 提交与 `atomicrmw` 形状。
 | `d9 e0` | `fchs` | 翻转 ST(0) 的符号位 |
 | `d9 e1` | `fabs` | 只清符号位；NaN 的尾数/指数不动 |
 | `d9 e5` | `fxam` | 写 C0–C3（下表），不改异常位，空栈不 fault |
+| `d9 e8..ed` | `fld1`/`fldl2t`/`fldl2e`/`fldpi`/`fldlg2`/`fldln2` | 推入精确的 80 位常量编码（§2.27） |
 | `d9 ee` | `fldz` | push +0.0 的精确 80 位编码 |
+| `db e2` / `db e3` | `fnclex` / `fninit` | 只清异常位 / 写复位 cw+sw+tw（§2.27） |
+| `da`/`db c0..df` | `fcmovcc %st(i),%st` | EFLAGS 条件在两个 80 位编码之间 select（§2.27） |
 | `d9 /4` | `fldenv m28` | 见下 |
 | `d9 /5` | `fldcw m16` | `(v & 0x1f3f) \| 0x0040` |
 | `d9 /6` | `fnstenv m28` | 见下 |
@@ -689,13 +696,15 @@ CF-only 提交与 `atomicrmw` 形状。
 | `d8 /0../7` | `fadd`/`fmul`/`fcom`/`fcomp`/`fsub`/`fsubr`/`fdiv`/`fdivr` m32fp | `X87_FPARITH_MEM`（宽度 4） |
 | `dc /0../7` | 同上，m64fp | `X87_FPARITH_MEM`（宽度 8） |
 | `da /0../7` | `fiadd`/`fimul`/`ficom`/`ficomp`/`fisub`/`fisubr`/`fidiv`/`fidivr` m32int | `X87_FIARITH_M32` |
+| `d9 /0,/2,/3` | `fld`/`fst`/`fstp` m32fp（i128 ↔ IEEE single 需要舍入模型） | `X87_M32_MEM` |
 | `db /0../3` | `fild`/`fisttp`/`fist`/`fistp` m32int | `X87_INT_MEM`（宽度 4） |
 | `dd /0,/2,/3` | `fld`/`fst`/`fstp` m64 | `X87_M64_MEM` |
 | `dd /1` | `fisttp` m64int | `X87_INT_MEM`（宽度 8） |
 | `df /0../3` | `fild`/`fisttp`/`fist`/`fistp` m16int | `X87_INT_MEM`（宽度 2） |
 | `df /5,/7` | `fild`/`fistp` m64int | `X87_INT_MEM`（宽度 8） |
+| `d9 f0..ff` | `f2xm1`/`fyl2x`/…/`fsqrt`/`fcos` 整组超越函数 | `X87_TRANS_REG` |
 | `d8`/`dc` mod=3 | `fadd`/`fmul`/… `%st(i),%st` | `X87_ARITH_REG`（aux = ModRM） |
-| `da`/`de` mod=3 | `fcmovcc`/`fucompp`/`faddp`/`fmulp`/`fcompp`/`fsubrp`/… | `X87_ARITH_REG`（aux = ModRM） |
+| `de` mod=3 | `faddp`/`fmulp`/`fucompp`/`fcompp`/… | `X87_ARITH_REG`（aux = ModRM） |
 
 `0x66` 前缀在这些形式上一律按非法前缀拒绝（本子集没有 x87 的 16 位"等待"变体）。
 
@@ -779,10 +788,7 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
 的字段，所以它的 native 输出就是参照；读载荷前也一定先把载荷槽写成确定值
 （`fninit` 不清数据寄存器，模型则从零开始，未写过的槽两边必然不同）。
 `src/x64/{decode,machine,lower,lift}.c6` 的单元测试钉住编码表、tag/TOP 组合、
-每条下降形状与状态类型；`src/x64/decode/x87.c6` 另有两个测试把两级边界分开钉住
-（解码级：命名形式 + `aux` 里的操作 + 由操作码决定的宽度；拒绝级：仍按名字拒绝），
-`src/x64/lower/tests.c6` 钉住解码级的下降形状：唯一一条 `@__x64_trap(<本指令地址>, 3)`
-加 `unreachable`、注释命名、不发 guest 访存、不碰 `%x64.state`。
+每条下降形状与状态类型。
 
 ### 2.12.1 `ldmxcsr` / `stmxcsr`（`0f ae /2,/3`）
 
@@ -1157,6 +1163,106 @@ trap。区别只有逻辑运算本身：`and i128` 而不是 `xor i128`。`f2 0f
   `movnti` 与 `mov` 的差别只有「不读目的地、不碰 flags」这两点——
   非临时性写回在单线程模型里不可观测，不额外建模。
 
+### 2.21 `66 0f 14` / `66 0f 15`：`unpcklpd` / `unpckhpd`
+
+两条都是"每侧取一个 qword 交错"：`unpcklpd` 取 `DST[63:0]` 与 `SRC[63:0]`，
+`unpckhpd` 取 `DST[127:64]` 与 `SRC[127:64]`，结果是 `<2 x i64>` 的
+shufflevector（掩码 `{0,2}` / `{1,3}`），纯数据搬运，不产生浮点异常也不舍入。
+内存形式是 legacy 的 **对齐 m128**：宿主实测非对齐操作数触发 `#GP`（reason 6），
+所以下降先查 16 字节对齐再 `@x64_addr` 读 16 字节。
+不带 `0x66` 的同一字节是 `unpcklps`/`unpckhps`（打包单精度），本子集不建模它，
+按名字拒绝，而不是当成这两条之一。
+
+### 2.22 `66 0f fa`：`psubd`
+
+四条 32 位车道逐车道相减，车道之间不借位——下降成 `sub <4 x i32>`，不是
+`sub i128`（后者会把低车道的借位传进高车道，是完全不同的运算）。内存形式同为
+对齐 m128（实测 `#GP`）。`0f fa`（无前缀）是 MMX 的 `psubd`，需要本模型没有的
+MMX 寄存器堆，按名字拒绝。
+
+### 2.23 `0f 55` / `0f 56`（`andnps`/`andnpd`/`orps`/`orpd`）
+
+四条都是整 128 位按位运算，因此下降在 i128 上做。`andnps`/`andnpd` 定义是
+`~DST & SRC`：**被取反的是目的地**，下降成 `xor dst, -1` 再 `and src`，交换操作数
+会得到另一个结果。`orps`/`orpd` 是 `or`。内存形式都是对齐 m128。
+
+### 2.24 `0f c2 ib`：`cmpps` / `cmppd` / `cmpss` / `cmpsd`
+
+前缀就是操作码：无前缀打包单精度、`0x66` 打包双精度、`f3` 标量单精度、`f2`
+标量双精度；操作数宽度随之是 m128 / m128 / m32 / m64。`imm8[2:0]` 是谓词，其余位
+被硬件忽略但原样带在 `aux` 里：
+
+| imm8 | 含义 | LLVM |
+|---|---|---|
+| 0 | 相等 | `oeq` |
+| 1 | 小于 | `olt` |
+| 2 | 小于等于 | `ole` |
+| 3 | 无序（任一为 NaN） | `uno` |
+| 4 | 不等 | `une` |
+| 5 | 不小于（无序或 ≥） | `uge` |
+| 6 | 不大于（无序或 ≤） | `ugt` |
+| 7 | 有序（都不是 NaN） | `ord` |
+
+打包形式每车道写全 1/全 0 掩码，掩码按整数向量 `sext` 出来后 bitcast 成浮点
+类型（它是位型而不是数值）；标量形式只写车道 0，目的地上半原样保留。
+
+### 2.25 `0f e6`：`cvttpd2dq` / `cvtpd2dq` / `cvtdq2pd`
+
+- `66 0f e6` `cvttpd2dq`：取整方向是**向零**，与 MXCSR.RC 无关；
+- `f2 0f e6` `cvtpd2dq`：先按 MXCSR.RC 舍入（复位值最近偶数），再做范围判定；
+  顺序是语义的一部分：2^31−0.6 在 round-up 下先变成 2^31 从而越界；
+- 两条都写低 64 位的两个 dword，并**清零高 64 位**；NaN、无穷、越界给整数不定值
+  `0x80000000`（每车道独立）；
+- `f3 0f e6` `cvtdq2pd`：把两个 dword 扩成两个 double，只读低 64 位（寄存器形式
+  先 `trunc` 再 bitcast），内存形式是 m64，**不要求对齐**（实测，与打包 m128 相反）。
+
+前两条的 m128 源是对齐的（实测 `#GP`）。
+
+### 2.26 浮点算术（`0f 58/59/5c/5e`）、平方根（`0f 51`）、min/max（`0f 5d/5f`）与 `shufps`（`0f c6`）
+
+`add/sub/mul/div` 的四种宽度（无前缀 ps、`0x66` pd、`f3` ss、`f2` sd）都是逐车道
+IEEE-754 运算；SSE 算术**永远**是就近偶数舍入，MXCSR.RC 不作用于它们，所以下降
+就是 LLVM 的 `fadd/fsub/fmul/fdiv`，不需要也不允许引入舍入模式。
+
+`sqrt` 是唯一"结果按正确舍入定义"的运算，`llvm.sqrt` 正好就是该定义，因此下降用
+内建而不是近似。标量 `sqrtss/sqrtsd` 只替换车道 0（其余位来自目的地）。
+
+`min*/max*` 的架构规则是"比较不成立就取**第二个**源操作数"，所以 NaN 操作数与
+相等的 `+0/-0` 都按这条落地：下降成 `fcmp olt/ogt` + `select`，绝不能换成宿主的
+`fmin`/`fmax`（它们对 NaN 与零号的处理不同）。
+
+`shufps`（无前缀）每车道两位：车道 0/1 取自目的地，车道 2/3 取自源（拼接索引
+4/5）；`shufpd`（`0x66`）每车道一位。两者都是纯位型 shufflevector。`f2`/`f3` 在这
+个字节上不拼任何指令。
+
+### 2.27 x87：常量加载、`fnclex`/`fninit`、`fcmov*`，以及两组"精确解码但陷阱"的形式
+
+`d9 e8..ee` 推入七个体系结构常量。模型不做宿主 `long double` 求值，而是把实测的
+10 字节编码直接作为 i128 载荷压栈（`fld1 = 3fff 8000…`、`fldpi = 4000 c90fdaa2…`、
+`fldz = 全零`），所以 `fldc`+`fstpt` 在全部 80 位上恒等，NaN/非规格化也不例外。
+`d9 ef` 是保留编码，按名字拒绝。
+
+`db e2`/`db e3` 是 `fnclex`/`fninit`：前者只清状态字的异常位（掩码 `0xFF40`，
+保留 TOP 与条件码），后者写复位控制字 `0x037f`、状态字 0 与全空 tag word
+`0xffff`。`db e0/e1/e4`（`fneni`/`fndisi`/`fsetpm`）是 8087/287 时代的控制，真实
+CPU 上是空操作，但本子集没有客户机发出它们，仍按名字拒绝而不是"猜成空操作"。
+
+`da/db c0..df` 是八条 `fcmovcc`：条件是 **EFLAGS**（`fcmovb` 看 CF、`fcmove` 看
+ZF、`fcmovbe` 看 `CF|ZF`、`fcmovu` 看 PF，`db` 的四种拼写是它们的否定），不是 x87
+比较结果。搬移是两份 80 位编码之间的 `select`，不产生任何舍入或异常；`ST(i)` 为空
+时目的地不变（tag 也不变），这也正是"未屏蔽时本该 `#IS`"的可观测结果。
+
+两组形式**精确解码、执行即陷阱**，因为它们需要本模型没有的 80 位舍入/超越函数
+模型，而随便近似会造成静默精度损失：
+
+- `d9 /0,/2,/3`：`fld/fst/fstp m32`（i128 ↔ IEEE single 的转换需要舍入模型）；
+  `dd /0../3` 的 m64 形式同理；
+- `d9 f0..ff`：`f2xm1/fyl2x/…/fcos` 整组超越函数。
+
+陷阱与"按名字拒绝"的区别是刻意的：这些编码在动态模块（musl 的 long double
+printf/`exp2l`、`log1pl`）里**只出现在不会被执行的路径上**，精确解码让 `--lift-all`
+跑完整模块，真被执行时则显式 `__x64_trap` 而不是给出错误数值。
+
 ## 3. flags
 
 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的
@@ -1468,9 +1574,7 @@ trap，绝不通过掩码 `%rsp` 掩盖坏帧。仍然没有解释器回退。
 **x87 的异常不进这张表**：未屏蔽的 IE/DE/ZE/OE/UE/PE 只按 §2.12 记进状态字
 （`fnstsw`/`fnstenv` 可观测），提升器不发射 `#MF` 对应的 trap，所以这张表不
 因 x87 增加 reason；`fninit` 之后控制字是 `0x037f`（全部异常已屏蔽）也是同
-一个约定的一部分。§2.12 的解码级形式（"trap if run"）用的是**已有的 reason 3**：
-它们不是 x87 异常，而是这个模型 CPU 不实现的指令，和 `xgetbv`/`xend`/`xtest`
-同一条 `#UD`；`where` 是那条指令自己的地址。
+一个约定的一部分。
 
 M2 的自修改代码是独立诊断，同样退出 132：
 
@@ -1732,9 +1836,8 @@ x64lang: libpacked.so: DT_RELR starts with a bitmap word
   的 `STT_FUNC`，不按符号名或已知地址特判，也不猜返回值。候选代码里的直接分支
   仍按 §1 的规则成为种子（候选标记随边传播）；
 - 候选代码若用尚未实现的 CPU-feature 编码（`c4`/`c5`/`62` 的 VEX/EVEX/AVX，
-  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）、仍按名字拒绝的
-  x87 形式（`flds`/`fstps` m32、`de` 的 m16int 算术、BCD 与环境形式，§2.12；
-  解码级形式不在此列——它们被提升成运行期 reason-3 trap）或 SSE 的
+  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）、未建模的 x87 FP
+  形式（`flds`/`fstps`/`fild`/`fistp` 与 m32/m64 算术，§2.12）或 SSE 的
   打包/未实现的 FP 算术（`0f 5d` `minps` 等；解码器只认 `add`/`mul`/`sub`/`div` 的标量形式）无法提升，可达模式
   只跳过该候选并打印确定
   的 `x64lang: skipped <name> at <addr> ...` 诊断；IR 头也有 `; skipped` 行，
@@ -1771,6 +1874,23 @@ x64lang: two inputs claim SONAME 'libadd.so': 'a/libadd.so' and 'b/libadd.so'
 `PT_GNU_RELRO` 的页保护仍不实现（GOT 始终是可写客户机内存）。
 
 ### 12.8 M2 明确不做
+
+### 12.9 动态模块复盘：合成种子的边界规则
+
+`--lift-all` 要把一个没有符号边界的模块（musl 的 `.text` 里大量内部函数）提升完，
+所以 `lf_bound_linear` 对**合成种子**（`LF_BOUND_SYNTH`）的边界规则是逐条明确的：
+
+- 边界取"下一个符号或上限"，且 `limit` 用 `end - start` 计算——早期版本混用了
+  两个不同的帧（`end - sec->addr`），会让任意位置的函数走过头，是一个真实 bug；
+- `ud2`/`int3` 终止函数体：musl 的 `abort` 尾调用之后紧跟 `ud2`，它是函数的结束，
+  不是需要继续解码的指令；
+- 零长度的 dynsym 函数（如 `memset`）改用合成规则（`LF_BOUND_SYNTH`），否则会拿到
+  符号表给的错误上限；严格符号规则（`LF_BOUND_SYMBOL`）仍然要求 `ret`，`fini`
+  相关的 `tests/fixtures/fini_bad` 用它固定住"拒绝猜大小"的行为；
+- 恰好走满边界的合成种子**接受**：体内每条指令都被解码，所有内部跳转目标都被
+  解码过（`pos > need`）。尾部是"调用一个不返回的 helper"的函数（musl 的
+  `pthread_cancel` 路径以 `call pthread_exit` 正好结束在自己的边界上）只有这条
+  规则才能定长；严格符号规则下同样的形状仍然被拒绝，因为那里的边界是节尾。
 
 - 运行时提升/重提升、JIT、checkpoint/resume、解释器回退；任意新 `.so` 的
   `dlopen`；卸载后重新加载；

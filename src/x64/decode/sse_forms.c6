@@ -701,3 +701,268 @@ test "movmskps/movmskpd 只取符号位且源必须是 XMM 寄存器" {
     };
     return err(10, "f3 0f 50 must not decode");
 }
+
+/* ---- the dynamic-module gap family ---------------------------------------
+ *
+ * The encodings below are the ones the alpine busybox + musl lift needed
+ * (docs/semantics.md "动态模块复盘"), and each test pins the whole decode
+ * contract rather than "some SSE instruction was accepted": the mandatory
+ * prefix that selects the operation, the memory width, the imm8 byte, and the
+ * near-miss spelling that must be refused *by name* instead of being decoded
+ * as its neighbour.
+ */
+
+/* Decode `code` and require an M_SSE with `op`, `len` and imm8 `imm`. */
+static int check_sse_imm(const u8 *code, u64 n, int op, u32 len, u64 imm)
+{
+    u8[:] view = {(u8 *)code, n};
+    Insn in = {0};
+    decode(view, 0, 0x401000, &in) catch ex {
+        return 1;
+    };
+    if (in.mnem != (int)x64.decode.M_SSE)
+        return 2;
+    if (in.sse_op != (u8)op)
+        return 3;
+    if (in.len != len)
+        return 4;
+    if (in.aux.imm != imm)
+        return 5;
+    return 0;
+}
+
+/* Decode `code` and require an M_X87 with `op` and `aux` (the ModRM byte for
+ * the group forms, the stack index for the single-register ones). */
+static int check_x87op(const u8 *code, u64 n, int op, u64 aux)
+{
+    u8[:] view = {(u8 *)code, n};
+    Insn in = {0};
+    decode(view, 0, 0x401000, &in) catch ex {
+        return 1;
+    };
+    if (in.mnem != (int)x64.decode.M_X87)
+        return 2;
+    if (in.x87_op != (u8)op)
+        return 3;
+    if (in.aux.imm != aux)
+        return 4;
+    return 0;
+}
+
+test "SSE 打包整数/位运算新形式: 前缀选择操作、内存宽度与近名拒绝" {
+    /* 66 0f 14 c2 = unpcklpd %xmm2,%xmm0; 0f 14 would be unpcklps, which this
+     * subset does not model, so the prefix is what selects the operation. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x14, 0xc2}, 4,
+                     (int)x64.decode.SS_UNPCKLPD, 4, 0, 2) != 0)
+        return err(1, "66 0f 14 c2 必须是 unpcklpd xmm2 -> xmm0");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x15, 0xc2}, 4,
+                     (int)x64.decode.SS_UNPCKHPD, 4, 0, 2) != 0)
+        return err(2, "66 0f 15 c2 必须是 unpckhpd xmm2 -> xmm0");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x14, 0x00}, 4,
+                     (int)x64.decode.SS_UNPCKLPD, 4, 0, 16) != 0)
+        return err(3, "66 0f 14 00 的内存源必须是 16 字节 m128");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x15, 0x00}, 4,
+                     (int)x64.decode.SS_UNPCKHPD, 4, 0, 16) != 0)
+        return err(4, "66 0f 15 00 的内存源必须是 16 字节 m128");
+    u8 u0[] = {0x0f, 0x14, 0xc2};
+    u8[:] u0v = {u0, 3};
+    if (expect_msg(u0v, 0x401000, (int)x64.decode.OPCODE, "unpcklps") != 0)
+        return err(5, "0f 14 必须按名字拒绝为 unpcklps");
+    /* 66 0f fa c2 = psubd %xmm2,%xmm0; without 0x66 the bytes are the MMX
+     * psubd, which must be refused by name rather than turned into this one. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xfa, 0xc2}, 4,
+                     (int)x64.decode.SS_PSUBD, 4, 0, 2) != 0)
+        return err(6, "66 0f fa c2 必须是 psubd xmm2 -> xmm0");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0xfa, 0x00}, 4,
+                     (int)x64.decode.SS_PSUBD, 4, 0, 16) != 0)
+        return err(7, "66 0f fa 00 的内存源必须是 16 字节 m128");
+    u8 mm[] = {0x0f, 0xfa, 0xc2};
+    u8[:] mmv = {mm, 3};
+    if (expect_msg(mmv, 0x401000, (int)x64.decode.OPCODE, "MMX psubd") != 0)
+        return err(8, "0f fa 必须按名字拒绝为 MMX psubd");
+    /* The packed bitwise forms: 0f 55/0f 56 are the single-precision ones and
+     * 66 0f 55/66 0f 56 the double-precision ones. */
+    if (check_sse_xr((const u8[]){0x0f, 0x55, 0xc2}, 3,
+                     (int)x64.decode.SS_ANDNPS, 3, 0, 2) != 0)
+        return err(9, "0f 55 c2 必须是 andnps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x55, 0xc2}, 4,
+                     (int)x64.decode.SS_ANDNPD, 4, 0, 2) != 0)
+        return err(10, "66 0f 55 c2 必须是 andnpd");
+    if (check_sse_xr((const u8[]){0x0f, 0x56, 0xc2}, 3,
+                     (int)x64.decode.SS_ORPS, 3, 0, 2) != 0)
+        return err(11, "0f 56 c2 必须是 orps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x56, 0xc2}, 4,
+                     (int)x64.decode.SS_ORPD, 4, 0, 2) != 0)
+        return err(12, "66 0f 56 c2 必须是 orpd");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x55, 0x00}, 4,
+                     (int)x64.decode.SS_ANDNPD, 4, 0, 16) != 0)
+        return err(13, "66 0f 55 00 的内存源必须是 16 字节 m128");
+    return 0;
+}
+
+test "SSE 比较族 0f c2: imm8 谓词、四种前缀与三种内存宽度" {
+    /* 0f c2 c2 03 = cmpps $3,%xmm2,%xmm0; len covers the imm8 byte. */
+    if (check_sse_imm((const u8[]){0x0f, 0xc2, 0xc2, 0x03}, 4,
+                      (int)x64.decode.SS_CMPPS, 4, 3) != 0)
+        return err(1, "0f c2 c2 03 必须是 cmpps 且 imm8 = 3");
+    if (check_sse_imm((const u8[]){0x66, 0x0f, 0xc2, 0xc2, 0x05}, 5,
+                      (int)x64.decode.SS_CMPPD, 5, 5) != 0)
+        return err(2, "66 0f c2 c2 05 必须是 cmppd 且 imm8 = 5");
+    if (check_sse_imm((const u8[]){0xf2, 0x0f, 0xc2, 0xc2, 0x07}, 5,
+                      (int)x64.decode.SS_CMPSD, 5, 7) != 0)
+        return err(3, "f2 0f c2 c2 07 必须是 cmpsd 且 imm8 = 7");
+    if (check_sse_imm((const u8[]){0xf3, 0x0f, 0xc2, 0xc2, 0x01}, 5,
+                      (int)x64.decode.SS_CMPSS, 5, 1) != 0)
+        return err(4, "f3 0f c2 c2 01 必须是 cmpss 且 imm8 = 1");
+    /* The memory operand width follows the precision, not the prefix class:
+     * m128 for the packed forms, m64 for cmpsd and m32 for cmpss. */
+    if (check_sse_xm((const u8[]){0x0f, 0xc2, 0x00, 0x00}, 4,
+                     (int)x64.decode.SS_CMPPS, 4, 0, 16) != 0)
+        return err(5, "cmpps 的内存源必须是 16 字节 m128");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0xc2, 0x00, 0x00}, 5,
+                     (int)x64.decode.SS_CMPPD, 5, 0, 16) != 0)
+        return err(6, "cmppd 的内存源必须是 16 字节 m128");
+    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0xc2, 0x00, 0x00}, 5,
+                     (int)x64.decode.SS_CMPSD, 5, 0, 8) != 0)
+        return err(7, "cmpsd 的内存源必须是 8 字节 m64");
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0xc2, 0x00, 0x00}, 5,
+                     (int)x64.decode.SS_CMPSS, 5, 0, 4) != 0)
+        return err(8, "cmpss 的内存源必须是 4 字节 m32");
+    return 0;
+}
+
+test "0f e6 的三个打包转换: 前缀决定操作、m64 与 m128 宽度、MMX 近名拒绝" {
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xe6, 0xc2}, 4,
+                     (int)x64.decode.SS_CVTTPD2DQ, 4, 0, 2) != 0)
+        return err(1, "66 0f e6 c2 必须是 cvttpd2dq");
+    if (check_sse_xr((const u8[]){0xf2, 0x0f, 0xe6, 0xc2}, 4,
+                     (int)x64.decode.SS_CVTPD2DQ, 4, 0, 2) != 0)
+        return err(2, "f2 0f e6 c2 必须是 cvtpd2dq");
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0xe6, 0xc2}, 4,
+                     (int)x64.decode.SS_CVTDQ2PD, 4, 0, 2) != 0)
+        return err(3, "f3 0f e6 c2 必须是 cvtdq2pd");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0xe6, 0x00}, 4,
+                     (int)x64.decode.SS_CVTTPD2DQ, 4, 0, 16) != 0)
+        return err(4, "cvttpd2dq 的内存源必须是 16 字节 m128");
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0xe6, 0x00}, 4,
+                     (int)x64.decode.SS_CVTDQ2PD, 4, 0, 8) != 0)
+        return err(5, "cvtdq2pd 的内存源必须是 8 字节 m64");
+    u8 mm[] = {0x0f, 0xe6, 0xc2};
+    u8[:] mmv = {mm, 3};
+    if (expect_msg(mmv, 0x401000, (int)x64.decode.OPCODE, "MMX cvttpd2pi") != 0)
+        return err(6, "0f e6 必须按名字拒绝为 MMX cvttpd2pi");
+    return 0;
+}
+
+test "SSE 浮点算术/平方根/min-max/shufps: 前缀、宽度与 shufps 的 imm8" {
+    /* add/sub/mul/div: no prefix is single precision, 0x66 is double. */
+    if (check_sse_xr((const u8[]){0x0f, 0x58, 0xc2}, 3,
+                     (int)x64.decode.SS_ADDPS, 3, 0, 2) != 0)
+        return err(1, "0f 58 c2 必须是 addps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x58, 0xc2}, 4,
+                     (int)x64.decode.SS_ADDPD, 4, 0, 2) != 0)
+        return err(2, "66 0f 58 c2 必须是 addpd");
+    if (check_sse_xr((const u8[]){0x0f, 0x59, 0xc2}, 3,
+                     (int)x64.decode.SS_MULPS, 3, 0, 2) != 0)
+        return err(3, "0f 59 c2 必须是 mulps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x5c, 0xc2}, 4,
+                     (int)x64.decode.SS_SUBPD, 4, 0, 2) != 0)
+        return err(4, "66 0f 5c c2 必须是 subpd");
+    if (check_sse_xr((const u8[]){0x0f, 0x5e, 0xc2}, 3,
+                     (int)x64.decode.SS_DIVPS, 3, 0, 2) != 0)
+        return err(5, "0f 5e c2 必须是 divps");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x5e, 0x00}, 4,
+                     (int)x64.decode.SS_DIVPD, 4, 0, 16) != 0)
+        return err(6, "divpd 的内存源必须是 16 字节 m128");
+    /* F3/F2 are the scalar forms, with their own memory widths. */
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0x58, 0x00}, 4,
+                     (int)x64.decode.SS_ADDSS, 4, 0, 4) != 0)
+        return err(7, "addss 的内存源必须是 4 字节 m32");
+    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0x5c, 0x00}, 4,
+                     (int)x64.decode.SS_SUBSD, 4, 0, 8) != 0)
+        return err(8, "subsd 的内存源必须是 8 字节 m64");
+    /* The square roots, same four widths. */
+    if (check_sse_xr((const u8[]){0x0f, 0x51, 0xc2}, 3,
+                     (int)x64.decode.SS_SQRTPS, 3, 0, 2) != 0)
+        return err(9, "0f 51 c2 必须是 sqrtps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x51, 0xc2}, 4,
+                     (int)x64.decode.SS_SQRTPD, 4, 0, 2) != 0)
+        return err(10, "66 0f 51 c2 必须是 sqrtpd");
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0x51, 0x00}, 4,
+                     (int)x64.decode.SS_SQRTSS, 4, 0, 4) != 0)
+        return err(11, "sqrtss 的内存源必须是 4 字节 m32");
+    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0x51, 0x00}, 4,
+                     (int)x64.decode.SS_SQRTSD, 4, 0, 8) != 0)
+        return err(12, "sqrtsd 的内存源必须是 8 字节 m64");
+    /* min/max, and their scalar spellings. */
+    if (check_sse_xr((const u8[]){0x0f, 0x5d, 0xc2}, 3,
+                     (int)x64.decode.SS_MINPS, 3, 0, 2) != 0)
+        return err(13, "0f 5d c2 必须是 minps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x5d, 0xc2}, 4,
+                     (int)x64.decode.SS_MINPD, 4, 0, 2) != 0)
+        return err(14, "66 0f 5d c2 必须是 minpd");
+    if (check_sse_xr((const u8[]){0x0f, 0x5f, 0xc2}, 3,
+                     (int)x64.decode.SS_MAXPS, 3, 0, 2) != 0)
+        return err(15, "0f 5f c2 必须是 maxps");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x5f, 0xc2}, 4,
+                     (int)x64.decode.SS_MAXPD, 4, 0, 2) != 0)
+        return err(16, "66 0f 5f c2 必须是 maxpd");
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x5d, 0xc2}, 4,
+                     (int)x64.decode.SS_MINSS, 4, 0, 2) != 0)
+        return err(17, "f3 0f 5d c2 必须是 minss");
+    if (check_sse_xr((const u8[]){0xf2, 0x0f, 0x5f, 0xc2}, 4,
+                     (int)x64.decode.SS_MAXSD, 4, 0, 2) != 0)
+        return err(18, "f2 0f 5f c2 必须是 maxsd");
+    /* shufps keeps the imm8; F2/F3 spell nothing there. */
+    if (check_sse_imm((const u8[]){0x0f, 0xc6, 0xc2, 0x1b}, 4,
+                      (int)x64.decode.SS_SHUFPS, 4, 0x1b) != 0)
+        return err(19, "0f c6 c2 1b 必须是 shufps 且 imm8 = 0x1b");
+    u8 f3[] = {0xf3, 0x0f, 0xc6, 0xc2, 0x00};
+    u8[:] f3v = {f3, 5};
+    Insn f3in = {0};
+    x64.decode.decode(f3v, 0, 0x401000, &f3in) catch ex {
+        return 0;   /* refused outright, which is also "not a shufps" */
+    };
+    if (f3in.mnem == (int)x64.decode.M_SSE
+        && f3in.sse_op == (u8)x64.decode.SS_SHUFPS)
+        return err(20, "f3 0f c6 不能被解码成 shufps");
+    return 0;
+}
+
+test "x87 新形式: 常量加载、超越函数组、fnclex/fninit 与 fcmov 条件选择" {
+    /* d9 e8..ee: the six non-trivial constants and fldz, with their index. */
+    if (check_x87op((const u8[]){0xd9, 0xe8}, 2, (int)x64.decode.X87_FLDCONST, 0) != 0)
+        return err(1, "d9 e8 必须是 fld1（常量 0）");
+    if (check_x87op((const u8[]){0xd9, 0xed}, 2, (int)x64.decode.X87_FLDCONST, 5) != 0)
+        return err(2, "d9 ed 必须是 fldln2（常量 5）");
+    if (check_x87op((const u8[]){0xd9, 0xee}, 2, (int)x64.decode.X87_FLDZ, 0) != 0)
+        return err(3, "d9 ee 必须是 fldz");
+    u8 ef[] = {0xd9, 0xef};
+    u8[:] efv = {ef, 2};
+    if (expect_msg(efv, 0x401000, (int)x64.decode.OPCODE, "d9 ef") != 0)
+        return err(4, "d9 ef 必须按名字拒绝");
+    /* d9 f0..ff: the transcendental group decodes exactly (ModRM kept so the
+     * member and its stack index survive) and traps if it is executed. */
+    if (check_x87op((const u8[]){0xd9, 0xf1}, 2, (int)x64.decode.X87_TRANS_REG, 0xf1) != 0)
+        return err(5, "d9 f1 (fyl2x) 必须带 ModRM 解码");
+    if (check_x87op((const u8[]){0xd9, 0xf9}, 2, (int)x64.decode.X87_TRANS_REG, 0xf9) != 0)
+        return err(6, "d9 f9 (fyl2xp1, 前缀类 7) 必须带 ModRM 解码");
+    if (check_x87op((const u8[]){0xdb, 0xe2}, 2, (int)x64.decode.X87_FNCLEX, 0) != 0)
+        return err(7, "db e2 必须是 fnclex");
+    if (check_x87op((const u8[]){0xdb, 0xe3}, 2, (int)x64.decode.X87_FNINIT, 0) != 0)
+        return err(8, "db e3 必须是 fninit");
+    u8 e0[] = {0xdb, 0xe0};
+    u8[:] e0v = {e0, 2};
+    if (expect_msg(e0v, 0x401000, (int)x64.decode.OPCODE, "fneni") != 0)
+        return err(9, "db e0 必须按名字拒绝");
+    /* da/db c0..df: the conditional moves, direction and ST(i) in the ModRM. */
+    if (check_x87op((const u8[]){0xda, 0xc1}, 2, (int)x64.decode.X87_FCMOV_IF, 0xc1) != 0)
+        return err(10, "da c1 必须是 fcmovb");
+    if (check_x87op((const u8[]){0xdb, 0xd1}, 2, (int)x64.decode.X87_FCMOV_IFNOT, 0xd1) != 0)
+        return err(11, "db d1 必须是 fcmovnbe");
+    /* da e9 (fucompp) is not a conditional move: it is one of the trapped
+     * x87 arithmetic/stack forms, so it must decode as that and not as fcmov. */
+    if (check_x87op((const u8[]){0xda, 0xe9}, 2, (int)x64.decode.X87_ARITH_REG, 0xe9) != 0)
+        return err(12, "da e9 (fucompp) 必须落在 x87 算术陷阱组，不能变成 fcmov");
+    return 0;
+}

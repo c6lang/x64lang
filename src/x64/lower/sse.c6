@@ -295,11 +295,15 @@ static void!error sse_shift_imm(Lifter *l, Insn *ins, const char *ty, u8 lanes,
     return 0;
 }
 
-/* dst = dst OP src over `ty` lanes, dst and src both 128 bits. */
-static void!error sse_lane_bin(Lifter *l, Insn *ins, const char *ty, const char *ir_op)
+/* dst = dst OP src over `ty` lanes, dst and src both 128 bits. `aligned`
+ * selects the legacy packed forms whose m128 memory operand the architecture
+ * requires to be 16-byte aligned (#GP otherwise); the register form never has
+ * an address, so it takes the alignment-free path. */
+static void!error sse_lane_bin(Lifter *l, Insn *ins, const char *ty, const char *ir_op,
+                               bool aligned)
 {
     u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
-    u32 b = try sse_ld128(l, ins, &ins->src, 0);
+    u32 b = try sse_ld128(l, ins, &ins->src, aligned);
     u32 av = try bits_to(l, a, ty);
     u32 bv = try bits_to(l, b, ty);
     u32 rv = x64.machine.tnew(l);
@@ -327,6 +331,25 @@ static void!error sse_pmuludq(Lifter *l, Insn *ins)
     try x64.machine.line(l, f"  {r_tmp(sh)} = shufflevector <4 x i64> {r_tmp(pr)}, <4 x i64> zeroinitializer, <2 x i32> <i32 0, i32 2>");
     u32 out = try bits_from(l, sh, "<2 x i64>");
     try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* The relation named by imm8[2:0] of the 0f c2 compare family. LLVM's fcmp
+ * predicates spell the ordered/unordered distinction exactly: eq/lt/le are the
+ * ordered relations, neq/nlt/nle carry "or unordered", and uno/ord are the
+ * unordered/ordered tests. imm8[7:3] are ignored by the legacy encodings, so
+ * the index is masked. */
+static const char *sse_cmp_pred(u64 imm)
+{
+    switch ((int)(imm & 7)) {
+    case 0: return "oeq";
+    case 1: return "olt";
+    case 2: return "ole";
+    case 3: return "uno";
+    case 4: return "une";
+    case 5: return "uge";
+    case 6: return "ugt";
+    default: return "ord";
+    }
 }
 
 /* dst = (dst PRED src) ? all-ones : all-zeros per lane. */
@@ -366,12 +389,60 @@ static void!error sse_lane_minmax(Lifter *l, Insn *ins, const char *ty, const ch
     try x64.machine.store_xmm(l, ins->dst.reg, out);
 }
 
-/* dst = interleave(dst, src) with a constant lane mask: the punpck family. */
-static void!error sse_unpack(Lifter *l, Insn *ins, const char *ty, const char *mty,
-                             const char *mask)
+/* dst = dst OP src over the floating-point lanes of `ty` ("<4 x float>" or
+ * "<2 x double>"). Every SSE add/sub/mul/div rounds to nearest-even per lane
+ * (MXCSR.RC does not apply to them), which is what an LLVM fadd/fsub/fmul/fdiv
+ * on the vector type does, and the memory operand is the legacy aligned m128
+ * one. */
+static void!error sse_fp_bin(Lifter *l, Insn *ins, const char *ty, const char *ir_op)
 {
     u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
-    u32 b = try sse_ld128(l, ins, &ins->src, 0);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, ty);
+    u32 bv = try bits_to(l, b, ty);
+    u32 rv = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rv)} = {ir_op} {ty} {r_tmp(av)},");
+    try x64.machine.line(l, f" {r_tmp(bv)}");
+    u32 out = try bits_from(l, rv, ty);
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* The i1-vector type that matches a float vector: the select of a vector
+ * condition needs the mask shape, not a scalar i1. */
+static const char *sse_icmp_ty(const char *ty)
+{
+    if (ty[1] == '4')
+        return "<4 x i1>";
+    return "<2 x i1>";
+}
+
+/* dst = (dst PRED src) ? dst : src over the floating-point lanes of `ty`.
+ * minps/minsd use olt and maxps/maxsd ogt: a false comparison (either operand
+ * NaN) selects the source, and an equal pair also selects the source, which is
+ * exactly the architectural rule for NaN and for +0/-0. */
+static void!error sse_fp_minmax(Lifter *l, Insn *ins, const char *ty, const char *pred)
+{
+    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, ty);
+    u32 bv = try bits_to(l, b, ty);
+    u32 c = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(c)} = fcmp {pred} {ty} {r_tmp(av)}, {r_tmp(bv)}");
+    const char *mty = sse_icmp_ty(ty);
+    u32 rv = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rv)} = select {mty} {r_tmp(c)},");
+    try x64.machine.line(l, f" {ty} {r_tmp(av)}, {ty} {r_tmp(bv)}");
+    u32 out = try bits_from(l, rv, ty);
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* dst = interleave(dst, src) with a constant lane mask: the punpck/unpck
+ * family. `aligned` is the legacy m128 alignment rule (see sse_lane_bin). */
+static void!error sse_unpack(Lifter *l, Insn *ins, const char *ty, const char *mty,
+                             const char *mask, bool aligned)
+{
+    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 b = try sse_ld128(l, ins, &ins->src, aligned);
     u32 av = try bits_to(l, a, ty);
     u32 bv = try bits_to(l, b, ty);
     u32 rv = x64.machine.tnew(l);
@@ -505,14 +576,11 @@ static void!error sse_cvtt(Lifter *l, Insn *ins, const char *sty, bool wide)
  * out of range), FTZ/DAZ, and the masked-exception arithmetic. The value model
  * carries neither exceptions nor denormal flushing, so the conversion returns
  * the architectural value and never touches the status bits. */
-static void!error sse_cvt_round(Lifter *l, Insn *ins, const char *sty, bool wide)
+/* The rounded integer value of one already-loaded scalar (`sty` is "double" or
+ * "float") as an i64, per MXCSR.RC. The caller owns the range test: outside the
+ * i64 range the truncation is poison and must only feed an unchosen select. */
+static u32!error sse_round_i64(Lifter *l, u32 a, const char *sty)
 {
-    u32 a = 0;
-    if (sty[0] == 'd')
-        a = try sse_ld_f64(l, ins, &ins->src);
-    else
-        a = try sse_ld_f32(l, ins, &ins->src);
-
     /* Truncate, then split x into t + f. Both are exact for an in-range x;
      * for an out-of-range x they are poison and are only ever selected away. */
     u32 t = x64.machine.tnew(l);
@@ -590,6 +658,56 @@ static void!error sse_cvt_round(Lifter *l, Insn *ins, const char *sty, bool wide
     u32 v3 = x64.machine.tnew(l);
     try ir.put(l->out, f"  {r_tmp(v3)} = select i1 {r_tmp(use_ne)}, i64 {r_tmp(rne)},");
     try x64.machine.line(l, f" i64 {r_tmp(v2)}");
+    return v3;
+}
+
+/* One lane of cvttpd2dq/cvtpd2dq: a double in, the architectural 32-bit
+ * integer out -- the truncation (round = false) or the MXCSR-rounded value
+ * (round = true), and the integer-indefinite 0x80000000 when the value is NaN,
+ * infinite or outside the 32-bit range. The i64 read is poison outside its own
+ * range, so it feeds only a select whose guard (the f64 range test) is false
+ * there, exactly like sse_cvtt above. */
+static u32!error sse_pd2dq_lane(Lifter *l, u32 a, bool round)
+{
+    u32 v = 0;
+    if (round)
+        v = try sse_round_i64(l, a, "double");
+    else {
+        v = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v)} = fptosi double {r_tmp(a)} to i64");
+    }
+    u32 fge = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(fge)} = fcmp oge double {r_tmp(a)}, -9223372036854775808.0");
+    u32 flt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(flt)} = fcmp olt double {r_tmp(a)}, 9223372036854775808.0");
+    u32 in64 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(in64)} = and i1 {r_tmp(fge)}, {r_tmp(flt)}");
+    u32 ige = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ige)} = icmp sge i64 {r_tmp(v)}, -2147483648");
+    u32 ilt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ilt)} = icmp slt i64 {r_tmp(v)}, 2147483648");
+    u32 in32 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(in32)} = and i1 {r_tmp(ige)}, {r_tmp(ilt)}");
+    u32 ok = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ok)} = and i1 {r_tmp(in64)}, {r_tmp(in32)}");
+    u32 tr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tr)} = trunc i64 {r_tmp(v)} to i32");
+    u32 sel = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(ok)}, i32 {r_tmp(tr)},");
+    try x64.machine.line(l, " i32 -2147483648");
+    return sel;
+}
+
+/* cvtsd2si/cvtss2si (0f 2d) proper: load the scalar, round it per MXCSR.RC and
+ * write the range-checked value to the destination GPR. */
+static void!error sse_cvt_round(Lifter *l, Insn *ins, const char *sty, bool wide)
+{
+    u32 a = 0;
+    if (sty[0] == 'd')
+        a = try sse_ld_f64(l, ins, &ins->src);
+    else
+        a = try sse_ld_f32(l, ins, &ins->src);
+    u32 v3 = try sse_round_i64(l, a, sty);
 
     /* The range test runs on the rounded value, as the architecture does. */
     u32 ge = x64.machine.tnew(l);
@@ -911,13 +1029,32 @@ void!error emit_sse(Lifter *l, Insn *ins)
      * result; there is no preserved upper half and no flag update. */
     case SS_ANDPS:
     case SS_ANDPD:
+    case SS_ANDNPS:
+    case SS_ANDNPD:
+    case SS_ORPS:
+    case SS_ORPD:
     case SS_XORPS:
     case SS_XORPD: {
         u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
         u32 b = try sse_ld128(l, ins, &ins->src, 1);
+        if (ins->sse_op == (u8)SS_ANDNPS || ins->sse_op == (u8)SS_ANDNPD) {
+            /* Intel SDM: ANDNPS/ANDNPD xmm1, xmm2/m128 -> xmm1 = ~xmm1 & xmm2.
+             * `a` is the destination (ModRM.reg), so the inverted operand is
+             * the destination half, exactly as in the pandn lowering above; a
+             * misplaced not would still look like a plausible bit-select
+             * idiom, so this is pinned by its own fixture record. */
+            u32 na = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(na)} = xor i128 {r_tmp(a)}, -1");
+            u32 rn = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(rn)} = and i128 {r_tmp(b)}, {r_tmp(na)}");
+            try x64.machine.store_xmm(l, ins->dst.reg, rn);
+            return 0;
+        }
         u32 r = x64.machine.tnew(l);
         const char *what = (ins->sse_op == (u8)SS_ANDPS || ins->sse_op == (u8)SS_ANDPD)
-                           ? "and" : "xor";
+                           ? "and"
+                           : (ins->sse_op == (u8)SS_ORPS || ins->sse_op == (u8)SS_ORPD)
+                           ? "or" : "xor";
         try ir.put(l->out, f"  {r_tmp(r)} = {what} i128 {r_tmp(a)},");
         try x64.machine.line(l, f" {r_tmp(b)}");
         try x64.machine.store_xmm(l, ins->dst.reg, r);
@@ -928,11 +1065,16 @@ void!error emit_sse(Lifter *l, Insn *ins)
      * matches the encoded lane width: 16 bytes, 8 words, 4 dwords or 2 qwords.
      * Nothing is widened to 64 bits and narrowed again. */
     case SS_PMULUDQ: try sse_pmuludq(l, ins); return 0;
-    case SS_PADDB: try sse_lane_bin(l, ins, "<16 x i8>", "add"); return 0;
-    case SS_PADDD: try sse_lane_bin(l, ins, "<4 x i32>", "add"); return 0;
-    case SS_PADDQ: try sse_lane_bin(l, ins, "<2 x i64>", "add"); return 0;
-    case SS_PSUBB: try sse_lane_bin(l, ins, "<16 x i8>", "sub"); return 0;
-    case SS_PSUBQ: try sse_lane_bin(l, ins, "<2 x i64>", "sub"); return 0;
+    case SS_PADDB: try sse_lane_bin(l, ins, "<16 x i8>", "add", 0); return 0;
+    case SS_PADDD: try sse_lane_bin(l, ins, "<4 x i32>", "add", 0); return 0;
+    case SS_PADDQ: try sse_lane_bin(l, ins, "<2 x i64>", "add", 0); return 0;
+    case SS_PSUBB: try sse_lane_bin(l, ins, "<16 x i8>", "sub", 0); return 0;
+    case SS_PSUBQ: try sse_lane_bin(l, ins, "<2 x i64>", "sub", 0); return 0;
+    /* psubd: dword lanes subtract with wraparound, and the memory form is the
+     * legacy aligned m128 one -- the same rule as the psubb/psubq pair, whose
+     * lowering predates the alignment probe, so this one passes aligned = 1
+     * (see docs/semantics.md "psubd / unpcklpd / unpckhpd"). */
+    case SS_PSUBD: try sse_lane_bin(l, ins, "<4 x i32>", "sub", 1); return 0;
     case SS_PCMPEQB: try sse_lane_cmp(l, ins, "<16 x i8>", "<16 x i1>", "eq"); return 0;
     case SS_PCMPGTD: try sse_lane_cmp(l, ins, "<4 x i32>", "<4 x i1>", "sgt"); return 0;
     case SS_PCMPEQW: try sse_lane_cmp(l, ins, "<8 x i16>", "<8 x i1>", "eq"); return 0;
@@ -942,8 +1084,8 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_PMAXUB: try sse_lane_minmax(l, ins, "<16 x i8>", "<16 x i1>", "ugt", 1); return 0;
     case SS_PMINUD: try sse_lane_minmax(l, ins, "<4 x i32>", "<4 x i1>", "ult", 1); return 0;
     case SS_PMINSW: try sse_lane_minmax(l, ins, "<8 x i16>", "<8 x i1>", "slt", 1); return 0;
-    case SS_PSRLW: try sse_lane_bin(l, ins, "<8 x i16>", "lshr"); return 0;
-    case SS_PSRLD: try sse_lane_bin(l, ins, "<4 x i32>", "lshr"); return 0;
+    case SS_PSRLW: try sse_lane_bin(l, ins, "<8 x i16>", "lshr", 0); return 0;
+    case SS_PSRLD: try sse_lane_bin(l, ins, "<4 x i32>", "lshr", 0); return 0;
     case SS_PSRLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "lshr"); return 0;
     case SS_PSRAW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "ashr"); return 0;
     case SS_PSLLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "shl"); return 0;
@@ -953,22 +1095,35 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_PSRLQ_IMM: try sse_shift_imm(l, ins, "<2 x i64>", 2, 64, "lshr"); return 0;
     case SS_PSLLQ_IMM: try sse_shift_imm(l, ins, "<2 x i64>", 2, 64, "shl"); return 0;
     case SS_PUNPCKLBW:
-        try sse_unpack(l, ins, "<16 x i8>", "<16 x i32>", MASK_PUNPCKLBW);
+        try sse_unpack(l, ins, "<16 x i8>", "<16 x i32>", MASK_PUNPCKLBW, 0);
         return 0;
     case SS_PUNPCKLWD:
-        try sse_unpack(l, ins, "<8 x i16>", "<8 x i32>", MASK_PUNPCKLWD);
+        try sse_unpack(l, ins, "<8 x i16>", "<8 x i32>", MASK_PUNPCKLWD, 0);
         return 0;
     case SS_PUNPCKLDQ:
-        try sse_unpack(l, ins, "<4 x i32>", "<4 x i32>", MASK_PUNPCKLDQ);
+        try sse_unpack(l, ins, "<4 x i32>", "<4 x i32>", MASK_PUNPCKLDQ, 0);
         return 0;
     case SS_PUNPCKHDQ:
-        try sse_unpack(l, ins, "<4 x i32>", "<4 x i32>", MASK_PUNPCKHDQ);
+        try sse_unpack(l, ins, "<4 x i32>", "<4 x i32>", MASK_PUNPCKHDQ, 0);
         return 0;
     case SS_PUNPCKLQDQ:
-        try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKLQDQ);
+        try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKLQDQ, 0);
         return 0;
     case SS_PUNPCKHQDQ:
-        try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKHQDQ);
+        try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKHQDQ, 0);
+        return 0;
+
+    /* ---- The packed-double interleaves. The data movement is exactly the
+     * punpcklqdq/punpckhqdq pair above -- two qwords, no arithmetic, no
+     * floating-point exception -- but these are the legacy aligned m128 forms
+     * (a misaligned operand is the guest's #GP, hardware-probed), so the load
+     * carries the alignment check. `unpcklpd %xmm1,%xmm0` interleaves the low
+     * qwords, `unpckhpd` the high ones. */
+    case SS_UNPCKLPD:
+        try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKLQDQ, 1);
+        return 0;
+    case SS_UNPCKHPD:
+        try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKHQDQ, 1);
         return 0;
 
     case SS_PSHUFD: {
@@ -1014,6 +1169,24 @@ void!error emit_sse(Lifter *l, Insn *ins)
         try ir.put(l->out, f" <2 x i64> {r_tmp(bv)}, <2 x i32> <i32 {r_u64(imm & 1)},");
         try x64.machine.line(l, f" i32 {r_u64(2 + ((imm >> 1) & 1))}>");
         u32 out = try bits_from(l, rv, "<2 x i64>");
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
+    case SS_SHUFPS: {
+        /* Two bits per lane: lane 0 and 1 come from the destination, lane 2
+         * and 3 from the source (indices 4 and 5 in the concatenation). */
+        u64 imm = ins->aux.imm;
+        u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+        u32 b = try sse_ld128(l, ins, &ins->src, 1);
+        u32 av = try bits_to(l, a, "<4 x i32>");
+        u32 bv = try bits_to(l, b, "<4 x i32>");
+        u32 rv = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(rv)} = shufflevector <4 x i32> {r_tmp(av)},");
+        try ir.put(l->out, f" <4 x i32> {r_tmp(bv)}, <4 x i32> <i32 {r_u64(imm & 3)},");
+        try ir.put(l->out, f" i32 {r_u64((imm >> 2) & 3)},");
+        try ir.put(l->out, f" i32 {r_u64(4 + ((imm >> 4) & 3))},");
+        try x64.machine.line(l, f" i32 {r_u64(4 + ((imm >> 6) & 3))}>");
+        u32 out = try bits_from(l, rv, "<4 x i32>");
         try x64.machine.store_xmm(l, ins->dst.reg, out);
         return 0;
     }
@@ -1085,6 +1258,70 @@ void!error emit_sse(Lifter *l, Insn *ins)
         u32 w = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(w)} = zext {it} {r_tmp(b)} to i64");
         try sse_st_uint(l, ins, &ins->dst, w);
+        return 0;
+    }
+
+    /* ---- Packed and scalar floating-point arithmetic. These are real LLVM
+     * floating-point instructions on the vector type: every lane is a `float`
+     * or `double` with IEEE semantics, never an integer of the same width. */
+    case SS_ADDPS: try sse_fp_bin(l, ins, "<4 x float>", "fadd"); return 0;
+    case SS_ADDPD: try sse_fp_bin(l, ins, "<2 x double>", "fadd"); return 0;
+    case SS_MULPS: try sse_fp_bin(l, ins, "<4 x float>", "fmul"); return 0;
+    case SS_MULPD: try sse_fp_bin(l, ins, "<2 x double>", "fmul"); return 0;
+    case SS_SUBPS: try sse_fp_bin(l, ins, "<4 x float>", "fsub"); return 0;
+    case SS_SUBPD: try sse_fp_bin(l, ins, "<2 x double>", "fsub"); return 0;
+    case SS_DIVPS: try sse_fp_bin(l, ins, "<4 x float>", "fdiv"); return 0;
+    case SS_DIVPD: try sse_fp_bin(l, ins, "<2 x double>", "fdiv"); return 0;
+    case SS_MINPS: try sse_fp_minmax(l, ins, "<4 x float>", "olt"); return 0;
+    case SS_MINPD: try sse_fp_minmax(l, ins, "<2 x double>", "olt"); return 0;
+    case SS_MAXPS: try sse_fp_minmax(l, ins, "<4 x float>", "ogt"); return 0;
+    case SS_MAXPD: try sse_fp_minmax(l, ins, "<2 x double>", "ogt"); return 0;
+
+    /* The square roots. llvm.sqrt is correctly rounded by definition, so it is
+     * the exact architectural operation, not an approximation; the packed forms
+     * write the whole register, the scalar ones only lane 0. */
+    case SS_SQRTPS:
+    case SS_SQRTPD: {
+        bool ps = ins->sse_op == (u8)SS_SQRTPS;
+        const char *ty = ps ? "<4 x float>" : "<2 x double>";
+        const char *fn = ps ? "@llvm.sqrt.v4f32" : "@llvm.sqrt.v2f64";
+        u32 b = try sse_ld128(l, ins, &ins->src, 1);
+        u32 bv = try bits_to(l, b, ty);
+        u32 rv = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(rv)} = call {ty} {fn}({ty} {r_tmp(bv)})");
+        u32 out = try bits_from(l, rv, ty);
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
+    case SS_SQRTSS:
+    case SS_SQRTSD: {
+        bool ss = ins->sse_op == (u8)SS_SQRTSS;
+        const char *sty = ss ? "float" : "double";
+        const char *fn = ss ? "@llvm.sqrt.f32" : "@llvm.sqrt.f64";
+        u32 b = ss ? try sse_ld_f32(l, ins, &ins->src)
+                   : try sse_ld_f64(l, ins, &ins->src);
+        u32 r = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(r)} = call {sty} {fn}({sty} {r_tmp(b)})");
+        try sse_scalar_put(l, ins, ss ? "<4 x float>" : "<2 x double>", sty, r);
+        return 0;
+    }
+    case SS_MINSS:
+    case SS_MINSD:
+    case SS_MAXSS:
+    case SS_MAXSD: {
+        bool ss = (ins->sse_op == (u8)SS_MINSS || ins->sse_op == (u8)SS_MAXSS);
+        bool ismax = (ins->sse_op == (u8)SS_MAXSS || ins->sse_op == (u8)SS_MAXSD);
+        const char *sty = ss ? "float" : "double";
+        u32 a = try sse_scalar_lane(l, ins, ss ? "<4 x float>" : "<2 x double>");
+        u32 b = ss ? try sse_ld_f32(l, ins, &ins->src)
+                   : try sse_ld_f64(l, ins, &ins->src);
+        const char *pred = ismax ? "ogt" : "olt";
+        u32 c = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(c)} = fcmp {pred} {sty} {r_tmp(a)}, {r_tmp(b)}");
+        u32 r = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(r)} = select i1 {r_tmp(c)},");
+        try x64.machine.line(l, f" {sty} {r_tmp(a)}, {sty} {r_tmp(b)}");
+        try sse_scalar_put(l, ins, ss ? "<4 x float>" : "<2 x double>", sty, r);
         return 0;
     }
 
@@ -1161,6 +1398,61 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_CVTTSD2SI:
         try sse_cvtt(l, ins, "double", ins->dst.size == 8);
         return 0;
+    /* ---- packed double -> packed dword (0f e6). The two source lanes are
+     * converted independently and the upper 64 bits of the destination are
+     * zero, which is what the encoding specifies. cvttpd2dq truncates;
+     * cvtpd2dq rounds per MXCSR.RC (probed: 2.5 -> 2 and 3.5 -> 4 under the
+     * reset word, and 2^31-0.6 with round-up is the indefinite 0x80000000
+     * because the range test follows the rounding). The memory operand is the
+     * legacy aligned m128 one (#GP otherwise). */
+    case SS_CVTTPD2DQ:
+    case SS_CVTPD2DQ: {
+        bool round = ins->sse_op == (u8)SS_CVTPD2DQ;
+        u32 b = try sse_ld128(l, ins, &ins->src, 1);
+        u32 bv = try bits_to(l, b, "<2 x double>");
+        u32 l0 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(l0)} = extractelement <2 x double> {r_tmp(bv)}, i32 0");
+        u32 l1 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(l1)} = extractelement <2 x double> {r_tmp(bv)}, i32 1");
+        u32 r0 = try sse_pd2dq_lane(l, l0, round);
+        u32 r1 = try sse_pd2dq_lane(l, l1, round);
+        u32 v2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v2)} = insertelement <2 x i32> zeroinitializer, i32 {r_tmp(r0)}, i32 0");
+        u32 v3 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v3)} = insertelement <2 x i32> {r_tmp(v2)}, i32 {r_tmp(r1)}, i32 1");
+        u32 v4 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v4)} = shufflevector <2 x i32> {r_tmp(v3)}, <2 x i32> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 2, i32 3>");
+        u32 out = try bits_from(l, v4, "<4 x i32>");
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
+    /* f3 0f e6 cvtdq2pd: the low two dwords sign-extended to two doubles. Its
+     * memory operand is m64 and has no alignment requirement (probed: an
+     * unaligned m64 operand runs, unlike the m128 pd forms). */
+    case SS_CVTDQ2PD: {
+        /* The source is two 32-bit integers: 64 bits, from the low half of an
+         * XMM register or an m64 memory operand (which -- unlike the packed
+         * m128 forms -- needs no alignment, probed on the host). */
+        u32 bv = x64.machine.tnew(l);
+        if (ins->src.kind == K_REG) {
+            /* Only the low 64 bits are the operand, so the register payload is
+             * truncated to its m64 shape before the reinterpretation. */
+            try sse_expect_xmm(&ins->src);
+            u32 r = try x64.machine.load_xmm(l, ins->src.reg);
+            u32 lo = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(lo)} = trunc i128 {r_tmp(r)} to i64");
+            try ir.put(l->out, f"  {r_tmp(bv)} = bitcast i64 {r_tmp(lo)} to <2 x i32>");
+        } else {
+            u32 addr = try sse_addr(l, ins, &ins->src);
+            u32 m = try load_at(l, addr, 8);
+            try ir.put(l->out, f"  {r_tmp(bv)} = bitcast i64 {r_tmp(m)} to <2 x i32>");
+        }
+        u32 d = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(d)} = sitofp <2 x i32> {r_tmp(bv)} to <2 x double>");
+        u32 out = try bits_from(l, d, "<2 x double>");
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
     case SS_CVTSS2SI:
         try sse_cvt_round(l, ins, "float", ins->dst.size == 8);
         return 0;
@@ -1178,6 +1470,60 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_UCOMISD:
         try sse_compare_flags(l, ins, "double");
         return 0;
+
+    /* ---- compare with predicate (0f c2 /r ib). The packed forms write a
+     * per-lane all-ones/all-zeros mask and take the legacy aligned m128
+     * operand; the scalar forms replace lane 0 with the 64- or 32-bit mask and
+     * preserve the rest of the destination, and their m64/m32 operand has no
+     * alignment requirement (it is a scalar load, not a packed one). An fcmp
+     * is the exact operation: the mask bits are the predicate's value, no
+     * rounding is involved, and the signaling/quiet difference between imm8
+     * values only affects MXCSR exception flags, which this model does not
+     * raise (docs/semantics.md "0f c2 compare predicates"). */
+    case SS_CMPPS:
+    case SS_CMPPD: {
+        bool ps = ins->sse_op == (u8)SS_CMPPS;
+        const char *ty = ps ? "<4 x float>" : "<2 x double>";
+        const char *mty = ps ? "<4 x i1>" : "<2 x i1>";
+        /* The mask is all ones or all zeros per lane, so it is built as an
+         * integer vector (sext of the comparison) and then reinterpreted as
+         * the floating-point type: the compare result is a bit pattern, not a
+         * converted number. */
+        const char *ity = ps ? "<4 x i32>" : "<2 x i64>";
+        u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+        u32 b = try sse_ld128(l, ins, &ins->src, 1);
+        u32 av = try bits_to(l, a, ty);
+        u32 bv = try bits_to(l, b, ty);
+        const char *pp = sse_cmp_pred(ins->aux.imm);
+        u32 c = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(c)} = fcmp {pp} {ty} ");
+        try x64.machine.line(l, f"{r_tmp(av)}, {r_tmp(bv)}");
+        u32 w = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(w)} = sext {mty} {r_tmp(c)} to {ity}");
+        u32 out = try bits_from(l, w, ity);
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
+    case SS_CMPSS:
+    case SS_CMPSD: {
+        bool ss = ins->sse_op == (u8)SS_CMPSS;
+        const char *sty = ss ? "float" : "double";
+        const char *ity = ss ? "i32" : "i64";
+        u8 bits = ss ? 4 : 8;
+        u32 a = try sse_scalar_lane(l, ins, ss ? "<4 x float>" : "<2 x double>");
+        u32 b = ss ? try sse_ld_f32(l, ins, &ins->src)
+                   : try sse_ld_f64(l, ins, &ins->src);
+        const char *pp = sse_cmp_pred(ins->aux.imm);
+        u32 c = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(c)} = fcmp {pp} {sty} ");
+        try x64.machine.line(l, f"{r_tmp(a)}, {r_tmp(b)}");
+        u32 w = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(w)} = sext i1 {r_tmp(c)} to {ity}");
+        u32 base = try x64.machine.load_xmm(l, ins->dst.reg);
+        u32 o = try insert_bits(l, base, w, (u8)(bits * 8), 0);
+        try x64.machine.store_xmm(l, ins->dst.reg, o);
+        return 0;
+    }
 
     case SS_PREFETCH:
         /* A hint: nothing to fetch in this model, and it never faults, so it

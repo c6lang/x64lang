@@ -807,6 +807,75 @@ enum SseOp {
      * family that is skipped by name. */
     SS_CVTSS2SI = 92,    /* f3 0f 2d /r     float  -> int, MXCSR rounding */
     SS_CVTSD2SI = 93,    /* f2 0f 2d /r     double -> int, MXCSR rounding */
+    /* The packed-double interleaves and psubd, the two further gaps the
+     * dynamic-musl (Alpine) lift hit after cvtsd2si/cvttsd2si. The interleaves
+     * move the same two qwords as punpcklqdq/punpckhqdq -- no arithmetic and no
+     * floating-point exception -- but they are distinct encodings under the
+     * 0x66 mandatory prefix and keep their own ids, exactly like
+     * comiss/comisd. The m128 memory operand of all of these is the *aligned*
+     * form (hardware probes a #GP on a misaligned operand), which the lowering
+     * carries as the same reason-6 trap the xorps/xorpd pair uses. */
+    SS_UNPCKLPD = 94,    /* 66 0f 14 /r  unpcklpd xmm, xmm/m128 (aligned) */
+    SS_UNPCKHPD = 95,    /* 66 0f 15 /r  unpckhpd xmm, xmm/m128 (aligned) */
+    SS_PSUBD = 96,       /* 66 0f fa /r  psubd xmm, xmm/m128 (aligned) */
+    /* The compare-with-predicate family, 0f c2 /r ib under the four mandatory
+     * prefixes. The immediate's low three bits pick the relation -- eq, lt, le,
+     * unordered, neq, nlt, nle, ordered -- which LLVM spells oeq/olt/ole/uno/
+     * une/uge/ugt/ord. The packed forms write an all-ones/all-zeros mask per
+     * lane; the scalar forms replace lane 0 only and preserve the rest of the
+     * destination. The silent/signaling distinction between the imm8 values 4
+     * and 3 (etc.) is an MXCSR exception-flag effect this model does not
+     * raise, so no operand is altered by it. */
+    SS_CMPPS = 97,       /* 0f c2 /r ib  cmpps xmm, xmm/m128, imm8 */
+    SS_CMPPD = 98,       /* 66 0f c2 /r ib cmppd xmm, xmm/m128, imm8 */
+    SS_CMPSS = 99,       /* f3 0f c2 /r ib cmpss xmm, xmm/m32, imm8 */
+    SS_CMPSD = 100,      /* f2 0f c2 /r ib cmpsd xmm, xmm/m64, imm8 */
+    /* The negated AND: dst <- ~dst & src, the packed float/double spelling of
+     * pandn. The memory form is the legacy aligned m128 one, and like andps/
+     * andpd there is no floating-point exception to model -- it is a bitwise
+     * operation on the register, not an arithmetic one. */
+    SS_ANDNPS = 101,     /* 0f 55 /r     andnps xmm, xmm/m128 (aligned) */
+    SS_ANDNPD = 102,     /* 66 0f 55 /r  andnpd xmm, xmm/m128 (aligned) */
+    SS_ORPS = 103,       /* 0f 56 /r     orps xmm, xmm/m128 (aligned) */
+    SS_ORPD = 104,       /* 66 0f 56 /r  orpd xmm, xmm/m128 (aligned) */
+    /* The packed double <-> dword conversions, 0f e6 under three mandatory
+     * prefixes. cvttpd2dq truncates and cvtpd2dq rounds per MXCSR.RC; both
+     * write two dwords and zero the upper 64 bits, and both take the legacy
+     * aligned m128 operand. cvtdq2pd goes the other way from m64 (unaligned,
+     * probed). Without any prefix 0f e6 is the MMX cvttpd2pi, refused by name. */
+    SS_CVTTPD2DQ = 105,  /* 66 0f e6 /r  cvttpd2dq xmm, xmm/m128 (aligned) */
+    SS_CVTPD2DQ = 106,   /* f2 0f e6 /r  cvtpd2dq xmm, xmm/m128 (aligned) */
+    SS_CVTDQ2PD = 107,   /* f3 0f e6 /r  cvtdq2pd xmm, xmm/m64 */
+    /* The packed single/double arithmetic and the square roots. Every one of
+     * them is an exact IEEE-754 operation per lane (SSE arithmetic always
+     * rounds to nearest-even; MXCSR.RC does not apply to it), so the lifter
+     * can use real LLVM floating-point instructions. Packed forms write the
+     * whole register from the aligned m128 (or register) source; the scalar
+     * forms replace lane 0 and preserve the rest of the destination. */
+    SS_ADDPS = 108,      /* 0f 58 /r     addps xmm, xmm/m128 (aligned) */
+    SS_ADDPD = 109,      /* 66 0f 58 /r  addpd xmm, xmm/m128 (aligned) */
+    SS_MULPS = 110,      /* 0f 59 /r     mulps */
+    SS_MULPD = 111,      /* 66 0f 59 /r  mulpd */
+    SS_SUBPS = 112,      /* 0f 5c /r     subps */
+    SS_SUBPD = 113,      /* 66 0f 5c /r  subpd */
+    SS_DIVPS = 114,      /* 0f 5e /r     divps */
+    SS_DIVPD = 115,      /* 66 0f 5e /r  divpd */
+    SS_SQRTPS = 116,     /* 0f 51 /r     sqrtps xmm, xmm/m128 (aligned) */
+    SS_SQRTPD = 117,     /* 66 0f 51 /r  sqrtpd */
+    SS_SQRTSS = 118,     /* f3 0f 51 /r   sqrtss xmm, xmm/m32 */
+    SS_SQRTSD = 119,     /* f2 0f 51 /r   sqrtsd xmm, xmm/m64 */
+    /* min/max return the *second* operand when the comparison is false, which
+     * is what makes them return the source for a NaN operand and for +0/-0
+     * (SDM: "if both are 0.0, the second operand is returned"). */
+    SS_MINPS = 120,      /* 0f 5d /r     minps xmm, xmm/m128 (aligned) */
+    SS_MINPD = 121,      /* 66 0f 5d /r  minpd */
+    SS_MINSS = 122,      /* f3 0f 5d /r   minss xmm, xmm/m32 */
+    SS_MINSD = 123,      /* f2 0f 5d /r   minsd xmm, xmm/m64 */
+    SS_MAXPS = 124,      /* 0f 5f /r     maxps xmm, xmm/m128 (aligned) */
+    SS_MAXPD = 125,      /* 66 0f 5f /r  maxpd */
+    SS_MAXSS = 126,      /* f3 0f 5f /r   maxss xmm, xmm/m32 */
+    SS_MAXSD = 127,      /* f2 0f 5f /r   maxsd xmm, xmm/m64 */
+    SS_SHUFPS = 128,     /* 0f c6 /r ib  shufps xmm, xmm/m128, imm8 */
 };
 
 /* Mandatory-prefix class of an SSE encoding. */
@@ -817,44 +886,36 @@ enum SsePref {
     SP_F2 = 3,
 };
 
-/* The x87 forms this decoder recognises. As with SseOp the list starts from
- * what a survey of a real static binary (the 7.6 MiB uya-agent) found; it was
- * then extended with the arithmetic and conversion forms the same survey had
- * to *step over*, because refusing them costs a whole function in a
- * `--lift-all` image. Those extensions are marked "trap if run": the encoding
- * is decoded (and named) exactly, but the model has no exact 80-bit rounding
- * for it, so the lifter emits a deterministic trap at the instruction's own
- * guest address instead of a silent approximation. Every x87 encoding outside
- * this enum is still refused *by name* rather than decoded as a neighbour.
+/* The x87 forms this decoder models. As with SseOp the list is exactly what a
+ * survey of a real static binary (the 7.6 MiB uya-agent) found, plus nothing:
+ * every entry below occurs in that binary, and every x87 encoding that does
+ * not occur is refused *by name* rather than decoded as a neighbour. The
+ * survey found no x87 arithmetic at all -- no fadd/fsub/fmul/fdiv, no
+ * frndint, no fild/fistp, no fcom -- so none is implemented: that is the
+ * honest boundary, because the alternative is a floating-point approximation
+ * whose rounding nobody can verify.
  *
  * Where the operand lives (fields of `struct Insn`):
  *   ST(i) forms     aux = K_IMM holding i (0..7), because ST(i) is not a GPR
  *                   or an XMM register and must not look like one. dst/src
  *                   are K_NONE.
- *   memory forms    dst = K_MEM at the instruction's own access width: 2
- *                   (m16/m16int), 4 (m32/m32int), 8 (m64/m64int), 10 (m80) or,
- *                   for fxsave/fxrstor, 16 -- the chunk width their 512-byte
- *                   area is walked in, because Operand.size is a u8 and 512
- *                   does not fit. The lifter never derives those accesses from
- *                   this field.
- *   "trap if run"   the /digit (or, for the register groups, the whole ModRM
- *                   byte) goes into aux = K_IMM, so the lifter can name the
- *                   operation in the trap comment.
+ *   memory forms    dst = K_MEM at the instruction's own access width:
+ *                   2 (m16), 10 (m80) or, for fxsave/fxrstor, 16 -- the
+ *                   chunk width their 512-byte area is walked in, because
+ *                   Operand.size is a u8 and 512 does not fit. The lifter
+ *                   never derives those accesses from this field.
  *   fxsave/fxrstor  dst = K_MEM, see above. They are the same 0F AE group as
  *                   mfence and are modelled here because the state they save
  *                   is exactly the state this model carries.
  *
- * The implemented encodings, all verified against objdump on the surveyed
- * binary:
+ * The encodings, all verified against objdump on the surveyed binary:
  *   d9 c0+i   fld %st(i)        d9 c8+i   fxch %st(i)
- *   d9 e0     fchs              d9 e1     fabs              d9 e5     fxam
- *   d9 ee     fldz
+ *   d9 e1     fabs              d9 e5     fxam
  *   d9 /4     fldenv m28        d9 /5     fldcw m16
  *   d9 /6     fnstenv m28       d9 /7     fnstcw m16
  *   db /5     fldt m80          db /7     fstpt m80
  *   db e8+i   fucomi %st(i)     dd d8+i   fstp %st(i)
  *   df e0     fnstsw %ax        df e8+i   fucomip %st(i)
- *   db f0+i   fcomi %st(i)      df f0+i   fcomip %st(i)
  *   0f ae /0  fxsave m512       0f ae /1  fxrstor m512
  *   9b        fwait (M_FWAIT) */
 enum X87Op {
@@ -877,12 +938,10 @@ enum X87Op {
     X87_FCHS = 16,      /* d9 e0    fchs: toggle the sign bit of ST(0) */
     X87_FIARITH_M32 = 17, /* da /0../7 fiadd/fimul/... m32int (trap if run) */
     X87_FLDZ = 18,      /* d9 ee    fldz: push +0.0 */
-    X87_M64_MEM = 19,   /* dd /0,/2,/3 fld/fst/fstp m64 (trap if run) */
-    X87_ARITH_REG = 20, /* d8/dc/da/de mod=3 register arithmetic (trap if run) */
-    X87_INT_MEM = 21,   /* integer load/store: db /0../3 m32int, dd /1 m64int,
-                         * df /0../3 m16int, df /5,/7 m64int (trap if run) */
-    X87_FPARITH_MEM = 22, /* d8 /0../7 m32fp and dc /0../7 m64fp arithmetic
-                           * (trap if run) */
+    X87_M64_MEM = 19,   /* dd /0../3 fld/fst/fstp m64 (trap if run) */
+    X87_ARITH_REG = 20, /* da/de mod=3 faddp/fmulp/... (trap if run) */
+    X87_INT_MEM = 21,   /* db /0../3, df /4../7 integer load/store (trap if run) */
+    X87_FPARITH_MEM = 22, /* d8/dc /0../7 floating arithmetic m32fp (trap if run) */
     /* fcomi/fcomip, appended for the same reason as every block above.
      *
      * Decoded apart from fucomi/fucomip because the two encodings differ
@@ -894,6 +953,26 @@ enum X87Op {
      * pops for the `db` spelling; the `df` spellings pop. */
     X87_FCOMI = 23,     /* db f0+i  fcomi %st(i),%st */
     X87_FCOMIP = 24,    /* df f0+i  fcomip %st(i),%st */
+    /* The dynamic-musl (Alpine) lift needed two more x87 forms. fld1/fldl2t/
+     * fldl2e/fldpi/fldlg2/fldln2 each push one exact 80-bit constant, so they
+     * are modelled exactly (aux = 0..5 selects the constant); the d9 f0..ff
+     * transcendental group decodes exactly (aux keeps the whole ModRM byte)
+     * but lowers to an explicit trap, like the x87 arithmetic forms above. */
+    X87_FLDCONST = 25,  /* d9 e8..ed  fld1/fldl2t/fldl2e/fldpi/fldlg2/fldln2 */
+    X87_TRANS_REG = 26, /* d9 f0..ff  f2xm1/fyl2x/fsqrt/fsin/... (trap if run) */
+    /* The fenv forms musl's feclearexcept/fesetenv call directly. Both are
+     * exact in this model: FNCLEX clears the six exception flags plus SF/ES
+     * and leaves C0-C3/TOP/B alone; FNINIT restores the architectural reset
+     * state (CW 0x037f, SW 0, empty tag word). */
+    X87_FNCLEX = 27,    /* db e2      fnclex: clear PE/UE/OE/ZE/DE/IE/SF/ES */
+    X87_FNINIT = 28,    /* db e3      fninit: reset CW/SW/TW */
+    X87_M32_MEM = 29,   /* d9 /0,/2,/3 fld/fst/fstp m32 (trap if run) */
+    /* The conditional moves move ST(i) into ST(0) when an EFLAGS condition
+     * holds. They are pure copies -- no rounding, no x87 flag -- so they are
+     * modelled exactly; `aux` keeps the ModRM byte, whose low three bits select
+     * ST(i) and whose digit selects the condition. */
+    X87_FCMOV_IF = 30,  /* da c0..df  fcmovb / fcmove / fcmovbe / fcmovu */
+    X87_FCMOV_IFNOT = 31, /* db c0..df  fcmovnb / fcmovne / fcmovnbe / fcmovnu */
 };
 
 /* Operand form. `K_REL` is a control-flow target already resolved to an

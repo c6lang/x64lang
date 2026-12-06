@@ -291,6 +291,23 @@ static void!error lf_prescan_module(Prog *p, LiftMod *m)
         }
         try lf_decode_function(p, m, f);
         try lf_fill_fixups(p, m, f, used);
+        /* The SSE square root (0f 51) is the one instruction whose lowering
+         * needs an intrinsic the module does not otherwise declare, so record
+         * whether this image contains one. lf_emit_globals reads the flag and
+         * emits the four @llvm.sqrt declarations only then, which keeps a
+         * program without 0f 51 byte-identical to the artifact it had before
+         * the SSE FP family was modelled. */
+        u32 sq = 0;
+        while (sq < p->l->ninsn) {
+            Insn *sqin = &p->l->insns[sq];
+            if (sqin->mnem == M_SSE
+                    && (sqin->sse_op == (u8)x64.decode.SS_SQRTPS
+                        || sqin->sse_op == (u8)x64.decode.SS_SQRTPD
+                        || sqin->sse_op == (u8)x64.decode.SS_SQRTSS
+                        || sqin->sse_op == (u8)x64.decode.SS_SQRTSD))
+                p->uses_sqrt = 1;
+            sq++;
+        }
         /* The pre-scan already has the function decoded, so the block leaders
          * are marked here and recorded for the dispatcher. An indirect branch
          * may name any leader of any lifted function (jump tables point inside

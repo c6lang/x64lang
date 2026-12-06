@@ -1,0 +1,533 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/wasm/module.c6 — assemble the direct-backend wasm32 module. */
+/* x64.wasm.module: one ELF program -> one wasm32 module, emitted directly.
+ *
+ * This is the D1 vertical slice of docs/x64lang-wasm-backend.md: the smallest
+ * runnable artifact of the direct backend, for the `hello` fixture only. The
+ * chain is
+ *
+ *   ELF (x64.elf) -> executable section -> x64.decode's blocks (this file)
+ *                 -> x64.wasm.lower (one x86 instruction -> wasm ops)
+ *                 -> x64.wasm.encode (sections, bodies, LEB128)
+ *
+ * and nothing in it runs clang, binaryen or wabt: the artifact is a pure
+ * function of the input bytes.
+ *
+ * Guest ABI of the emitted module (the parts a host sees):
+ *
+ *   import   linux.syscall : (i64 x7) -> i64     -- the IR chain's one import
+ *                                                    under --linux-abi
+ *   export   memory                              -- the guest address space
+ *   export   _start   : () -> ()                 -- the guest ELF entry
+ *   start    __w_start                           -- calls _start at
+ *                                                    instantiation
+ *   memory   453 pages (W_GUEST_PAGES), the size the IR chain's
+ *            build/hello.wasm declares for the M2 runtime at -Oz
+ *   data     one active segment per PT_LOAD, at the segment's own vaddr
+ *
+ * Guest addresses map 1:1 onto linear-memory offsets (v1 policy): a guest
+ * `lea rsi,[rip+0xff4]` naming 0x402000 addresses linear-memory offset
+ * 0x402000, which is where the .rodata data segment put the bytes. That is why
+ * the emitted module needs no soft-MMU translation at all.
+ *
+ * v1 refusals (explicit errors, never a silent wrong artifact): a program whose
+ * entry lives in a non-ET_EXEC image, a function that is not straight-line
+ * (more than one block), and any instruction outside x64.wasm.lower's subset.
+ */
+module x64.wasm.module;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import x64.types;
+import x64.diag;
+import x64.elf;
+import x64.decode;
+import x64.wasm.encode;
+import x64.wasm.lower;
+
+enum Error {
+    OK = 0,
+    SHAPE = 1,
+    RANGE = 2,
+    OOM = 3,
+    IO = 4,
+};
+
+/* Module geometry. */
+enum WConst {
+    /* Initial linear-memory size in 64 KiB pages. The IR chain's
+     * build/hello.wasm (scripts/build-wasm.sh --linux-abi) declares 453 pages
+     * = 29,687,808 B: wasm-ld's number for the M2 runtime's static state at
+     * -Oz. The direct module declares the same size so a host that reads
+     * memory.size() -- or the guest itself -- sees the same address space. The
+     * module's own image only needs 65 pages (its last PT_LOAD ends at
+     * 0x403000), so this is a policy constant, not a computed minimum;
+     * wm_build refuses an image that does not fit instead of growing it. */
+    W_GUEST_PAGES = 453,
+    /* Guest stack top: the top of that memory, 16-byte aligned. The IR chain
+     * puts the guest stack at guest 0x7fffff810000 through the soft MMU, which
+     * does not fit identity mapping in a 4 GiB wasm32 address space; v1 keeps
+     * the stack inside the module's own memory instead. The `hello` entry never
+     * touches rsp, so this is a defined value rather than an observable one. */
+    W_STACK_TOP_BIAS = 16,
+    /* SHF_EXECINSTR, from the ELF gABI: the only sections that carry code. */
+    W_SHF_EXEC = 0x4,
+    /* SHT_PROGBITS. */
+    W_SHT_PROGBITS = 1,
+};
+
+struct WDirectStats {
+    u32 funcs;      /* emitted wasm functions (the guest entry + the wrapper) */
+    u32 blocks;     /* wasm blocks in the guest entry */
+    u32 insns;      /* x86 instructions lowered */
+    u32 syscalls;   /* of which syscall */
+    u64 bytes;      /* module size */
+};
+
+static u64 wm_stack_top(void)
+{
+    return (u64)W_GUEST_PAGES * 65536ull - (u64)W_STACK_TOP_BIAS;
+}
+
+/* The executable section that contains `addr`, or 0. Not x64.elf.text_section:
+ * a sized entry may live in .init/.fini and a direct module must name the
+ * section its bytes are really in. */
+static Section *wm_exec_section_at(Elf *e, u64 addr)
+{
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *s = &e->secs[i];
+        if (s->type == (u32)W_SHT_PROGBITS && (s->flags & (u64)W_SHF_EXEC) != 0
+                && addr >= s->addr && addr < s->addr + s->size
+                && x64.elf.has_bytes(e, s))
+            return s;
+        i++;
+    }
+    return 0;
+}
+
+/* Size of the function that starts at `addr`: its own STT_FUNC symbol when the
+ * image carries one (hello's `_start` is 34 bytes), else the rest of its
+ * executable section. Zero-sized symbols are the "runs to the end of the
+ * section" case the lifter also has to handle. */
+static u64 wm_func_size(Elf *e, u64 addr, u64 limit)
+{
+    u32 i = 0;
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        if (s->type == (u8)x64.elf.STT_FUNC && s->value == addr && s->size != 0) {
+            if (s->size > limit)
+                return limit;
+            return s->size;
+        }
+        i++;
+    }
+    return limit;
+}
+
+/* Fill the lowering's decode-independent instruction view from the decoder's
+ * Insn. One field copy per field a lowering may read, in one place: the two
+ * structs are the only coupling between x64.decode and x64.wasm.lower. */
+static void wm_view_op(Operand *in, WOperand *out)
+{
+    out->kind = in->kind;
+    out->size = in->size;
+    out->reg = in->reg;
+    out->index = in->index;
+    out->scale = in->scale;
+    out->file = in->file;
+    out->high = in->high;
+    out->rip = in->rip;
+    out->disp = in->disp;
+    out->imm = in->imm;
+}
+
+static void wm_view(Insn *in, WInsn *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->addr = in->addr;
+    out->len = in->len;
+    out->mnem = in->mnem;
+    out->seg = in->seg;
+    out->addr32 = in->addr32;
+    out->raw = in->raw;
+    wm_view_op(&in->dst, &out->dst);
+    wm_view_op(&in->src, &out->src);
+    wm_view_op(&in->aux, &out->aux);
+}
+
+/* Leaders, by the rule the lifter uses (src/x64/lift/scan.c6): the function
+ * entry, every direct branch target, and the instruction after a branch or a
+ * return (its fall-through). Leaders[0] is always set. A branch target that is
+ * not an instruction boundary of this function is a shape error: guessing
+ * would emit a body whose blocks do not match the guest's control flow. */
+static u32!error wm_mark_leaders(Insn *insns, u32 n, bool *leaders)
+{
+    u32 blocks = 1;
+    leaders[0] = 1;
+    u32 i = 0;
+    while (i < n) {
+        Insn *ins = &insns[i];
+        bool flow = 0;
+        if (ins->mnem == (int)M_JCC || ins->mnem == (int)M_JMP) {
+            if (ins->dst.kind != (int)K_REL)
+                return err(SHAPE, "control-flow instruction without a resolved target");
+            u32 k = 0;
+            bool found = 0;
+            while (k < n) {
+                if (insns[k].addr == (u64)ins->dst.disp) {
+                    found = 1;
+                    break;
+                }
+                k++;
+            }
+            if (!found)
+                return err(SHAPE, "branch target is not an instruction of this function");
+            if (leaders[k] == 0) {
+                leaders[k] = 1;
+                blocks++;
+            }
+            flow = 1;
+        } else if (ins->mnem == (int)M_RET || ins->mnem == (int)M_RET_IMM) {
+            flow = 1;
+        }
+        if (flow && i + 1 < n && leaders[i + 1] == 0) {
+            leaders[i + 1] = 1;
+            blocks++;
+        }
+        i++;
+    }
+    return blocks;
+}
+
+/* Emit the guest entry function's body: the entry-state prologue, one lower
+ * call per instruction, and the honest "fell off the end" trap the IR chain
+ * emits (reason 1 at the address past the last instruction). */
+static void!error wm_body_entry(WModule *m, WLower *l, Insn *insns, u32 n,
+                               u64 entry, u64 rsp_top)
+{
+    WLocal locs[1] = {0};
+    u32 nl = 0;
+    wl_local_groups(locs, &nl);
+    try w_begin_body(m, 1, locs, nl);
+    try wl_prologue(m, entry, rsp_top);
+    u32 i = 0;
+    while (i < n) {
+        WInsn vi = {0};
+        wm_view(&insns[i], &vi);
+        try wl_insn(l, m, &vi);
+        i++;
+    }
+    /* Nothing in v1 returns from a lifted function (frame/ret lowering is
+     * D2): if the block's last instruction did not trap, the guest fell off
+     * the end, which is the IR chain's reason-1 trap. */
+    try w_op_unreachable(m);
+    try w_end_body(m);
+    return 0;
+}
+
+/* The start-section wrapper. A wasm start function is ()->(), and it must
+ * *call* the guest entry rather than be it: keeping them separate leaves the
+ * exported `_start` with its own prologue, so a host that calls it explicitly
+ * gets the same entry state, and the start path is a single `call`. */
+static void!error wm_body_wrapper(WModule *m, u32 entry_fn)
+{
+    try w_begin_body(m, 2, 0, 0);
+    try w_op_call(m, entry_fn);
+    try w_end_body(m);
+    return 0;
+}
+
+/* ---- the testable core -------------------------------------------------- */
+
+/* Build a module for one straight-line code blob. `code` is the function's
+ * bytes as they appear in the ELF, at guest address `entry`. No data segment is
+ * emitted: this shape exists so the unit tests can drive the whole pipeline
+ * from hand-written instruction bytes. */
+void!error wm_build_code(WModule *m, u8[:] code, u64 entry, WDirectStats *st)
+{
+    Insn *insns = calloc((usize)code.len + 1, sizeof(Insn));
+    if (insns == 0)
+        return err(OOM, "out of memory for the decode buffer");
+    defer free(insns);
+    bool *leaders = calloc((usize)code.len + 1, sizeof(bool));
+    if (leaders == 0)
+        return err(OOM, "out of memory for the block leaders");
+    defer free(leaders);
+    /* Decode the whole extent. Every instruction is at least one byte, so the
+     * blob's length bounds the count; decoding stops on a decode error with
+     * the decoder's own message. */
+    u32 n = 0;
+    u64 pos = 0;
+    while (pos < code.len) {
+        Insn *ins = &insns[n];
+        ins->fixup = 0xffffffff;
+        decode(code, pos, entry + pos, ins) catch ex {
+            return err(SHAPE, ex.msg == 0 ? "decode failed" : ex.msg);
+        };
+        if (ins->len == 0 || (u64)ins->len > code.len - pos)
+            return err(SHAPE, "instruction crosses the end of the function");
+        n++;
+        pos += (u64)ins->len;
+    }
+    if (n == 0)
+        return err(SHAPE, "the entry function has no instructions");
+    u32 blocks = wm_mark_leaders(insns, n, leaders) catch ex {
+        return err(ex.id, ex.msg);
+    };
+    if (blocks != 1)
+        return err(SHAPE, "function is not straight-line: the D1 subset needs exactly one block");
+    st->blocks = blocks;
+
+    /* Function index space: 0 is the imported linux.syscall, 1 the guest
+     * entry, 2 the start wrapper. */
+    u8 sysargs[7] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    u32 sys_ty = try w_type(m, sysargs, 7, WT_I64);
+    u32 sys_imp = try w_import(m, "linux", "syscall", sys_ty);
+    u32 void_ty = try w_type(m, 0, 0, WT_VOID);
+    u32 entry_fn = try w_func(m, void_ty);
+    u32 wrapper_fn = try w_func(m, void_ty);
+    try w_memory(m, (u32)W_GUEST_PAGES, 0, 0);
+    try w_export(m, "memory", WK_MEM, 0);
+    try w_export(m, "_start", WK_FUNC, entry_fn);
+    try w_name_func(m, entry_fn, "_start");
+    try w_name_func(m, wrapper_fn, "__w_start");
+    WLower l = {0};
+    wl_init(&l, sys_imp);
+    try wm_body_entry(m, &l, insns, n, entry, wm_stack_top());
+    try wm_body_wrapper(m, entry_fn);
+    try w_start(m, wrapper_fn);
+    st->funcs = 2;
+    st->insns = l.insns;
+    st->syscalls = l.syscalls;
+    return 0;
+}
+
+/* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
+ * zero-filled tail (p_memsz > p_filesz) needs no bytes: linear memory starts
+ * zeroed, and a data segment only writes what the file actually carries. */
+static void!error wm_data_image(WModule *m, Elf *e)
+{
+    u64 limit = (u64)W_GUEST_PAGES * 65536ull;
+    u32 i = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        if (s->type == (u32)x64.elf.PT_LOAD && s->filesz != 0) {
+            if (s->vaddr >= limit || s->filesz > limit - s->vaddr)
+                return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
+            u8[:] bytes = {e->raw + s->off, s->filesz};
+            try w_data(m, s->vaddr, bytes);
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* ---- the ELF entry point ------------------------------------------------ */
+
+/* ELF -> wasm. v1 takes one ET_EXEC image (a static non-PIE program such as the
+ * fixtures): identity mapping needs absolute guest addresses, which is exactly
+ * what ET_EXEC provides and what a PIE image would only get after the linker's
+ * base assignment (D2/D3)).
+ *
+ * The artifact leaves through *out rather than the return type: c6c 0.6.7
+ * miscompiles `try` inside a struct-returning `T!error` function (the error path
+ * writes through a garbage pointer), and every refusal below is reachable. */
+int!error wm_build(Elf *e, WDirectStats *st, WBytes *out)
+{
+    if (e->type != (u16)x64.elf.ET_EXEC)
+        return err(SHAPE, "the direct backend v1 lowers ET_EXEC images only");
+    Section *sec = wm_exec_section_at(e, e->entry);
+    if (sec == 0)
+        return err(SHAPE, "the ELF entry point is outside every executable section");
+    u64 off = e->entry - sec->addr;
+    u64 size = wm_func_size(e, e->entry, sec->size - off);
+    u8[:] all = x64.elf.bytes_of(e, sec);
+    if (size == 0 || off > all.len || size > all.len - off)
+        return err(RANGE, "the entry function does not fit its executable section");
+    u8[:] code = {all.data + off, size};
+
+    WModule m = {0};
+    w_module_new(&m);
+    defer w_module_free(&m);
+    try wm_build_code(&m, code, e->entry, st);
+    try wm_data_image(&m, e);
+    WBytes wasm = {0};
+    try w_finish_module(&m, &wasm);
+    WStats ws = {0};
+    w_validate_stats(&m, &ws) catch ex {
+        return err(SHAPE, "the emitted module failed its own validation");
+    };
+    st->bytes = wasm.len;
+    (void)ws;
+    /* Hand the caller a buffer it owns: the module and its section buffers are
+     * released on return, the artifact is not. */
+    u8 *copy = malloc((usize)wasm.len);
+    if (copy == 0)
+        return err(OOM, "out of memory copying the module");
+    memcpy(copy, wasm.data, (usize)wasm.len);
+    out->data = copy;
+    out->len = wasm.len;
+    return 0;
+}
+
+void wm_free(WBytes wasm)
+{
+    free(wasm.data);
+}
+
+/* ---- unit tests --------------------------------------------------------- */
+
+/* The `hello` fixture's .text bytes (34 bytes at 0x401000, gcc -nostdlib
+ * -static -no-pie -O1). Writing them out instead of reading build/fixtures/hello
+ * keeps this test runnable without a compiled fixture. */
+static u8[:] t_hello_code(void)
+{
+    static u8 code[34] = {
+        0xb8, 0x01, 0x00, 0x00, 0x00,                    /* mov eax,1        */
+        0x48, 0x8d, 0x35, 0xf4, 0x0f, 0x00, 0x00,        /* lea rsi,[rip+ff4] */
+        0xba, 0x1b, 0x00, 0x00, 0x00,                    /* mov edx,0x1b     */
+        0x48, 0x89, 0xc7,                                /* mov rdi,rax      */
+        0x0f, 0x05,                                      /* syscall          */
+        0xb8, 0x3c, 0x00, 0x00, 0x00,                    /* mov eax,0x3c     */
+        0xbf, 0x00, 0x00, 0x00, 0x00,                    /* mov edi,0        */
+        0x0f, 0x05,                                      /* syscall          */
+    };
+    static u8[:] view = {code, 34};
+    view.data = code;
+    view.len = 34;
+    return view;
+}
+
+test "hello 的直出模块有正确的分节与统计" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WDirectStats st = {0};
+    wm_build_code(&m, t_hello_code(), 0x401000, &st) catch ex {
+        return err(1, "wm_build_code rejected the hello text");
+    };
+    if (st.blocks != 1)
+        return err(2, "hello must be one block");
+    if (st.insns != 8)
+        return err(3, "hello must lower eight instructions");
+    if (st.syscalls != 2)
+        return err(4, "hello must lower two syscalls");
+    if (st.funcs != 2)
+        return err(5, "the module must declare the entry and the wrapper");
+    WBytes wasm = {0};
+    w_finish_module(&m, &wasm) catch ex {
+        return err(6, "w_finish_module failed");
+    };
+    if (wasm.len < 8 || wasm.data[0] != 0 || wasm.data[1] != 'a')
+        return err(7, "wasm magic");
+    WStats ws = {0};
+    w_validate_stats(&m, &ws) catch ex {
+        return err(8, "the emitted module failed validation");
+    };
+    if (ws.funcs != 2 || ws.bodies != 2 || ws.imports != 1)
+        return err(9, "two functions, two bodies, one import");
+    if (ws.exports != 2)
+        return err(10, "memory and _start must be exported");
+    if (ws.start_bytes == 0)
+        return err(11, "the module must have a start section");
+    if (ws.memory_bytes == 0)
+        return err(12, "the module must declare its memory");
+    return 0;
+}
+
+/* wm_build_code refused this blob? The catch body must end with return/err in
+ * c6, so the "expected failure" helper lives here rather than inline. */
+static bool t_refused(u8[:] blob)
+{
+    WModule m = {0};
+    WDirectStats st = {0};
+    wm_build_code(&m, blob, 0x401000, &st) catch ex {
+        w_module_free(&m);
+        return 1;
+    };
+    w_module_free(&m);
+    return 0;
+}
+
+test "多块函数与子集外指令都是显式错误" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WDirectStats st = {0};
+    /* `je +0` makes the fall-through its own block: two blocks, which D1
+     * refuses by design rather than mis-lowering. */
+    u8 jcc[4] = {0x74, 0x00, 0x90, 0xc3};
+    u8[:] jcc_blob = {jcc, 4};
+    if (!t_refused(jcc_blob))
+        return err(1, "a two-block function must be refused in D1");
+    /* `add %rcx,%rax` is outside the v1 subset: the error must name it. */
+    u8 add[3] = {0x48, 0x01, 0xc8};
+    u8[:] add_blob = {add, 3};
+    if (!t_refused(add_blob))
+        return err(2, "an out-of-subset instruction must be refused");
+    /* A blob of one `syscall` is accepted and counted: hello's second half. */
+    u8 one[2] = {0x0f, 0x05};
+    u8[:] one_blob = {one, 2};
+    wm_build_code(&m, one_blob, 0x401000, &st) catch ex {
+        return err(3, "a bare syscall must lower");
+    };
+    if (st.insns != 1 || st.syscalls != 1)
+        return err(4, "the bare syscall must be counted");
+    return 0;
+}
+
+test "内存页数与 IR 链的 hello.wasm 一致" {
+    if (W_GUEST_PAGES != 453)
+        return err(1, "the IR chain's hello.wasm declares 453 memory pages");
+    u64 top = wm_stack_top();
+    if (top != (u64)W_GUEST_PAGES * 65536ull - 16)
+        return err(2, "the guest stack top must sit at the top of the memory");
+    if (top % 16 != 0)
+        return err(3, "the guest stack top must stay 16-byte aligned");
+    if (top >= (u64)W_GUEST_PAGES * 65536ull)
+        return err(4, "the guest stack must stay inside the module's memory");
+    return 0;
+}
+test "lower 的指令视图与 decode 的枚举一致" {
+    /* x64.wasm.lower carries its own copies of the enum values it needs so it
+     * can be tested without the decoder. Those numbers must mirror
+     * x64.decode/x64.types exactly: a renumbering on either side would silently
+     * turn one instruction into another, which no byte-level test downstream
+     * would catch.
+     */
+    if ((int)WKO_NONE != (int)K_NONE || (int)WKO_REG != (int)K_REG
+            || (int)WKO_IMM != (int)K_IMM || (int)WKO_MEM != (int)K_MEM
+            || (int)WKO_REL != (int)K_REL)
+        return err(1, "operand kinds must mirror x64.decode.Kind");
+    if ((int)WK_REG_NONE != (int)REG_NONE)
+        return err(2, "the no-register sentinel must mirror x64.types.REG_NONE");
+    if ((int)WK_RAX != (int)RAX || (int)WK_RSP != (int)RSP || (int)WK_RBP != (int)RBP
+            || (int)WK_R10 != (int)R10 || (int)WK_R15 != (int)R15)
+        return err(3, "GPR numbers must mirror x64.types.Reg");
+    if (WM_MOV != M_MOV || WM_LEA != M_LEA || WM_SYSCALL != M_SYSCALL
+            || WM_JCC != M_JCC || WM_JMP != M_JMP || WM_RET != M_RET
+            || WM_NOP != M_NOP || WM_MOVZX != M_MOVZX || WM_MOVSX != M_MOVSX
+            || WM_MOVSXD != M_MOVSXD || WM_UD2 != M_UD2 || WM_INT3 != M_INT3
+            || WM_ADD != M_ADD || WM_SSE != M_SSE || WM_CMC != M_CMC)
+        return err(4, "mnemonics must mirror x64.decode.Mnem");
+    /* And the view really round-trips the fields the lowering reads. */
+    Insn in = {0};
+    in.addr = 0x401005; in.len = 7; in.mnem = M_LEA; in.seg = 1; in.addr32 = 1;
+    in.dst.kind = (int)K_REG; in.dst.size = 8; in.dst.reg = RSI;
+    in.src.kind = (int)K_MEM; in.src.size = 8; in.src.reg = REG_NONE;
+    in.src.index = REG_NONE; in.src.scale = 1; in.src.rip = 1; in.src.disp = 0xff4;
+    u8 raw[1] = {0x48};
+    in.raw = (u8[:]){raw, 1};
+    WInsn out = {0};
+    wm_view(&in, &out);
+    if (out.addr != 0x401005 || out.len != 7 || out.mnem != M_LEA)
+        return err(5, "the view must carry addr/len/mnem");
+    if (out.dst.kind != (int)WKO_REG || out.dst.reg != WK_RSI || out.dst.size != 8)
+        return err(6, "the view must carry the destination operand");
+    if (out.src.kind != (int)WKO_MEM || out.src.rip != 1 || out.src.disp != 0xff4)
+        return err(7, "the view must carry the memory operand");
+    if (out.raw.len != 1 || out.raw.data[0] != 0x48 || out.seg != 1 || out.addr32 != 1)
+        return err(8, "the view must carry the raw bytes and prefixes");
+    return 0;
+}

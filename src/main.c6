@@ -27,8 +27,18 @@ import x64.ir;
 import x64.machine;
 import x64.link;
 import x64.lift;
+import x64.wasm.module;
 
 #define X64LANG_VERSION "0.4.0-m3"
+
+/* Which code generator runs. BACKEND_IR is the LLVM-IR path every existing
+ * artifact comes from; BACKEND_DIRECT is the D1 direct wasm32 emitter
+ * (docs/x64lang-wasm-backend.md), selected with --backend=direct. The default
+ * is 0 so an absent flag keeps the IR path and its bytes unchanged. */
+enum Backend {
+    BACKEND_IR = 0,
+    BACKEND_DIRECT = 1,
+};
 
 /* Parsed command line. The arrays use the linker's own limits, so a longer
  * option list fails with a usage error instead of overflowing a buffer. */
@@ -60,6 +70,8 @@ struct Cli {
      * unused by the code generator. */
     u64 table_base;
     bool table_base_set;
+    /* Code generator: BACKEND_IR (the default) or BACKEND_DIRECT. */
+    u8 backend;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
     bool no_cache;
@@ -85,6 +97,9 @@ static void usage(void)
     printf("                   undefined symbols and missing DT_NEEDED become explicit\n");
     printf("                   import rows for a runtime loader instead of hard errors, and\n");
     printf("                   the IR carries the module metadata a loader consumes\n");
+    printf("  --backend=<ir|direct>  code generator: ir (default, LLVM IR) or direct\n");
+    printf("                   (the D1 direct wasm32 emitter; -o names the .wasm and\n");
+    printf("                   --stats prints a backend=direct line)\n");
     printf("  --soft-mmu       emit the opt-in software-MMU access path (requires a\n");
     printf("                   runtime built with -DX64_SOFT_MMU=1)\n");
     printf("  --rtld           emit the runtime-loader dispatch path: publish this\n");
@@ -399,6 +414,29 @@ static int parse_args(int argc, char **argv, Cli *c)
             }
             c->table_base_set = 1;
             i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--backend") == 0 || strncmp(arg, "--backend=", 10) == 0) {
+            const char *value = 0;
+            if (arg[9] == '=') {
+                value = arg + 10;
+                i++;
+            } else {
+                int rc = need_arg(argc, i, "--backend", "ir or direct");
+                if (rc != 0)
+                    return rc;
+                value = argv[i + 1];
+                i += 2;
+            }
+            if (strcmp(value, "ir") == 0) {
+                c->backend = BACKEND_IR;
+            } else if (strcmp(value, "direct") == 0) {
+                c->backend = BACKEND_DIRECT;
+            } else {
+                fprintf(stderr,
+                        "x64lang: --backend takes 'ir' or 'direct', got '%s'\n", value);
+                return 2;
+            }
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
@@ -1108,12 +1146,65 @@ static int write_ir_path(const char *path, const char *p, u64 len)
     return 0;
 }
 
+/* --backend=direct: ELF -> wasm32, with no LLVM IR and no clang in the path.
+ *
+ * The direct backend has its own artifact (a .wasm, not a .ll) and its own
+ * scope: the D1 vertical slice emits one ET_EXEC program's entry function. Every
+ * option that only means something to the IR path is refused by name here
+ * instead of being silently ignored, so a command line can never look like it
+ * asked for something the emitted module does not do.
+ */
+static int run_direct(Cli *c, Elf *e)
+{
+    if (c->output == 0)
+        return cli_error("-o <out.wasm> is required with --backend=direct");
+    if (c->dump_ir || c->dump)
+        return cli_error("--dump-ir/--dump-symbols describe the LLVM IR path");
+    if (c->nlibs != 0 || c->nlib_paths != 0)
+        return cli_error("--lib/--lib-path belong to the IR path's program model (D3)");
+    if (c->module || c->rtld || c->table_base_set)
+        return cli_error("--module/--rtld/--table-base describe IR loader metadata (D3)");
+    if (c->soft_mmu)
+        return cli_error("--soft-mmu only exists on the IR path; the direct backend maps guest addresses 1:1 (D5)");
+    if (c->cache_dir != 0 || c->no_cache)
+        return cli_error("the lift cache stores LLVM IR, not wasm");
+    if (c->lift_all)
+        return cli_error("--lift-all lifts unreachable functions; D1 emits the entry function only");
+    WDirectStats st = {0};
+    u8[:] wasm = {0};
+    wm_build(e, &st, &wasm) catch ex {
+        return fail_input(c->input, "cannot emit wasm directly", ex.msg);
+    };
+    defer wm_free(wasm);
+    if (write_ir_path(c->output, (const char *)wasm.data, wasm.len) != 0)
+        return 1;
+    fprintf(stderr, "x64lang: wrote %s (%llu bytes of wasm)\n", c->output,
+            (unsigned long long)wasm.len);
+    if (c->stats) {
+        /* The direct backend's stats line is its own: the IR line's fields
+         * (functions/instructions/syscalls/traps/...) describe the lifted IR,
+         * and none of them would be true of this artifact. The required
+         * backend=direct marker is the first field. */
+        fprintf(stderr,
+                "x64lang: stats backend=direct funcs=%u blocks=%u instructions=%u "
+                "syscalls=%u bytes=%llu\n",
+                (unsigned)st.funcs, (unsigned)st.blocks, (unsigned)st.insns,
+                (unsigned)st.syscalls, (unsigned long long)st.bytes);
+    }
+    return 0;
+}
+
 static int run(Cli *c)
 {
     Elf e = {0};
     if (load_elf(&e, c->input) != 0)
         return 1;
     defer x64.elf.release(&e);
+    /* The direct backend shares the ELF reader and nothing else: it does not
+     * link, lift or cache, so it branches off before any of that state exists.
+     * An absent --backend keeps BACKEND_IR and the bytes it always wrote. */
+    if (c->backend == BACKEND_DIRECT)
+        return run_direct(c, &e);
 
     Linker lk = {0};
     x64.link.link_init(&lk);

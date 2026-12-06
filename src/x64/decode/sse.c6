@@ -169,6 +169,35 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
             out->sse_op = SS_PREFETCH;
             return 1;
         }
+    case 0x14:
+    case 0x15: {
+        /* 66 0f 14 / 66 0f 15: unpcklpd / unpckhpd. dst.q0 <- dst.q0, src.q0
+         * and dst.q1 <- dst.q1, src.q1 respectively -- the same two-qword
+         * interleave as punpcklqdq/punpckhqdq (66 0f 6c/6d), and the same
+         * aligned m128 memory form (hardware probes a #GP on a misaligned
+         * operand), but a different encoding and a different mnemonic, so it
+         * keeps its own sse_op instead of being decoded as its neighbour.
+         *
+         * Without 0x66 the same bytes are unpcklps/unpckhps (packed single,
+         * 0f 14/0f 15) -- the destination lanes would be dwords, not qwords,
+         * and the element type is single, so the prefix must not be dropped.
+         * F2/F3 spell nothing at all here (these two bytes have no SSE3
+         * form), so they stay refused too. */
+        if (px == SP_66) {
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            out->sse_op = op2 == 0x14 ? SS_UNPCKLPD : SS_UNPCKHPD;
+            return 1;
+        }
+        if (px == SP_NONE)
+            return err(OPCODE, diag.at_insn(op2 == 0x14
+                                            ? "0f 14 without 66 is unpcklps "
+                                              "(packed single) is not in this subset"
+                                            : "0f 15 without 66 is unpckhps "
+                                              "(packed single) is not in this subset",
+                                            out->addr, consumed(c)));
+        return 0;                       /* f2/f3 0f 14/15: #UD, not this insn */
+    }
     case 0x28:
     case 0x29: {
         /* 0f 28 / 0f 29: movaps (no prefix) and movapd (0x66). Both are the
@@ -239,6 +268,28 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         op_xmm(&out->src, reg);
         out->sse_op = SS_MOVQ_RM;
         return 1;
+    case 0xe6:
+        /* 66 0f e6 cvttpd2dq, f2 0f e6 cvtpd2dq and f3 0f e6 cvtdq2pd. The
+         * prefix is the opcode: the two pd -> dq forms read a full aligned
+         * m128 operand and write two dwords plus a zeroed high half, while
+         * cvtdq2pd reads only m64 (no alignment requirement, probed) and
+         * widens two dwords. Without a prefix the bytes are the MMX
+         * cvttpd2pi, which needs the MMX file this model does not have and is
+         * refused by name. */
+        if (px == SP_NONE)
+            return err(OPCODE, diag.at_insn("0f e6 without a prefix is the MMX "
+                                            "cvttpd2pi (#UD: no MMX file in this "
+                                            "model)", out->addr, consumed(c)));
+        if (px == SP_F3) {
+            try read_rm_xmm_or(c, rex, 8, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            out->sse_op = SS_CVTDQ2PD;
+            return 1;
+        }
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_66 ? SS_CVTTPD2DQ : SS_CVTPD2DQ;
+        return 1;
     case 0xe7:
         /* 66 0f e7: movntdq m128, xmm. A non-temporal store is still a store:
          * the caching hint is dropped, the bytes and the 16-byte alignment
@@ -271,6 +322,30 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         op_xmm(&out->dst, reg);
         out->sse_op = px == SP_66 ? SS_ANDPD : SS_ANDPS;
         return 1;
+    case 0x55:
+        /* andnps (0f 55) / andnpd (66 0f 55): dst <- ~dst & src, the packed
+         * float/double form of pandn (the destination is inverted, not the
+         * source) over 128 bits. No 0x66/F2/F3 selection beyond the two
+         * modelled spellings: F2/F3 are not andnps/andnpd under another
+         * prefix, so they fall back to the caller's hard error. The memory
+         * form is m128 and, like andps/andpd, requires 16-byte alignment. */
+        if (px == SP_F3 || px == SP_F2)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_66 ? SS_ANDNPD : SS_ANDNPS;
+        return 1;
+    case 0x56:
+        /* orps (0f 56) / orpd (66 0f 56): the packed bitwise OR with the same
+         * shape as andps/andpd above -- dst is also the first source, src is an
+         * XMM or the aligned 16-byte memory operand, and the whole register is
+         * written. F2/F3 are not orps/orpd under another prefix. */
+        if (px == SP_F3 || px == SP_F2)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_66 ? SS_ORPD : SS_ORPS;
+        return 1;
     case 0x57:
         /* xorps (0f 57) / xorpd (66 0f 57): a full 128-bit bitwise XOR whose
          * destination is also the first source. Both forms take an XMM or a
@@ -287,6 +362,23 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         out->sse_op = px == SP_66 ? SS_XORPD : SS_XORPS;
         return 1;
     /* ---- bitwise, compare, lanes ---------------------------------------- */
+    case 0xfa:
+        /* 66 0f fa: psubd, the dword lane subtract. It belongs to the packed
+         * integer family below but the same byte without 0x66 is the MMX
+         * psubd, which needs the MMX register file this model does not have;
+         * dropping the prefix would silently turn one instruction into
+         * another, so that spelling is refused by name (the #UD answer for a
+         * guest that reaches it). F2/F3 spell nothing. */
+        if (px == SP_NONE)
+            return err(OPCODE, diag.at_insn("0f fa without 66 is the MMX psubd "
+                                            "(#UD: no MMX file in this model)",
+                                            out->addr, consumed(c)));
+        if (px != SP_66)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = SS_PSUBD;
+        return 1;
     case 0xef:
     case 0xdb:
     case 0xdf:
@@ -365,14 +457,17 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         out->sse_op = px == SP_F2 ? SS_PSHUFLW : SS_PSHUFD;
         return 1;
     case 0xc6:
-        /* 66 0f c6: shufpd xmm, xmm/m128, imm8 (dst is also the first
-         * source: the mask picks one qword from each side). */
-        if (px != SP_66)
+        /* shufps (0f c6) and shufpd (66 0f c6): dst is also the first source
+         * and the imm8 picks each lane from either side -- two bits per lane
+         * for shufps, one for shufpd. Both are pure data movement, so the
+         * lowering shuffles the lanes as integers and no floating-point
+         * exception or rounding is involved. F2/F3 spell nothing. */
+        if (px == SP_F2 || px == SP_F3)
             return 0;
         try read_rm_xmm(c, rex, &out->src, &reg);
         op_xmm(&out->dst, reg);
         op_imm(&out->aux, try cur_byte(c), 1);
-        out->sse_op = SS_SHUFPD;
+        out->sse_op = px == SP_66 ? SS_SHUFPD : SS_SHUFPS;
         return 1;
     case 0x71:
     case 0x72: {
@@ -500,7 +595,78 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     case 0x58:
     case 0x59:
     case 0x5c:
-    case 0x5e:
+    case 0x5e: {
+        /* add/sub/mul/div in all four widths. F3/F2 select the scalar single
+         * and double forms (which preserve the upper bits of the destination);
+         * no prefix and 0x66 select the packed single and double forms (which
+         * write the whole register from an aligned m128 operand). Every one is
+         * an exact IEEE-754 operation on its lanes. */
+        if (px == SP_NONE || px == SP_66) {
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            if (px == SP_NONE)
+                out->sse_op = op2 == 0x58 ? SS_ADDPS : op2 == 0x59 ? SS_MULPS
+                               : op2 == 0x5c ? SS_SUBPS : SS_DIVPS;
+            else
+                out->sse_op = op2 == 0x58 ? SS_ADDPD : op2 == 0x59 ? SS_MULPD
+                               : op2 == 0x5c ? SS_SUBPD : SS_DIVPD;
+            return 1;
+        }
+        u8 msize = px == SP_F3 ? 4 : 8;
+        try read_rm_xmm_or(c, rex, msize, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        if (op2 == 0x58)
+            out->sse_op = px == SP_F3 ? SS_ADDSS : SS_ADDSD;
+        else if (op2 == 0x59)
+            out->sse_op = px == SP_F3 ? SS_MULSS : SS_MULSD;
+        else if (op2 == 0x5c)
+            out->sse_op = px == SP_F3 ? SS_SUBSS : SS_SUBSD;
+        else
+            out->sse_op = px == SP_F3 ? SS_DIVSS : SS_DIVSD;
+        return 1;
+    }
+    case 0x51: {
+        /* sqrtps (0f 51) / sqrtpd (66) / sqrtss (f3) / sqrtsd (f2). The
+         * square root is the one arithmetic operation that is exactly defined
+         * as correctly rounded, so llvm.sqrt is the exact lowering: no
+         * approximation is involved and the same value comes out on every
+         * backend. The scalar forms keep the destination's upper bits. */
+        if (px == SP_NONE || px == SP_66) {
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            out->sse_op = px == SP_66 ? SS_SQRTPD : SS_SQRTPS;
+            return 1;
+        }
+        try read_rm_xmm_or(c, rex, px == SP_F3 ? 4 : 8, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_F3 ? SS_SQRTSS : SS_SQRTSD;
+        return 1;
+    }
+    case 0x5d:
+    case 0x5f: {
+        /* minps/maxps (no prefix), minpd/maxpd (0x66), and the scalar
+         * minss/maxss (f3) / minsd/maxsd (f2) with the same operand widths as
+         * the arithmetic arm above. A compare plus a select reproduces the
+         * architectural rule that a false comparison takes the second operand,
+         * so NaN and +0/-0 come out exactly as the hardware defines them. */
+        bool ismax = op2 == 0x5f;
+        if (px == SP_NONE || px == SP_66) {
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            if (px == SP_NONE)
+                out->sse_op = ismax ? SS_MAXPS : SS_MINPS;
+            else
+                out->sse_op = ismax ? SS_MAXPD : SS_MINPD;
+            return 1;
+        }
+        try read_rm_xmm_or(c, rex, px == SP_F3 ? 4 : 8, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        if (px == SP_F3)
+            out->sse_op = ismax ? SS_MAXSS : SS_MINSS;
+        else
+            out->sse_op = ismax ? SS_MAXSD : SS_MINSD;
+        return 1;
+    }
     case 0x5a: {
         /* add/sub/mul/div and the two float-width conversions. All of them
          * read-modify-write the destination register: only the low 32 (ss) or
@@ -526,6 +692,26 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         out->sse_op = op;
         return 1;
     }
+    case 0xc2:
+        /* cmpps (0f c2) / cmppd (66) / cmpss (f3) / cmpsd (f2): compare each
+         * lane against the source with the relation named by imm8[2:0] and
+         * write an all-ones mask where it holds and all-zeros where it does
+         * not. The prefix is part of the opcode and also selects the operand
+         * width (4 bytes for the single forms, 8 for the double ones and the
+         * packed memory operand), never a guess from REX.W. imm8[7:3] are
+         * ignored by the legacy encodings, so they are carried verbatim in aux
+         * and masked by the lifter. */
+        {
+            u8 msize = px == SP_F3 ? 4 : px == SP_F2 ? 8 : 16;
+            u8 op = px == SP_NONE ? SS_CMPPS
+                    : px == SP_66 ? SS_CMPPD
+                    : px == SP_F3 ? SS_CMPSS : SS_CMPSD;
+            try read_rm_xmm_or(c, rex, msize, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            op_imm(&out->aux, try cur_byte(c), 1);
+            out->sse_op = op;
+            return 1;
+        }
     case 0x2a:
         /* cvtsi2ss / cvtsi2sd: a GPR or memory integer source, 32 bits, or 64
          * under REX.W. */
@@ -654,20 +840,12 @@ static void!error x87_refuse(Cur *c, u8 rex, const char *what)
  * while on a memory form REX.B/REX.X still extend the base/index as they do
  * everywhere else.
  *
- * Two tiers, both exact, neither one a guess:
- *   - implemented forms decode and have real lowering (the table in
- *     docs/semantics.md 2.12);
- *   - the arithmetic and conversion forms an image survey must be able to
- *     step over -- d8/dc memory arithmetic, da m32int, db/dd/df integer
- *     load/store, dd m64, and the d8/dc/da/de register groups -- decode to
- *     their own X87Op ("trap if run") even though the model has no exact
- *     80-bit rounding for them. Decoding them is what lets `--lift-all` finish
- *     the image instead of dropping the containing function; the lifter turns
- *     each one into a deterministic trap at the instruction's own address.
- * Every other encoding is refused by name; nothing falls through to a
- * neighbour. Nothing is ever approximated: a floating-point operation lowered
- * without an exact 80-bit rounding model would be a silent precision loss, not
- * a feature. */
+ * Every accepted encoding is spelled out and every other one is refused by
+ * name; nothing falls through to a neighbour. The refusals are the forms the
+ * survey of the 7.6 MiB uya-agent did not find -- in particular *all* x87
+ * arithmetic -- and they are refused rather than approximated, because a
+ * floating-point operation lowered without an exact 80-bit rounding model
+ * would be a silent precision loss, not a feature. */
 static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
 {
     u8 modrm = try cur_peek(c);
@@ -705,12 +883,61 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             return x87_refuse_tail(c, "x87 ftst/fxam-reserved (d9 e4/e6/e7) is not "
                                       "in this subset");
         if (op == 0xd9 && digit == 5) {
+            /* d9 e8..ee are the architectural constants: fld1, fldl2t, fldl2e,
+             * fldpi, fldlg2, fldln2 and fldz. Each pushes one exact 80-bit
+             * value, so the model carries them as constants rather than
+             * refusing them: the bit patterns are the architecture's, probed
+             * on the host by fstpt-ing each one (see docs/semantics.md
+             * "x87 常量加载"). st == 7 (d9 ef) is reserved. */
+            if (st <= 5) {
+                out->x87_op = X87_FLDCONST;
+                op_imm(&out->aux, st, 1);
+                return 0;
+            }
             if (st == 6) {
                 out->x87_op = X87_FLDZ;
                 return 0;
             }
-            return x87_refuse_tail(c, "x87 fld constant (d9 e8..ed: fld1/fldpi/...) is "
-                                      "not in this subset");
+            return x87_refuse_tail(c, "d9 ef (reserved x87 constant) is not an "
+                                      "instruction");
+        }
+        if (op == 0xd9 && (digit == 6 || digit == 7)) {
+            /* The d9 f0..ff group is the x87 transcendental/stack-arithmetic
+             * family: f2xm1 (f0), fyl2x (f1), fptan (f2), fpatan (f3), fxtract
+             * (f4), fprem1 (f5), fdecstp (f6), fincstp (f7), fprem (f8),
+             * fyl2xp1 (f9), fsqrt (fa), fsincos (fb), frndint (fc), fscale
+             * (fd), fsin (fe), fcos (ff). ModRM.reg is 6 for f0..f7 and 7 for
+             * f8..ff, so both /6 and /7 select the group. Every one of the arithmetic members
+             * needs a real 80-bit transcendental/rounding model that this
+             * lifter does not have -- inventing an approximation would be a
+             * silent precision loss -- so the whole group decodes exactly
+             * (aux keeps the ModRM byte, so the member and its stack index are
+             * both recorded) and lowers to an explicit trap, exactly like the
+             * 0xd8/0xdc and 0xda/0xde arithmetic groups above. musl's
+             * long-double log/exp path is the only producer in a dynamically
+             * linked guest, and double-precision printf never reaches it. */
+            out->x87_op = X87_TRANS_REG;
+            op_imm(&out->aux, modrm, 1);
+            return 0;
+        }
+        if (op == 0xdb && digit == 4) {
+            /* db e2 fnclex and db e3 fninit: the two control forms musl's
+             * feclearexcept/fesetenv execute directly (no fwait prefix). The
+             * rest of the /4 group -- db e0 fneni, db e1 fndisi, db e4 fsetpm
+             * -- are 8087/287-era controls that are architectural no-ops on
+             * every CPU this model targets, but nothing in a musl guest emits
+             * them, so they stay refused by name rather than being silently
+             * accepted as something they are not. */
+            if (st == 2) {
+                out->x87_op = X87_FNCLEX;
+                return 0;
+            }
+            if (st == 3) {
+                out->x87_op = X87_FNINIT;
+                return 0;
+            }
+            return x87_refuse_tail(c, "db e0/e1/e4 (fneni/fndisi/fsetpm) is not in "
+                                      "this subset");
         }
         if (op == 0xdb && digit == 5) {
             /* db e8+i fucomi %st(i),%st: compare ST(0) with ST(i) into EFLAGS,
@@ -751,19 +978,28 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             return 0;
         }
         if (op == 0xd8 || op == 0xdc) {
-            /* d8/dc mod=3 arithmetic (fadd/fmul/fcom/fcomp/fsub/fsubr/fdiv/
-             * fdivr %st(i),%st or the dc direction).  The whole ModRM byte is
-             * the operation, so it is kept in aux; the lifter names it and
-             * traps rather than pretending the exact 80-bit op exists. */
             out->x87_op = X87_ARITH_REG;
             op_imm(&out->aux, modrm, 1);
             return 0;
         }
-        if (op == 0xda || op == 0xde) {
-            /* da/de mod=3 arithmetic (fcmovcc/faddp/fmulp/fcompp/fsubp/...).
-             * Present in musl printf_core but not executed by shell startup;
-             * trap explicitly rather than pretending the exact 80-bit op
-             * exists. */
+        if (op == 0xda && modrm >= 0xc0 && modrm <= 0xdf) {
+        /* da c0+i fcmovb, da c8+i fcmove, da d0+i fcmovbe, da d8+i fcmovu.
+         * da e9 (fucompp) is not in this range and keeps the trap below. */
+        out->x87_op = X87_FCMOV_IF;
+        op_imm(&out->aux, modrm, 1);
+        return 0;
+    }
+    if (op == 0xdb && modrm >= 0xc0 && modrm <= 0xdf) {
+        /* db c0+i fcmovnb, db c8+i fcmovne, db d0+i fcmovnbe, db d8+i fcmovnu.
+         * db /4.. are the fnclex/fucomi/fcomi groups handled below. */
+        out->x87_op = X87_FCMOV_IFNOT;
+        op_imm(&out->aux, modrm, 1);
+        return 0;
+    }
+    if (op == 0xda || op == 0xde) {
+            /* da/de mod=3 arithmetic (faddp/fmulp/fsubrp/...).  Present in
+             * musl printf_core but not executed by shell startup; trap
+             * explicitly rather than pretending the exact 80-bit op exists. */
             out->x87_op = X87_ARITH_REG;
             op_imm(&out->aux, modrm, 1);
             return 0;
@@ -791,9 +1027,21 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         try read_rm(c, rex, 10, &out->dst, &reg);
         return 0;
     }
-    if (op == 0xd9)
-        return x87_refuse(c, rex, "x87 fld/fst/fstp m32 (d9 /0,/2,/3; d9 /1 is "
-                                  "reserved) is not in this subset");
+    if (op == 0xd9 && (digit == 0 || digit == 2 || digit == 3)) {
+        /* d9 /0 fld m32fp, d9 /2 fst m32fp, d9 /3 fstp m32fp. Converting
+         * between the model's 80-bit encoding and an IEEE single needs the
+         * rounding model this lifter does not have, so the forms decode
+         * exactly (aux keeps the /digit) and trap if executed -- the same
+         * policy as the dd m64 forms below, and what lets --lift-all complete
+         * on a dynamically linked musl, whose long-double exp2l stores one of
+         * these before returning. */
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = X87_M32_MEM;
+        op_imm(&out->aux, digit, 1);
+        try read_rm(c, rex, 4, &out->dst, &reg);
+        return 0;
+    }
     if (op == 0xda) {
         /* da /0../7 fiadd/fimul/ficom/ficomp/fisub/fisubr/fidiv/fidivr m32int.
          * The rebuilt musl printf_core carries fimull/fiaddl/fisubl but shell
@@ -807,7 +1055,6 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         return 0;
     }
     if (op == 0xdb && digit < 4) {
-        /* db /0../3 fild/fisttp/fist/fistp m32int. */
         u8 reg = 0;
         out->mnem = M_X87;
         out->x87_op = X87_INT_MEM;

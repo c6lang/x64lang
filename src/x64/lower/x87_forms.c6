@@ -1,0 +1,83 @@
+/* src/x64/lower/x87_forms.c6 -- part of x64.lower: tests for the x87 forms the
+ * dynamic-module lift added.
+ *
+ * They live in their own part, included after lower.c6's own test helpers
+ * (lower_setup_cap and emit_insn are both in scope there), because they assert
+ * on the emitted IR of instructions whose lowering only touches x87 state --
+ * no GPR, no flags -- so the needle is always a store or a select into the
+ * state struct rather than an arithmetic instruction.
+ */
+module x64.lower;
+
+/* Lower `code` and require that both needles appear in the emitted IR. */
+static int x87form_case(u8[:] code, const char *w1, const char *w2, int base)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 16384) != 0)
+        return base;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return base + 1;
+    };
+    bool o1 = strstr(b.p, w1) != 0;
+    bool o2 = strstr(b.p, w2) != 0;
+    x64.ir.release(&b);
+    if (!o1)
+        return base + 2;
+    if (!o2)
+        return base + 3;
+    return 0;
+}
+
+test "x87 常量推送: 80 位编码精确，fld1 与 fldpi 指数不同" {
+    /* d9 eb fldpi: the exact 80-bit encoding is pushed -- the exponent half
+     * (0x4000) is shifted into the high 16 bits and joined with the mantissa,
+     * and the joined i128 lands in the x87 payload slot. No host long double
+     * is involved, so the payload is bit-exact. */
+    u8 pi[2] = {0xd9, 0xeb};
+    u8[:] piv = {pi, 2};
+    int rc = x87form_case(piv, "= shl i128 %t", "store i128 %t", 10);
+    if (rc != 0)
+        return err(rc, "fldpi 必须按 80 位编码推送，不能走宿主 long double");
+    /* fld1 carries exponent 0x3fff (16383): a shared implementation would lose
+     * the distinction between the seven constants. */
+    u8 one[2] = {0xd9, 0xe8};
+    u8[:] onev = {one, 2};
+    /* The integer bit and the 0x3fff exponent, as two i128 constants that the
+     * push joins: a wrong constant either loses the integer bit or moves the
+     * value into another binade. */
+    rc = x87form_case(onev, "9223372036854775808", "16383", 20);
+    if (rc != 0)
+        return err(rc, "fld1 必须推入指数 0x3fff 的编码");
+    return 0;
+}
+
+test "x87 fnclex 只清异常位、fninit 写复位控制字" {
+    /* db e2 fnclex: clear exactly the exception flags of the status word. */
+    u8 clr[2] = {0xdb, 0xe2};
+    u8[:] clrv = {clr, 2};
+    int rc = x87form_case(clrv, "65344", "store i64 %t", 10);
+    if (rc != 0)
+        return err(rc, "fnclex 必须只清状态字的异常位");
+    /* db e3 fninit: the architectural reset values, 0x037f (895) for the
+     * control word and 0xffff (65535) for the tag word. */
+    u8 ini[2] = {0xdb, 0xe3};
+    u8[:] iniv = {ini, 2};
+    rc = x87form_case(iniv, "895", "65535", 20);
+    if (rc != 0)
+        return err(rc, "fninit 必须写入复位控制字与全空 tag word");
+    return 0;
+}
+
+test "x87 fcmov 是两个编码之间的条件 select" {
+    /* da c1 fcmovb: the move is a select over the two payloads, so it never
+     * computes a value -- the EFLAGS bit only chooses which encoding wins. */
+    u8 cmv[2] = {0xda, 0xc1};
+    u8[:] cmvv = {cmv, 2};
+    int rc = x87form_case(cmv, "= select i1 %t", "store i128 %t", 30);
+    if (rc != 0)
+        return err(rc, "fcmovb 必须是两个 80 位编码之间的 select");
+    return 0;
+}

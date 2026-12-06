@@ -9,16 +9,18 @@ module x64.lower;
  * because they are what makes the model honest:
  *
  *   Nothing here rounds. This subset contains no x87 arithmetic: every form
- *   with a lowering either copies an encoding, clears one bit, or moves a
- *   state word; the arithmetic and conversion forms the decoder *names*
- *   (the "trap if run" X87Op values) get one deterministic trap at their own
- *   address and nothing else. `fldt`/`fstpt` are a 10-byte copy of the guest's
- *   own 80-bit payload -- not a host `long double`, not a `double` narrowing --
- *   so `fldt` followed by `fstpt` is the identity on all 80 bits including
- *   NaNs and denormals. That is why an exact model is possible at all: the
- *   classifier (`fxam`, `fucomi`) works on the *encoding* (exponent, integer
- *   bit, mantissa), and the comparison is the integer order of (exponent,
- *   mantissa), never a host floating-point compare.
+ *   with a lowering either copies an encoding, clears one bit, moves a state
+ *   word, or -- the conditional moves -- selects between two encodings on an
+ *   EFLAGS predicate; the arithmetic and integer-conversion forms the decoder
+ *   *names* (the "trap if run" X87Op values) get one deterministic trap at
+ *   their own address and nothing else. `fldt`/`fstpt` are a 10-byte copy of
+ *   the guest's own 80-bit payload -- not
+ *   a host `long double`, not a `double` narrowing -- so `fldt` followed by
+ *   `fstpt` is the identity on all 80 bits including NaNs and denormals. That
+ *   is why an exact model is possible at all: the classifier (`fxam`,
+ *   `fucomi`) works on the *encoding* (exponent, integer bit, mantissa), and
+ *   the comparison is the integer order of (exponent, mantissa), never a
+ *   host floating-point compare.
  *
  *   The exception flags are recorded, not raised. `fucomi`/`fucomip` set IE
  *   for a signaling NaN or an empty register, SF for an empty register and DE
@@ -223,6 +225,60 @@ static void!error x87_fxch(Lifter *l, Insn *ins)
     u32 tw1 = try x64.machine.x87_with_tag(l, x.tw, p0, ti);
     u32 tw2 = try x64.machine.x87_with_tag(l, tw1, pi, t0);
     try x64.machine.x87_set_tw(l, tw2);
+}
+
+/* da c0..df / db c0..df  fcmovcc %st(i),%st: if the EFLAGS condition holds,
+ * copy ST(i) into ST(0). The condition is an EFLAGS predicate, not an x87
+ * comparison -- fcmovb tests CF, fcmove ZF, fcmovbe CF|ZF, fcmovu PF, and the
+ * db spellings test the negation of each. The move itself is a payload copy
+ * with no rounding and no flag effect, and the destination's tag becomes the
+ * source's class, so `mm` keeps the ModRM byte: low three bits select ST(i),
+ * bits 5:3 select the condition. */
+static void!error x87_fcmov(Lifter *l, Insn *ins, bool invert)
+{
+    u64 modrm = ins->aux.imm;
+    u32 sel = (u32)(modrm & 7);
+    u32 cond = (u32)((modrm >> 3) & 3);
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 pi = try x64.machine.x87_phys(l, x.top, sel);
+    u32 bcf = try x64.machine.flag_bit(l, 1);
+    u32 bzf = try x64.machine.flag_bit(l, 64);
+    u32 bpf = try x64.machine.flag_bit(l, 4);
+    u32 c = x64.machine.tnew(l);
+    if (cond == 0) {
+        try x64.machine.line(l, f"  {r_tmp(c)} = or i1 false, {r_tmp(bcf)}");
+    } else if (cond == 1) {
+        try x64.machine.line(l, f"  {r_tmp(c)} = or i1 false, {r_tmp(bzf)}");
+    } else if (cond == 2) {
+        try x64.machine.line(l, f"  {r_tmp(c)} = or i1 {r_tmp(bcf)}, {r_tmp(bzf)}");
+    } else {
+        try x64.machine.line(l, f"  {r_tmp(c)} = or i1 false, {r_tmp(bpf)}");
+    }
+    if (invert) {
+        u32 n = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(n)} = xor i1 {r_tmp(c)}, true");
+        c = n;
+    }
+    u32 vi = try x64.machine.load_x87(l, pi);
+    u32 v0 = try x64.machine.load_x87(l, p0);
+    u32 nv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(nv)} = select i1 {r_tmp(c)}, i128 {r_tmp(vi)}, i128 {r_tmp(v0)}");
+    try x64.machine.store_x87(l, p0, nv);
+    /* An empty ST(i) is not an operand: the architecture leaves the destination
+     * unchanged (an unmasked #IS would be raised, and this model does not trap
+     * on x87 exceptions). Select the old tag too, so a move from an empty
+     * register keeps ST(0) as it was instead of turning it into a value. */
+    u32 emptyi = try x87_is_empty(l, x.tw, pi);
+    u32 oldtag = try x64.machine.x87_tag(l, x.tw, p0);
+    u32 newtag = try x64.machine.x87_tag(l, x.tw, pi);
+    u32 tag = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tag)} = select i1 {r_tmp(c)}, i64 {r_tmp(newtag)}, i64 {r_tmp(oldtag)}");
+    u32 keep = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(keep)} = select i1 {r_tmp(emptyi)}, i64 {r_tmp(oldtag)}, i64 {r_tmp(tag)}");
+    u32 tw = try x64.machine.x87_with_tag(l, x.tw, p0, keep);
+    try x64.machine.x87_set_tw(l, tw);
 }
 
 /* d9 e1  fabs: clear bit 79 of the encoding. Nothing else changes, including
@@ -702,7 +758,7 @@ static void!error x87_stmxcsr(Lifter *l, Insn *ins)
  * the end of a lifted function" and blame a control-flow mistake that did not
  * happen. The frozen @__x64_trap(i64, i64) ABI carries only the address and
  * the reason, so the form's own name goes into the IR comment above the trap
- * (docs/semantics.md 2.12 / 8). */
+ * (docs/semantics.md 2.12 / 2.27 / 8). */
 
 static const char *const X87_FP_NAME[8] = {
     "fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr",
@@ -711,6 +767,18 @@ static const char *const X87_FP_NAME[8] = {
 static const char *const X87_INT_NAME[8] = {
     "fiadd", "fimul", "ficom", "ficomp", "fisub", "fisubr", "fidiv", "fidivr",
 };
+
+/* d9 f0..ff, the transcendental group: index is the low nibble of the ModRM
+ * byte the decoder stored in aux. */
+static const char *const X87_TRANS_NAME[16] = {
+    "f2xm1", "fyl2x", "fptan", "fpatan", "fxtract", "fprem1", "fdecstp",
+    "fincstp", "fprem", "fyl2xp1", "fsqrt", "fsincos", "frndint", "fscale",
+    "fsin", "fcos",
+};
+
+/* d9 /0,/2,/3: the m32 float load/store pair. The conversion between the
+ * i128 80-bit payload and an IEEE single needs a rounding model. */
+static const char *const X87_M32_NAME[4] = {"fld", "reserved", "fst", "fstp"};
 
 /* The pair that names an x87 form is (escape opcode, ModRM byte). Both come
  * from the instruction's own bytes, skipping the REX/segment prefixes the
@@ -743,6 +811,9 @@ static void x87_unmodelled_name(Insn *ins, u8 op, u8 modrm, const char **name,
     static const char *const DB_INT[4] = {"fild", "fisttp", "fist", "fistp"};
     static const char *const DD_SCALAR[4] = {"fld", "fisttp", "fst", "fstp"};
     static const char *const DF_INT[4] = {"fild", "fisttp", "fist", "fistp"};
+    /* da c0..df is named here only if a decoder ever folds it back into the
+     * register group; the current decoder gives the fcmovcc spellings their
+     * own X87Op and models them (x87_fcmov above, docs/semantics.md 2.27). */
     static const char *const DA_CMOV[4] = {"fcmovb", "fcmove", "fcmovbe", "fcmovu"};
     u8 digit = (u8)((modrm >> 3) & 7);
     *name = "x87";
@@ -756,9 +827,17 @@ static void x87_unmodelled_name(Insn *ins, u8 op, u8 modrm, const char **name,
         *name = X87_INT_NAME[digit & 7];
         *opnd = "m32int";
         return;
+    case X87_M32_MEM:
+        *name = X87_M32_NAME[digit & 3];
+        *opnd = "m32fp";
+        return;
     case X87_M64_MEM:
         *name = DD_SCALAR[digit & 3];
         *opnd = "m64";
+        return;
+    case X87_TRANS_REG:
+        /* d9 f0..ff: the member is the low nibble, and it takes no operand. */
+        *name = X87_TRANS_NAME[modrm & 0x0f];
         return;
     case X87_INT_MEM:
         if (op == 0xdb) {
@@ -858,16 +937,98 @@ void!error emit_x87(Lifter *l, Insn *ins)
         try x64.machine.x87_push(l, z);
         return 0;
     }
+    case X87_FLDCONST: {
+        /* d9 e8..ed: fld1/fldl2t/fldl2e/fldpi/fldlg2/fldln2. Each pushes one
+         * exact 80-bit value whose 64-bit mantissa and 16-bit sign/exponent
+         * are architectural constants (probed on the host by storing each one
+         * with fstpt, see tests/fixtures/x87const.c). The value joins them the
+         * same way fldenv does, so the x87 stack slot layout is shared. */
+        static const u64 k_mant[6] = {
+            0x8000000000000000u, 0xd49a784bcd1b8afeu, 0xb8aa3b295c17f0bcu,
+            0xc90fdaa22168c235u, 0x9a209a84fbcff799u, 0xb17217f7d1cf79acu,
+        };
+        static const u64 k_se[6] = {0x3fffu, 0x4000u, 0x3fffu, 0x4000u, 0x3ffdu, 0x3ffeu};
+        u64 i = ins->aux.imm;
+        if (i > 5)
+            return err(x64.machine.CFG, diag.at_insn("internal: bad x87 constant index",
+                                                     ins->addr, ins->raw));
+        u32 mant = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(mant)} = add i128 0, {r_u64(k_mant[i])}");
+        u32 se = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(se)} = add i128 0, {r_u64(k_se[i])}");
+        u32 sh = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sh)} = shl i128 {r_tmp(se)}, 64");
+        u32 v = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v)} = or i128 {r_tmp(mant)}, {r_tmp(sh)}");
+        try x64.machine.x87_push(l, v);
+        return 0;
+    }
+    case X87_FNCLEX: {
+        /* db e2: clear PE/UE/OE/ZE/DE/IE (bits 0..5) together with SF (6) and
+         * ES (7); C0-C3, TOP and B keep their values. That is the SDM rule and
+         * it is exactly what the status word the model stores needs -- the
+         * exception flags live in that word, so this is a mask, not a
+         * recomputation. */
+        u32 sw = try x64.machine.x87_sw(l);
+        u32 low = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(low)} = and i64 {r_tmp(sw)}, 65344");
+        try x64.machine.x87_set_sw(l, low);
+        return 0;
+    }
+    case X87_FNINIT: {
+        /* db e3: the architectural reset state. The control word, the status
+         * word and the tag word are the three words the model stores. */
+        u32 cw = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cw)} = add i64 0, {(int)X87_CW_RESET}");
+        try x64.machine.x87_set_cw(l, cw);
+        u32 sw = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sw)} = add i64 0, 0");
+        try x64.machine.x87_set_sw(l, sw);
+        u32 tw = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(tw)} = add i64 0, {(int)X87_TW_RESET}");
+        try x64.machine.x87_set_tw(l, tw);
+        return 0;
+    }
+    case X87_TRANS_REG:
+        /* d9 f0..ff: the x87 transcendental group. Computing any member
+         * exactly needs a real 80-bit transcendental/rounding model, which
+         * this lifter does not have, so the form decodes exactly (aux keeps
+         * the ModRM byte) and traps if it is ever executed -- the same policy
+         * as the x87 arithmetic forms above. Nothing in the double-precision
+         * printf path executes one. */
+        try x87_trap_unmodelled(l, ins);
+        return 0;
     case X87_FPARITH_MEM:
+        /* Explicitly unsupported x87 m32fp arithmetic; trap. */
+        try x87_trap_unmodelled(l, ins);
+        return 0;
     case X87_INT_MEM:
+        /* Explicitly unsupported x87 integer memory conversion; trap. */
+        try x87_trap_unmodelled(l, ins);
+        return 0;
     case X87_ARITH_REG:
+        /* Explicitly unsupported x87 register arithmetic; trap if executed. */
+        try x87_trap_unmodelled(l, ins);
+        return 0;
+    case X87_FCMOV_IF:
+        try x87_fcmov(l, ins, 0);
+        return 0;
+    case X87_FCMOV_IFNOT:
+        try x87_fcmov(l, ins, 1);
+        return 0;
+    case X87_M32_MEM:
+        /* d9 /0,/2,/3: fld/fst/fstp m32fp. The 32-bit conversion needs an
+         * exact 80-bit rounding model; trap if executed (see the dd m64
+         * forms). */
+        try x87_trap_unmodelled(l, ins);
+        return 0;
     case X87_M64_MEM:
+        /* Explicitly unsupported x87 m64 load/store; trap if executed. */
+        try x87_trap_unmodelled(l, ins);
+        return 0;
     case X87_FIARITH_M32:
-        /* The five decoded-but-unmodelled families. All of them trap: an
-         * exact lowering would need the 80-bit rounding the model does not
-         * have, and approximating it would be a silent wrong answer. The
-         * trap names the form and points at this instruction's guest address
-         * (see x87_trap_unmodelled above). */
+        /* Explicitly unsupported x87 integer arithmetic.  Emitting a trap
+         * keeps the decoder honest for --lift-all; the shell never runs it. */
         try x87_trap_unmodelled(l, ins);
         return 0;
     case X87_FXAM:

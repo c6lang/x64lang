@@ -25,7 +25,8 @@ mkdir -p "$ROOT/build"
 "$C6C" -I "$ROOT/src" -o "$ROOT/build/x64lang" \
     "$ROOT/src/main.c6" \
     "$ROOT/src/hash.c6" \
-    "$ROOT"/src/x64/*.c6
+    "$ROOT"/src/x64/*.c6 \
+    "$ROOT"/src/x64/wasm/*.c6
 
 # x64lift was this binary's name before the project moved into this repository.
 # Existing scripts keep working, but x64lang is what the docs and tests use.
