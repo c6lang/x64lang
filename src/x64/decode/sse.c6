@@ -978,8 +978,14 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             return 0;
         }
         if (op == 0xd8 || op == 0xdc) {
+            /* d8/dc mod=3 arithmetic. The ModRM byte names both the operation
+             * and ST(i) but cannot say which half of the group this is, and for
+             * the multiply -- the one operation the lifter models -- that is
+             * the whole difference: `d8 c8+i` leaves ST(0)*ST(i) in ST(0) and
+             * `dc c8+i` leaves it in ST(i). So the opcode byte travels with the
+             * ModRM byte in aux (opcode << 8 | modrm). */
             out->x87_op = X87_ARITH_REG;
-            op_imm(&out->aux, modrm, 1);
+            op_imm(&out->aux, ((u64)op << 8) | (u64)modrm, 1);
             return 0;
         }
         if (op == 0xda && modrm >= 0xc0 && modrm <= 0xdf) {
@@ -997,11 +1003,13 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         return 0;
     }
     if (op == 0xda || op == 0xde) {
-            /* da/de mod=3 arithmetic (faddp/fmulp/fsubrp/...).  Present in
-             * musl printf_core but not executed by shell startup; trap
-             * explicitly rather than pretending the exact 80-bit op exists. */
+            /* da/de mod=3 arithmetic (faddp/fmulp/fsubrp/...). Present in
+             * musl printf_core but not executed by shell startup; the digit
+             * and the direction are both in the ModRM byte, and the escape
+             * byte tells da from de, so the opcode travels with it in aux the
+             * same way the d8/dc group above carries it. */
             out->x87_op = X87_ARITH_REG;
-            op_imm(&out->aux, modrm, 1);
+            op_imm(&out->aux, ((u64)op << 8) | (u64)modrm, 1);
             return 0;
         }
         return x87_refuse_tail(c, "unsupported x87 register form");

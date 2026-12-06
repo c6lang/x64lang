@@ -1,6 +1,13 @@
 /* src/x64/lower/x87.c6 -- part of x64.lower: x87 lowering, was src/x64/lower.c6:3115-4104. */
 module x64.lower;
 
+/* The arithmetic and m32fp/m64fp conversion subset lives in
+ * x64/lower/x87arith.c6; these are its entry points. */
+void!error x87_mem_conv(Lifter *l, Insn *ins);
+void!error x87_arith_mem(Lifter *l, Insn *ins);
+void!error x87_arith_reg(Lifter *l, Insn *ins);
+void!error x87_int_mem(Lifter *l, Insn *ins);
+
 /* ---- x87 lowering ---------------------------------------------------------
  *
  * The state model is x64.machine's (eight 80-bit registers held as i128
@@ -8,12 +15,15 @@ module x64.lower;
  * instruction semantics on top of it. Three properties are worth stating
  * because they are what makes the model honest:
  *
- *   Nothing here rounds. This subset contains no x87 arithmetic: every form
- *   with a lowering either copies an encoding, clears one bit, moves a state
- *   word, or -- the conditional moves -- selects between two encodings on an
- *   EFLAGS predicate; the arithmetic and integer-conversion forms the decoder
- *   *names* (the "trap if run" X87Op values) get one deterministic trap at
- *   their own address and nothing else. `fldt`/`fstpt` are a 10-byte copy of
+ *   Nothing in *this* file rounds. Everything below either copies an
+ *   encoding, clears one bit, moves a state word, or -- the conditional moves
+ *   -- selects between two encodings on an EFLAGS predicate; the arithmetic
+ *   and integer-conversion forms the decoder *names* that this file does not
+ *   compute get one deterministic trap at their own address and nothing else.
+ *   The four operations that do round -- fmul, fiadd and the m32fp/m64fp
+ *   store conversions -- are in src/x64/lower/x87arith.c6, which normalises in
+ *   a 128-bit fixed-point word and rounds to nearest-even exactly once.
+ *   `fldt`/`fstpt` are a 10-byte copy of
  *   the guest's own 80-bit payload -- not
  *   a host `long double`, not a `double` narrowing -- so `fldt` followed by
  *   `fstpt` is the identity on all 80 bits including NaNs and denormals. That
@@ -998,17 +1008,27 @@ void!error emit_x87(Lifter *l, Insn *ins)
          * printf path executes one. */
         try x87_trap_unmodelled(l, ins);
         return 0;
+    case X87_M32_MEM:
+    case X87_M64_MEM:
+        /* d9 /0,/2,/3 fld/fst/fstp m32fp and dd /0,/2,/3 m64fp: the load
+         * widens exactly, the store narrows with one round-to-nearest-even.
+         * See x64/lower/x87arith.c6. */
+        try x87_mem_conv(l, ins);
+        return 0;
     case X87_FPARITH_MEM:
-        /* Explicitly unsupported x87 m32fp arithmetic; trap. */
-        try x87_trap_unmodelled(l, ins);
+        /* d8/dc memory arithmetic: only fmul is modelled, everything else
+         * keeps the explicit refusal. */
+        try x87_arith_mem(l, ins);
         return 0;
     case X87_INT_MEM:
         /* Explicitly unsupported x87 integer memory conversion; trap. */
         try x87_trap_unmodelled(l, ins);
         return 0;
     case X87_ARITH_REG:
-        /* Explicitly unsupported x87 register arithmetic; trap if executed. */
-        try x87_trap_unmodelled(l, ins);
+        /* d8/dc register arithmetic: only fmul is modelled exactly (it is what
+         * the number parser's digit loop multiplies digits into); da/de and
+         * the other d8/dc digits keep the explicit refusal. */
+        try x87_arith_reg(l, ins);
         return 0;
     case X87_FCMOV_IF:
         try x87_fcmov(l, ins, 0);
@@ -1016,20 +1036,9 @@ void!error emit_x87(Lifter *l, Insn *ins)
     case X87_FCMOV_IFNOT:
         try x87_fcmov(l, ins, 1);
         return 0;
-    case X87_M32_MEM:
-        /* d9 /0,/2,/3: fld/fst/fstp m32fp. The 32-bit conversion needs an
-         * exact 80-bit rounding model; trap if executed (see the dd m64
-         * forms). */
-        try x87_trap_unmodelled(l, ins);
-        return 0;
-    case X87_M64_MEM:
-        /* Explicitly unsupported x87 m64 load/store; trap if executed. */
-        try x87_trap_unmodelled(l, ins);
-        return 0;
     case X87_FIARITH_M32:
-        /* Explicitly unsupported x87 integer arithmetic.  Emitting a trap
-         * keeps the decoder honest for --lift-all; the shell never runs it. */
-        try x87_trap_unmodelled(l, ins);
+        /* da /0 fiaddl; the remaining integer arithmetic keeps the refusal. */
+        try x87_int_mem(l, ins);
         return 0;
     case X87_FXAM:
         try x87_fxam(l);

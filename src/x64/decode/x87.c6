@@ -401,7 +401,7 @@ test "x87 的算术与整数形式解码成命名形式，运行期才 trap" {
      * is fcom); the memory groups keep the /digit. */
     u8 fadd[2] = {0xd8, 0xc1};                      /* fadd %st(1),%st */
     u8[:] v1 = {fadd, 2};
-    if (x87_tier2_case(v1, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 10) != 0)
+    if (x87_tier2_case(v1, (int)x64.decode.X87_ARITH_REG, 0xd8c1, 0, 10) != 0)
         return err(10, "d8 c1 必须解码成寄存器算术，ModRM 整字节是操作");
     u8 faddm[2] = {0xd8, 0x00};                     /* fadd m32fp (%rax) */
     u8[:] v2 = {faddm, 2};
@@ -417,7 +417,7 @@ test "x87 的算术与整数形式解码成命名形式，运行期才 trap" {
         return err(40, "da /1 是 fimul m32int：宽度 4，/1 是操作");
     u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
     u8[:] v5 = {faddp, 2};
-    if (x87_tier2_case(v5, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 50) != 0)
+    if (x87_tier2_case(v5, (int)x64.decode.X87_ARITH_REG, 0xdec1, 0, 50) != 0)
         return err(50, "de c1 是 faddp，de 组也是寄存器算术");
     /* da c1 used to be folded into X87_ARITH_REG; the fcmovcc spellings now
      * have their own X87Op because the lifter models them (an 80-bit select on
@@ -554,3 +554,51 @@ test "x87 中仍未建模的形式按名字拒绝，不落到相邻指令" {
         return err(140, "只有 db 一个字节时必须报截断");
 }
 
+test "x87 子集：m32/m64 装载与两个算术组带着宽度和解码" {
+    /* x87arith.c6 models these four shapes exactly, so the decoder must hand
+     * them over -- with the /digit in aux.imm and the width in dst.size --
+     * instead of refusing them. The width comes from the opcode (d8 = m32fp,
+     * dc = m64fp), not from the /digit: `fmull` is dc /1, the same digit as
+     * `fmuls`. */
+    Insn ins = {0};
+    u8 flds[2] = {0xd9, 0x00};                       /* flds (%rax) */
+    u8[:] v1 = {flds, 2};
+    decode(v1, 0, 0x402400, &ins) catch ex {
+        return err(10, "d9 /0 (fld m32fp) 必须解码");
+    };
+    if (ins.mnem != (int)x64.decode.M_X87 || ins.x87_op != (u8)x64.decode.X87_M32_MEM
+            || ins.len != 2 || ins.dst.size != 4 || ins.aux.imm != 0)
+        return err(11, "d9 /0 是 fld m32fp（宽度 4，digit 0）");
+    u8 fstpl[2] = {0xdd, 0x18};                      /* fstp m64 (%rax) */
+    u8[:] v2 = {fstpl, 2};
+    decode(v2, 0, 0x402402, &ins) catch ex {
+        return err(20, "dd /3 (fstp m64fp) 必须解码");
+    };
+    if (ins.mnem != (int)x64.decode.M_X87 || ins.x87_op != (u8)x64.decode.X87_M64_MEM
+            || ins.len != 2 || ins.dst.size != 8 || ins.aux.imm != 3)
+        return err(21, "dd /3 是 fstp m64fp（宽度 8，digit 3）");
+    u8 fmuls[2] = {0xd8, 0x08};                      /* fmul m32 (%rax) */
+    u8[:] v3 = {fmuls, 2};
+    decode(v3, 0, 0x402404, &ins) catch ex {
+        return err(30, "d8 /1 (fmul m32fp) 必须解码");
+    };
+    if (ins.x87_op != (u8)x64.decode.X87_FPARITH_MEM || ins.dst.size != 4
+            || ins.aux.imm != 1)
+        return err(31, "d8 /1 是 fmul m32fp（宽度 4）");
+    u8 fmull[2] = {0xdc, 0x08};                      /* fmul m64 (%rax) */
+    u8[:] v4 = {fmull, 2};
+    decode(v4, 0, 0x402406, &ins) catch ex {
+        return err(40, "dc /1 (fmul m64fp) 必须解码");
+    };
+    if (ins.x87_op != (u8)x64.decode.X87_FPARITH_MEM || ins.dst.size != 8
+            || ins.aux.imm != 1)
+        return err(41, "dc /1 是 fmul m64fp（宽度 8），d8 /1 的兄弟");
+    u8 fiaddl[2] = {0xda, 0x00};                     /* fiaddl (%rax) */
+    u8[:] v5 = {fiaddl, 2};
+    decode(v5, 0, 0x402408, &ins) catch ex {
+        return err(50, "da /0 (fiadd m32int) 必须解码");
+    };
+    if (ins.x87_op != (u8)x64.decode.X87_FIARITH_M32 || ins.dst.size != 4
+            || ins.aux.imm != 0)
+        return err(51, "da /0 是 fiadd m32int（宽度 4）");
+}

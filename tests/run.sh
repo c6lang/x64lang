@@ -404,6 +404,7 @@ build_fixture x87gap.c x87gap_call -DX87GAP_CALL=1
 build_fixture x87gap.c x87gap_call_fp -DX87GAP_CALL_FP=1
 build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
 build_fixture x87lock.c x87lock
+build_fixture x87arith.c x87arith
 # mprotect: x86-64 syscall 10. The runtime validates the arguments and keeps a
 # software page-permission table; read/write access is checked at every guest
 # load/store (docs/semantics.md §6/§7). This non-faulting fixture stores
@@ -3506,6 +3507,90 @@ if [ "$x87gap_entry_rc" -ne 0 ] \
 else
     bad "the x87 refusal in _start was not a hard error: rc=$x87gap_entry_rc \
 $(head -1 "$BUILD/x87gap_entry.lift.err" 2>/dev/null)"
+fi
+
+# --- 8m4. x87 arithmetic: the modelled conversions, multiply and integer add
+# §8m3 pins what the FPU model refuses; this pins what it now implements
+# (src/x64/lower/x87arith.c6): flds/fstps m32fp, fldl/fstpl m64fp, fmuls/fmull
+# (the d8 and dc memory groups, m32fp and m64fp), `fmul %st(i),%st` and
+# `fmul %st,%st(i)` (d8/dc c8+i) and fiaddl. The native run is the real FPU, so
+# it is the oracle: the lifted native run and the wasm32 run must reproduce it
+# byte for byte. The ten records are also pinned as literals, so a model that
+# agreed with itself but not with the hardware still fails: among them are
+# 0.1*0.1 as 3f847ae147ae147c -- one ulp away from what a 53-bit-intermediate
+# multiply gives -- and 0.1f widened to a double as exactly 3fb99999a0000000,
+# which is only possible if the load widened into 80 bits.
+say "x87arith: the modelled x87 conversions and arithmetic agree with the FPU"
+x87arith_lift_rc=0
+lock ./"$BUILD/x64lang" "$FIXTURES/x87arith" -o "$BUILD/x87arith.ll" --stats \
+    >"$BUILD/x87arith.lift.out" 2>"$BUILD/x87arith.lift.err" || x87arith_lift_rc=$?
+if [ "$x87arith_lift_rc" -eq 0 ] \
+        && ! grep -q '^x64lang: skipped ' "$BUILD/x87arith.lift.err" \
+        && grep -q 'traps=0' "$BUILD/x87arith.lift.err"; then
+    ok "lifted the x87 arithmetic fixture with no skip row and no trap: \
+$(tail -1 "$BUILD/x87arith.lift.err")"
+else
+    bad "x64lang refused or trapped the modelled x87 fixture: rc=$x87arith_lift_rc \
+$(head -1 "$BUILD/x87arith.lift.err" 2>/dev/null)"
+fi
+if [ -f "$BUILD/x87arith.ll" ] && grep -q 'mul i128' "$BUILD/x87arith.ll" \
+        && grep -q 'icmp slt i128' "$BUILD/x87arith.ll"; then
+    ok "the lifted module carries the 128-bit product and its normalisation"
+else
+    bad "the lifted x87 fixture does not contain the 128-bit multiply"
+fi
+x87arith_ref_rc=0
+lock "$FIXTURES/x87arith" >"$BUILD/x87arith.gcc.out" 2>"$BUILD/x87arith.gcc.err" \
+    || x87arith_ref_rc=$?
+x87arith_records=$(grep -cE '^[a-z0-9]+:[0-9a-f]+$' "$BUILD/x87arith.gcc.out" 2>/dev/null)
+if [ "$x87arith_ref_rc" -eq 0 ] && [ "${x87arith_records:-0}" -eq 10 ] \
+        && grep -qx 'f32rt:3fc00000' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'f64rt:3fb999999999999a' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'widen:3fb99999a0000000' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'muls:41700000' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'muls3:3e99999a' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'mull:3f847ae147ae147c' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'mulcube:3f50624dd2f1a9fd' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'fiadd:41880000' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'mulst0:41c80000' "$BUILD/x87arith.gcc.out" \
+        && grep -qx 'mulst1:40200000' "$BUILD/x87arith.gcc.out"; then
+    ok "the native FPU reference: 10 records, every conversion and rounding pinned"
+else
+    bad "the native x87 reference: exit $x87arith_ref_rc, ${x87arith_records:-0} record(s), or a value differs"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/x87arith.ll" "$BUILD/x87arith.native" \
+        >"$BUILD/x87arith-native.log" 2>&1; then
+    x87arith_lifted_rc=0
+    lock "$BUILD/x87arith.native" >"$BUILD/x87arith.native.out" \
+        2>"$BUILD/x87arith.native.err" || x87arith_lifted_rc=$?
+    if [ "$x87arith_lifted_rc" -eq 0 ] \
+            && cmp -s "$BUILD/x87arith.native.out" "$BUILD/x87arith.gcc.out"; then
+        ok "lifted native x87 arithmetic: exit 0 and the FPU's own bytes"
+    else
+        bad "lifted native x87 arithmetic: exit $x87arith_lifted_rc, want 0, or stdout differs"
+    fi
+else
+    cat "$BUILD/x87arith-native.log"
+    bad "build-wasm.sh --native failed on the lifted x87 arithmetic IR"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/x87arith" "$BUILD/x87arith.wasm" \
+        >"$BUILD/x87arith-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/x87arith.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/x87arith.gcc.out" \
+            --save-out "$BUILD/x87arith.wasm.out"; then
+        ok "wasm32 x87 arithmetic: exit 0 and the FPU's own bytes"
+    else
+        bad "the wasm32 x87 arithmetic leg failed"
+    fi
+    if [ -f "$BUILD/x87arith.native.out" ] \
+            && cmp -s "$BUILD/x87arith.native.out" "$BUILD/x87arith.wasm.out"; then
+        ok "wasm32 x87 arithmetic stdout is byte-for-byte the lifted native stdout"
+    else
+        bad "wasm32 and lifted native x87 arithmetic stdout differ"
+    fi
+else
+    cat "$BUILD/x87arith-wasm.log"
+    bad "build-wasm.sh could not build x87arith.wasm"
 fi
 
 # --- 8n. mprotect: validation and the non-faulting transitions -------------

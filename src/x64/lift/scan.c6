@@ -265,16 +265,22 @@ static bool lf_is_setjmp_cont(Lifter *l, u64 addr)
     return 0;
 }
 
-static bool lf_setjmp_call(Lifter *l, Insn *ins)
+/* The named form is the exact one: an FX_FUNC fixup carries the callee's
+ * sanitized symbol. When there is no such fixup -- a stripped image has no
+ * symbol table at all -- the callee is classified by the jmp_buf layout it
+ * writes instead (lf_setjmp_impl in discover.c6), which is the same fact the
+ * symbol would have stated. Both routes end at the same conclusion: this call
+ * returns twice, so its return site must be a dispatcher target. */
+static bool lf_setjmp_call(Prog *p, Lifter *l, Insn *ins)
 {
     if (ins->mnem != M_CALL || ins->dst.kind != K_REL)
         return 0;
-    if (ins->fixup == x64.machine.fixup_none())
-        return 0;
-    Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
-    if (fx == 0 || fx->kind != x64.machine.FX_FUNC)
-        return 0;
-    return lf_setjmp_name(fx->name);
+    if (ins->fixup != x64.machine.fixup_none()) {
+        Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
+        if (fx != 0 && fx->kind == x64.machine.FX_FUNC && lf_setjmp_name(fx->name))
+            return 1;
+    }
+    return lf_setjmp_impl(p, l, (u64)ins->dst.disp);
 }
 
 static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
@@ -345,7 +351,7 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
          * longjmp can re-enter this function: the continuation after the call
          * becomes a dispatcher-visible block entry so the restored guest %rip
          * resolves instead of trapping. Ordinary calls are unchanged. */
-        if (lf_setjmp_call(l, ins) && i + 1 < l->ninsn) {
+        if (lf_setjmp_call(p, l, ins) && i + 1 < l->ninsn) {
             l->leaders[i + 1] = 1;
             lf_note_setjmp_cont(l, ins->addr + (u64)ins->len);
         }

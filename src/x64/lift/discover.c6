@@ -1381,6 +1381,117 @@ static Symbol *lf_code_func_at(LiftMod *m, u64 abs)
     return s;
 }
 
+/* ---- setjmp-family identity by body shape --------------------------------
+ *
+ * A longjmp resumes at the return site of the setjmp call that filled its
+ * jmp_buf, so that site has to be a dispatcher target even though no edge in
+ * the decoder reaches it (lf_setjmp_call in scan.c6 marks it). An unstripped
+ * image names the callee through an FX_FUNC fixup carrying a symbol, and that
+ * is the whole rule today. A *stripped* image has no symbol at all -- the
+ * official busybox guest is stripped -- so the rule never fired and every
+ * shell script died on a reason-4 trap at the continuation (0x4582e0 in
+ * busybox:1.36.1-uclibc, the return site of `call 0x4b6102`).
+ *
+ * The missing name is not information the model has to guess: the jmp_buf
+ * *layout* is an ABI constant. x86-64 saves the six callee-saved integer
+ * registers at 0x00..0x28 in ABI order and the caller's stack pointer at
+ * 0x30, and glibc's __sigsetjmp, uclibc's and musl's all open with exactly
+ * those seven stores. uclibc's plain `setjmp` is a thunk that zeroes %rsi and
+ * tail-jumps into the saver, which is what the walk follows.
+ *
+ * A false positive costs one extra dispatcher row for a return site the guest
+ * never names -- it cannot change a lifted instruction. A false negative is
+ * the reason-4 trap, so the walk is lenient about filler instructions before
+ * the pattern and follows a few tail jumps. */
+#define LF_SETJMP_PROBE_INSNS 24
+#define LF_SETJMP_TAIL_DEPTH 4
+/* rbx, rbp, r12, r13, r14, r15 -- jmp_buf 0x00..0x28 in ABI order. */
+static const u8 LF_SETJMP_SLOT_REG[6] = {3, 5, 12, 13, 14, 15};
+
+static void lf_note_setjmp_impl(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->nsetjmp_impl) {
+        if (l->setjmp_impl[i] == addr)
+            return;
+        i++;
+    }
+    if (l->nsetjmp_impl < LF_MAX_SETJMP)
+        l->setjmp_impl[l->nsetjmp_impl++] = addr;
+}
+
+static bool lf_is_setjmp_impl(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->nsetjmp_impl) {
+        if (l->setjmp_impl[i] == addr)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* Does the body at `abs` write the jmp_buf layout? */
+static bool lf_setjmp_shape(LiftMod *m, u64 abs, int depth)
+{
+    if (depth > LF_SETJMP_TAIL_DEPTH || !lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0 || !x64.elf.has_bytes(m->elf, sec))
+        return 0;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 limit = sec->size;
+    if (limit > code.len)
+        limit = code.len;
+    u64 pos = vaddr - sec->addr;
+    u32 seen = 0;
+    u32 k = 0;
+    while (k < LF_SETJMP_PROBE_INSNS && pos < limit) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, pos, sec->addr + pos, &ins) catch ex {
+            return 0;
+        };
+        if (ins.len == 0)
+            return 0;
+        /* A thunk tail-jumps into the saver: follow it, keeping the depth. */
+        if (ins.mnem == M_JMP && ins.dst.kind == K_REL)
+            return lf_setjmp_shape(m, ins.dst.disp, depth + 1);
+        if (ins.mnem == M_RET)
+            return 0;
+        if (ins.mnem == M_MOV && ins.dst.kind == K_MEM && ins.src.kind == K_REG
+            && ins.src.file == 0 && ins.src.size == 8 && ins.dst.size == 8
+            && !ins.dst.rip && ins.dst.reg == 7 && ins.dst.index == (u8)REG_NONE) {
+            i64 d = ins.dst.disp;
+            if (d == 0x30 && seen == 63)
+                return 1;
+            if (d >= 0 && d <= 0x28 && (d & 7) == 0) {
+                u32 slot = (u32)(d >> 3);
+                if (ins.src.reg == LF_SETJMP_SLOT_REG[slot])
+                    seen |= (u32)1 << slot;
+            }
+        }
+        pos += (u64)ins.len;
+        k++;
+    }
+    return 0;
+}
+
+/* Is `abs` one of this program's setjmp-family entries? Cached in the Lifter
+ * because every direct call in the image asks, while the answer only changes
+ * for the handful of real entries. */
+static bool lf_setjmp_impl(Prog *p, Lifter *l, u64 abs)
+{
+    if (lf_is_setjmp_impl(l, abs))
+        return 1;
+    LiftMod *m = lf_module_of(p, abs);
+    if (m == 0 || !lf_setjmp_shape(m, abs, 0))
+        return 0;
+    lf_note_setjmp_impl(l, abs);
+    return 1;
+}
+
 /* Seed the exact sized STT_FUNC named by one materialised code address. Not a
  * function start (data, PLT, mid-symbol, outside every module) is ignored:
  * this pass only adds reachable entries, it never reinterprets a reference.

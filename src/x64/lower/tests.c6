@@ -1119,8 +1119,10 @@ test "ldmxcsr/stmxcsr 只搬 %x64.state 成员 10 的 32 位字" {
  *
  * `da c0..df` and `db c0..df` are deliberately absent: the fcmovcc spellings
  * used to be folded into X87_ARITH_REG, and they are now modelled as a real
- * 80-bit payload select (x87_fcmov, src/x64/lower/x87_forms.c6). The rest of
- * the register groups still trap here. */
+ * 80-bit payload select (x87_fcmov, src/x64/lower/x87_forms.c6). The forms
+ * x87arith.c6 models -- d9/dd /0,/2,/3, the d8/dc /1 fmul and the d8/dc c8+i
+ * register product -- are pinned by `x87_modelled_case` below instead; every
+ * other member of the groups still traps here. */
 static int x87_trap_case(u8[:] code, const char *form)
 {
     Insn ins = {0};
@@ -1168,10 +1170,6 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v1 = {fadd, 2};
     if (x87_trap_case(v1, "; x87 fadd st(i) (d8 c1)") != 0)
         return err(10, "d8 c1 必须以 reason 3 trap 于自身地址并命名为 fadd");
-    u8 fmul[2] = {0xdc, 0xc9};                      /* fmul %st,%st(1) */
-    u8[:] v2 = {fmul, 2};
-    if (x87_trap_case(v2, "; x87 fmul st(i) (dc c9)") != 0)
-        return err(20, "dc c9 的 trap 必须命名为 fmul，而不是 d8 组的别的操作");
     u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
     u8[:] v3 = {faddp, 2};
     if (x87_trap_case(v3, "; x87 faddp %st,%st(i) (de c1)") != 0)
@@ -1215,22 +1213,10 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v12 = {fisttpll, 2};
     if (x87_trap_case(v12, "; x87 fisttp m64int (dd 08)") != 0)
         return err(120, "dd /1 必须命名为 fisttp m64int，不是 fld m64");
-    u8 fstpl64[2] = {0xdd, 0x18};                   /* fstp m64 (%rax) */
-    u8[:] v13 = {fstpl64, 2};
-    if (x87_trap_case(v13, "; x87 fstp m64 (dd 18)") != 0)
-        return err(130, "dd /3 必须命名为 fstp m64");
 
-    /* The two groups the dynamic-musl lift added to the same tier: the m32
-     * load/store (a rounding model away from exact) and the transcendental
-     * group (one member is not another). Both keep the contract above. */
-    u8 flds[2] = {0xd9, 0x00};                      /* fld m32fp (%rax) */
-    u8[:] v14 = {flds, 2};
-    if (x87_trap_case(v14, "; x87 fld m32fp (d9 00)") != 0)
-        return err(140, "d9 /0 必须命名为 fld m32fp，且不读 guest 内存");
-    u8 fstps[2] = {0xd9, 0x18};                     /* fstp m32fp (%rax) */
-    u8[:] v15 = {fstps, 2};
-    if (x87_trap_case(v15, "; x87 fstp m32fp (d9 18)") != 0)
-        return err(150, "d9 /3 必须命名为 fstp m32fp，且不写 guest 内存");
+    /* The transcendental group the dynamic-musl lift added to the same tier
+     * keeps the contract above; its d9 /0../3 sibling next door is modelled
+     * instead (see the positive test below). */
     u8 fyl2xp1[2] = {0xd9, 0xf9};                   /* fyl2xp1 */
     u8[:] v16 = {fyl2xp1, 2};
     if (x87_trap_case(v16, "; x87 fyl2xp1 (d9 f9)") != 0)
@@ -1239,6 +1225,61 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v17 = {fsqrt, 2};
     if (x87_trap_case(v17, "; x87 fsqrt (d9 fa)") != 0)
         return err(170, "d9 fa 必须命名成 fsqrt：x87 的平方根仍无舍入模型");
+}
+
+/* The other half of the same boundary: the forms src/x64/lower/x87arith.c6
+ * models must lower to real code -- no @__x64_trap, and an access to the x87
+ * state (the conversions and the product all read or write the register file).
+ * dc c9 is the sharpest case: it shares its ModRM byte with d8 c9 (fadd
+ * %st(1),%st), so a model that ignored the escape byte would put the product in
+ * the wrong register; the lowering stores into ST(i) for dc and ST(0) for d8,
+ * which is why the decoded aux keeps the opcode byte next to the ModRM one. */
+static int x87_modelled_case(u8[:] code)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(code, &ins, &l, &b) != 0)
+        return 1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    /* The trap-if-unmodelled path is identifiable by its comment, not by the
+     * presence of @__x64_trap: a modelled form may still emit a *guarded*
+     * refusal for an operand outside the model (a denormal or a NaN), and that
+     * is a branch to a trap, not a refusal of the instruction. */
+    bool refused = strstr(b.p, "decoded, not modelled") != 0;
+    bool state = strstr(b.p, "getelementptr %x64.state") != 0;
+    x64.ir.release(&b);
+    if (refused)
+        return 3;
+    if (!state)
+        return 4;
+    return 0;
+}
+
+test "x87 的建模子集下降成真实代码：m32/m64 转换、fmul 的两个寄存器形式和 fiaddl" {
+    u8 flds[2] = {0xd9, 0x00};                      /* fld m32fp (%rax) */
+    u8[:] v1 = {flds, 2};
+    if (x87_modelled_case(v1) != 0)
+        return err(10, "d9 /0 已建模：必须读到 %x64.state，且不再走 trap-if-unmodelled");
+    u8 fstps[2] = {0xd9, 0x18};                     /* fstp m32fp (%rax) */
+    u8[:] v2 = {fstps, 2};
+    if (x87_modelled_case(v2) != 0)
+        return err(20, "d9 /3 已建模：窄化一次舍入后写回");
+    u8 fstpl64[2] = {0xdd, 0x18};                   /* fstp m64 (%rax) */
+    u8[:] v3 = {fstpl64, 2};
+    if (x87_modelled_case(v3) != 0)
+        return err(30, "dd /3 已建模：m64 窄化");
+    u8 fmulreg[2] = {0xdc, 0xc9};                   /* fmul %st,%st(1) */
+    u8[:] v4 = {fmulreg, 2};
+    if (x87_modelled_case(v4) != 0)
+        return err(40, "dc c9 是 dc 组的 fmul：建模，且结果落在 ST(i)");
+    u8 fiaddl[2] = {0xda, 0x00};                    /* fiaddl (%rax) */
+    u8[:] v5 = {fiaddl, 2};
+    if (x87_modelled_case(v5) != 0)
+        return err(50, "da /0 已建模：i32 -> 80 位后做精确加");
 }
 
 /* uya-agent's `je __libc_message.cold` at 0x8618b9 is a conditional branch

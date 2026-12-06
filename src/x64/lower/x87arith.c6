@@ -1,0 +1,697 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/lower/x87arith.c6 -- part of x64.lower: the x87 arithmetic and
+ * floating-point memory-conversion subset, exact at 80 bits.
+ *
+ * The value model in x64.machine carries eight 80-bit registers as i128
+ * payloads -- mantissa in bits 0..63 with the explicit integer bit at 63, sign
+ * and exponent in bits 64..79 -- and deliberately stops before arithmetic
+ * ("Nothing here rounds"). This file adds exactly the operations the guest's
+ * own number parsing needs and nothing else. The set was not guessed: it is the
+ * opcode sequence the trapping path at 0x4d2cbf (uclibc strtod's digit loop)
+ * and its wrapper 0x4d2c91 actually execute, read off the bytes:
+ *
+ *   d9 /0      flds    fld m32fp -> ST(0)                    exact
+ *   d9 /2,/3   fst(s)  ST(0) -> m32fp                        rounded once, RNE
+ *   dd /0      fldl    fld m64fp -> ST(0)                    exact
+ *   dd /2,/3   fst(l)  ST(0) -> m64fp                        rounded once, RNE
+ *   d8 /1      fmuls   ST(0) *= m32fp                        RNE at 64 bits
+ *   d8 c8+i    fmul    ST(0) *= ST(i)                        RNE at 64 bits
+ *   dc c8+i    fmul    ST(i) *= ST(0)                        RNE at 64 bits
+ *   da /0      fiaddl  ST(0) += m32int                       RNE at 64 bits
+ *
+ * Everything else in the d8..df group keeps the existing trap-if-run
+ * behaviour: in particular d8 /0 fadd, /4 fsub and /6 fdiv are decoded and
+ * refused, because they are not on this path and each needs its own rounding
+ * and exception argument (div in particular rounds a quotient rather than a
+ * product). Adding them without that argument would be a guess.
+ *
+ * How the arithmetic stays exact. A multiply is done on the full 128-bit
+ * product of the two 64-bit significands (LLVM lowers the i128 multiply to
+ * four i64 multiplies); an add aligns both significands in a 128-bit
+ * fixed-point word, adding a "something nonzero below the word" sticky bit
+ * whenever alignment drops bits, and subtracting one from the word when the
+ * dropped bits are subtracted rather than added. The result is normalised with
+ * a leading-zero count and then rounded to the 64-bit significand with
+ * round-to-nearest-even, the only rounding mode this model implements, exactly
+ * as the hardware's default control word does. A load from m32fp/m64fp loses
+ * nothing (the 24/53-bit significand widens into 64 bits exactly); a store
+ * rounds once, in the bit pattern the hardware writes.
+ *
+ * Operands are restricted to the classes this arithmetic models: normal and
+ * zero. A denormal, infinity or NaN operand -- and any result that would
+ * overflow or underflow the 80-bit exponent range -- traps by name at the
+ * guest instruction instead of producing a value the model cannot defend.
+ * None of them occur on the path this exists for: strtod's digit loop
+ * multiplies an accumulator by ten and adds one digit, and never leaves the
+ * normal range.
+ */
+
+module x64.lower;
+
+/* ---- one-instruction emitters ------------------------------------------- */
+
+/* An i64 constant as an SSA value. */
+static u32!error xa_i64(Lifter *l, u64 k)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = add i64 0, {r_u64(k)}");
+    return t;
+}
+
+static u32!error xa_bin(Lifter *l, const char *op, const char *ty, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = {op} {ty} {r_tmp(a)}, {r_tmp(b)}");
+    return t;
+}
+
+static u32!error xa_bink(Lifter *l, const char *op, const char *ty, u32 a, u64 k)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = {op} {ty} {r_tmp(a)}, {r_u64(k)}");
+    return t;
+}
+
+/* `op` with a 128-bit literal that does not fit an i64 (the sign bit). */
+static u32!error xa_bink128(Lifter *l, const char *op, u32 a, const char *k)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = {op} i128 {r_tmp(a)}, {k}");
+    return t;
+}
+
+static u32!error xa_cmp(Lifter *l, const char *pred, const char *ty, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = icmp {pred} {ty} {r_tmp(a)}, {r_tmp(b)}");
+    return t;
+}
+
+static u32!error xa_cmpk(Lifter *l, const char *pred, const char *ty, u32 a, u64 k)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = icmp {pred} {ty} {r_tmp(a)}, {r_u64(k)}");
+    return t;
+}
+
+static u32!error xa_sel(Lifter *l, const char *ty, u32 cond, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = select i1 {r_tmp(cond)}, {ty} {r_tmp(a)}, {ty} {r_tmp(b)}");
+    return t;
+}
+
+static u32!error xa_selk(Lifter *l, const char *ty, u32 cond, u32 a, u64 k)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = select i1 {r_tmp(cond)}, {ty} {r_tmp(a)}, {ty} {r_u64(k)}");
+    return t;
+}
+
+static u32!error xa_sel1(Lifter *l, u32 cond, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = select i1 {r_tmp(cond)}, i1 {r_tmp(a)}, i1 {r_tmp(b)}");
+    return t;
+}
+
+/* `select cond, K, %a` -- the constant on the true side. */
+static u32!error xa_selk_t(Lifter *l, const char *ty, u32 cond, u64 k, u32 a)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = select i1 {r_tmp(cond)}, {ty} {r_u64(k)}, {ty} {r_tmp(a)}");
+    return t;
+}
+
+static u32!error xa_bool(Lifter *l, const char *op, u32 a, bool b)
+{
+    char *v = "false";
+    if (b)
+        v = "true";
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = {op} i1 {r_tmp(a)}, {v}");
+    return t;
+}
+
+static u32!error xa_and1(Lifter *l, u32 a, u32 b)
+{
+    return xa_bin(l, "and", "i1", a, b);
+}
+
+static u32!error xa_or1(Lifter *l, u32 a, u32 b)
+{
+    return xa_bin(l, "or", "i1", a, b);
+}
+
+static u32!error xa_not1(Lifter *l, u32 a)
+{
+    return xa_bool(l, "xor", a, 1);
+}
+
+static u32!error xa_zext(Lifter *l, const char *from, u32 a, const char *to)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = zext {from} {r_tmp(a)} to {to}");
+    return t;
+}
+
+static u32!error xa_trunc(Lifter *l, const char *from, u32 a, const char *to)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = trunc {from} {r_tmp(a)} to {to}");
+    return t;
+}
+
+static u32!error xa_128z(Lifter *l)
+{
+    return xa_zext(l, "i64", try xa_i64(l, 0), "i128");
+}
+
+/* Nothing here shifts an i128 by a *variable* distance on purpose: wasm32 has
+ * no such instruction, so LLVM lowers one to a compiler-rt call (@__ashlti3,
+ * @__lshrti3) that the guest runtime does not link -- the guest would import
+ * it and fail to instantiate. Every shift below is by a constant, with a
+ * select over the two possible distances (`{0, 1}`, `{0, 64}`) or over the two
+ * 64-bit halves. */
+
+/* Refuse at `where` when `bad` holds. x64.machine.emit_cond_trap closes the
+ * block with a hard trap *unless* its condition holds, so every check in this
+ * file -- each one phrased as "this is the unmodelled case" -- is inverted here
+ * once instead of at ten call sites. */
+static void!error xa_refuse_if(Lifter *l, u32 bad, u64 where)
+{
+    try x64.machine.emit_cond_trap(l, try xa_not1(l, bad), where, 1);
+}
+
+/* ---- leading-zero count ------------------------------------------------- */
+
+/* Leading zeros of an i64, 0..64. A binary search over shift distances: the
+ * module declares no LLVM intrinsic, and six compare/select pairs cost less
+ * than a new declare line in the emitted module. */
+static u32!error xa_clz64(Lifter *l, u32 w0)
+{
+    u64 ks[6] = {32, 16, 8, 4, 2, 1};
+    u32 w = w0;
+    u32 n = try xa_i64(l, 0);
+    for (u32 i = 0; i < 6; i = i + 1) {
+        u64 k = ks[i];
+        /* Test whether the top k bits are all zero (shift by 64 - k), then
+         * shift the word up by k when they are. */
+        u32 top = try xa_bink(l, "lshr", "i64", w, 64 - k);
+        u32 bz = try xa_cmpk(l, "eq", "i64", top, 0);
+        u32 kk = try xa_i64(l, k);
+        u32 add = try xa_selk(l, "i64", bz, kk, 0);
+        n = try xa_bin(l, "add", "i64", n, add);
+        w = try xa_bin(l, "shl", "i64", w, try xa_selk(l, "i64", bz, kk, 0));
+    }
+    /* The six steps above sum to 63 for a zero word; 0 has 64. */
+    u32 b0 = try xa_cmpk(l, "eq", "i64", w0, 0);
+    return try xa_selk_t(l, "i64", b0, 64, n);
+}
+
+/* Leading zeros of an i128, 0..128. */
+static u32!error xa_clz128(Lifter *l, u32 v)
+{
+    u32 hi = try xa_bink(l, "lshr", "i128", v, 64);
+    u32 hi64 = try xa_trunc(l, "i128", hi, "i64");
+    u32 bz = try xa_cmpk(l, "eq", "i64", hi64, 0);
+    u32 sh = try xa_selk_t(l, "i64", bz, 64, try xa_i64(l, 0));
+    u32 v2 = try xa_sel(l, "i128", bz, try xa_bink(l, "shl", "i128", v, 64), v);
+    u32 hi2 = try xa_bink(l, "lshr", "i128", v2, 64);
+    u32 w = try xa_trunc(l, "i128", hi2, "i64");
+    return try xa_bin(l, "add", "i64", sh, try xa_clz64(l, w));
+}
+
+/* ---- round and pack ----------------------------------------------------- */
+
+/* Round the fixed-point significand (hi + lo/2^64) * 2^(exp - 16383) -- hi in
+ * [2^63, 2^64), lo carrying the discarded bits with bit 0 meaning "something
+ * nonzero even below lo" -- to the 64-bit x87 significand, round-to-nearest-
+ * even, and pack it with the sign and exponent.
+ *
+ * A zero result (bz) bypasses the exponent range check, which would otherwise
+ * fire on the zero payload's exponent 0, and returns sign-zero: 0 * x and
+ * x + (-x) are both exactly zero, and +0 is what round-to-nearest produces for
+ * the second. */
+static u32!error xa_pack(Lifter *l, u32 sign, u32 exp, u32 hi, u32 lo, u32 bz, u64 where)
+{
+    /* guard = bit 63 of lo, round = bit 62, sticky = anything below. */
+    u32 g = try xa_cmpk(l, "uge", "i64", lo, 9223372036854775808ull);
+    u32 rl = try xa_bink(l, "and", "i64", lo, 4611686018427387903ull);
+    u32 rb = try xa_cmpk(l, "uge", "i64", rl, 4611686018427387904ull);
+    u32 stick = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", lo, 4611686018427387903ull), 0);
+    u32 odd = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", hi, 1), 0);
+    /* Up when the guard is set and anything below it is nonzero or the kept
+     * value is odd (ties to even). */
+    u32 any = try xa_or1(l, try xa_or1(l, rb, stick), odd);
+    u32 up = try xa_and1(l, g, any);
+    u32 hi2 = try xa_bin(l, "add", "i64", hi, try xa_selk(l, "i64", up, try xa_i64(l, 1), 0));
+    /* A carry out of the significand renormalises to 1.0 with exp + 1. */
+    u32 carry = try xa_cmp(l, "ult", "i64", hi2, hi);
+    u32 hi3 = try xa_selk_t(l, "i64", carry, 9223372036854775808ull, hi2);
+    u32 e2 = try xa_bin(l, "add", "i64", exp, try xa_selk(l, "i64", carry, try xa_i64(l, 1), 0));
+    /* Overflow/underflow of the 80-bit exponent range: refused, not clamped. */
+    u32 bad = try xa_or1(l, try xa_cmpk(l, "ult", "i64", e2, 1),
+                         try xa_cmpk(l, "ugt", "i64", e2, 32766));
+    try xa_refuse_if(l, try xa_and1(l, bad, try xa_not1(l, bz)), where);
+    u32 se = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", sign, 15), e2);
+    u32 packed = try x64.machine.x87_join(l, hi3, se);
+    u32 zse = try xa_bink(l, "shl", "i64", sign, 15);
+    u32 z = try x64.machine.x87_join(l, try xa_i64(l, 0), zse);
+    return try xa_sel(l, "i128", bz, z, packed);
+}
+
+/* ---- payload field access ----------------------------------------------- */
+
+static u32!error xa_sign(Lifter *l, u32 v)
+{
+    u32 se = try x64.machine.x87_se(l, v);
+    return try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", se, 15), 1);
+}
+
+static u32!error xa_exp(Lifter *l, u32 v)
+{
+    u32 se = try x64.machine.x87_se(l, v);
+    return try xa_bink(l, "and", "i64", se, 32767);
+}
+
+/* True when the payload's class is one the arithmetic models (normal or
+ * zero); anything else is refused at `where` before any value is produced. */
+static void!error xa_need_numeric(Lifter *l, u32 v, u64 where)
+{
+    u32 cls = try x64.machine.x87_class(l, v);
+    u32 ok = try xa_or1(l, try xa_cmpk(l, "eq", "i64", cls, 2),
+                        try xa_cmpk(l, "eq", "i64", cls, 4));
+    try xa_refuse_if(l, try xa_not1(l, ok), where);
+}
+
+/* ---- m32fp / m64fp -> 80-bit ------------------------------------------- */
+
+/* flds: exact. A denormal refuses (renormalising it needs the same exponent
+ * underflow handling the arithmetic already refuses), inf and NaN keep their
+ * encoding. */
+static u32!error xa_f32_to_ext(Lifter *l, u32 b, u64 where)
+{
+    u32 sign = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", b, 31), 1);
+    u32 e = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", b, 23), 255);
+    u32 m = try xa_bink(l, "and", "i64", b, 8388607);
+    u32 bmz = try xa_cmpk(l, "eq", "i64", m, 0);
+    u32 bez = try xa_cmpk(l, "eq", "i64", e, 0);
+    u32 bem = try xa_cmpk(l, "eq", "i64", e, 255);
+    u32 bzero = try xa_and1(l, bez, bmz);
+    u32 bnan = try xa_and1(l, bem, try xa_not1(l, bmz));
+    u32 binf = try xa_and1(l, bem, bmz);
+    try xa_refuse_if(l, try xa_and1(l, bez, try xa_not1(l, bmz)), where);
+    u32 hidden = try xa_bin(l, "or", "i64", m, try xa_i64(l, 8388608));
+    u32 sig_n = try xa_bink(l, "shl", "i64", hidden, 40);
+    u32 sig_q = try xa_bin(l, "or", "i64", sig_n, try xa_i64(l, 4611686018427387904));
+    u32 sig_i = try xa_i64(l, 9223372036854775808ull);
+    u32 sig = try xa_sel(l, "i64", bnan, sig_q, sig_n);
+    sig = try xa_sel(l, "i64", binf, sig_i, sig);
+    sig = try xa_sel(l, "i64", bzero, try xa_i64(l, 0), sig);
+    u32 exp_n = try xa_bin(l, "add", "i64", try xa_bink(l, "sub", "i64", e, 127), try xa_i64(l, 16383));
+    u32 exp = try xa_selk_t(l, "i64", try xa_or1(l, binf, bnan), 32767, exp_n);
+    exp = try xa_sel(l, "i64", bzero, try xa_i64(l, 0), exp);
+    u32 se = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", sign, 15), exp);
+    return try x64.machine.x87_join(l, sig, se);
+}
+
+/* fldl: exact, same rules as flds with the 11-bit exponent and 52-bit field. */
+static u32!error xa_f64_to_ext(Lifter *l, u32 b, u64 where)
+{
+    u32 sign = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", b, 63), 1);
+    u32 e = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", b, 52), 2047);
+    u32 m = try xa_bink(l, "and", "i64", b, 4503599627370495ull);
+    u32 bmz = try xa_cmpk(l, "eq", "i64", m, 0);
+    u32 bez = try xa_cmpk(l, "eq", "i64", e, 0);
+    u32 bem = try xa_cmpk(l, "eq", "i64", e, 2047);
+    u32 bzero = try xa_and1(l, bez, bmz);
+    u32 bnan = try xa_and1(l, bem, try xa_not1(l, bmz));
+    u32 binf = try xa_and1(l, bem, bmz);
+    try xa_refuse_if(l, try xa_and1(l, bez, try xa_not1(l, bmz)), where);
+    u32 hidden = try xa_bin(l, "or", "i64", m, try xa_i64(l, 4503599627370496ull));
+    u32 sig_n = try xa_bink(l, "shl", "i64", hidden, 11);
+    u32 sig_q = try xa_bin(l, "or", "i64", sig_n, try xa_i64(l, 4611686018427387904));
+    u32 sig_i = try xa_i64(l, 9223372036854775808ull);
+    u32 sig = try xa_sel(l, "i64", bnan, sig_q, sig_n);
+    sig = try xa_sel(l, "i64", binf, sig_i, sig);
+    sig = try xa_sel(l, "i64", bzero, try xa_i64(l, 0), sig);
+    u32 exp_n = try xa_bin(l, "add", "i64", try xa_bink(l, "sub", "i64", e, 1023), try xa_i64(l, 16383));
+    u32 exp = try xa_selk_t(l, "i64", try xa_or1(l, binf, bnan), 32767, exp_n);
+    exp = try xa_sel(l, "i64", bzero, try xa_i64(l, 0), exp);
+    u32 se = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", sign, 15), exp);
+    return try x64.machine.x87_join(l, sig, se);
+}
+
+/* ---- 80-bit -> m32fp / m64fp ------------------------------------------- */
+
+/* fistp-style narrowing with one round-to-nearest-even. Only normal and zero
+ * operands are narrowed; a denormal, inf or NaN refuses, and so does a result
+ * the 24-bit exponent field cannot hold. */
+static u32!error xa_ext_to_f32(Lifter *l, u32 v, u64 where)
+{
+    u32 cls = try x64.machine.x87_class(l, v);
+    u32 bzero = try xa_cmpk(l, "eq", "i64", cls, 4);
+    try xa_refuse_if(l, try xa_and1(l, try xa_not1(l, bzero),
+                                    try xa_not1(l, try xa_cmpk(l, "eq", "i64", cls, 2))), where);
+    u32 sign = try xa_sign(l, v);
+    u32 mant = try x64.machine.x87_mant(l, v);
+    u32 exp = try xa_exp(l, v);
+    /* 24-bit significand: keep bits 63..40, round on 39..0. */
+    u32 m = try xa_bink(l, "lshr", "i64", mant, 40);
+    u32 lo = try xa_bink(l, "and", "i64", mant, 1099511627775ull);
+    u32 g = try xa_cmpk(l, "uge", "i64", lo, 549755813888ull);
+    u32 rl = try xa_bink(l, "and", "i64", lo, 549755813887ull);
+    u32 rb = try xa_cmpk(l, "uge", "i64", rl, 274877906944ull);
+    u32 stick = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", lo, 274877906943ull), 0);
+    u32 odd = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", m, 1), 0);
+    u32 up = try xa_and1(l, g, try xa_or1(l, try xa_or1(l, rb, stick), odd));
+    u32 m2 = try xa_bin(l, "add", "i64", m, try xa_selk(l, "i64", up, try xa_i64(l, 1), 0));
+    u32 carry = try xa_cmpk(l, "uge", "i64", m2, 16777216);
+    u32 m3 = try xa_selk_t(l, "i64", carry, 8388608, m2);
+    u32 e2 = try xa_bin(l, "add", "i64", exp, try xa_selk(l, "i64", carry, try xa_i64(l, 1), 0));
+    u32 fe = try xa_bin(l, "add", "i64", try xa_bink(l, "sub", "i64", e2, 16383), try xa_i64(l, 127));
+    u32 bad = try xa_or1(l, try xa_cmpk(l, "ult", "i64", fe, 1), try xa_cmpk(l, "ugt", "i64", fe, 254));
+    try xa_refuse_if(l, try xa_and1(l, bad, try xa_not1(l, bzero)), where);
+    u32 sbits = try xa_bink(l, "shl", "i64", sign, 31);
+    u32 body = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", fe, 23),
+                          try xa_bink(l, "and", "i64", m3, 8388607));
+    return try xa_sel(l, "i64", bzero, sbits, try xa_bin(l, "or", "i64", sbits, body));
+}
+
+/* The same narrowing to the 52-bit significand and 11-bit exponent. */
+static u32!error xa_ext_to_f64(Lifter *l, u32 v, u64 where)
+{
+    u32 cls = try x64.machine.x87_class(l, v);
+    u32 bzero = try xa_cmpk(l, "eq", "i64", cls, 4);
+    try xa_refuse_if(l, try xa_and1(l, try xa_not1(l, bzero),
+                                    try xa_not1(l, try xa_cmpk(l, "eq", "i64", cls, 2))), where);
+    u32 sign = try xa_sign(l, v);
+    u32 mant = try x64.machine.x87_mant(l, v);
+    u32 exp = try xa_exp(l, v);
+    u32 m = try xa_bink(l, "lshr", "i64", mant, 11);
+    u32 lo = try xa_bink(l, "and", "i64", mant, 2047);
+    u32 g = try xa_cmpk(l, "uge", "i64", lo, 1024);
+    u32 rl = try xa_bink(l, "and", "i64", lo, 1023);
+    u32 rb = try xa_cmpk(l, "uge", "i64", rl, 512);
+    u32 stick = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", lo, 511), 0);
+    u32 odd = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", m, 1), 0);
+    u32 up = try xa_and1(l, g, try xa_or1(l, try xa_or1(l, rb, stick), odd));
+    u32 m2 = try xa_bin(l, "add", "i64", m, try xa_selk(l, "i64", up, try xa_i64(l, 1), 0));
+    u32 carry = try xa_cmpk(l, "uge", "i64", m2, 9007199254740992ull);
+    u32 m3 = try xa_selk_t(l, "i64", carry, 4503599627370496ull, m2);
+    u32 e2 = try xa_bin(l, "add", "i64", exp, try xa_selk(l, "i64", carry, try xa_i64(l, 1), 0));
+    u32 fe = try xa_bin(l, "add", "i64", try xa_bink(l, "sub", "i64", e2, 16383), try xa_i64(l, 1023));
+    u32 bad = try xa_or1(l, try xa_cmpk(l, "ult", "i64", fe, 1), try xa_cmpk(l, "ugt", "i64", fe, 2046));
+    try xa_refuse_if(l, try xa_and1(l, bad, try xa_not1(l, bzero)), where);
+    u32 sbits = try xa_bink(l, "shl", "i64", sign, 63);
+    u32 body = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", fe, 52),
+                          try xa_bink(l, "and", "i64", m3, 4503599627370495ull));
+    return try xa_sel(l, "i64", bzero, sbits, try xa_bin(l, "or", "i64", sbits, body));
+}
+
+/* ---- multiply ----------------------------------------------------------- */
+
+/* fmul: exact product of the two 64-bit significands, normalised, then one
+ * round-to-nearest-even into the 80-bit significand. */
+static u32!error xa_mul(Lifter *l, u32 va, u32 vb, u64 where)
+{
+    try xa_need_numeric(l, va, where);
+    try xa_need_numeric(l, vb, where);
+    u32 ma = try x64.machine.x87_mant(l, va);
+    u32 mb = try x64.machine.x87_mant(l, vb);
+    u32 sa = try xa_sign(l, va);
+    u32 sb = try xa_sign(l, vb);
+    u32 ea = try xa_exp(l, va);
+    u32 eb = try xa_exp(l, vb);
+    u32 bz = try xa_or1(l, try xa_cmpk(l, "eq", "i64", ma, 0), try xa_cmpk(l, "eq", "i64", mb, 0));
+    u32 p = try xa_bin(l, "mul", "i128", try xa_zext(l, "i64", ma, "i128"),
+                       try xa_zext(l, "i64", mb, "i128"));
+    /* The product of two 64-bit significands has its top bit at 127 or 126. */
+    u32 top = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(top)} = icmp slt i128 {r_tmp(p)}, 0");
+    u32 sh = try xa_selk(l, "i64", try xa_not1(l, top), try xa_i64(l, 1), 0);
+    u32 p2 = try xa_sel(l, "i128", top, p, try xa_bink(l, "shl", "i128", p, 1));
+    u32 exp = try xa_bink(l, "sub", "i64", try xa_bin(l, "add", "i64", ea, eb), 16382);
+    exp = try xa_bin(l, "sub", "i64", exp, sh);
+    u32 hi = try xa_trunc(l, "i128", try xa_bink(l, "lshr", "i128", p2, 64), "i64");
+    u32 lo = try xa_trunc(l, "i128", p2, "i64");
+    return try xa_pack(l, try xa_bin(l, "xor", "i64", sa, sb), exp, hi, lo, bz, where);
+}
+
+/* ---- add ---------------------------------------------------------------- */
+
+/* A signed 32-bit integer as an 80-bit payload; exact for every i32. */
+static u32!error xa_i32_to_ext(Lifter *l, u32 v)
+{
+    u32 sign = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", v, 31), 1);
+    u32 neg = try xa_bink(l, "and", "i64", try xa_bin(l, "sub", "i64", try xa_i64(l, 0), v),
+                          4294967295ull);
+    u32 bs = try xa_cmpk(l, "ne", "i64", sign, 0);
+    u32 mag = try xa_sel(l, "i64", bs, neg, v);
+    u32 bz = try xa_cmpk(l, "eq", "i64", mag, 0);
+    /* exp = 16383 + msb, sig = mag << (63 - msb), and clz64(mag) == 63 - msb. */
+    u32 k = try xa_clz64(l, mag);
+    u32 ks = try xa_sel(l, "i64", bz, try xa_i64(l, 0), k);
+    u32 sig = try xa_sel(l, "i64", bz, try xa_i64(l, 0), try xa_bin(l, "shl", "i64", mag, ks));
+    u32 exp = try xa_sel(l, "i64", bz, try xa_i64(l, 0),
+                         try xa_bin(l, "sub", "i64", try xa_i64(l, 16446), ks));
+    u32 se = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", sign, 15), exp);
+    return try x64.machine.x87_join(l, sig, se);
+}
+
+/* fadd / fiadd: align both significands in a 128-bit fixed-point word, add or
+ * subtract, normalise, then one round-to-nearest-even.
+ *
+ * Alignment that drops bits sets a sticky flag; the flag folds into bit 0 of
+ * the rounded word because rounding only asks whether anything below the guard
+ * is nonzero. A subtraction whose dropped bits are nonzero yields a value
+ * strictly between `w` and `w - 1`, so the fixed-point word becomes `w - 1`
+ * with the sticky flag set -- the exact representation of that interval. */
+static u32!error xa_add(Lifter *l, u32 va, u32 vb, u64 where)
+{
+    try xa_need_numeric(l, va, where);
+    try xa_need_numeric(l, vb, where);
+    u32 ma = try x64.machine.x87_mant(l, va);
+    u32 mb = try x64.machine.x87_mant(l, vb);
+    u32 sa = try xa_sign(l, va);
+    u32 sb = try xa_sign(l, vb);
+    u32 ea = try xa_exp(l, va);
+    u32 eb = try xa_exp(l, vb);
+    /* Order (ea, ma) >= (eb, mb) so the larger magnitude is the minuend. A
+     * zero operand has mantissa 0 and exponent 0, so it always loses. */
+    u32 bswap = try xa_or1(l, try xa_cmp(l, "ult", "i64", ea, eb),
+                           try xa_and1(l, try xa_cmp(l, "eq", "i64", ea, eb),
+                                       try xa_cmp(l, "ult", "i64", ma, mb)));
+    u32 m1 = try xa_sel(l, "i64", bswap, mb, ma);
+    u32 s1 = try xa_sel(l, "i64", bswap, sb, sa);
+    u32 e1 = try xa_sel(l, "i64", bswap, eb, ea);
+    u32 m2 = try xa_sel(l, "i64", bswap, ma, mb);
+    u32 s2 = try xa_sel(l, "i64", bswap, sa, sb);
+    u32 e2 = try xa_sel(l, "i64", bswap, ea, eb);
+    u32 diff = try xa_bin(l, "sub", "i64", e1, e2);
+    u32 a1 = try xa_bink(l, "shl", "i128", try xa_zext(l, "i64", m1, "i128"), 64);
+    u32 b1 = try xa_bink(l, "shl", "i128", try xa_zext(l, "i64", m2, "i128"), 64);
+    /* Align m2 to m1's exponent as `m2 << 64 >> diff`, computed on the two
+     * 64-bit halves so every shift amount is a constant or a value clamped
+     * below 64. A shift of 128 or more would drop every bit: the operand
+     * becomes zero and sticky (the true value is strictly inside the ulp), so
+     * it is one flag rather than a shift. */
+    u32 bfar = try xa_cmpk(l, "uge", "i64", diff, 128);
+    u32 bd0 = try xa_cmpk(l, "eq", "i64", diff, 0);
+    u32 s = try xa_sel(l, "i64", bfar, try xa_i64(l, 64),
+                       try xa_sel(l, "i64", bd0, try xa_i64(l, 1), diff));
+    u32 far = try xa_cmpk(l, "uge", "i64", s, 64);
+    u32 hi_sh = try xa_selk_t(l, "i64", far, 0, s);
+    u32 hi64 = try xa_sel(l, "i64", far, try xa_i64(l, 0),
+                          try xa_bin(l, "lshr", "i64", m2, hi_sh));
+    u32 lo_shl = try xa_sel(l, "i64", far, try xa_i64(l, 1),
+                            try xa_bin(l, "sub", "i64", try xa_i64(l, 64), s));
+    u32 lo_shr = try xa_sel(l, "i64", far,
+                            try xa_bin(l, "sub", "i64", s, try xa_i64(l, 64)),
+                            try xa_i64(l, 0));
+    u32 lo64 = try xa_sel(l, "i64", far,
+                          try xa_bin(l, "lshr", "i64", m2, lo_shr),
+                          try xa_bin(l, "shl", "i64", m2, lo_shl));
+    u32 b2 = try xa_bin(l, "or", "i128",
+                        try xa_bink(l, "shl", "i128", try xa_zext(l, "i64", hi64, "i128"), 64),
+                        try xa_zext(l, "i64", lo64, "i128"));
+    b2 = try xa_sel(l, "i128", bd0, b1, b2);
+    /* Bits the alignment discarded: none while diff <= 64 (b1's low half is
+     * zero), and the low diff-64 bits of m2 above that. */
+    u32 msk = try xa_bin(l, "sub", "i64",
+                         try xa_bin(l, "shl", "i64", try xa_i64(l, 1), lo_shr),
+                         try xa_i64(l, 1));
+    u32 sticky = try xa_or1(l, bfar,
+                            try xa_and1(l, far,
+                                        try xa_cmpk(l, "ne", "i64",
+                                                    try xa_bin(l, "and", "i64", m2, msk), 0)));
+    u32 bsel = try xa_sel(l, "i128", bfar, try xa_128z(l), b2);
+    u32 bsame = try xa_cmp(l, "eq", "i64", s1, s2);
+    /* Sum: the only place a 128-bit word can carry out. */
+    u32 sum = try xa_bin(l, "add", "i128", a1, bsel);
+    u32 bovf = try xa_cmp(l, "ult", "i128", sum, a1);
+    u32 sumhi = try xa_bink128(l, "or", try xa_bink(l, "lshr", "i128", sum, 1),
+                               "170141183460469231731687303715884105728");
+    u32 sumv = try xa_sel(l, "i128", bovf, sumhi, sum);
+    u32 lostb = try xa_cmpk(l, "ne", "i64",
+                            try xa_bink(l, "and", "i64", try xa_trunc(l, "i128", sum, "i64"), 1), 0);
+    u32 st_sum = try xa_or1(l, sticky, try xa_and1(l, bovf, lostb));
+    u32 e_sum = try xa_bin(l, "add", "i64", e1, try xa_selk(l, "i64", bovf, try xa_i64(l, 1), 0));
+    /* Difference: |a1| >= |bsel| by construction, so the word cannot wrap. */
+    u32 dif = try xa_bin(l, "sub", "i128", a1, bsel);
+    u32 bdz = try xa_cmpk(l, "eq", "i128", dif, 0);
+    u32 one = try xa_zext(l, "i64", try xa_selk(l, "i64", sticky, try xa_i64(l, 1), 0), "i128");
+    u32 dif2 = try xa_bin(l, "sub", "i128", dif, one);
+    /* Both operands cancelled: the exact value is at most one ulp below the
+     * word, which rounds to +0 in round-to-nearest. */
+    u32 difv = try xa_sel(l, "i128", bdz, try xa_128z(l), dif2);
+    u32 mag = try xa_sel(l, "i128", bsame, sumv, difv);
+    u32 stx = try xa_sel1(l, bsame, st_sum, sticky);
+    u32 ex = try xa_sel(l, "i64", bsame, e_sum, e1);
+    u32 magz = try xa_cmpk(l, "eq", "i128", mag, 0);
+    /* x + (-x) is +0; (-0) + (-0) keeps the sign. */
+    u32 sdiff = try xa_selk_t(l, "i64", magz, 0, s1);
+    u32 sign = try xa_sel(l, "i64", bsame, s1, sdiff);
+    u32 k = try xa_clz128(l, mag);
+    u32 ks = try xa_sel(l, "i64", magz, try xa_i64(l, 0), k);
+    /* Normalise on the two 64-bit halves for the same reason. ks is 0..127 for
+     * a nonzero magnitude, so `ks >= 64` means the value lives in the low half
+     * and everything moves up by ks - 64 into an exactly zero low half. */
+    u32 hi0 = try xa_trunc(l, "i128", try xa_bink(l, "lshr", "i128", mag, 64), "i64");
+    u32 lo0 = try xa_trunc(l, "i128", mag, "i64");
+    u32 big = try xa_cmpk(l, "uge", "i64", ks, 64);
+    u32 ka = try xa_selk_t(l, "i64", big, 0, ks);
+    u32 kb = try xa_sel(l, "i64", big,
+                        try xa_bin(l, "sub", "i64", ks, try xa_i64(l, 64)),
+                        try xa_i64(l, 0));
+    u32 kc = try xa_sel(l, "i64", big, try xa_i64(l, 1),
+                        try xa_bin(l, "sub", "i64", try xa_i64(l, 64), ks));
+    u32 hi_small = try xa_bin(l, "or", "i64",
+                              try xa_bin(l, "shl", "i64", hi0, ka),
+                              try xa_bin(l, "lshr", "i64", lo0, kc));
+    u32 hi_big = try xa_bin(l, "shl", "i64", lo0, kb);
+    u32 hi = try xa_sel(l, "i64", big, hi_big, hi_small);
+    u32 lo = try xa_sel(l, "i64", big, try xa_i64(l, 0),
+                        try xa_bin(l, "shl", "i64", lo0, try xa_selk_t(l, "i64", big, 1, ks)));
+    hi = try xa_sel(l, "i64", magz, try xa_i64(l, 0), hi);
+    lo = try xa_bin(l, "or", "i64", try xa_sel(l, "i64", magz, try xa_i64(l, 0), lo),
+                    try xa_selk(l, "i64", stx, try xa_i64(l, 1), 0));
+    return try xa_pack(l, sign, try xa_bin(l, "sub", "i64", ex, ks), hi, lo, magz, where);
+}
+
+/* ---- instruction entry points ------------------------------------------ */
+
+/* The x87 opcode byte of an instruction, skipping legacy prefixes and REX. The
+ * decoder records the ModRM byte in aux for the register forms because the
+ * whole byte is the operation; which half of the d8..df group it belongs to is
+ * the one thing the ModRM byte cannot say, and `d8 c8+i` (fmul, destination
+ * ST(0)) and `dc c8+i` (fmul, destination ST(i)) differ only there. */
+static u32 xa_opcode_byte(Insn *ins)
+{
+    u8[:] raw = ins->raw;
+    for (u32 i = 0; i < raw.len; i = i + 1) {
+        u8 b = raw[i];
+        if (b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 ||
+            b == 0x2e || b == 0x36 || b == 0x3e || b == 0x26 || b == 0x64 || b == 0x65)
+            continue;
+        if (b >= 0x40 && b <= 0x4f)
+            continue;
+        return (u32)b;
+    }
+    return 0;
+}
+
+/* d9 /0,/2,/3 and dd /0,/2,/3: fld/fst/fstp m32fp and m64fp.
+ *
+ * fld pushes a value that lost nothing on the way in. fst leaves ST(0) alone
+ * and only narrows for the store; fstp additionally pops. */
+void!error x87_mem_conv(Lifter *l, Insn *ins)
+{
+    u64 digit = ins->aux.imm;
+    u64 where = ins->addr;
+    if (digit != 0 && digit != 2 && digit != 3) {
+        try x64.machine.emit_trap(l, where);
+        return;
+    }
+    if (digit == 0) {
+        u32 bits = try x64.machine.load_mem(l, ins, &ins->dst);
+        u32 v = ins->dst.size == 4 ? try xa_f32_to_ext(l, bits, where)
+                                  : try xa_f64_to_ext(l, bits, where);
+        try x64.machine.x87_push(l, v);
+        return;
+    }
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    try xa_refuse_if(l, try x87_is_empty(l, x.tw, p0), where);
+    u32 v = try x64.machine.load_x87(l, p0);
+    u32 bits = ins->dst.size == 4 ? try xa_ext_to_f32(l, v, where)
+                                  : try xa_ext_to_f64(l, v, where);
+    try x64.machine.store_mem(l, ins, &ins->dst, bits);
+    if (digit == 3)
+        try x64.machine.x87_pop(l);
+}
+
+/* d8/dc /1: fmul with a memory operand (the decoder reads m32fp for both
+ * halves; d8 /1 is the form the guest executes). Every other digit keeps the
+ * explicit refusal. */
+void!error x87_arith_mem(Lifter *l, Insn *ins)
+{
+    if (ins->aux.imm != 1) {
+        try x87_trap_unmodelled(l, ins);
+        return;
+    }
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    try xa_refuse_if(l, try x87_is_empty(l, x.tw, p0), ins->addr);
+    u32 bits = try x64.machine.load_mem(l, ins, &ins->dst);
+    u32 rhs = ins->dst.size == 4 ? try xa_f32_to_ext(l, bits, ins->addr)
+                                 : try xa_f64_to_ext(l, bits, ins->addr);
+    u32 r = try xa_mul(l, try x64.machine.load_x87(l, p0), rhs, ins->addr);
+    try x64.machine.store_x87(l, p0, r);
+}
+
+/* d8 c8+i / dc c8+i: fmul between ST(0) and ST(i). d8 leaves the product in
+ * ST(0); dc leaves it in ST(i). Multiplication is commutative, so the two
+ * differ only in the destination the opcode byte selects. */
+void!error x87_arith_reg(Lifter *l, Insn *ins)
+{
+    u32 op = xa_opcode_byte(ins);
+    u32 modrm = (u32)(ins->aux.imm & 0xff);
+    u32 digit = (modrm >> 3) & 7;
+    u32 st = modrm & 7;
+    if ((op != 0xd8 && op != 0xdc) || digit != 1) {
+        try x87_trap_unmodelled(l, ins);
+        return;
+    }
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 pi = try x64.machine.x87_phys(l, x.top, st);
+    try xa_refuse_if(l, try xa_or1(l, try x87_is_empty(l, x.tw, p0),
+                                   try x87_is_empty(l, x.tw, pi)), ins->addr);
+    u32 r = try xa_mul(l, try x64.machine.load_x87(l, p0), try x64.machine.load_x87(l, pi),
+                       ins->addr);
+    try x64.machine.store_x87(l, op == 0xd8 ? p0 : pi, r);
+}
+
+/* da /0: fiadd m32int. The integer is exactly representable, so the add is the
+ * same aligned add fmul's sibling would use. The other da digits (fimul,
+ * ficom, fisub, fidiv and the pop forms) are not on the path and keep the
+ * explicit refusal. */
+void!error x87_int_mem(Lifter *l, Insn *ins)
+{
+    if (ins->aux.imm != 0) {
+        try x87_trap_unmodelled(l, ins);
+        return;
+    }
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    try xa_refuse_if(l, try x87_is_empty(l, x.tw, p0), ins->addr);
+    u32 bits = try x64.machine.load_mem(l, ins, &ins->dst);
+    u32 r = try xa_add(l, try x64.machine.load_x87(l, p0), try xa_i32_to_ext(l, bits), ins->addr);
+    try x64.machine.store_x87(l, p0, r);
+}
