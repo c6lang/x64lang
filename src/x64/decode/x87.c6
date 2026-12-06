@@ -360,57 +360,183 @@ test "fwait 是独立指令，于是 9b 前缀形式等于两条指令" {
         return err(23, "9b d9 /7 的第二条是 fnstcw");
 }
 
-test "x87 中未建模的形式按名字拒绝，不落到相邻指令" {
-    /* Every refusal must name the form: these are the instructions a real
-     * binary would contain if the survey had found arithmetic, and a message
-     * that says only "unsupported opcode" would not tell an operator which
-     * family is missing. */
+/* A "trap if run" form. The decoder must *recognise* it: the encoding is
+ * named by an X87Op and the operation by aux (the /digit for the memory forms,
+ * the whole ModRM byte for the register forms), so the lifter can emit a
+ * deterministic trap at the instruction instead of dropping the containing
+ * function from a --lift-all image. Refusing it would lose that function;
+ * decoding it as a neighbour would be worse. `mem` is the expected operand
+ * width (0 for the register groups, which have no memory operand). */
+static int x87_tier2_case(u8[:] code, int op, int aux, u8 mem, int base)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x402400, &ins) catch ex {
+        return base;
+    };
+    if (ins.mnem != (int)x64.decode.M_X87)
+        return base + 1;
+    if (ins.x87_op != op)
+        return base + 2;
+    if (ins.len != (u32)code.len)
+        return base + 3;
+    if (ins.locked != 0 || ins.seg != 0)
+        return base + 4;
+    if (ins.aux.kind != (u8)x64.decode.K_IMM || ins.aux.size != 1
+            || ins.aux.imm != (u64)aux)
+        return base + 5;
+    if (mem == 0) {
+        if (ins.dst.kind != (u8)x64.decode.K_NONE)
+            return base + 6;
+        return 0;
+    }
+    if (ins.dst.kind != (u8)x64.decode.K_MEM || ins.dst.size != mem)
+        return base + 6;
+    return 0;
+}
+
+test "x87 的算术与整数形式解码成命名形式，运行期才 trap" {
+    /* docs/semantics.md 2.12: these are the forms the decoder names but the
+     * FPU model does not compute. The register groups keep the whole ModRM
+     * byte in aux because that byte *is* the operation (d8 c1 is fadd, d8 d1
+     * is fcom); the memory groups keep the /digit. */
     u8 fadd[2] = {0xd8, 0xc1};                      /* fadd %st(1),%st */
     u8[:] v1 = {fadd, 2};
-    if (expect_msg(v1, 0x402300, (int)x64.decode.OPCODE, "x87 arithmetic") != 0)
-        return err(10, "d8 c1 (fadd) 必须按名字拒绝");
-    u8 faddm[2] = {0xd8, 0x00};                     /* fadd (%rax) */
+    if (x87_tier2_case(v1, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 10) != 0)
+        return err(10, "d8 c1 必须解码成寄存器算术，ModRM 整字节是操作");
+    u8 faddm[2] = {0xd8, 0x00};                     /* fadd m32fp (%rax) */
     u8[:] v2 = {faddm, 2};
-    if (expect_msg(v2, 0x402302, (int)x64.decode.OPCODE, "x87 arithmetic") != 0)
-        return err(20, "d8 /0 (fadd m32) 必须按名字拒绝");
+    if (x87_tier2_case(v2, (int)x64.decode.X87_FPARITH_MEM, 0, 4, 20) != 0)
+        return err(20, "d8 /0 是 m32fp 算术：/0 是操作，宽度是 4");
+    u8 fdivrl[2] = {0xdc, 0x38};                    /* fdivr m64fp (%rax) */
+    u8[:] v3 = {fdivrl, 2};
+    if (x87_tier2_case(v3, (int)x64.decode.X87_FPARITH_MEM, 7, 8, 30) != 0)
+        return err(30, "dc /7 是 m64fp 算术：dc 的宽度是 8，不是 d8 的 4");
+    u8 fimul[7] = {0xda, 0x8c, 0x24, 0x2c, 0x01, 0x00, 0x00}; /* fimull 0x12c(%rsp) */
+    u8[:] v4 = {fimul, 7};
+    if (x87_tier2_case(v4, (int)x64.decode.X87_FIARITH_M32, 1, 4, 40) != 0)
+        return err(40, "da /1 是 fimul m32int：宽度 4，/1 是操作");
     u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
-    u8[:] v3 = {faddp, 2};
-    if (expect_msg(v3, 0x402304, (int)x64.decode.OPCODE, "da/de group") != 0)
-        return err(30, "de c1 (faddp) 必须按名字拒绝");
+    u8[:] v5 = {faddp, 2};
+    if (x87_tier2_case(v5, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 50) != 0)
+        return err(50, "de c1 是 faddp，de 组也是寄存器算术");
+    u8 fcmov[2] = {0xda, 0xc1};                     /* fcmovb %st(1),%st */
+    u8[:] v6 = {fcmov, 2};
+    if (x87_tier2_case(v6, (int)x64.decode.X87_ARITH_REG, 0xc1, 0, 60) != 0)
+        return err(60, "da c1 是 fcmovb，不能当成内存形式");
+    /* The integer load/store group. The width comes from the escape byte and
+     * the /digit: db is m32int, df /0../3 are m16int and df /5,/7 are
+     * m64int. A decoder that gives all of df the m64 width reads past the
+     * format string it is converting. */
+    u8 fildl[2] = {0xdb, 0x00};                     /* fild m32int (%rax) */
+    u8[:] v7 = {fildl, 2};
+    if (x87_tier2_case(v7, (int)x64.decode.X87_INT_MEM, 0, 4, 70) != 0)
+        return err(70, "db /0 是 fild m32int");
+    u8 fistpl[2] = {0xdb, 0x18};                    /* fistp m32int (%rax) */
+    u8[:] v8 = {fistpl, 2};
+    if (x87_tier2_case(v8, (int)x64.decode.X87_INT_MEM, 3, 4, 80) != 0)
+        return err(80, "db /3 是 fistp m32int");
+    u8 filds[2] = {0xdf, 0x00};                     /* fild m16int (%rax) */
+    u8[:] v9 = {filds, 2};
+    if (x87_tier2_case(v9, (int)x64.decode.X87_INT_MEM, 0, 2, 90) != 0)
+        return err(90, "df /0 是 fild m16int：宽度是 2，不是 8");
+    u8 fists[2] = {0xdf, 0x18};                     /* fistp m16int (%rax) */
+    u8[:] v10 = {fists, 2};
+    if (x87_tier2_case(v10, (int)x64.decode.X87_INT_MEM, 3, 2, 100) != 0)
+        return err(100, "df /3 是 fistp m16int");
+    u8 fildll[2] = {0xdf, 0x28};                    /* fild m64int (%rax) */
+    u8[:] v11 = {fildll, 2};
+    if (x87_tier2_case(v11, (int)x64.decode.X87_INT_MEM, 5, 8, 110) != 0)
+        return err(110, "df /5 是 fild m64int：同一个操作码里两种宽度");
+    u8 fistpll[2] = {0xdf, 0x38};                   /* fistp m64int (%rax) */
+    u8[:] v12 = {fistpll, 2};
+    if (x87_tier2_case(v12, (int)x64.decode.X87_INT_MEM, 7, 8, 120) != 0)
+        return err(120, "df /7 是 fistp m64int");
+    /* m64 scalar load/store: dd /0,/2,/3 are fld/fst/fstp, dd /1 is the
+     * integer fisttp, and neither may be confused with the other. */
+    u8 fstpl64[2] = {0xdd, 0x18};                   /* fstp m64 (%rax) */
+    u8[:] v13 = {fstpl64, 2};
+    if (x87_tier2_case(v13, (int)x64.decode.X87_M64_MEM, 3, 8, 130) != 0)
+        return err(130, "dd /3 是 fstp m64：解码并命名，不再按名字拒绝");
+    u8 fisttpll[2] = {0xdd, 0x08};                  /* fisttp m64int (%rax) */
+    u8[:] v14 = {fisttpll, 2};
+    if (x87_tier2_case(v14, (int)x64.decode.X87_INT_MEM, 1, 8, 140) != 0)
+        return err(140, "dd /1 是 fisttp m64int，不是 fld m64");
+    /* df /1 is the m16int fisttp: the same mnemonic as dd /1 at another
+     * width, which is exactly why the width has to come from the escape byte
+     * and not from the X87Op family. */
+    u8 fisttps[2] = {0xdf, 0x08};                   /* fisttp m16int (%rax) */
+    u8[:] v15b = {fisttps, 2};
+    if (x87_tier2_case(v15b, (int)x64.decode.X87_INT_MEM, 1, 2, 150) != 0)
+        return err(150, "df /1 是 fisttp m16int：宽度 2，不是 8");
+}
+
+test "x87 中仍未建模的形式按名字拒绝，不落到相邻指令" {
+    /* The boundary of docs/semantics.md 2.12: what the decoder does not
+     * recognise is still a hard error that names the form and its bytes. A
+     * message that says only "unsupported opcode" would not tell an operator
+     * which family is missing. */
     u8 fld1[2] = {0xd9, 0xe8};
     u8[:] v5 = {fld1, 2};
-    if (expect_msg(v5, 0x402308, (int)x64.decode.OPCODE, "fld constant") != 0)
-        return err(50, "d9 e8 (fld1) 必须按名字拒绝");
-    u8 fstpm[2] = {0xdd, 0x18};                     /* fstp m64 */
-    u8[:] v6 = {fstpm, 2};
-    if (expect_msg(v6, 0x40230a, (int)x64.decode.OPCODE, "m64") != 0)
-        return err(60, "dd /3 (fstp m64) 必须按名字拒绝");
+    if (expect_msg(v5, 0x402300, (int)x64.decode.OPCODE, "fld constant") != 0)
+        return err(10, "d9 e8 (fld1) 必须按名字拒绝：常数装载不建模");
     u8 fldm32[2] = {0xd9, 0x00};                    /* fld m32 */
     u8[:] v7 = {fldm32, 2};
-    if (expect_msg(v7, 0x40230c, (int)x64.decode.OPCODE, "m32") != 0)
-        return err(70, "d9 /0 (fld m32) 必须按名字拒绝");
-    u8 fild[2] = {0xdf, 0x00};                      /* fild m16int */
-    u8[:] v8 = {fild, 2};
-    if (expect_msg(v8, 0x40230e, (int)x64.decode.OPCODE, "m64int") != 0)
-        return err(80, "df /0 (fild) 必须按名字拒绝");
+    if (expect_msg(v7, 0x402302, (int)x64.decode.OPCODE, "m32") != 0)
+        return err(20, "d9 /0 (fld m32) 必须按名字拒绝");
     u8 stsw[2] = {0xdd, 0x38};                      /* fnstsw m16 */
     u8[:] v9 = {stsw, 2};
-    if (expect_msg(v9, 0x402310, (int)x64.decode.OPCODE, "fnstsw m16") != 0)
-        return err(90, "dd /7 (fnstsw m16) 必须按名字拒绝");
+    if (expect_msg(v9, 0x402304, (int)x64.decode.OPCODE, "fnstsw m16") != 0)
+        return err(30, "dd /7 (fnstsw m16) 必须按名字拒绝");
+    /* db /4 and db /6 are reserved, not the BCD pair: FBLD/FBSTP live under
+     * df /4,/6. A decoder that calls them fbld/fbstp hides the wrong mnemonic
+     * inside a message that is supposed to identify the encoding. */
+    u8 db4[2] = {0xdb, 0x20};
+    u8[:] v10 = {db4, 2};
+    if (expect_msg(v10, 0x402306, (int)x64.decode.OPCODE, "db /4") != 0)
+        return err(40, "db /4 是保留编码，消息必须说 db /4");
+    u8 fbld[2] = {0xdf, 0x20};                      /* fbld m80bcd */
+    u8[:] v12 = {fbld, 2};
+    if (expect_msg(v12, 0x40230a, (int)x64.decode.OPCODE, "fbld") != 0)
+        return err(50, "df /4 是 fbld m80bcd：BCD 不在子集里");
+    u8 fbstp[2] = {0xdf, 0x30};                     /* fbstp m80bcd */
+    u8[:] v13 = {fbstp, 2};
+    if (expect_msg(v13, 0x40230c, (int)x64.decode.OPCODE, "fbstp") != 0)
+        return err(60, "df /6 是 fbstp m80bcd");
+    /* The environment save/restore forms of dd are not scalars: frstor is a
+     * 94/108-byte load and fnsave a store of the same, so they must not be
+     * decoded as fld/fstp m64. */
+    u8 frstor[2] = {0xdd, 0x20};
+    u8[:] v14 = {frstor, 2};
+    if (expect_msg(v14, 0x40230e, (int)x64.decode.OPCODE, "frstor") != 0)
+        return err(80, "dd /4 是 frstor，不能当成 m64 标量");
+    u8 fnsave[2] = {0xdd, 0x30};
+    u8[:] v15 = {fnsave, 2};
+    if (expect_msg(v15, 0x402310, (int)x64.decode.OPCODE, "fnsave") != 0)
+        return err(90, "dd /6 是 fnsave，不能当成 m64 标量");
+    /* de /0../7 memory arithmetic is m16int; its register spelling (de c1) is
+     * decoded above, so the refusal here is specifically the memory form. */
+    u8 deint[2] = {0xde, 0x00};
+    u8[:] v16 = {deint, 2};
+    if (expect_msg(v16, 0x402312, (int)x64.decode.OPCODE, "m16int") != 0)
+        return err(100, "de /0 (fiadd m16int) 必须按名字拒绝");
+    u8 ftst[2] = {0xd9, 0xe4};
+    u8[:] v17 = {ftst, 2};
+    if (expect_msg(v17, 0x402314, (int)x64.decode.OPCODE, "ftst") != 0)
+        return err(110, "d9 e4 (ftst) 必须按名字拒绝");
     u8 p66[3] = {0x66, 0xd9, 0xe5};                 /* 66 fxam */
-    u8[:] v10 = {p66, 3};
-    if (expect_msg(v10, 0x402312, (int)x64.decode.PREFIX, "66") != 0)
-        return err(100, "66 前缀在 x87 上必须被拒绝");
+    u8[:] v18 = {p66, 3};
+    if (expect_msg(v18, 0x402316, (int)x64.decode.PREFIX, "66") != 0)
+        return err(120, "66 前缀在 x87 上必须被拒绝");
     /* A lock prefix must fail through the same structured check as any other
      * non-atomic form, not skip it because x87 is not a read-modify-write. */
     u8 lock[5] = {0xf0, 0xd9, 0x7c, 0x24, 0x26};
-    u8[:] v11 = {lock, 5};
-    if (expect_msg(v11, 0x402316, (int)x64.decode.PREFIX, "lock prefix") != 0)
-        return err(110, "lock fnstcw 必须被 PREFIX 拒绝");
+    u8[:] v19 = {lock, 5};
+    if (expect_msg(v19, 0x40231a, (int)x64.decode.PREFIX, "lock prefix") != 0)
+        return err(130, "lock fnstcw 必须被 PREFIX 拒绝");
     /* A truncated ModRM after an escape byte is a truncation. */
     u8 trunc[1] = {0xdb};
-    u8[:] v12 = {trunc, 1};
-    if (expect_msg(v12, 0x402320, (int)x64.decode.TRUNCATED, "[db]") != 0)
-        return err(120, "只有 db 一个字节时必须报截断");
+    u8[:] v20 = {trunc, 1};
+    if (expect_msg(v20, 0x402320, (int)x64.decode.TRUNCATED, "[db]") != 0)
+        return err(140, "只有 db 一个字节时必须报截断");
 }
 

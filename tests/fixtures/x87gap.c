@@ -3,10 +3,12 @@
  *
  * The x87 model is deliberately arithmetic-free: it carries the register moves,
  * the compares, fldt/fstpt, the environment and control words, fxam and
- * fxsave/fxrstor, and refuses every form that would need 80-bit rounding or a
- * floating-point memory conversion (`flds`/`fstps`, `fild`/`fistp`, the m32/m64
- * arithmetic forms). Those refusals are exact — the decoder names the form — so
- * a whole-image survey does not have to give up on such a function: --lift-all
+ * fxsave/fxrstor. The arithmetic forms a survey must step over are decoded and
+ * named but lower to a deterministic reason-3 trap (docs/semantics.md 2.12);
+ * what this fixture exercises is the other half, the forms still refused by
+ * name (`flds`/`fstps` m32, the m16int arithmetic, the BCD and environment
+ * forms). Those refusals are exact — the decoder names the form — so a
+ * whole-image survey does not have to give up on such a function: --lift-all
  * records it skipped with the feature name "x87 FP (unmodelled)", leaves it out
  * of the lifted module, and a call into it becomes the dispatcher's reason-4
  * trap. No instruction is invented and a skipped function never runs.

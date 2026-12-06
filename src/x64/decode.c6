@@ -817,36 +817,44 @@ enum SsePref {
     SP_F2 = 3,
 };
 
-/* The x87 forms this decoder models. As with SseOp the list is exactly what a
- * survey of a real static binary (the 7.6 MiB uya-agent) found, plus nothing:
- * every entry below occurs in that binary, and every x87 encoding that does
- * not occur is refused *by name* rather than decoded as a neighbour. The
- * survey found no x87 arithmetic at all -- no fadd/fsub/fmul/fdiv, no
- * frndint, no fild/fistp, no fcom -- so none is implemented: that is the
- * honest boundary, because the alternative is a floating-point approximation
- * whose rounding nobody can verify.
+/* The x87 forms this decoder recognises. As with SseOp the list starts from
+ * what a survey of a real static binary (the 7.6 MiB uya-agent) found; it was
+ * then extended with the arithmetic and conversion forms the same survey had
+ * to *step over*, because refusing them costs a whole function in a
+ * `--lift-all` image. Those extensions are marked "trap if run": the encoding
+ * is decoded (and named) exactly, but the model has no exact 80-bit rounding
+ * for it, so the lifter emits a deterministic trap at the instruction's own
+ * guest address instead of a silent approximation. Every x87 encoding outside
+ * this enum is still refused *by name* rather than decoded as a neighbour.
  *
  * Where the operand lives (fields of `struct Insn`):
  *   ST(i) forms     aux = K_IMM holding i (0..7), because ST(i) is not a GPR
  *                   or an XMM register and must not look like one. dst/src
  *                   are K_NONE.
- *   memory forms    dst = K_MEM at the instruction's own access width:
- *                   2 (m16), 10 (m80) or, for fxsave/fxrstor, 16 -- the
- *                   chunk width their 512-byte area is walked in, because
- *                   Operand.size is a u8 and 512 does not fit. The lifter
- *                   never derives those accesses from this field.
+ *   memory forms    dst = K_MEM at the instruction's own access width: 2
+ *                   (m16/m16int), 4 (m32/m32int), 8 (m64/m64int), 10 (m80) or,
+ *                   for fxsave/fxrstor, 16 -- the chunk width their 512-byte
+ *                   area is walked in, because Operand.size is a u8 and 512
+ *                   does not fit. The lifter never derives those accesses from
+ *                   this field.
+ *   "trap if run"   the /digit (or, for the register groups, the whole ModRM
+ *                   byte) goes into aux = K_IMM, so the lifter can name the
+ *                   operation in the trap comment.
  *   fxsave/fxrstor  dst = K_MEM, see above. They are the same 0F AE group as
  *                   mfence and are modelled here because the state they save
  *                   is exactly the state this model carries.
  *
- * The encodings, all verified against objdump on the surveyed binary:
+ * The implemented encodings, all verified against objdump on the surveyed
+ * binary:
  *   d9 c0+i   fld %st(i)        d9 c8+i   fxch %st(i)
- *   d9 e1     fabs              d9 e5     fxam
+ *   d9 e0     fchs              d9 e1     fabs              d9 e5     fxam
+ *   d9 ee     fldz
  *   d9 /4     fldenv m28        d9 /5     fldcw m16
  *   d9 /6     fnstenv m28       d9 /7     fnstcw m16
  *   db /5     fldt m80          db /7     fstpt m80
  *   db e8+i   fucomi %st(i)     dd d8+i   fstp %st(i)
  *   df e0     fnstsw %ax        df e8+i   fucomip %st(i)
+ *   db f0+i   fcomi %st(i)      df f0+i   fcomip %st(i)
  *   0f ae /0  fxsave m512       0f ae /1  fxrstor m512
  *   9b        fwait (M_FWAIT) */
 enum X87Op {
@@ -869,10 +877,12 @@ enum X87Op {
     X87_FCHS = 16,      /* d9 e0    fchs: toggle the sign bit of ST(0) */
     X87_FIARITH_M32 = 17, /* da /0../7 fiadd/fimul/... m32int (trap if run) */
     X87_FLDZ = 18,      /* d9 ee    fldz: push +0.0 */
-    X87_M64_MEM = 19,   /* dd /0../3 fld/fst/fstp m64 (trap if run) */
-    X87_ARITH_REG = 20, /* da/de mod=3 faddp/fmulp/... (trap if run) */
-    X87_INT_MEM = 21,   /* db /0../3, df /4../7 integer load/store (trap if run) */
-    X87_FPARITH_MEM = 22, /* d8/dc /0../7 floating arithmetic m32fp (trap if run) */
+    X87_M64_MEM = 19,   /* dd /0,/2,/3 fld/fst/fstp m64 (trap if run) */
+    X87_ARITH_REG = 20, /* d8/dc/da/de mod=3 register arithmetic (trap if run) */
+    X87_INT_MEM = 21,   /* integer load/store: db /0../3 m32int, dd /1 m64int,
+                         * df /0../3 m16int, df /5,/7 m64int (trap if run) */
+    X87_FPARITH_MEM = 22, /* d8 /0../7 m32fp and dc /0../7 m64fp arithmetic
+                           * (trap if run) */
     /* fcomi/fcomip, appended for the same reason as every block above.
      *
      * Decoded apart from fucomi/fucomip because the two encodings differ

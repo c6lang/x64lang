@@ -2183,14 +2183,18 @@ static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
  *   - the x87 escape opcodes 0xd8..0xdf: this is a *semantics* gap rather than
  *     a CPU feature -- the FPU model is arithmetic-free on purpose (it carries
  *     the register moves, the compares, fldt/fstpt, the environment and
- *     control words, fxam and fxsave/fxrstor; docs/semantics.md 2.12) and
- *     refuses every form that would need 80-bit rounding or a floating-point
- *     memory conversion: flds/fstps/fild/fistp and the m32/m64 arithmetic
- *     forms. The refusals are exact -- the decoder names the form and the
- *     bytes -- so they are classified here as "x87 FP (unmodelled)" instead of
- *     failing a whole-image survey, which is what musl's float printf path
- *     needs. A supported x87 form decodes and never reaches this classifier,
- *     because it only runs after a decode failure.
+ *     control words, fxam and fxsave/fxrstor; docs/semantics.md 2.12). The
+ *     arithmetic and integer-conversion forms a survey must step over
+ *     (d8/dc/dd/da/db/df memory forms and the register groups) now *decode*
+ *     to "trap if run" X87Op values, so a whole-image survey lifts the
+ *     containing function and the trap fires only if one is executed. What is
+ *     still a decode error -- and therefore reaches this classifier -- is the
+ *     rest: flds/fstps m32, de m16int arithmetic, the BCD forms, frstor/fnsave
+ *     and the remaining register/environment spellings. Those refusals are
+ *     exact (the decoder names the form and the bytes), so they are classified
+ *     here as "x87 FP (unmodelled)" instead of failing a whole-image survey,
+ *     which is what musl's float printf path needs. A decoded x87 form never
+ *     reaches this classifier, because it only runs after a decode failure.
  *   - the SSE FP arithmetic family on the 0f map: 0f 51/58/59/5a/5c/5d/5e/5f
  *     (sqrt, add, mul, cvt, sub, min, div, max). The decoder implements the
  *     scalar ss/sd spellings of add/mul/sub/div and the two width conversions —
@@ -2234,9 +2238,10 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
         return "EVEX/AVX-512";
     /* The x87 escapes: in 64-bit mode 0xd8..0xdf can only be the FPU group (the
      * one-byte BCD/AAA opcodes those bytes spell in legacy modes are invalid
-     * here), and every member this decoder refuses is a missing-semantics
-     * form, not a mis-bounded function. A supported x87 form decodes, so it
-     * never reaches this classifier. */
+     * here), and every member this decoder *refuses* is a missing-semantics
+     * form, not a mis-bounded function. The forms the decoder names but does
+     * not compute decode to "trap if run" X87Op values, so they never reach
+     * this classifier at all. */
     if (b0 >= 0xd8 && b0 <= 0xdf)
         return eid == (int)x64.decode.OPCODE ? "x87 FP (unmodelled)" : 0;
     if (b0 != 0x0f)

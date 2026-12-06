@@ -3369,14 +3369,17 @@ else
 fi
 
 # --- 8m3. the encodings the model refuses are skipped by name --------------
-# Two classes are classified for a whole-image survey: the x87 forms that would
-# need 80-bit FP arithmetic or a float memory conversion (the FPU model is
-# arithmetic-free on purpose), and the SSE FP arithmetic family (min/max/sqrt
-# and the packed ss/sd neighbours) whose scalar spellings are the only ones the
-# decoder claims. Both refusals are exact, so --lift-all records each function
-# skipped with its address and bytes, leaves it out of the lifted module, and a
-# call into it is the dispatcher's reason-4 trap. The flip side is pinned too:
-# the entry function is never skipped, so the same bytes in _start stay a hard
+# Two classes are classified for a whole-image survey: the x87 forms the decoder
+# still refuses by name (flds/fstps m32, the m16int arithmetic, BCD and
+# environment forms -- the FPU model is arithmetic-free on purpose), and the SSE
+# FP arithmetic family (min/max/sqrt and the packed ss/sd neighbours) whose
+# scalar spellings are the only ones the decoder claims. The arithmetic forms
+# the decoder *does* name are lifted to a reason-3 trap at their own address and
+# are not skip candidates. Both refusals are exact, so --lift-all records each
+# function skipped with its address and bytes, leaves it out of the lifted
+# module, and a call into it is the dispatcher's reason-4 trap. The flip side is
+# pinned too: the entry function is never skipped, so the same bytes in _start
+# stay a hard
 # error. Every non-x87 or non-classified decode error keeps its hard meaning --
 # the badop legs above and below pin that, and the classifier only runs after a
 # decode failure.

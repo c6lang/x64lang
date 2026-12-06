@@ -654,12 +654,20 @@ static void!error x87_refuse(Cur *c, u8 rex, const char *what)
  * while on a memory form REX.B/REX.X still extend the base/index as they do
  * everywhere else.
  *
- * Every accepted encoding is spelled out and every other one is refused by
- * name; nothing falls through to a neighbour. The refusals are the forms the
- * survey of the 7.6 MiB uya-agent did not find -- in particular *all* x87
- * arithmetic -- and they are refused rather than approximated, because a
- * floating-point operation lowered without an exact 80-bit rounding model
- * would be a silent precision loss, not a feature. */
+ * Two tiers, both exact, neither one a guess:
+ *   - implemented forms decode and have real lowering (the table in
+ *     docs/semantics.md 2.12);
+ *   - the arithmetic and conversion forms an image survey must be able to
+ *     step over -- d8/dc memory arithmetic, da m32int, db/dd/df integer
+ *     load/store, dd m64, and the d8/dc/da/de register groups -- decode to
+ *     their own X87Op ("trap if run") even though the model has no exact
+ *     80-bit rounding for them. Decoding them is what lets `--lift-all` finish
+ *     the image instead of dropping the containing function; the lifter turns
+ *     each one into a deterministic trap at the instruction's own address.
+ * Every other encoding is refused by name; nothing falls through to a
+ * neighbour. Nothing is ever approximated: a floating-point operation lowered
+ * without an exact 80-bit rounding model would be a silent precision loss, not
+ * a feature. */
 static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
 {
     u8 modrm = try cur_peek(c);
@@ -743,14 +751,19 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             return 0;
         }
         if (op == 0xd8 || op == 0xdc) {
+            /* d8/dc mod=3 arithmetic (fadd/fmul/fcom/fcomp/fsub/fsubr/fdiv/
+             * fdivr %st(i),%st or the dc direction).  The whole ModRM byte is
+             * the operation, so it is kept in aux; the lifter names it and
+             * traps rather than pretending the exact 80-bit op exists. */
             out->x87_op = X87_ARITH_REG;
             op_imm(&out->aux, modrm, 1);
             return 0;
         }
         if (op == 0xda || op == 0xde) {
-            /* da/de mod=3 arithmetic (faddp/fmulp/fsubrp/...).  Present in
-             * musl printf_core but not executed by shell startup; trap
-             * explicitly rather than pretending the exact 80-bit op exists. */
+            /* da/de mod=3 arithmetic (fcmovcc/faddp/fmulp/fcompp/fsubp/...).
+             * Present in musl printf_core but not executed by shell startup;
+             * trap explicitly rather than pretending the exact 80-bit op
+             * exists. */
             out->x87_op = X87_ARITH_REG;
             op_imm(&out->aux, modrm, 1);
             return 0;
@@ -778,9 +791,9 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         try read_rm(c, rex, 10, &out->dst, &reg);
         return 0;
     }
-    if (op == 0xd9 && (digit == 0 || digit == 2 || digit == 3))
-        return x87_refuse(c, rex, "x87 fld/fst/fstp m32 (d9 /0,/2,/3) is not in this "
-                                  "subset");
+    if (op == 0xd9)
+        return x87_refuse(c, rex, "x87 fld/fst/fstp m32 (d9 /0,/2,/3; d9 /1 is "
+                                  "reserved) is not in this subset");
     if (op == 0xda) {
         /* da /0../7 fiadd/fimul/ficom/ficomp/fisub/fisubr/fidiv/fidivr m32int.
          * The rebuilt musl printf_core carries fimull/fiaddl/fisubl but shell
@@ -794,6 +807,7 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         return 0;
     }
     if (op == 0xdb && digit < 4) {
+        /* db /0../3 fild/fisttp/fist/fistp m32int. */
         u8 reg = 0;
         out->mnem = M_X87;
         out->x87_op = X87_INT_MEM;
@@ -802,39 +816,55 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         return 0;
     }
     if (op == 0xdb)
-        return x87_refuse(c, rex, "x87 fbld/fbstp (db /4,/6) is not in this subset");
-    if (op == 0xdd && digit != 7) {
-        /* dd /0../3 fld/fst/fstp m64.  The rebuilt musl printf_core contains
-         * fldl, but shell startup does not run long-double formatting; decode
-         * so --lift-all completes and trap explicitly if it is ever executed. */
+        return x87_refuse(c, rex, "x87 db /4,/6 is reserved (FBLD/FBSTP are df "
+                                  "/4,/6) and is not in this subset");
+    if (op == 0xdd) {
+        /* dd /0../3 fld/fisttp/fst/fstp m64; /4 is frstor, /6 fnsave (an
+         * environment image, not a scalar), /5 is reserved and /7 is fnstsw
+         * m16, which the model only spells as df e0 (fnstsw %ax).  The
+         * rebuilt musl printf_core contains fldl, but shell startup does not
+         * run long-double formatting; decode the scalar forms so --lift-all
+         * completes and trap explicitly if one is ever executed. */
+        if (digit == 7)
+            return x87_refuse(c, rex, "x87 fnstsw m16 (dd /7) is not in this "
+                                      "subset; only df e0 (fnstsw %ax) is");
+        if (digit > 3)
+            return x87_refuse(c, rex, "x87 frstor/fnsave/reserved (dd /4../6) "
+                                      "is not in this subset");
         u8 reg = 0;
         out->mnem = M_X87;
-        out->x87_op = X87_M64_MEM;
+        out->x87_op = digit == 1 ? X87_INT_MEM : X87_M64_MEM;
         op_imm(&out->aux, digit, 1);
         try read_rm(c, rex, 8, &out->dst, &reg);
         return 0;
     }
-    if (op == 0xdd)
-        return x87_refuse(c, rex, "x87 fnstsw m16 (dd /7) is not in this subset; only "
-                                  "df e0 (fnstsw %ax) is");
     if (op == 0xdf) {
+        /* df /0../3 fild/fisttp/fist/fistp m16int; /5,/7 fild/fistp m64int
+         * (fisttp only exists at m32int/m64int under db/dd).  df /4,/6 are
+         * the BCD fbld/fbstp m80, so they stay refused by name instead of
+         * being read as an integer. */
+        if (digit == 4 || digit == 6)
+            return x87_refuse(c, rex, "x87 df /4,/6 are fbld/fbstp m80bcd and "
+                                      "are not in this subset");
         u8 reg = 0;
         out->mnem = M_X87;
         out->x87_op = X87_INT_MEM;
         op_imm(&out->aux, digit, 1);
-        try read_rm(c, rex, 8, &out->dst, &reg);
+        try read_rm(c, rex, digit < 4 ? 2 : 8, &out->dst, &reg);
         return 0;
     }
     if (op == 0xd8 || op == 0xdc) {
+        /* d8 /0../7 is m32fp and dc /0../7 m64fp: the width comes from the
+         * escape byte, never from a prefix. */
         u8 reg = 0;
         out->mnem = M_X87;
         out->x87_op = X87_FPARITH_MEM;
         op_imm(&out->aux, digit, 1);
-        try read_rm(c, rex, 4, &out->dst, &reg);
+        try read_rm(c, rex, op == 0xdc ? 8 : 4, &out->dst, &reg);
         return 0;
     }
-    return x87_refuse(c, rex, "x87 integer arithmetic (da/de group) is not in this "
-                              "subset");
+    return x87_refuse(c, rex, "x87 de /0../7 m16int integer arithmetic is not in "
+                              "this subset");
 }
 
 void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)

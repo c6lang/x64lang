@@ -113,9 +113,9 @@ exercised by the w3 prototype below.
 
 | command | result |
 |---|---|
-| `C6C=/home/winger/.local/bin/c6c ./build.sh` | rc 0, `47031` symbols |
+| `C6C=/home/winger/.local/bin/c6c ./build.sh` | rc 0, `47651` symbols |
 | `./tests/insns.sh` | PASS |
-| `./tests/run.sh` | 594 ok, 1 skip, 6 FAIL — the same 6 that `e03ef57` fails (decode, machine, lower, x87 `fadd`, lift, M4); no new failures, differing lines are artifact hashes/IR sizes |
+| `./tests/run.sh` | `PASS: x64lang M4`, 595 ok, 1 skip, 0 FAIL — the x87 "trap if run" test block now pins the decoder's two-tier contract (docs/semantics.md 2.12); unit tests 1310 across 10 modules (decode 123 / machine 171 / lower 406 / lift 512) |
 | `./tests/win_table.sh` | PASS (10 checks) |
 | `./tests/m4_table_dispatch.sh` | PASS (27 checks) |
 | `./tests/mmu_sw.sh` | 21 FAIL vs 29 at `e03ef57`, all 21 also fail there (benchmark-timing checks + the 8 `.ll drifted` rows, which are stale-artifact drift in the untouched tree: its manifest does not match its own fresh build; regenerated here) |

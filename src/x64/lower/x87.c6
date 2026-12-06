@@ -9,14 +9,16 @@ module x64.lower;
  * because they are what makes the model honest:
  *
  *   Nothing here rounds. This subset contains no x87 arithmetic: every form
- *   below either copies an encoding, clears one bit, or moves a state word.
- *   `fldt`/`fstpt` are a 10-byte copy of the guest's own 80-bit payload -- not
- *   a host `long double`, not a `double` narrowing -- so `fldt` followed by
- *   `fstpt` is the identity on all 80 bits including NaNs and denormals. That
- *   is why an exact model is possible at all: the classifier (`fxam`,
- *   `fucomi`) works on the *encoding* (exponent, integer bit, mantissa), and
- *   the comparison is the integer order of (exponent, mantissa), never a
- *   host floating-point compare.
+ *   with a lowering either copies an encoding, clears one bit, or moves a
+ *   state word; the arithmetic and conversion forms the decoder *names*
+ *   (the "trap if run" X87Op values) get one deterministic trap at their own
+ *   address and nothing else. `fldt`/`fstpt` are a 10-byte copy of the guest's
+ *   own 80-bit payload -- not a host `long double`, not a `double` narrowing --
+ *   so `fldt` followed by `fstpt` is the identity on all 80 bits including
+ *   NaNs and denormals. That is why an exact model is possible at all: the
+ *   classifier (`fxam`, `fucomi`) works on the *encoding* (exponent, integer
+ *   bit, mantissa), and the comparison is the integer order of (exponent,
+ *   mantissa), never a host floating-point compare.
  *
  *   The exception flags are recorded, not raised. `fucomi`/`fucomip` set IE
  *   for a signaling NaN or an empty register, SF for an empty register and DE
@@ -684,6 +686,156 @@ static void!error x87_stmxcsr(Lifter *l, Insn *ins)
     try x87_st_at(l, addr, 0, 4, v);
 }
 
+/* ---- the decoded-but-unmodelled tier -------------------------------------
+ *
+ * The decoder recognises every x87 arithmetic and integer-conversion form a
+ * whole-image survey can meet and hands them here as the "trap if run" X87Op
+ * values. Nothing below computes a floating-point value: an operation emitted
+ * without an exact 80-bit rounding model would be a silent precision loss, so
+ * the lifter traps instead. Decoding them is still worth it -- `--lift-all`
+ * finishes the image instead of dropping the containing function -- and the
+ * trap is deterministic: the guest address of the instruction plus a comment
+ * naming the form.
+ *
+ * reason 3 is the model CPU's #UD, the same reason xgetbv/xend/xtest use for
+ * an instruction this CPU does not implement. reason 1 would print "fell off
+ * the end of a lifted function" and blame a control-flow mistake that did not
+ * happen. The frozen @__x64_trap(i64, i64) ABI carries only the address and
+ * the reason, so the form's own name goes into the IR comment above the trap
+ * (docs/semantics.md 2.12 / 8). */
+
+static const char *const X87_FP_NAME[8] = {
+    "fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr",
+};
+
+static const char *const X87_INT_NAME[8] = {
+    "fiadd", "fimul", "ficom", "ficomp", "fisub", "fisubr", "fidiv", "fidivr",
+};
+
+/* The pair that names an x87 form is (escape opcode, ModRM byte). Both come
+ * from the instruction's own bytes, skipping the REX/segment prefixes the
+ * decoder consumed in front of the escape. */
+static void x87_form_bytes(Insn *ins, u8 *op, u8 *modrm)
+{
+    u32 i = 0;
+    *op = 0;
+    *modrm = 0;
+    while (i < ins->raw.len) {
+        if (ins->raw[i] >= 0xd8 && ins->raw[i] <= 0xdf) {
+            *op = ins->raw[i];
+            if (i + 1 < ins->raw.len)
+                *modrm = ins->raw[i + 1];
+            return;
+        }
+        i++;
+    }
+}
+
+/* The mnemonic and operand class of a "trap if run" form. The X87Op alone is a
+ * family tag (all eight fsub/fdiv directions share one value, and m32/m64
+ * share another), so the table below is what makes the trap diagnosable
+ * instead of "some x87 form". Invalid register spellings the decoder still
+ * folds into the family are named by their group, not guessed into a
+ * neighbour. */
+static void x87_unmodelled_name(Insn *ins, u8 op, u8 modrm, const char **name,
+                                const char **opnd)
+{
+    static const char *const DB_INT[4] = {"fild", "fisttp", "fist", "fistp"};
+    static const char *const DD_SCALAR[4] = {"fld", "fisttp", "fst", "fstp"};
+    static const char *const DF_INT[4] = {"fild", "fisttp", "fist", "fistp"};
+    static const char *const DA_CMOV[4] = {"fcmovb", "fcmove", "fcmovbe", "fcmovu"};
+    u8 digit = (u8)((modrm >> 3) & 7);
+    *name = "x87";
+    *opnd = "";
+    switch (ins->x87_op) {
+    case X87_FPARITH_MEM:
+        *name = X87_FP_NAME[digit & 7];
+        *opnd = op == 0xdc ? "m64fp" : "m32fp";
+        return;
+    case X87_FIARITH_M32:
+        *name = X87_INT_NAME[digit & 7];
+        *opnd = "m32int";
+        return;
+    case X87_M64_MEM:
+        *name = DD_SCALAR[digit & 3];
+        *opnd = "m64";
+        return;
+    case X87_INT_MEM:
+        if (op == 0xdb) {
+            *name = DB_INT[digit & 3];
+            *opnd = "m32int";
+        } else if (op == 0xdd) {
+            *name = "fisttp";
+            *opnd = "m64int";
+        } else if (digit == 5 || digit == 7) {
+            *name = digit == 5 ? "fild" : "fistp";
+            *opnd = "m64int";
+        } else {
+            *name = DF_INT[digit];
+            *opnd = "m16int";
+        }
+        return;
+    case X87_ARITH_REG:
+        if (op == 0xd8 || op == 0xdc) {
+            *name = X87_FP_NAME[digit & 7];
+            *opnd = "st(i)";
+        } else if (op == 0xda) {
+            if (modrm == 0xe9) {
+                *name = "fucompp";
+            } else if (digit < 4) {
+                *name = DA_CMOV[digit];
+                *opnd = "%st(i),%st";
+            } else {
+                *name = "da register form";
+            }
+        } else if (modrm == 0xd9) {
+            *name = "fcompp";
+        } else if (digit == 0) {
+            *name = "faddp";
+            *opnd = "%st,%st(i)";
+        } else if (digit == 1) {
+            *name = "fmulp";
+            *opnd = "%st,%st(i)";
+        } else if (digit == 4) {
+            *name = "fsubrp";
+            *opnd = "%st,%st(i)";
+        } else if (digit == 5) {
+            *name = "fsubp";
+            *opnd = "%st,%st(i)";
+        } else if (digit == 6) {
+            *name = "fdivrp";
+            *opnd = "%st,%st(i)";
+        } else if (digit == 7) {
+            *name = "fdivp";
+            *opnd = "%st,%st(i)";
+        } else {
+            *name = "de register form";
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+/* A decoded-but-unmodelled form: one comment naming it, then the deterministic
+ * trap at its own address. No guest access is emitted -- in particular no
+ * @x64_addr for the memory operand -- because the instruction never executes
+ * its operation on this model. */
+static void!error x87_trap_unmodelled(Lifter *l, Insn *ins)
+{
+    u8 op = 0;
+    u8 modrm = 0;
+    const char *name = "x87 form";
+    const char *opnd = "";
+    x87_form_bytes(ins, &op, &modrm);
+    x87_unmodelled_name(ins, op, modrm, &name, &opnd);
+    if (opnd[0] != 0)
+        try x64.machine.line(l, f"; x87 {name} {opnd} ({ir.ref_hex((u64)op, 2)} {ir.ref_hex((u64)modrm, 2)}): decoded, not modelled; traps when executed");
+    else
+        try x64.machine.line(l, f"; x87 {name} ({ir.ref_hex((u64)op, 2)} {ir.ref_hex((u64)modrm, 2)}): decoded, not modelled; traps when executed");
+    try trap_always(l, ins->addr, 3);
+}
+
 void!error emit_x87(Lifter *l, Insn *ins)
 {
     switch (ins->x87_op) {
@@ -707,25 +859,16 @@ void!error emit_x87(Lifter *l, Insn *ins)
         return 0;
     }
     case X87_FPARITH_MEM:
-        /* Explicitly unsupported x87 m32fp arithmetic; trap. */
-        try x64.machine.emit_trap(l, ins->addr);
-        return 0;
     case X87_INT_MEM:
-        /* Explicitly unsupported x87 integer memory conversion; trap. */
-        try x64.machine.emit_trap(l, ins->addr);
-        return 0;
     case X87_ARITH_REG:
-        /* Explicitly unsupported x87 register arithmetic; trap if executed. */
-        try x64.machine.emit_trap(l, ins->addr);
-        return 0;
     case X87_M64_MEM:
-        /* Explicitly unsupported x87 m64 load/store; trap if executed. */
-        try x64.machine.emit_trap(l, ins->addr);
-        return 0;
     case X87_FIARITH_M32:
-        /* Explicitly unsupported x87 integer arithmetic.  Emitting a trap
-         * keeps the decoder honest for --lift-all; the shell never runs it. */
-        try x64.machine.emit_trap(l, ins->addr);
+        /* The five decoded-but-unmodelled families. All of them trap: an
+         * exact lowering would need the 80-bit rounding the model does not
+         * have, and approximating it would be a silent wrong answer. The
+         * trap names the form and points at this instruction's guest address
+         * (see x87_trap_unmodelled above). */
+        try x87_trap_unmodelled(l, ins);
         return 0;
     case X87_FXAM:
         try x87_fxam(l);

@@ -608,9 +608,25 @@ CF-only 提交与 `atomicrmw` 形状。
 
 ### 2.12 x87（`d8`–`df`、`9b`、`0f ae /0,/1`）
 
-**范围**：只实现一份**实测清单**里的 x87 形式（对 7.6 MiB 的 `uya-agent`
-逐条扫描得到，见 `src/x64/decode.c6` 的 `enum X87Op`）。清单之外的 x87 编码在
-**提升期**按名字拒绝并带精确地址与字节，不做 SSE 近似、不把 80 位截成 64 位。
+**范围**：分两级，都对编码诚实、都不做近似。
+
+- **实现级**：下表的每条形式都有真实下降（拷贝 80 位编码、清一位、搬状态字、
+  分类与比较）。语义精确到"不 round"这一条：本子集没有 x87 浮点算术语义。
+- **解码级（"trap if run"）**：整镜像扫描必须能**跨过**的算术/整数转换形式——`d8`/`dc`
+  的 m32fp/m64fp、`da` 的 m32int、`db`/`dd`/`df` 的整数载入/存储、`dd` 的 m64，
+  以及 `d8`/`dc`/`da`/`de` 的 mod=3 寄存器组——会被**解码并命名**成各自的
+  `X87Op`，但下降成一条**确定性 trap**：`reason 3`（模型 CPU 的 `#UD`，与
+  `xgetbv`/`xend`/`xtest` 同一个 reason），地址是这条指令自己的客户机地址，
+  trap 上方还有一行 IR 注释点出指令名与编码（见下表）。解码它们是为了让
+  `--lift-all` 不因为 `printf_core` 里存在、而启动路径不执行的 `fild`/`fimul`
+  丢掉整个函数；真执行到它时给精确诊断，而不是静默跳过、近似或截断。
+
+其余编码仍在**提升期**按名字拒绝并带精确地址与字节（`d9 /0,/2,/3` 的 m32
+`fld`/`fst`、`d9 e4` 的 `ftst`、`d9 e8..ed` 的常数装载、超越函数、`db /4,/6` 的
+保留编码、`df /4,/6` 的 `fbld`/`fbstp` m80BCD、`dd /4,/6` 的 `frstor`/`fnsave`、
+`dd /7` 的 `fnstsw m16`、`dd /5` 的保留编码、以及 `de /0../7` 的 m16int 算术）；`--lift-all`
+的 `x87 FP (unmodelled)` 分类把这些函数跳过并记录。不做 SSE 近似、不把 80 位
+截成 64 位。
 
 **状态**（`%x64.state` 追加成员 6–9，前六个成员不动；MXCSR 是成员 10，见
 §2.12.1）：
@@ -641,8 +657,10 @@ CF-only 提交与 `atomicrmw` 形状。
 | --- | --- | --- |
 | `d9 c0+i` | `fld %st(i)` | push 一份拷贝，tag 取拷贝的分类（所以 `fld %st(0)` 复制出来的零仍是 zero，不是 valid） |
 | `d9 c8+i` | `fxch %st(i)` | 交换载荷与 tag（i=0 是 no-op） |
+| `d9 e0` | `fchs` | 翻转 ST(0) 的符号位 |
 | `d9 e1` | `fabs` | 只清符号位；NaN 的尾数/指数不动 |
 | `d9 e5` | `fxam` | 写 C0–C3（下表），不改异常位，空栈不 fault |
+| `d9 ee` | `fldz` | push +0.0 的精确 80 位编码 |
 | `d9 /4` | `fldenv m28` | 见下 |
 | `d9 /5` | `fldcw m16` | `(v & 0x1f3f) \| 0x0040` |
 | `d9 /6` | `fnstenv m28` | 见下 |
@@ -659,11 +677,27 @@ CF-only 提交与 `atomicrmw` 形状。
 | `0f ae /1` | `fxrstor m512` | 见下 |
 | `9b` | `fwait` | no-op（没有待决异常可等）；所以 `9b d9 /7` 就是 `fwait`+`fstcw` |
 
-`d8`–`df` 的算术形式（`fadd`/`fmul`/`fcom`/`fsub`/`fdiv`/`fprem`/…）、
-`fchs`、常数装载（`d9 e8..ee`）、超越函数、`fbld`/`fbstp`、`fld`/`fst` 的
-m32/m64 形式、`fild`/`fist`、`fnstsw m16`（`dd /7`）、`fxtract`/`fscale` 等
-一律按名字拒绝。`0x66` 前缀在这几条上按非法前缀拒绝（本子集没有 x87 的
-16 位"等待"变体）。
+**解码级形式（"trap if run"）**：下表的形式解码、命名，但下降成
+`call void @__x64_trap(i64 <本指令地址>, i64 3)` 加 `unreachable`；trap 上方是
+`; x87 <助记符> <操作数类> (<op> <modrm>): decoded, not modelled; traps when executed`。
+`aux` 里放 `/digit`（内存形式）或整个 ModRM 字节（寄存器形式），注释就是用它拼出来的。
+两条性质是契约的一部分：**不访问客户机内存**（不发 `@x64_addr`/`@x64_store_addr`），
+**不改 `%x64.state`**——指令根本没有在这个模型上执行。
+
+| 编码 | 指令 | `X87Op` |
+| --- | --- | --- |
+| `d8 /0../7` | `fadd`/`fmul`/`fcom`/`fcomp`/`fsub`/`fsubr`/`fdiv`/`fdivr` m32fp | `X87_FPARITH_MEM`（宽度 4） |
+| `dc /0../7` | 同上，m64fp | `X87_FPARITH_MEM`（宽度 8） |
+| `da /0../7` | `fiadd`/`fimul`/`ficom`/`ficomp`/`fisub`/`fisubr`/`fidiv`/`fidivr` m32int | `X87_FIARITH_M32` |
+| `db /0../3` | `fild`/`fisttp`/`fist`/`fistp` m32int | `X87_INT_MEM`（宽度 4） |
+| `dd /0,/2,/3` | `fld`/`fst`/`fstp` m64 | `X87_M64_MEM` |
+| `dd /1` | `fisttp` m64int | `X87_INT_MEM`（宽度 8） |
+| `df /0../3` | `fild`/`fisttp`/`fist`/`fistp` m16int | `X87_INT_MEM`（宽度 2） |
+| `df /5,/7` | `fild`/`fistp` m64int | `X87_INT_MEM`（宽度 8） |
+| `d8`/`dc` mod=3 | `fadd`/`fmul`/… `%st(i),%st` | `X87_ARITH_REG`（aux = ModRM） |
+| `da`/`de` mod=3 | `fcmovcc`/`fucompp`/`faddp`/`fmulp`/`fcompp`/`fsubrp`/… | `X87_ARITH_REG`（aux = ModRM） |
+
+`0x66` 前缀在这些形式上一律按非法前缀拒绝（本子集没有 x87 的 16 位"等待"变体）。
 
 **push/pop**：push 写 `(TOP-1)&7`、更新 TOP、tag 取分类；pop 把 TOP 处的 tag
 置 11 并把 TOP 加一，**载荷留在槽里**（与硬件一致；空槽的载荷是上次留下的
@@ -745,7 +779,10 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
 的字段，所以它的 native 输出就是参照；读载荷前也一定先把载荷槽写成确定值
 （`fninit` 不清数据寄存器，模型则从零开始，未写过的槽两边必然不同）。
 `src/x64/{decode,machine,lower,lift}.c6` 的单元测试钉住编码表、tag/TOP 组合、
-每条下降形状与状态类型。
+每条下降形状与状态类型；`src/x64/decode/x87.c6` 另有两个测试把两级边界分开钉住
+（解码级：命名形式 + `aux` 里的操作 + 由操作码决定的宽度；拒绝级：仍按名字拒绝），
+`src/x64/lower/tests.c6` 钉住解码级的下降形状：唯一一条 `@__x64_trap(<本指令地址>, 3)`
+加 `unreachable`、注释命名、不发 guest 访存、不碰 `%x64.state`。
 
 ### 2.12.1 `ldmxcsr` / `stmxcsr`（`0f ae /2,/3`）
 
@@ -1431,7 +1468,9 @@ trap，绝不通过掩码 `%rsp` 掩盖坏帧。仍然没有解释器回退。
 **x87 的异常不进这张表**：未屏蔽的 IE/DE/ZE/OE/UE/PE 只按 §2.12 记进状态字
 （`fnstsw`/`fnstenv` 可观测），提升器不发射 `#MF` 对应的 trap，所以这张表不
 因 x87 增加 reason；`fninit` 之后控制字是 `0x037f`（全部异常已屏蔽）也是同
-一个约定的一部分。
+一个约定的一部分。§2.12 的解码级形式（"trap if run"）用的是**已有的 reason 3**：
+它们不是 x87 异常，而是这个模型 CPU 不实现的指令，和 `xgetbv`/`xend`/`xtest`
+同一条 `#UD`；`where` 是那条指令自己的地址。
 
 M2 的自修改代码是独立诊断，同样退出 132：
 
@@ -1693,8 +1732,9 @@ x64lang: libpacked.so: DT_RELR starts with a bitmap word
   的 `STT_FUNC`，不按符号名或已知地址特判，也不猜返回值。候选代码里的直接分支
   仍按 §1 的规则成为种子（候选标记随边传播）；
 - 候选代码若用尚未实现的 CPU-feature 编码（`c4`/`c5`/`62` 的 VEX/EVEX/AVX，
-  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）、未建模的 x87 FP
-  形式（`flds`/`fstps`/`fild`/`fistp` 与 m32/m64 算术，§2.12）或 SSE 的
+  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）、仍按名字拒绝的
+  x87 形式（`flds`/`fstps` m32、`de` 的 m16int 算术、BCD 与环境形式，§2.12；
+  解码级形式不在此列——它们被提升成运行期 reason-3 trap）或 SSE 的
   打包/未实现的 FP 算术（`0f 5d` `minps` 等；解码器只认 `add`/`mul`/`sub`/`div` 的标量形式）无法提升，可达模式
   只跳过该候选并打印确定
   的 `x64lang: skipped <name> at <addr> ...` 诊断；IR 头也有 `; skipped` 行，

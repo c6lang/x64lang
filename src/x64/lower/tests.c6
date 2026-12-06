@@ -1103,6 +1103,123 @@ test "ldmxcsr/stmxcsr 只搬 %x64.state 成员 10 的 32 位字" {
     return 0;
 }
 
+/* ---- x87: the decoded-but-unmodelled tier -------------------------------- */
+
+/* Every "trap if run" X87Op must lower to exactly one deterministic trap:
+ * @__x64_trap(<this instruction's guest address>, 3), `unreachable`, and a
+ * comment naming the form. Nothing else may be emitted -- in particular no
+ * @x64_addr for the memory operand and no %x64.state access -- because the
+ * model does not execute the operation at all. reason 3 is the model CPU's
+ * #UD, the same reason xgetbv/xend/xtest use, so a decoded instruction this
+ * model cannot run is never reported as reason 1 ("fell off the end of a
+ * lifted function"), which would blame a control-flow bug that did not happen.
+ *
+ * The trap address must be the instruction's own address (0x401000 through
+ * lower_setup), not the containing function's start. */
+static int x87_trap_case(u8[:] code, const char *form)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(code, &ins, &l, &b) != 0)
+        return 1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    char needle[160] = {0};
+    snprintf(needle, sizeof(needle), "call void @__x64_trap(i64 %s, i64 3)",
+             x64.ir.ref_u64(ins.addr));
+    bool trap = strstr(b.p, needle) != 0;
+    bool unreach = strstr(b.p, "  unreachable\n") != 0;
+    bool named = strstr(b.p, form) != 0;
+    bool one_trap = mxcsr_hits(b.p, "@__x64_trap(") == 1;
+    bool no_reason1 = strstr(b.p, ", i64 1)") == 0;
+    bool no_guest = strstr(b.p, "@x64_addr(") == 0
+                    && strstr(b.p, "@x64_store_addr(") == 0
+                    && strstr(b.p, "@x64_check_range(") == 0;
+    bool no_state = strstr(b.p, "getelementptr %x64.state") == 0;
+    x64.ir.release(&b);
+    if (!trap)
+        return 3;
+    if (!unreach)
+        return 4;
+    if (!named)
+        return 5;
+    if (!one_trap || !no_reason1)
+        return 6;
+    if (!no_guest)
+        return 7;
+    if (!no_state)
+        return 8;
+    return 0;
+}
+
+test "x87 的算术与整数形式下降为命名形式加确定性 trap，不碰内存也不改状态" {
+    /* Register groups: the whole ModRM byte names the operation, and the
+     * trap comment must spell the direction out -- d8 c1 and de c1 are both
+     * X87_ARITH_REG but not the same instruction. */
+    u8 fadd[2] = {0xd8, 0xc1};                      /* fadd %st(1),%st */
+    u8[:] v1 = {fadd, 2};
+    if (x87_trap_case(v1, "; x87 fadd st(i) (d8 c1)") != 0)
+        return err(10, "d8 c1 必须以 reason 3 trap 于自身地址并命名为 fadd");
+    u8 fmul[2] = {0xdc, 0xc9};                      /* fmul %st,%st(1) */
+    u8[:] v2 = {fmul, 2};
+    if (x87_trap_case(v2, "; x87 fmul st(i) (dc c9)") != 0)
+        return err(20, "dc c9 的 trap 必须命名为 fmul，而不是 d8 组的别的操作");
+    u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
+    u8[:] v3 = {faddp, 2};
+    if (x87_trap_case(v3, "; x87 faddp %st,%st(i) (de c1)") != 0)
+        return err(30, "de c1 必须以 faddp 命名并 trap");
+    u8 fcmov[2] = {0xda, 0xc1};                     /* fcmovb %st(1),%st */
+    u8[:] v4 = {fcmov, 2};
+    if (x87_trap_case(v4, "; x87 fcmovb %st(i),%st (da c1)") != 0)
+        return err(40, "da c1 必须以 fcmovb 命名并 trap");
+    u8 fucompp[2] = {0xda, 0xe9};
+    u8[:] v5 = {fucompp, 2};
+    if (x87_trap_case(v5, "; x87 fucompp (da e9)") != 0)
+        return err(50, "da e9 是无操作数的 fucompp，注释不能编造操作数");
+
+    /* Memory groups: the /digit is the operation and the escape byte is the
+     * width, so the same /3 is m32int under db and m64 under dd. */
+    u8 faddm[2] = {0xd8, 0x00};                     /* fadd m32fp (%rax) */
+    u8[:] v6 = {faddm, 2};
+    if (x87_trap_case(v6, "; x87 fadd m32fp (d8 00)") != 0)
+        return err(60, "d8 /0 必须命名为 fadd m32fp，且不读 guest 内存");
+    u8 fdivrl[2] = {0xdc, 0x38};                    /* fdivr m64fp (%rax) */
+    u8[:] v7 = {fdivrl, 2};
+    if (x87_trap_case(v7, "; x87 fdivr m64fp (dc 38)") != 0)
+        return err(70, "dc /7 必须命名为 fdivr m64fp：宽度来自 dc");
+    u8 fimul[7] = {0xda, 0x8c, 0x24, 0x2c, 0x01, 0x00, 0x00};
+    u8[:] v8 = {fimul, 7};
+    if (x87_trap_case(v8, "; x87 fimul m32int (da 8c)") != 0)
+        return err(80, "da /1 必须命名为 fimul m32int，SIB/disp32 只影响长度");
+    u8 fildl[2] = {0xdb, 0x00};                     /* fild m32int (%rax) */
+    u8[:] v9 = {fildl, 2};
+    if (x87_trap_case(v9, "; x87 fild m32int (db 00)") != 0)
+        return err(90, "db /0 必须命名为 fild m32int");
+    u8 filds[2] = {0xdf, 0x00};                     /* fild m16int (%rax) */
+    u8[:] v10 = {filds, 2};
+    if (x87_trap_case(v10, "; x87 fild m16int (df 00)") != 0)
+        return err(100, "df /0 必须命名为 fild m16int，不是 m64int");
+    u8 fisttps[2] = {0xdf, 0x08};                   /* fisttp m16int (%rax) */
+    u8[:] v10b = {fisttps, 2};
+    if (x87_trap_case(v10b, "; x87 fisttp m16int (df 08)") != 0)
+        return err(105, "df /1 是 fisttp m16int：与 dd /1 同名不同宽");
+    u8 fistpll[2] = {0xdf, 0x38};                   /* fistp m64int (%rax) */
+    u8[:] v11 = {fistpll, 2};
+    if (x87_trap_case(v11, "; x87 fistp m64int (df 38)") != 0)
+        return err(110, "df /7 必须命名为 fistp m64int");
+    u8 fisttpll[2] = {0xdd, 0x08};                  /* fisttp m64int (%rax) */
+    u8[:] v12 = {fisttpll, 2};
+    if (x87_trap_case(v12, "; x87 fisttp m64int (dd 08)") != 0)
+        return err(120, "dd /1 必须命名为 fisttp m64int，不是 fld m64");
+    u8 fstpl64[2] = {0xdd, 0x18};                   /* fstp m64 (%rax) */
+    u8[:] v13 = {fstpl64, 2};
+    if (x87_trap_case(v13, "; x87 fstp m64 (dd 18)") != 0)
+        return err(130, "dd /3 必须命名为 fstp m64");
+}
+
 /* uya-agent's `je __libc_message.cold` at 0x8618b9 is a conditional branch
  * whose taken target is another lifted function. LLVM cannot branch across
  * functions, so the taken edge must become a synthetic call+ret block and the
