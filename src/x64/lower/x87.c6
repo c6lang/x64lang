@@ -1,0 +1,1196 @@
+/* src/x64/lower/x87.c6 -- part of x64.lower: x87 lowering, was src/x64/lower.c6:3115-4104. */
+module x64.lower;
+
+/* ---- x87 lowering ---------------------------------------------------------
+ *
+ * The state model is x64.machine's (eight 80-bit registers held as i128
+ * payloads, plus the status, control and tag words); this section is the
+ * instruction semantics on top of it. Three properties are worth stating
+ * because they are what makes the model honest:
+ *
+ *   Nothing here rounds. This subset contains no x87 arithmetic: every form
+ *   below either copies an encoding, clears one bit, or moves a state word.
+ *   `fldt`/`fstpt` are a 10-byte copy of the guest's own 80-bit payload -- not
+ *   a host `long double`, not a `double` narrowing -- so `fldt` followed by
+ *   `fstpt` is the identity on all 80 bits including NaNs and denormals. That
+ *   is why an exact model is possible at all: the classifier (`fxam`,
+ *   `fucomi`) works on the *encoding* (exponent, integer bit, mantissa), and
+ *   the comparison is the integer order of (exponent, mantissa), never a
+ *   host floating-point compare.
+ *
+ *   The exception flags are recorded, not raised. `fucomi`/`fucomip` set IE
+ *   for a signaling NaN or an empty register, SF for an empty register and DE
+ *   for a denormal operand, which is what the surveyed hardware does (probed,
+ *   see docs/semantics.md). Loading (`fld`, `fldcw`, `fldenv`) sets nothing,
+ *   also as probed. What the model cannot do is *trap* on an unmasked
+ *   exception: nothing in the lifted subset unmasks one, and the guest's own
+ *   copies of the flags are exact, so the boundary is a documented gap rather
+ *   than a silent wrong answer.
+ *
+ *   The environment the model cannot fill is zeroed, not invented. `fnstenv`
+ *   and `fxsave` write FIP/FDP/FOP fields that would name the last x87
+ *   instruction; the model does not track one, so those bytes are written as
+ *   zero. Everything the guest in this subset *reads back* -- cw, sw
+ *   (including TOP), tw, the eight payloads -- is exact.
+ */
+struct X87Cur {
+    u32 sw;      /* status word, low 16 bits */
+    u32 tw;      /* tag word, low 16 bits (physical register order) */
+    u32 top;     /* TOP as 0..7, decoded from sw */
+};
+
+static void!error x87_cur(Lifter *l, X87Cur *x)
+{
+    x->sw = try x64.machine.x87_sw(l);
+    x->tw = try x64.machine.x87_tw(l);
+    x->top = try x64.machine.x87_top(l, x->sw);
+}
+
+static u32!error x87_or(Lifter *l, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = or i1 {r_tmp(a)}, {r_tmp(b)}");
+    return t;
+}
+
+static u32!error x87_and(Lifter *l, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = and i1 {r_tmp(a)}, {r_tmp(b)}");
+    return t;
+}
+
+static u32!error x87_not(Lifter *l, u32 a)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = xor i1 {r_tmp(a)}, true");
+    return t;
+}
+
+/* `cls == k`: the classification x87_class produced is the expected one. */
+static u32!error x87_cls_is(Lifter *l, u32 cls, int k)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = icmp eq i64 {r_tmp(cls)}, {(int)k}");
+    return t;
+}
+
+/* Is the physical register `phys` empty? Empty is tag 11, and the tag word is
+ * indexed by physical register number, so this is the architectural test. */
+static u32!error x87_is_empty(Lifter *l, u32 tw, u32 phys)
+{
+    u32 tag = try x64.machine.x87_tag(l, tw, phys);
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = icmp eq i64 {r_tmp(tag)}, 3");
+    return t;
+}
+
+/* A signaling NaN: a NaN whose quiet bit (mantissa bit 62) is clear. The class
+ * test supplies "is a NaN", which matters: an infinity shares the exponent
+ * 0x7fff and the integer bit, so testing those two alone reports infinity as a
+ * signaling NaN and makes `fucomi` raise IE for it. The native run of the
+ * fixture is what exposed that. */
+static u32!error x87_is_snan(Lifter *l, u32 val)
+{
+    u32 mant = try x64.machine.x87_mant(l, val);
+    u32 cls = try x64.machine.x87_class(l, val);
+    u32 bnan = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bnan)} = icmp eq i64 {r_tmp(cls)}, {(int)X87C_NAN}");
+    u32 qbit = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(qbit)} = and i64 {r_tmp(mant)}, 4611686018427387904");
+    u32 bquiet = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bquiet)} = icmp ne i64 {r_tmp(qbit)}, 0");
+    u32 bq = try x87_not(l, bquiet);
+    return try x87_and(l, bnan, bq);
+}
+
+/* sw | (cond ? bits : 0): one x87 exception flag or'ed into the status word. */
+static u32!error x87_sw_or(Lifter *l, u32 sw, u32 cond, u64 bits)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = select i1 {r_tmp(cond)}, i64 {r_u64(bits)}, i64 0");
+    u32 r = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(r)} = or i64 {r_tmp(sw)}, {r_tmp(t)}");
+    return r;
+}
+
+/* base + byte offset, as an i64 SSA value. */
+static u32!error x87_at(Lifter *l, u32 base, i64 off)
+{
+    if (off == 0)
+        return base;
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = add i64 {r_tmp(base)}, {r_i64(off)}");
+    return t;
+}
+
+/* Write `width` bytes of an i64 SSA value into the guest area at `base + off`.
+ * Every write goes through @x64_store_addr (SMC check included) at the access
+ * width, exactly like a normal guest store. */
+static void!error x87_st_at(Lifter *l, u32 base, i64 off, u64 width, u32 val)
+{
+    u32 a = try x87_at(l, base, off);
+    u32 p = try x64.machine.store_ptr_addr(l, a, width);
+    if (width == 8) {
+        try x64.machine.line(l, f"  store volatile i64 {r_tmp(val)}, ptr {r_tmp(p)}, align 1");
+        return;
+    }
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(val)} to {x64.ir.ref_ty((u8)width)}");
+    try ir.put(l->out, f"  store volatile {x64.ir.ref_ty((u8)width)} {r_tmp(t)},");
+    try x64.machine.line(l, f" ptr {r_tmp(p)}, align 1");
+}
+
+/* Write a constant of `width` bytes: the zeroed FIP/FDP/FOP fields. */
+static void!error x87_st_const(Lifter *l, u32 base, i64 off, u64 width, i64 v)
+{
+    u32 a = try x87_at(l, base, off);
+    u32 p = try x64.machine.store_ptr_addr(l, a, width);
+    try ir.put(l->out, f"  store volatile {x64.ir.ref_ty((u8)width)} {r_i64(v)},");
+    try x64.machine.line(l, f" ptr {r_tmp(p)}, align 1");
+}
+
+/* Write one 16-byte slot: an x87 payload (10 bytes used, the rest zero by the
+ * representation invariant) or an XMM register. */
+static void!error x87_st128_at(Lifter *l, u32 base, i64 off, u32 val)
+{
+    u32 a = try x87_at(l, base, off);
+    u32 p = try x64.machine.store_ptr_addr(l, a, 16);
+    try x64.machine.line(l, f"  store volatile i128 {r_tmp(val)}, ptr {r_tmp(p)}, align 1");
+}
+
+static void!error x87_st128_const(Lifter *l, u32 base, i64 off, i64 v)
+{
+    u32 a = try x87_at(l, base, off);
+    u32 p = try x64.machine.store_ptr_addr(l, a, 16);
+    try x64.machine.line(l, f"  store volatile i128 {r_i64(v)}, ptr {r_tmp(p)}, align 1");
+}
+
+/* Read `width` bytes from `base + off` into an i64 SSA value. */
+static u32!error x87_ld_at(Lifter *l, u32 base, i64 off, u64 width)
+{
+    u32 a = try x87_at(l, base, off);
+    u32 p = try x64.machine.checked_ptr(l, a, width);
+    if (width == 8) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(t)} = load volatile i64, ptr {r_tmp(p)}, align 1");
+        return t;
+    }
+    u32 raw = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(raw)} = load volatile {x64.ir.ref_ty((u8)width)},");
+    try x64.machine.line(l, f" ptr {r_tmp(p)}, align 1");
+    u32 t = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(t)} = zext {x64.ir.ref_ty((u8)width)} {r_tmp(raw)}");
+    try x64.machine.line(l, " to i64");
+    return t;
+}
+
+static u32!error x87_ld128_at(Lifter *l, u32 base, i64 off)
+{
+    u32 a = try x87_at(l, base, off);
+    u32 p = try x64.machine.checked_ptr(l, a, 16);
+    return x64.machine.load_i128(l, p);
+}
+
+/* d9 c0+i  fld %st(i): push a copy. The payload is copied, never converted,
+ * and the pushed register's tag becomes the value's class, which is what makes
+ * `fld %st(0)` turn a zero-tagged slot into a valid one (probed). */
+static void!error x87_fld_st(Lifter *l, Insn *ins)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 src = try x64.machine.x87_phys(l, x.top, ins->aux.imm);
+    u32 v = try x64.machine.load_x87(l, src);
+    try x64.machine.x87_push(l, v);
+}
+
+/* d9 c8+i  fxch %st(i): swap payloads and tags of ST(0) and ST(i). Both are
+ * read before either is written, and i = 0 is the architectural no-op. */
+static void!error x87_fxch(Lifter *l, Insn *ins)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 pi = try x64.machine.x87_phys(l, x.top, ins->aux.imm);
+    u32 v0 = try x64.machine.load_x87(l, p0);
+    u32 vi = try x64.machine.load_x87(l, pi);
+    try x64.machine.store_x87(l, p0, vi);
+    try x64.machine.store_x87(l, pi, v0);
+    u32 t0 = try x64.machine.x87_tag(l, x.tw, p0);
+    u32 ti = try x64.machine.x87_tag(l, x.tw, pi);
+    u32 tw1 = try x64.machine.x87_with_tag(l, x.tw, p0, ti);
+    u32 tw2 = try x64.machine.x87_with_tag(l, tw1, pi, t0);
+    try x64.machine.x87_set_tw(l, tw2);
+}
+
+/* d9 e1  fabs: clear bit 79 of the encoding. Nothing else changes, including
+ * the tag: -0 is a zero and stays a zero, and a NaN's sign is not part of its
+ * class. */
+static void!error x87_fabs(Lifter *l)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 v = try x64.machine.load_x87(l, p0);
+    u32 mant = try x64.machine.x87_mant(l, v);
+    u32 se = try x64.machine.x87_se(l, v);
+    u32 se2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(se2)} = and i64 {r_tmp(se)}, 32767");
+    u32 v2 = try x64.machine.x87_join(l, mant, se2);
+    try x64.machine.store_x87(l, p0, v2);
+}
+
+/* d9 e5  fxam: classify ST(0) into C0..C3 and report its sign in C1. The table
+ * is the surveyed hardware's, which is also the architectural one:
+ *
+ *            C3 C2 C1 C0
+ *   zero      1  0  s  0
+ *   denormal  1  1  s  0
+ *   normal    0  1  s  0
+ *   infinity  0  1  s  1
+ *   NaN       0  0  0  1
+ *   unsupported 0 0 0  0
+ *   empty     1  0  0  1
+ *
+ * where `s` is the sign bit. An empty register does *not* fault (probed); it
+ * reports empty, and the tag word is what knows it is empty. */
+static void!error x87_fxam(Lifter *l)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 bempty = try x87_is_empty(l, x.tw, p0);
+    u32 v = try x64.machine.load_x87(l, p0);
+    u32 cls = try x64.machine.x87_class(l, v);
+    u32 sign = try x64.machine.x87_sign(l, v);
+    u32 bzero = try x87_cls_is(l, cls, (int)X87C_ZERO);
+    u32 bden = try x87_cls_is(l, cls, (int)X87C_DENORM);
+    u32 bnorm = try x87_cls_is(l, cls, (int)X87C_NORMAL);
+    u32 binf = try x87_cls_is(l, cls, (int)X87C_INF);
+    u32 bnan = try x87_cls_is(l, cls, (int)X87C_NAN);
+    u32 c3 = try x87_or(l, try x87_or(l, bzero, bden), bempty);
+    u32 c2 = try x87_or(l, try x87_or(l, bnorm, binf), bden);
+    u32 c0 = try x87_or(l, try x87_or(l, bnan, binf), bempty);
+    u32 c1 = try x87_and(l, sign, try x87_not(l, bempty));
+    u32 sw2 = try x64.machine.x87_with_cc(l, x.sw, c0, c1, c2, c3);
+    try x64.machine.x87_set_sw(l, sw2);
+}
+
+/* db e8+i / df e8+i  fucomi / fucomip %st(i),%st: compare ST(0) with ST(i)
+ * into EFLAGS. CF/PF/ZF are the architectural result (unordered sets all
+ * three, ordered sets PF = 0), SF and OF are cleared, and the x87 status word
+ * gains IE for a signaling NaN or an empty register, SF for an empty register
+ * and DE for a denormal operand -- each probed on the surveyed hardware.
+ * fucomip then pops. */
+static void!error x87_fucomi(Lifter *l, Insn *ins, bool pop)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 pi = try x64.machine.x87_phys(l, x.top, ins->aux.imm);
+    u32 empty0 = try x87_is_empty(l, x.tw, p0);
+    u32 emptyi = try x87_is_empty(l, x.tw, pi);
+    u32 bent = try x87_or(l, empty0, emptyi);
+    u32 v0 = try x64.machine.load_x87(l, p0);
+    u32 vi = try x64.machine.load_x87(l, pi);
+    u32 cls0 = try x64.machine.x87_class(l, v0);
+    u32 clsi = try x64.machine.x87_class(l, vi);
+    u32 bnan0 = try x87_cls_is(l, cls0, (int)X87C_NAN);
+    u32 bnani = try x87_cls_is(l, clsi, (int)X87C_NAN);
+    u32 bden0 = try x87_cls_is(l, cls0, (int)X87C_DENORM);
+    u32 bdeni = try x87_cls_is(l, clsi, (int)X87C_DENORM);
+    u32 snan0 = try x87_is_snan(l, v0);
+    u32 snani = try x87_is_snan(l, vi);
+    /* Unordered: either operand is a NaN, or either register is empty. */
+    u32 bunord = try x87_or(l, try x87_or(l, bnan0, bnani), bent);
+    /* Ordered comparison of the encodings: magnitudes are
+     * (exponent << 64) | mantissa, so an i128 integer compare orders them,
+     * and equal magnitudes with different signs are both zero. */
+    u32 key0 = try x64.machine.x87_magnitude(l, v0);
+    u32 keyi = try x64.machine.x87_magnitude(l, vi);
+    u32 bkey_eq = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bkey_eq)} = icmp eq i128 {r_tmp(key0)}, {r_tmp(keyi)}");
+    u32 bkey_lt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bkey_lt)} = icmp ult i128 {r_tmp(key0)}, {r_tmp(keyi)}");
+    u32 bkey_gt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bkey_gt)} = icmp ugt i128 {r_tmp(key0)}, {r_tmp(keyi)}");
+    u32 s0 = try x64.machine.x87_sign(l, v0);
+    u32 si = try x64.machine.x87_sign(l, vi);
+    u32 bsame = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bsame)} = icmp eq i1 {r_tmp(s0)}, {r_tmp(si)}");
+    u32 bzero0 = try x87_cls_is(l, cls0, (int)X87C_ZERO);
+    u32 bzeroi = try x87_cls_is(l, clsi, (int)X87C_ZERO);
+    u32 bboth0 = try x87_and(l, bzero0, bzeroi);
+    u32 beq = try x87_or(l, bboth0, try x87_and(l, bsame, bkey_eq));
+    u32 lt_same = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(lt_same)} = select i1 {r_tmp(s0)}, i1 {r_tmp(bkey_gt)},");
+    try x64.machine.line(l, f" i1 {r_tmp(bkey_lt)}");
+    u32 lt_diff = try x87_and(l, s0, try x87_not(l, bboth0));
+    u32 blt = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(blt)} = select i1 {r_tmp(bsame)}, i1 {r_tmp(lt_same)},");
+    try x64.machine.line(l, f" i1 {r_tmp(lt_diff)}");
+    u32 zf = try x87_or(l, bunord, beq);
+    u32 cf = try x87_or(l, bunord, blt);
+    u32 sf = x64.machine.flag_false(l);
+    u32 of = x64.machine.flag_false(l);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, bunord, 0);
+    /* Status word: IE for a signaling NaN or an empty stack, SF for an empty
+     * stack, DE for a denormal operand. Nothing else is touched. */
+    u32 bad = try x87_or(l, try x87_or(l, snan0, snani), bent);
+    u32 bde = try x87_or(l, bden0, bdeni);
+    u32 sw1 = try x87_sw_or(l, x.sw, bad, 1);
+    u32 sw2 = try x87_sw_or(l, sw1, bent, 64);
+    u32 sw3 = try x87_sw_or(l, sw2, bde, 2);
+    try x64.machine.x87_set_sw(l, sw3);
+    if (pop)
+        try x64.machine.x87_pop(l);
+}
+
+/* dd d8+i  fstp %st(i): ST(i) = ST(0), then pop. i = 0 is the plain pop the
+ * surveyed binary uses; the other indices copy first, exactly as the manual
+ * says (the copy's tag is the class of the value copied). */
+static void!error x87_fstp_st(Lifter *l, Insn *ins)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 v = try x64.machine.load_x87(l, p0);
+    if (ins->aux.imm != 0) {
+        u32 pi = try x64.machine.x87_phys(l, x.top, ins->aux.imm);
+        try x64.machine.store_x87(l, pi, v);
+        u32 cls = try x64.machine.x87_class(l, v);
+        u32 tag = try x64.machine.x87_tag_of_class(l, cls);
+        u32 ntw = try x64.machine.x87_with_tag(l, x.tw, pi, tag);
+        try x64.machine.x87_set_tw(l, ntw);
+    }
+    try x64.machine.x87_pop(l);
+}
+
+/* db /5  fldt m80: push the ten bytes exactly as they are. The mantissa is the
+ * low 64 bits and the sign/exponent the next 16, so the encoding becomes the
+ * model's i128 with no conversion at all -- no rounding, no denormal flush, no
+ * widening to double. A value only the x87 can hold (a pseudo-denormal, an
+ * unnormal, a NaN with a nonzero payload past bit 63) therefore survives.
+ *
+ * FLD raises nothing, not even for a signaling NaN or an unnormal, which is
+ * why this lowers to two loads and a push. */
+static void!error x87_fld_m80(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 mant = try x87_ld_at(l, addr, 0, 8);
+    u32 se = try x87_ld_at(l, addr, 8, 2);
+    u32 v = try x64.machine.x87_join(l, mant, se);
+    try x64.machine.x87_push(l, v);
+}
+
+/* db /7  fstpt m80: store ST(0) as ten bytes and pop. The two halves are the
+ * bytes the model holds, so this is the exact inverse of fldt and the fixture's
+ * load/store identity is a property of the lowering, not of a test table. */
+static void!error x87_fstp_m80(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 v = try x64.machine.load_x87(l, p0);
+    u32 mant = try x64.machine.x87_mant(l, v);
+    u32 se = try x64.machine.x87_se(l, v);
+    try x87_st_at(l, addr, 0, 8, mant);
+    try x87_st_at(l, addr, 8, 2, se);
+    try x64.machine.x87_pop(l);
+}
+
+/* d9 /7  fnstcw m16 and d9 /5  fldcw m16. The control word is stored exactly
+ * as the model holds it and loaded through the hardware's masking rule
+ * ((v & 0x1f3f) | 0x0040), which is what the probed `fldcw` does. */
+static void!error x87_fnstcw(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 cw = try x64.machine.x87_cw(l);
+    try x87_st_at(l, addr, 0, 2, cw);
+}
+
+static void!error x87_fldcw(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 raw = try x87_ld_at(l, addr, 0, 2);
+    u32 kept = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(kept)} = and i64 {r_tmp(raw)}, {(int)X87_CW_KEEP}");
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(v)} = or i64 {r_tmp(kept)}, {(int)X87_CW_FORCE}");
+    try x64.machine.x87_set_cw(l, v);
+}
+
+/* df e0  fnstsw %ax: the status word into AX, the rest of RAX unchanged. */
+static void!error x87_fnstsw_ax(Lifter *l)
+{
+    u32 sw = try x64.machine.x87_sw(l);
+    u32 rax = try x64.machine.load_reg(l, RAX, 8);
+    u32 kept = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(kept)} = and i64 {r_tmp(rax)}, -65536");
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(v)} = or i64 {r_tmp(kept)}, {r_tmp(sw)}");
+    try x64.machine.store_reg(l, RAX, 8, v);
+}
+
+/* d9 /6  fnstenv m28: the 64-bit-mode environment is
+ *   cw 0, sw 4, tw 8, fip 12 (8 bytes), fdp 20 (8 bytes)
+ * The three words are the model's; fip/fdp (and the FOP field at 6) are
+ * written as zero because the model does not track a last-x87-instruction
+ * address. Storing the environment masks every exception in the *live*
+ * control word, which is the hardware rule the surveyed binary relies on. */
+static void!error x87_fnstenv(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 cw = try x64.machine.x87_cw(l);
+    u32 hi = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(hi)} = shl i64 {r_tmp(x.sw)}, 32");
+    u32 w0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(w0)} = or i64 {r_tmp(cw)}, {r_tmp(hi)}");
+    try x87_st_at(l, addr, 0, 8, w0);
+    try x87_st_at(l, addr, 8, 2, x.tw);
+    try x87_st_const(l, addr, 10, 2, 0);
+    try x87_st_const(l, addr, 12, 8, 0);
+    try x87_st_const(l, addr, 20, 8, 0);
+    u32 nmask = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(nmask)} = or i64 {r_tmp(cw)}, {(int)X87_CW_MASKS}");
+    try x64.machine.x87_set_cw(l, nmask);
+}
+
+/* d9 /4  fldenv m28: restore cw, sw (with TOP) and tw, applying the same
+ * masking rules as fldcw and fnstsw (the status word keeps its low 15 bits).
+ * fip/fdp are not read: nothing in the model depends on them. */
+static void!error x87_fldenv(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 raww = try x87_ld_at(l, addr, 0, 8);
+    u32 raw_cw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(raw_cw)} = and i64 {r_tmp(raww)}, 65535");
+    u32 cwk = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(cwk)} = and i64 {r_tmp(raw_cw)}, {(int)X87_CW_KEEP}");
+    u32 cw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(cw)} = or i64 {r_tmp(cwk)}, {(int)X87_CW_FORCE}");
+    try x64.machine.x87_set_cw(l, cw);
+    /* The environment's words are not the fxsave image's: cw is at 0 and sw at
+     * 4 (the two bytes at 2 are the reserved field), so the status word is the
+     * 8-byte load shifted right by 32. */
+    u32 swsh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(swsh)} = lshr i64 {r_tmp(raww)}, 32");
+    u32 sw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sw)} = and i64 {r_tmp(swsh)}, {(int)X87_SW_KEEP}");
+    try x64.machine.x87_set_sw(l, sw);
+    u32 tw = try x87_ld_at(l, addr, 8, 2);
+    try x64.machine.x87_set_tw(l, tw);
+}
+
+/* 0f ae /0  fxsave m512. The legacy 416-byte image is written exactly as the
+ * surveyed hardware writes it:
+ *   fcw 0, fsw 2, ftw(abridged) 4, fop 6 = 0,
+ *   fip 8 = 0, fdp 16 = 0, mxcsr 24, mxcsr_mask 28,
+ *   ST(0..7) at 32 + 16i in *logical* order (probed: slot i is ST(i)), with
+ *   the 6 bytes past the 10-byte payload zeroed,
+ *   XMM(0..15) at 160 + 16i.
+ * The abridged tag word is one bit per *physical* register (1 = not empty),
+ * also probed. Bytes 416..511 are left untouched, which is what the surveyed
+ * host does: they are the XSAVE extended-state area and writing zeros there
+ * would be a fabrication. mxcsr@24 is the live register (%x64.state member 10,
+ * which ldmxcsr/stmxcsr and fxrstor also move) and mxcsr_mask@28 stays the
+ * model's 0x0000ffff: no ldmxcsr can make the guest's mask wider than the four
+ * defined MXCSR bits the model implements, so the image carries the same mask
+ * the surveyed host reports. */
+static void!error x87_fxsave(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    try sse_align16(l, ins, addr);
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 cw = try x64.machine.x87_cw(l);
+    u32 swsh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(swsh)} = shl i64 {r_tmp(x.sw)}, 16");
+    u32 w0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(w0)} = or i64 {r_tmp(cw)}, {r_tmp(swsh)}");
+    /* Abridged tag word: bit i = 1 when physical register i is not empty. */
+    u32 abr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(abr)} = add i64 0, 0");
+    u64 i = 0;
+    while (i < 8) {
+        u32 pe = try x64.machine.x87_index(l, i);
+        u32 tag = try x64.machine.x87_tag(l, x.tw, pe);
+        u32 ne = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ne)} = icmp ne i64 {r_tmp(tag)}, 3");
+        u32 bit = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(bit)} = select i1 {r_tmp(ne)}, ");
+        try x64.machine.line(l, f"i64 {r_u64((u64)1 << i)}, i64 0");
+        u32 next = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(next)} = or i64 {r_tmp(abr)}, {r_tmp(bit)}");
+        abr = next;
+        i++;
+    }
+    u32 twsh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(twsh)} = shl i64 {r_tmp(abr)}, 32");
+    u32 w1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(w1)} = or i64 {r_tmp(w0)}, {r_tmp(twsh)}");
+    try x87_st_at(l, addr, 0, 8, w1);
+    try x87_st_const(l, addr, 8, 8, 0);
+    try x87_st_const(l, addr, 16, 8, 0);
+    /* mxcsr in bytes 24..27 (the live word), mxcsr_mask 0xffff in 28..31. */
+    u32 mx = try x64.machine.mxcsr_get(l);
+    try x87_st_at(l, addr, 24, 4, mx);
+    try x87_st_const(l, addr, 28, 4, 0xffff);
+    i = 0;
+    while (i < 8) {
+        u32 p = try x64.machine.x87_phys(l, x.top, i);
+        u32 v = try x64.machine.load_x87(l, p);
+        try x87_st128_at(l, addr, 32 + (i64)(16 * i), v);
+        i++;
+    }
+    i = 0;
+    while (i < 16) {
+        u32 v = try x64.machine.load_xmm(l, (u8)i);
+        try x87_st128_at(l, addr, 160 + (i64)(16 * i), v);
+        i++;
+    }
+}
+
+/* 0f ae /1  fxrstor m512: restore cw, sw (which carries TOP), tw, the eight
+ * payloads and the sixteen XMM registers. The payload slots are logical, so
+ * they are placed at (new TOP + i) & 7 -- the status word is restored first,
+ * exactly as the hardware's order implies. The abridged tag word says only
+ * "occupied" or "empty", and an occupied slot's code is re-derived from the
+ * payload it just loaded, which is what the hardware does: a restored
+ * denormal comes back tagged special (10), not valid (00). fip/fdp are
+ * ignored (the model does not track a last-x87-instruction address) and
+ * mxcsr@24 is restored into the live register exactly as `ldmxcsr` would load
+ * it: the word the image carries, unmasked, so `fxsave` followed by `fxrstor`
+ * is the identity on MXCSR. */
+static void!error x87_fxrstor(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    try sse_align16(l, ins, addr);
+    /* The two words whose architectural reset value is not zero are read
+     * before the payloads so a faulting area is diagnosed at the same width
+     * an ldmxcsr would use. */
+    u32 mx = try x87_ld_at(l, addr, 24, 4);
+    try x64.machine.mxcsr_set(l, mx);
+    u32 w0 = try x87_ld_at(l, addr, 0, 8);
+    u32 cwk = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(cwk)} = and i64 {r_tmp(w0)}, {(int)X87_CW_KEEP}");
+    u32 cw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(cw)} = or i64 {r_tmp(cwk)}, {(int)X87_CW_FORCE}");
+    try x64.machine.x87_set_cw(l, cw);
+    u32 swsh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(swsh)} = lshr i64 {r_tmp(w0)}, 16");
+    u32 sw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sw)} = and i64 {r_tmp(swsh)}, {(int)X87_SW_KEEP}");
+    try x64.machine.x87_set_sw(l, sw);
+    u32 top = try x64.machine.x87_top(l, sw);
+    /* Expand the abridged tag word into the 16-bit physical-order tag word. */
+    u32 absh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(absh)} = lshr i64 {r_tmp(w0)}, 32");
+    u32 abr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(abr)} = and i64 {r_tmp(absh)}, 255");
+    u32 tw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tw)} = add i64 0, 0");
+    u64 i = 0;
+    while (i < 8) {
+        /* Slot i is logical ST(i) and lands in physical (top + i) & 7, and it
+         * is *that* register the abridged tag word describes: bit p of the
+         * word says whether physical register p is occupied, and p's tag is
+         * the class of the payload p holds. Probing the hardware with one
+         * value of each class in the eight slots shows the class rule is
+         * exact -- a restored zero comes back tagged zero (01) and a restored
+         * denormal special (10) -- so indexing the tag word by the slot
+         * number instead of the register number would disagree. */
+        u32 p = try x64.machine.x87_phys(l, top, i);
+        u32 mant = try x87_ld_at(l, addr, 32 + (i64)(16 * i), 8);
+        u32 se = try x87_ld_at(l, addr, 40 + (i64)(16 * i), 2);
+        u32 v = try x64.machine.x87_join(l, mant, se);
+        try x64.machine.store_x87(l, p, v);
+        u32 cls = try x64.machine.x87_class(l, v);
+        u32 vt = try x64.machine.x87_tag_of_class(l, cls);
+        u32 sh = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i64 {r_tmp(abr)}, {r_tmp(p)}");
+        u32 bit = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(bit)} = and i64 {r_tmp(sh)}, 1");
+        u32 ne = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ne)} = icmp ne i64 {r_tmp(bit)}, 0");
+        u32 tag = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(tag)} = select i1 {r_tmp(ne)}, i64 {r_tmp(vt)}, i64 3");
+        u32 next = try x64.machine.x87_with_tag(l, tw, p, tag);
+        tw = next;
+        i++;
+    }
+    try x64.machine.x87_set_tw(l, tw);
+    i = 0;
+    while (i < 16) {
+        u32 v = try x87_ld128_at(l, addr, 160 + (i64)(16 * i));
+        try x64.machine.store_xmm(l, (u8)i, v);
+        i++;
+    }
+}
+
+/* 0f ae /2  ldmxcsr m32: load the SSE control/status word from the guest's
+ * 32-bit memory operand. The word is stored verbatim -- the model implements
+ * no MXCSR-controlled arithmetic, so there is nothing to mask or interpret --
+ * and it goes through @x64_addr at its real 4-byte width, so an address the
+ * guest cannot access is diagnosed exactly like any other 4-byte load. The
+ * upper sixteen bits are reserved on hardware, where setting one raises #GP;
+ * this model keeps the word and documents the missing #GP instead of inventing
+ * an exception or silently clearing the bits (docs/semantics.md 2.12.1). */
+static void!error x87_ldmxcsr(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 v = try x87_ld_at(l, addr, 0, 4);
+    try x64.machine.mxcsr_set(l, v);
+}
+
+/* 0f ae /3  stmxcsr m32: store the live word. The store uses @x64_store_addr
+ * at width 4, so it takes the same SMC check as every other guest store, and
+ * the bytes are exactly the register: a guest that stored 0x7f80 reads 0x7f80
+ * back (probed on the host, see tests/fixtures/mxcsr.c). */
+static void!error x87_stmxcsr(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 v = try x64.machine.mxcsr_get(l);
+    try x87_st_at(l, addr, 0, 4, v);
+}
+
+void!error emit_x87(Lifter *l, Insn *ins)
+{
+    switch (ins->x87_op) {
+    case X87_FLD_ST:
+        try x87_fld_st(l, ins);
+        return 0;
+    case X87_FXCH:
+        try x87_fxch(l, ins);
+        return 0;
+    case X87_FABS:
+        try x87_fabs(l);
+        return 0;
+    case X87_FXAM:
+        try x87_fxam(l);
+        return 0;
+    case X87_FUCOMI:
+        try x87_fucomi(l, ins, 0);
+        return 0;
+    case X87_FUCOMIP:
+        try x87_fucomi(l, ins, 1);
+        return 0;
+    case X87_FSTP_ST:
+        try x87_fstp_st(l, ins);
+        return 0;
+    case X87_FLD_M80:
+        try x87_fld_m80(l, ins);
+        return 0;
+    case X87_FSTP_M80:
+        try x87_fstp_m80(l, ins);
+        return 0;
+    case X87_FNSTCW:
+        try x87_fnstcw(l, ins);
+        return 0;
+    case X87_FLDCW:
+        try x87_fldcw(l, ins);
+        return 0;
+    case X87_FNSTSW_AX:
+        try x87_fnstsw_ax(l);
+        return 0;
+    case X87_FNSTENV:
+        try x87_fnstenv(l, ins);
+        return 0;
+    case X87_FLDENV:
+        try x87_fldenv(l, ins);
+        return 0;
+    case X87_FXSAVE:
+        try x87_fxsave(l, ins);
+        return 0;
+    case X87_FXRSTOR:
+        try x87_fxrstor(l, ins);
+        return 0;
+    default:
+        return err(x64.machine.CFG,
+                   diag.at_insn("internal: unhandled x87 form", ins->addr, ins->raw));
+    }
+}
+
+void!error emit_insn(Lifter *l, Insn *ins)
+{
+    switch (ins->mnem) {
+    case M_MOV: {
+        u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+        try x64.machine.store_operand(l, ins, &ins->dst, v);
+        return 0;
+    }
+    case M_LEA: {
+        u32 v = try x64.machine.mem_addr(l, ins, &ins->src);
+        try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, v);
+        return 0;
+    }
+    case M_MOVZX: {
+        u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+        try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, v);
+        return 0;
+    }
+    case M_MOVSXD: {
+        /* One-byte 0x63: sign-extend the 32-bit source into a 64-bit register.
+         * Without REX.W (dst size 4) the sign-extension is a no-op and the
+         * 32-bit write still clears the upper half, which store_reg does. */
+        u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(v)} to i32");
+        u32 s = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s)} = sext i32 {r_tmp(t)} to i64");
+        try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, s);
+        return 0;
+    }
+    case M_CDQE: {
+        u32 v = try x64.machine.load_reg(l, RAX, 8);
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(v)} to i32");
+        u32 s = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s)} = sext i32 {r_tmp(t)} to i64");
+        try x64.machine.store_reg(l, RAX, 8, s);
+        return 0;
+    }
+    case M_CWDE:
+        try emit_cwde(l);
+        return 0;
+    case M_ADD:
+    case M_ADC:
+    case M_SUB:
+    case M_SBB:
+    case M_AND:
+    case M_OR:
+    case M_XOR:
+    case M_CMP:
+    case M_TEST:
+        try emit_alu(l, ins, ins->mnem, ins->locked != 0);
+        return 0;
+    case M_INC:
+        try emit_incdec(l, ins, 1);
+        return 0;
+    case M_DEC:
+        try emit_incdec(l, ins, 0);
+        return 0;
+    case M_BSF:
+        try emit_bitscan(l, ins, 0);
+        return 0;
+    case M_BSR:
+        try emit_bitscan(l, ins, 1);
+        return 0;
+    case M_TZCNT:
+        try emit_countscan(l, ins, 0);
+        return 0;
+    case M_LZCNT:
+        try emit_countscan(l, ins, 1);
+        return 0;
+    case M_BT:
+        try emit_bitop(l, ins, M_BT);
+        return 0;
+    case M_BTS:
+        try emit_bitop(l, ins, M_BTS);
+        return 0;
+    case M_BTR:
+        try emit_bitop(l, ins, M_BTR);
+        return 0;
+    case M_BTC:
+        try emit_bitop(l, ins, M_BTC);
+        return 0;
+    case M_PUSH:
+        try emit_push(l, ins);
+        return 0;
+    case M_POP:
+    case M_POP_RM:
+        try emit_pop(l, ins);
+        return 0;
+    case M_LEAVE:
+        try emit_leave(l);
+        return 0;
+    case M_PUSH_IMM:
+    case M_PUSH_RM: {
+        u32 v = try x64.machine.operand_val(l, ins, &ins->dst);
+        try push_value(l, v, ins->dst.size);
+        return 0;
+    }
+    case M_RET_IMM:
+        try emit_ret_imm(l, ins);
+        return 0;
+    case M_MOVSX:
+        try emit_movsx(l, ins);
+        return 0;
+    case M_XCHG:
+        try emit_xchg(l, ins);
+        return 0;
+    case M_CMPXCHG:
+        try emit_cmpxchg(l, ins);
+        return 0;
+    case M_XADD:
+        try emit_xadd(l, ins);
+        return 0;
+    case M_BSWAP:
+        try emit_bswap(l, ins);
+        return 0;
+    case M_NEG:
+        try emit_neg(l, ins);
+        return 0;
+    case M_NOT:
+        try emit_not(l, ins);
+        return 0;
+    case M_IMUL2:
+        try emit_imul2(l, ins);
+        return 0;
+    case M_IMUL3:
+        try emit_imul3(l, ins);
+        return 0;
+    case M_IMUL1:
+        try emit_mul1(l, ins, 1);
+        return 0;
+    case M_MUL1:
+        try emit_mul1(l, ins, 0);
+        return 0;
+    case M_DIV:
+        try emit_div(l, ins, 0);
+        return 0;
+    case M_IDIV:
+        try emit_div(l, ins, 1);
+        return 0;
+    case M_CDQ:
+        try emit_cdq(l, ins);
+        return 0;
+    case M_CBW:
+        try emit_cbw(l);
+        return 0;
+    case M_SETCC:
+        try emit_setcc(l, ins);
+        return 0;
+    case M_CMOVCC:
+        try emit_cmovcc(l, ins);
+        return 0;
+    case M_ROL:
+        try emit_rotate(l, ins, 0);
+        return 0;
+    case M_ROR:
+        try emit_rotate(l, ins, 1);
+        return 0;
+    case M_SHL:
+        try emit_shift(l, ins, 0);
+        return 0;
+    case M_SHR:
+        try emit_shift(l, ins, 1);
+        return 0;
+    case M_SAR:
+        try emit_shift(l, ins, 2);
+        return 0;
+    case M_SHLD:
+        try emit_double_shift(l, ins, 1);
+        return 0;
+    case M_SHRD:
+        try emit_double_shift(l, ins, 0);
+        return 0;
+    case M_UD2:
+    case M_INT3:
+        try trap_always(l, ins->addr, 3);
+        return 0;
+    case M_HLT:
+        /* hlt is ring-3 privileged: it raises #GP(0), which Linux delivers as
+         * SIGSEGV, not #UD. Reason 5 keeps the cause visible instead of
+         * pretending the guest executed a nop or an undefined instruction. */
+        try trap_always(l, ins->addr, 5);
+        return 0;
+    case M_XGETBV:
+    case M_XEND:
+    case M_XTEST:
+        /* The fixed CPUID model (docs/semantics.md 2.10) advertises neither
+         * XSAVE/OSXSAVE nor RTM. For a guest that follows the CPUID contract
+         * these three encodings are unreachable, and the guest's own feature
+         * bits (glibc's update_active tests OSXSAVE before xgetbv) keep it
+         * that way. If the guest ignores the contract anyway, the accurate
+         * model is #UD -- the exception the advertised CPU raises -- not a
+         * fake XCR0 or a fabricated "not in transaction" answer and never the
+         * host's state. Reason 3 is that #UD. */
+        try trap_always(l, ins->addr, 3);
+        return 0;
+    case M_SYSCALL:
+        try emit_syscall(l, ins);
+        return 0;
+    case M_RDTSC:
+        /* The value is the runtime's monotonic counter, never the host TSC
+         * (docs/semantics.md 2.14): no host state, no flags, and the exact
+         * EDX:EAX split. */
+        try emit_rdtsc(l);
+        return 0;
+    case M_RDSSP:
+        /* No CET shadow stack exists in this model, so the architectural
+         * "shadow stack disabled" answer is 0 in the destination register
+         * (docs/semantics.md 2.17). No flags, no memory access. */
+        try emit_rdssp(l, ins);
+        return 0;
+    case M_INCSSP:
+        /* incsspd/incsspq add a count to the CET shadow-stack pointer. This
+         * model has no shadow stack, so there is nothing to add to and the
+         * instruction is an honest no-op: no IR at all. It must not become a
+         * fabricated SSP update (that would invent a shadow stack), a trap
+         * (the CET code in a real _Unwind_Resume is reachable only for a
+         * shadow-stack build, but the bytes are inert here), or a write to the
+         * count register (the instruction only reads it). All registers,
+         * including the decoded count register, and every flag stay exactly as
+         * they were, and no memory is accessed. docs/semantics.md 2.18. */
+        return 0;
+    case M_CPUID:
+        /* The answer is the fixed model of docs/semantics.md 2.10, never the
+         * host CPU: the same input must lift to the same IR everywhere, and
+         * the guest must not be promised an instruction the lifter lacks. */
+        try emit_cpuid(l);
+        return 0;
+    case M_LFENCE:
+    case M_MFENCE:
+    case M_SFENCE:
+        /* The fences order the guest's memory accesses for other threads, not
+         * for the single-threaded guest itself; the constraint still has to
+         * reach the backend (mfence/lfence/sfence on x86-64, dmb ish on
+         * aarch64), which is exactly what fence seq_cst expresses. seq_cst is
+         * the strongest of the three, so lowering lfence/sfence to it can only
+         * over-order -- it never weakens what the guest wrote. On a
+         * non-threaded wasm build the backend is free to drop it. No register,
+         * flag or memory word is touched. */
+        try x64.machine.line(l, "  fence seq_cst");
+        return 0;
+    case M_LDMXCSR:
+        try x87_ldmxcsr(l, ins);
+        return 0;
+    case M_STMXCSR:
+        try x87_stmxcsr(l, ins);
+        return 0;
+    case M_MOVS:
+    case M_STOS:
+    case M_LODS:
+    case M_CMPS:
+    case M_SCAS:
+        try emit_str(l, ins);
+        return 0;
+    case M_CLD:
+        try emit_df(l, 0);
+        return 0;
+    case M_STD:
+        try emit_df(l, 1);
+        return 0;
+    case M_NOP:
+        return 0;
+    case M_JMP: {
+        Fixup *fx = 0;
+        try fixup_of(l, ins, &fx);
+        if (fx != 0) {
+            /* A cross-module or runtime target: call it, then return. */
+            try emit_fixup_call(l, ins, fx, 1);
+            return 0;
+        }
+        u64 target = (u64)ins->dst.disp;
+        /* A reloc-free tail branch to address 0 has no callee: dispatch the
+         * literal 0 and return, exactly like the unresolved-weak fixup above.
+         * A `jmp 0` that lands on an instruction of this function (a function
+         * whose text starts at 0) is a real intra-function branch and keeps
+         * the normal path. */
+        if (target == 0 && x64.machine.find_insn(l, target) < 0) {
+            try emit_null_branch(l, (u64)ins->addr + (u64)ins->len, 1);
+            return 0;
+        }
+        /* A tail jump to a --lift-all skip: there is no lifted entry to branch
+         * to, so dispatch the address and let the unknown arm of @__x64_call
+         * raise the reason-4 trap. The driver normally attaches an FX_SKIP
+         * fixup to this edge; this arm also covers a Lifter driven without
+         * the driver's fixup table, where the plain branch would name a label
+         * that does not exist in this function. */
+        Func *skipf = x64.machine.find_func_at(l, target);
+        if (skipf != 0 && skipf->skip) {
+            char stmt[MAX_NAME] = {0};
+            snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                     ir.ref_u64(target));
+            try x64.machine.line(l, stmt);
+            try x64.machine.line(l, "  unreachable");
+            return 0;
+        }
+        try x64.machine.branch_to(l, target);
+        return 0;
+    }
+    case M_JCC: {
+        u32 cond = try jcc_cond(l, ins->cc);
+        u64 target = (u64)ins->dst.disp;
+        u64 fall = ins->addr + (u64)ins->len;
+        /* A target of this function is an ordinary block branch. A target
+         * outside it is a cross-function call only when discovery seeded a
+         * lifted entry there (lf_mark_leaders is the gate); the plain branch
+         * stays the default so a caller that emits one instruction without
+         * the driver's func table keeps the pre-existing shape instead of
+         * failing with a target this module cannot resolve. The last
+         * instruction of a function may also fall through into the *next*
+         * lifted entry (glibc's __memcpy_chk_*_no_vzeroupper wrappers): that
+         * edge is a tail call to the entry at `fall`, never a branch to a
+         * block this function does not emit (emit_cond_edges). */
+        /* A terminal jcc may fall through alignment padding into the next
+         * entry; lf_mark_leaders resolved that address into fall_entry. */
+        u64 fto = ins->fall_entry != 0 ? ins->fall_entry : fall;
+        bool taken_in = x64.machine.find_insn(l, target) >= 0;
+        bool fall_in = ins->fall_entry == 0 && x64.machine.find_insn(l, fall) >= 0;
+        if ((taken_in && (fall_in || x64.machine.find_func_at(l, fto) == 0))
+            || (!taken_in && x64.machine.find_func_at(l, target) == 0))
+            try x64.machine.branch_cond(l, cond, target, fall);
+        else
+            try emit_cond_edges(l, ins, target, cond, fto, !taken_in, !fall_in);
+        return 0;
+    }
+    case M_JRCXZ: {
+        /* E3 rel8: jump when the address-size-selected counter is zero. In
+         * 64-bit mode the default address size is 64 (RCX) and 0x67 selects
+         * the 32-bit address size (ECX, read zero-extended); 0x66 does not
+         * change the register (probed on hardware, docs/semantics.md 2.3).
+         * No flag is read or written, and the target is the same
+         * next-instruction-relative absolute address every jcc uses. */
+        u8 csize = ins->addr32 != 0 ? 4 : 8;
+        u32 v = try x64.machine.load_reg(l, RCX, csize);
+        u32 cond = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cond)} = icmp eq i64 {r_tmp(v)}, 0");
+        u64 target = (u64)ins->dst.disp;
+        u64 fall = ins->addr + (u64)ins->len;
+        /* The same two-successor rule as jcc: a seeded cross-function entry is
+         * called, everything else keeps the ordinary block branch, and a last
+         * instruction may fall through into the next lifted entry. */
+        u64 fto = ins->fall_entry != 0 ? ins->fall_entry : fall;
+        bool taken_in = x64.machine.find_insn(l, target) >= 0;
+        bool fall_in = ins->fall_entry == 0 && x64.machine.find_insn(l, fall) >= 0;
+        if ((taken_in && (fall_in || x64.machine.find_func_at(l, fto) == 0))
+            || (!taken_in && x64.machine.find_func_at(l, target) == 0))
+            try x64.machine.branch_cond(l, cond, target, fall);
+        else
+            try emit_cond_edges(l, ins, target, cond, fto, !taken_in, !fall_in);
+        return 0;
+    }
+    case M_XBEGIN: {
+        /* This model has no transactional memory, so XBEGIN is a deterministic
+         * immediate abort: EAX receives a valid, documented RTM abort status
+         * and control goes to the fallback target (next instruction + the
+         * encoded rel16/rel32), never into the transactional body. The status
+         * is bit 2 (XABORT_CONFLICT, value 4): bit 0 would claim an explicit
+         * XABORT and bit 1 would invite a retry; bit 2 is a real,
+         * non-retryable abort cause and makes glibc's __lll_lock_elision take
+         * its non-transactional lock path. It is not the started sentinel
+         * (~0u), so no code can mistake this for a successful transaction.
+         * XEND/XTEST stay honest traps: the only path out of an XBEGIN here is
+         * the fallback, so the model never enters a transaction they could
+         * legitimately end or observe. */
+        u32 st = try const_i64(l, 4);
+        try x64.machine.store_reg(l, RAX, 4, st);
+        try x64.machine.branch_to(l, (u64)ins->dst.disp);
+        return 0;
+    }
+    case M_XABORT:
+        /* C6 F8 ib: outside a transaction the architecture defines XABORT as
+         * a no-op (probed: it proceeds to the next instruction and raises no
+         * signal). This model is never inside a transaction, so emitting
+         * nothing is exact. The decoded imm8 is not needed by the no-op; it
+         * is still carried on the instruction for the diagnostic. */
+        return 0;
+    case M_CALL: {
+        Fixup *fx = 0;
+        try fixup_of(l, ins, &fx);
+        if (fx != 0) {
+            /* The driver seeded every fixup target, so it is not re-resolved
+             * against this module's Func table (m2-design.md 5.3). */
+            try emit_fixup_call(l, ins, fx, 0);
+            return 0;
+        }
+        u64 target = (u64)ins->dst.disp;
+        Func *f = x64.machine.find_func_at(l, target);
+        if (f == 0) {
+            /* A reloc-free direct call to address 0 is a null call: there is
+             * no callee to seed, so it becomes the dispatcher's reason-4 trap
+             * at run time instead of a lift-time error (is_null_direct_branch
+             * documents why only 0 qualifies). A lifted function at address 0
+             * would have been named by lf_fill_fixups, and find_func_at would
+             * have returned it, so reaching here means 0 is not a case the
+             * dispatcher can call. */
+            if (target == 0) {
+                try emit_null_branch(l, (u64)ins->addr + (u64)ins->len, 0);
+                return 0;
+            }
+            return err(x64.machine.CALL,
+                       diag.at_insn("call target is not a lifted function entry", ins->addr,
+                                    ins->raw));
+        }
+        /* A direct call to a --lift-all skip: the function has no lifted body,
+         * so the guest address goes to the dispatcher, whose unknown arm is
+         * the honest reason-4 trap. The call frame is pushed first, exactly as
+         * it would be before the real callee faulted. lf_fill_fixups normally
+         * records FX_SKIP for this edge; this arm also covers a Lifter driven
+         * without the driver's fixup table. */
+        if (f->skip) {
+            try x64.machine.emit_call_push(l, (u64)ins->addr + (u64)ins->len);
+            char stmt[MAX_NAME] = {0};
+            snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                     ir.ref_u64(f->addr));
+            try x64.machine.line(l, stmt);
+            try x64.machine.line(l, "  unreachable");
+            return 0;
+        }
+        u32 saved = try x64.machine.load_expected(l);
+        try x64.machine.emit_call_push(l, (u64)ins->addr + (u64)ins->len);
+        try x64.machine.emit_set_rip(l, f->addr);
+        try x64.machine.line(l, f"  call void @x64_{ir.ref_hex(f->addr, 16)}_{f->name}(ptr %st)");
+        try x64.machine.store_expected(l, saved);
+        return 0;
+    }
+    case M_CALL_IND: {
+        /* The dispatcher uses the guest target and calls the matching lifted
+         * function; execution continues after it returns (6.7). The call
+         * frame is pushed before the dispatch and the callee's own `ret`
+         * consumes it. */
+        u32 target = try indirect_target(l, ins);
+        u32 saved = try x64.machine.load_expected(l);
+        try x64.machine.emit_call_push(l, (u64)ins->addr + (u64)ins->len);
+        try x64.machine.emit_dispatch_call(l, target);
+        try x64.machine.store_expected(l, saved);
+        return 0;
+    }
+    case M_JMP_IND: {
+        /* An indirect jmp is a tail call: no return address is pushed, so the
+         * target's `ret` consumes the outer caller's frame. A runtime
+         * trampoline target performs that pop in the dispatcher's rt case. */
+        u32 target = try indirect_target(l, ins);
+        try x64.machine.emit_dispatch_call(l, target);
+        try x64.machine.line(l, "  ret void");
+        return 0;
+    }
+    case M_RET:
+        try x64.machine.emit_guest_ret(l, ins->addr, 0);
+        return 0;
+    case M_SSE:
+        try emit_sse(l, ins);
+        return 0;
+    case M_X87:
+        try emit_x87(l, ins);
+        return 0;
+    case M_FWAIT:
+        /* WAIT/FWAIT waits for pending unmasked floating-point exceptions.
+         * The model raises none (it records the flags instead of trapping), so
+         * there is nothing to wait for: the instruction is a no-op, and it is
+         * still decoded and lowered as one so the waiting spellings of
+         * fnstcw/fstsw/fnstenv/fldenv stay exact (see x64.decode's M_FWAIT). */
+        return 0;
+    default:
+        return err(x64.machine.CFG,
+                   diag.at_insn("internal: unhandled mnemonic", ins->addr, ins->raw));
+    }
+}
+
+bool is_term(int mnem)
+{
+    /* ud2/int3/hlt end the block because their lowering ends in `unreachable`;
+     * ret imm16 is a return just like ret. An indirect jmp also ends its block
+     * because the lowering dispatches and then returns. JRCXZ is a conditional
+     * branch like jcc, and XBEGIN ends its block unconditionally in this
+     * model: its only successor is the fallback target, never the
+     * transactional fall-through (docs/semantics.md 2.4). */
+    return mnem == M_JMP || mnem == M_JCC || mnem == M_JRCXZ || mnem == M_XBEGIN
+           || mnem == M_RET || mnem == M_RET_IMM || mnem == M_UD2
+           || mnem == M_INT3 || mnem == M_HLT || mnem == M_JMP_IND;
+}

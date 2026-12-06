@@ -1,0 +1,699 @@
+/* src/x64/lift/dispatch.c6 -- part of x64.lift: dispatcher, trampolines and _start, was src/x64/lift.c6:3218-3573. */
+module x64.lift;
+
+/* ---- dispatcher, trampolines and _start ---------------------------------- */
+
+/* The three parallel tables behind @__x64_call, one row per dispatched guest
+ * address:
+ *
+ *   @x64_dispatch_addr[k]  the guest address, strictly ascending (the search
+ *                          key). lf_build_dispatch already merged the function
+ *                          entries, the mid-function block leaders and the
+ *                          runtime trampolines into one sorted, unique array;
+ *                          the check below keeps that invariant local to the
+ *                          emitter instead of trusting a caller.
+ *   @x64_dispatch_fn[k]    the lifted function (or runtime trampoline) that
+ *                          address resumes in. A block leader names the
+ *                          function that owns it, exactly like the case it
+ *                          replaces.
+ *   @x64_dispatch_kind[k]  0 = lifted function (store the target in %st.rip,
+ *                          call, return); 1 = runtime trampoline (call, then
+ *                          pop the guest frame: it has no lifted `ret`).
+ *
+ * The tables are emitted as data, one row per line, so a whole-program lift
+ * writes O(N) bytes of IR without ever building an N-case switch. That switch
+ * was the reason --lift-all could not be compiled: ~216k indirect targets on a
+ * static glibc binary meant ~216k basic blocks in one function, and clang's
+ * -O0 path spent hours on it.
+ *
+ * The function and kind row loads in @__x64_call are volatile. LLVM 19's -O2
+ * CGSCC devirtualizer otherwise folds the private constant @x64_dispatch_fn
+ * table down to its first row and replaces the indexed indirect call with a
+ * direct call to that one function. That is only correct while every indirect
+ * call happens to name the lowest dispatched address; a second target (for
+ * example the startup-reference seed) then recurses into the entry function
+ * instead of reaching its own body. Volatile keeps the indexed table lookup. */
+static void!error lf_emit_dispatch_tables(Prog *p, Lifter *l)
+{
+    u32 n = p->ndisp;
+    u32 i = 1;
+    while (i < n) {
+        /* Ascending and unique: the binary search depends on both, and a
+         * duplicate would silently lose a case. lf_build_dispatch errors on a
+         * duplicate already; this is the emit-time assertion that the table is
+         * written in the order the search assumes. */
+        if (p->disp[i - 1].addr >= p->disp[i].addr) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "internal: dispatch table is not sorted and unique at row %u "
+                     "(0x%016llx then 0x%016llx)", i,
+                     p->disp[i - 1].addr, p->disp[i].addr);
+            return err(x64.machine.DISPATCH, lf_msg);
+        }
+        i++;
+    }
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; Guest addresses @__x64_call can resume in, sorted and unique, with the");
+    try x64.machine.line(l, "; lifted function that owns each one and that row's kind (0 = lifted, which");
+    try x64.machine.line(l, "; stores the target in %st.rip; 1 = runtime trampoline, which pops instead).");
+    if (n == 0) {
+        /* A program with no dispatched address still has to emit a legal
+         * module; use the empty spelling the other tables use. */
+        try x64.machine.line(l, "@x64_dispatch_addr = private constant [0 x i64] zeroinitializer, align 8");
+        try x64.machine.line(l, "@x64_dispatch_fn = private constant [0 x ptr] zeroinitializer, align 8");
+        try x64.machine.line(l, "@x64_dispatch_kind = private constant [0 x i8] zeroinitializer, align 1");
+        return 0;
+    }
+    try ir.put(l->out, "@x64_dispatch_addr = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    try x64.machine.line(l, "");
+    i = 0;
+    while (i < n) {
+        try ir.put(l->out, f"    i64 {ir.ref_u64(p->disp[i].addr)}");
+        if (i + 1 < n)
+            try ir.put(l->out, ",");
+        try x64.machine.line(l, "");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    try ir.put(l->out, "@x64_dispatch_fn = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x ptr] [");
+    try x64.machine.line(l, "");
+    i = 0;
+    while (i < n) {
+        try ir.put(l->out, "    ptr @");
+        try ir.put(l->out, p->disp[i].name);
+        if (i + 1 < n)
+            try ir.put(l->out, ",");
+        try x64.machine.line(l, "");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    try ir.put(l->out, "@x64_dispatch_kind = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i8] [");
+    try x64.machine.line(l, "");
+    i = 0;
+    while (i < n) {
+        try ir.put(l->out, p->disp[i].rt ? "    i8 1" : "    i8 0");
+        if (i + 1 < n)
+            try ir.put(l->out, ",");
+        try x64.machine.line(l, "");
+        i++;
+    }
+    try x64.machine.line(l, "], align 1");
+    return 0;
+}
+
+static void!error lf_emit_dispatcher(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 n = p->ndisp;
+    l->fr.tmp = 0;
+    try lf_emit_dispatch_tables(p, l);
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest indirect branch -> the lifted function, block-level entry or");
+    try x64.machine.line(l, "; runtime trampoline at that address, found by a binary search over");
+    try x64.machine.line(l, "; @x64_dispatch_addr. A hit stores the target in %st.rip -- which is where");
+    try x64.machine.line(l, "; the guest call would leave it -- and calls the owning function, which");
+    try x64.machine.line(l, "; reads it in its entry block and resumes at the matching guest label; a");
+    try x64.machine.line(l, "; runtime trampoline has no guest body, so its row pops the frame instead.");
+    try x64.machine.line(l, "; Anything else is a reason-4 trap.");
+    try x64.machine.line(l, "define void @__x64_call(i64 %target, ptr %st) {");
+    try x64.machine.line(l, "entry:");
+    u32 rip = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rip)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 1");
+    if (n == 0) {
+        try x64.machine.line(l, "  br label %unknown");
+    } else {
+        /* Binary search over the sorted table: [lo, hi) is the live range and
+         * the loop ends when it is empty, which is exactly the miss case. The
+         * probe loads one row (never the whole table) and never falls through
+         * to a guess. */
+        /* Every temporary is allocated before the first line is written: the
+         * search's phi nodes name the loop-carried values that `cont` defines
+         * later in the block, and the emitter may only forward-reference a
+         * name it already owns. */
+        u32 lo = x64.machine.tnew(l);
+        u32 hi = x64.machine.tnew(l);
+        u32 more = x64.machine.tnew(l);
+        u32 sum = x64.machine.tnew(l);
+        u32 mid = x64.machine.tnew(l);
+        u32 slot = x64.machine.tnew(l);
+        u32 addr = x64.machine.tnew(l);
+        u32 hit = x64.machine.tnew(l);
+        u32 below = x64.machine.tnew(l);
+        u32 inc = x64.machine.tnew(l);
+        u32 nlo = x64.machine.tnew(l);
+        u32 nhi = x64.machine.tnew(l);
+        u32 fnp = x64.machine.tnew(l);
+        u32 kindp = x64.machine.tnew(l);
+        u32 kind = x64.machine.tnew(l);
+        u32 lifted = x64.machine.tnew(l);
+        u32 f1 = x64.machine.tnew(l);
+        u32 f2 = x64.machine.tnew(l);
+        try x64.machine.line(l, "  br label %search");
+        try x64.machine.line(l, "search:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(lo)} = phi i64 [ 0, %entry ],");
+        try x64.machine.line(l, f" [ {ir.ref_tmp(nlo)}, %cont ]");
+        try x64.machine.line(l, f"  {ir.ref_tmp(hi)} = phi i64 [ {ir.ref_u64((u64)n)}, %entry ],");
+        try x64.machine.line(l, f" [ {ir.ref_tmp(nhi)}, %cont ]");
+        try x64.machine.line(l, f"  {ir.ref_tmp(more)} = icmp ult i64 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(more)}, label %probe, label %unknown");
+        try x64.machine.line(l, "probe:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(sum)} = add i64 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mid)} = lshr i64 {ir.ref_tmp(sum)}, 1");
+        try ir.put(l->out, f"  {ir.ref_tmp(slot)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64], ptr @x64_dispatch_addr, i64 0,");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(mid)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(addr)} = load i64, ptr {ir.ref_tmp(slot)}, align 8");
+        try x64.machine.line(l, f"  {ir.ref_tmp(hit)} = icmp eq i64 {ir.ref_tmp(addr)}, %target");
+        try x64.machine.line(l, f"  {ir.ref_tmp(below)} = icmp ult i64 {ir.ref_tmp(addr)}, %target");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(hit)}, label %found, label %cont");
+        try x64.machine.line(l, "cont:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(inc)} = add i64 {ir.ref_tmp(mid)}, 1");
+        try x64.machine.line(l, f"  {ir.ref_tmp(nlo)} = select i1 {ir.ref_tmp(below)},");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(inc)}, i64 {ir.ref_tmp(lo)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(nhi)} = select i1 {ir.ref_tmp(below)},");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(hi)}, i64 {ir.ref_tmp(mid)}");
+        try x64.machine.line(l, "  br label %search");
+        try x64.machine.line(l, "found:");
+        try ir.put(l->out, f"  {ir.ref_tmp(fnp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)n)} x ptr], ptr @x64_dispatch_fn, i64 0,");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(mid)}");
+        try ir.put(l->out, f"  {ir.ref_tmp(kindp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i8], ptr @x64_dispatch_kind, i64 0,");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(mid)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(kind)} = load volatile i8, ptr {ir.ref_tmp(kindp)}, align 1");
+        try x64.machine.line(l, f"  {ir.ref_tmp(lifted)} = icmp eq i8 {ir.ref_tmp(kind)}, 0");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(lifted)}, label %lifted,");
+        try x64.machine.line(l, " label %trampoline");
+        try x64.machine.line(l, "lifted:");
+        /* A lifted function (entry or block-level) reads the resume pc out of
+         * the state; the target is written first because that is where the
+         * guest call would have left it. */
+        try x64.machine.line(l, f"  store i64 %target, ptr {ir.ref_tmp(rip)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(f1)} = load volatile ptr, ptr {ir.ref_tmp(fnp)}");
+        try x64.machine.line(l, f"  call void {ir.ref_tmp(f1)}(ptr %st)");
+        /* A lifted callee executes the guest `ret` itself and has already
+         * popped the frame when this call returns. */
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "trampoline:");
+        /* A runtime trampoline is a wasm function with no guest `ret` and no
+         * guest body: it does not look at %st.rip. Whether the dispatcher was
+         * entered by an indirect call (a return address was pushed) or an
+         * indirect jmp (none was), the runtime function's architectural return
+         * is exactly one pop, so perform it here with the matched address as
+         * the diagnostic location. */
+        try x64.machine.line(l, f"  {ir.ref_tmp(f2)} = load volatile ptr, ptr {ir.ref_tmp(fnp)}");
+        try x64.machine.line(l, f"  call void {ir.ref_tmp(f2)}(ptr %st)");
+        try x64.machine.emit_call_pop_at(l, addr);
+        try x64.machine.line(l, "  ret void");
+    }
+    try x64.machine.line(l, "unknown:");
+    try x64.machine.line(l, "  call void @__x64_trap(i64 %target, i64 4)");
+    try x64.machine.line(l, "  unreachable");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* A function pointer into a .plt stub keeps the stub's guest address. This
+ * synthetic thunk is what @__x64_call runs for that address: the stub's own
+ * semantics are exactly "load the GOT slot, jump to the value", so the thunk
+ * loads the slot @x64_apply_ifuncs filled and re-enters @__x64_call with the
+ * resolved implementation address. The caller's guest frame was pushed by the
+ * indirect call site (or is absent for an indirect jmp), and the resolved
+ * implementation's own ret consumes it, so the thunk never touches %rsp. */
+static void!error lf_emit_plt_aliases(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 i = 0;
+    while (i < p->nplt) {
+        char name[MAX_NAME] = {0};
+        char stmt[MAX_NAME] = {0};
+        l->fr.tmp = 0;
+        lf_plt_alias_name(name, MAX_NAME, p->plt_aliases[i].stub);
+        try x64.machine.line(l, "");
+        try x64.machine.line(l, "; a PLT stub used as a function pointer: follow its IRELATIVE slot.");
+        try ir.put(l->out, "define internal void @");
+        try ir.put(l->out, name);
+        try x64.machine.line(l, "(ptr %st) {");
+        try x64.machine.line(l, "entry:");
+        u32 a = x64.machine.tnew(l);
+        snprintf(stmt, sizeof(stmt), "  %s = add i64 0, %s",
+                 ir.ref_tmp(a), ir.ref_u64(p->plt_aliases[i].slot));
+        try x64.machine.line(l, stmt);
+        u32 pa = x64.machine.tnew(l);
+        snprintf(stmt, sizeof(stmt), "  %s = call ptr @x64_addr(i64 %s, i64 8)",
+                 ir.ref_tmp(pa), ir.ref_tmp(a));
+        try x64.machine.line(l, stmt);
+        u32 v = x64.machine.tnew(l);
+        snprintf(stmt, sizeof(stmt), "  %s = load volatile i64, ptr %s, align 1",
+                 ir.ref_tmp(v), ir.ref_tmp(pa));
+        try x64.machine.line(l, stmt);
+        snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                 ir.ref_tmp(v));
+        try x64.machine.line(l, stmt);
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "}");
+        i++;
+    }
+    return 0;
+}
+
+static void!error lf_emit_rt_call(Lifter *l, u32 abi, u32 argc, u32 a1, u32 a2, u32 rax)
+{
+    u32 r = x64.machine.tnew(l);
+    if (argc == 2) {
+        try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_{LF_RT_NAMES[abi]}");
+        try x64.machine.line(l, f"(i64 {ir.ref_tmp(a1)}, i64 {ir.ref_tmp(a2)})");
+    } else if (argc == 1) {
+        try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_{LF_RT_NAMES[abi]}");
+        try x64.machine.line(l, f"(i64 {ir.ref_tmp(a1)})");
+    } else {
+        try x64.machine.line(l, f"  {ir.ref_tmp(r)} = call i64 @__x64_{LF_RT_NAMES[abi]}()");
+    }
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(r)}, ptr {ir.ref_tmp(rax)}");
+    return 0;
+}
+
+/* A runtime trampoline has the same `(ptr %st)` shape as a lifted function, so
+ * the dispatcher handles both identically. SysV: rdi is arg 1, rsi arg 2, rax
+ * is the i64 return value (docs/m2-design.md 6.5). */
+static void!error lf_emit_trampoline(Prog *p, u32 abi)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try ir.put(l->out, "define internal void @__x64_rt_");
+    try ir.put(l->out, LF_RT_NAMES[abi]);
+    try x64.machine.line(l, "(ptr %st) {");
+    try x64.machine.line(l, "entry:");
+    u32 argc = (abi == 0 || abi == 1) ? 2 : (abi == 2 ? 1 : 0);
+    u32 rax = try x64.machine.gpr_ptr(l, 0);
+    u32 a1 = 0;
+    u32 a2 = 0;
+    if (argc >= 1) {
+        u32 dp = try x64.machine.gpr_ptr(l, 7);
+        a1 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(a1)} = load i64, ptr {ir.ref_tmp(dp)}");
+    }
+    if (argc >= 2) {
+        u32 sp = try x64.machine.gpr_ptr(l, 6);
+        a2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(a2)} = load i64, ptr {ir.ref_tmp(sp)}");
+    }
+    try lf_emit_rt_call(l, abi, argc, a1, a2, rax);
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_start(Prog *p)
+{
+    Lifter *l = p->l;
+    Func *f = l->entry_func;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; exported entry: load, relocate, construct, run the guest entry,");
+    try x64.machine.line(l, "; destruct, and report rax (where the SysV exit status lives).");
+    /* The host may enter @_start without a call, so rsp is not in the SysV
+     * 8-mod-16 state a call frame leaves behind and clang's aligned spills can
+     * fault. stackrealign makes the entry realign the frame first; wasm32 has
+     * no such entry convention, so the attribute is harmless there. */
+    try x64.machine.line(l, "define i64 @_start() #0 {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
+    try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
+    try x64.machine.line(l, "  call void @x64_load_image()");
+    try x64.machine.line(l, "  call void @x64_apply_relocs()");
+    /* IFUNC slots are filled from the guest resolvers right after the data
+     * relocations, because a resolver may read relocated data and nothing may
+     * call a resolved implementation before the slot holds it. */
+    try x64.machine.line(l, "  call void @x64_apply_ifuncs()");
+    /* M3 ABI 3: the runtime builds argc/argv/envp/auxv before the constructors
+     * run, so @x64_init_stack sits between the relocations and the rflags
+     * store. With no process interface it hands back the M2 constant and
+     * writes nothing (docs/m3-design.md §2.2, §2.8). */
+    u32 sp0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(sp0)} = call i64 @x64_init_stack()");
+    u32 sp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 0, i64 4");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(sp0)}, ptr {ir.ref_tmp(sp)}");
+    /* The constructors run through @x64_init_module, which builds its own
+     * scratch %st. Publish the initial rsp in a module global so those frames
+     * start below the argc/argv/auxv block instead of at the stack top (a push
+     * at the top overwrote argv[0] and the auxv tail before the guest _start
+     * could read them). Cleared after the constructors; dlopen-time module
+     * init then keeps the historical top-stack behaviour. */
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(sp0)}, ptr @x64_boot_rsp");
+    u32 fl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 2");
+    try x64.machine.line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
+    try lf_emit_fp_reset(l);
+    try x64.machine.line(l, "  call void @x64_init_program()");
+    try x64.machine.line(l, "  store i64 0, ptr @x64_boot_rsp");
+    /* Constructors must leave the process %st alone; restore the initial rsp
+     * explicitly anyway so a future init path cannot silently move it. */
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(sp0)}, ptr {ir.ref_tmp(sp)}");
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, 0, p->nmod, f->addr, f->name);
+    /* The guest entry is called the way the guest's own `call` would call it:
+     * the callee address is in rip before the first block runs, so the entry
+     * switch resumes at the symbol's own label. */
+    try x64.machine.emit_set_rip(l, f->addr);
+    try ir.put(l->out, "  call void @");
+    try ir.put(l->out, name);
+    try x64.machine.line(l, "(ptr %st)");
+    u32 rax = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state,");
+    try x64.machine.line(l, " ptr %st, i32 0, i32 0, i64 0");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(rv)} = load i64, ptr {ir.ref_tmp(rax)}");
+    try x64.machine.line(l, "  call void @x64_fini_program()");
+    try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(rv)}");
+    try x64.machine.line(l, "}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "attributes #0 = { \"stackrealign\" }");
+    return 0;
+}
+
+/* ---- lifted functions ---------------------------------------------------- */
+
+static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, m->id, p->nmod, f->addr, f->name);
+    try ir.put(l->out, "define internal void @");
+    try ir.put(l->out, name);
+    try x64.machine.line(l, "(ptr %st) {");
+    l->fr.tmp = 0;
+    /* LLVM requires a function's first block -- the entry block -- to have no
+     * predecessors, but a lifted function's first instruction may also be a
+     * branch target. Mid-function entries make that the normal case rather
+     * than a corner: glibc's _dl_mcount is lifted as five hot/cold fragments
+     * whose first instruction is a loop latch, so branching straight into the
+     * guest `L<addr>` block would give the entry block a back edge and the
+     * verifier rejects the module ("Entry block to function must not have
+     * predecessors!"). Every function therefore gets a synthetic `entry` block
+     * with no predecessors: it materialises the state pointers the lowering
+     * uses everywhere, reads the resume pc from %st.rip, and switches to the
+     * guest block that starts there. The guest labels and every branch target
+     * stay untouched, and `entry` is not a guest address, so no guest edge can
+     * ever target it. Nothing here is special-cased per symbol or address: the
+     * same shape covers a plain function, a mid-function fragment and every
+     * additional fragment of the same containing symbol.
+     *
+     * The switch is what turns a basic-block leader into a legal resume point
+     * for an indirect branch: @__x64_call stores the target in %st.rip before
+     * calling the owning function (a guest `call` writes the callee address
+     * there too, which is why every emitted call to a lifted function stores
+     * it first). A pc that is not one of the leaders falls back to the first
+     * block, which is exactly the old behavior for a caller that entered by
+     * its symbol address; the dispatcher has already trapped every target it
+     * does not know.
+     *
+     * Every guest-entered frame also proves the call ABI here, before a single
+     * guest instruction runs: docs/semantics.md 5 requires %rsp to be at least
+     * 8-byte aligned, and [%rsp] == the return address the caller recorded.
+     * The SysV 8-mod-16 state is the one a call from 16-aligned code leaves
+     * behind, but GCC lowers the preferred stack boundary for static callees
+     * that do not need 16-byte alignment, so a real Linux binary also enters
+     * such functions at 0 mod 16. Reject only a %rsp that is not 8-byte
+     * aligned: that cannot come from any `call` and is the signature of a
+     * broken push/pop or a mis-sized frame. A caller that never pushed (a
+     * host entry) records 0, which is the one frame allowed to skip the
+     * check. A broken frame is a reason-7/8 trap, never a masked %rsp. */
+    try x64.machine.line(l, "entry:");
+    l->fr.rip_p = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(l->fr.rip_p)} = getelementptr %x64.state,");
+    try x64.machine.line(l, " ptr %st, i32 0, i32 1");
+    l->fr.flg_p = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(l->fr.flg_p)} = getelementptr %x64.state,");
+    try x64.machine.line(l, " ptr %st, i32 0, i32 2");
+    u64 entry_where = l->insns[0].addr;
+    /* The check belongs to the function's symbol entry, not to every legal
+     * mid-function resume point. @__x64_call enters the owning function with
+     * %st.rip set to the target block, and a guest `jmp *` may land on any
+     * basic-block leader inside the function; that path does not push a new
+     * return address, so re-checking the outer frame here would reject a valid
+     * intra-function jump (glibc's __libc_start_main hit exactly that case).
+     * A host entry (expected == 0) skips both checks as before. */
+    u32 pc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(pc)} = load i64, ptr {ir.ref_tmp(l->fr.rip_p)}");
+    u32 exp = try x64.machine.load_expected(l);
+    u32 guest_frame = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(guest_frame)} = icmp ne i64 {ir.ref_tmp(exp)}, 0");
+    u32 at_entry = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(at_entry)} = icmp eq i64 {ir.ref_tmp(pc)}, {ir.ref_u64(f->addr)}");
+    u32 do_check = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(do_check)} = and i1 {ir.ref_tmp(guest_frame)}, {ir.ref_tmp(at_entry)}");
+    u32 eid = x64.machine.tnew(l);
+    try ir.put(l->out, f"  br i1 {ir.ref_tmp(do_check)}, label %x64entrycheck{eid},");
+    try x64.machine.line(l, f" label %x64entryok{eid}");
+    try x64.machine.line(l, f"x64entrycheck{eid}:");
+    u32 sp = try x64.machine.load_reg(l, RSP, 8);
+    u32 low = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(low)} = and i64 {ir.ref_tmp(sp)}, 15");
+    u32 eight = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(eight)} = icmp eq i64 {ir.ref_tmp(low)}, 8");
+    u32 zero = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(zero)} = icmp eq i64 {ir.ref_tmp(low)}, 0");
+    u32 aligned = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(aligned)} = or i1 {ir.ref_tmp(eight)}, {ir.ref_tmp(zero)}");
+    try x64.machine.emit_cond_trap(l, aligned, entry_where,
+                                   (u32)x64.machine.TRAP_BAD_ENTRY_RSP);
+    u32 rp = try x64.machine.checked_ptr(l, sp, 8);
+    u32 ra = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ra)} = load volatile i64, ptr {ir.ref_tmp(rp)}, align 1");
+    u32 match = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(match)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    try x64.machine.emit_cond_trap(l, match, entry_where,
+                                   (u32)x64.machine.TRAP_BAD_RETADDR);
+    /* emit_cond_trap leaves the success block open for the caller to fill.
+     * Nothing follows the second check's success block but the shared
+     * x64entryok label, so terminate it explicitly: a label next to a label
+     * would otherwise leave a basic block with no instruction at all. */
+    try x64.machine.line(l, f"  br label %x64entryok{eid}");
+    try x64.machine.line(l, f"x64entryok{eid}:");
+    try x64.machine.line(l, f"  switch i64 {ir.ref_tmp(pc)}, label %{ir.ref_label(l->insns[0].addr)} [");
+    u32 li = 0;
+    while (li < l->ninsn) {
+        /* The first instruction is already the switch's default label; a case
+         * row for it would only repeat the default. */
+        if (l->leaders[li] && l->insns[li].addr != l->insns[0].addr) {
+            try ir.put(l->out, f"    i64 {ir.ref_u64(l->insns[li].addr)}, label %");
+            try x64.machine.line(l, f"{ir.ref_label(l->insns[li].addr)}");
+        }
+        li++;
+    }
+    try x64.machine.line(l, "  ]");
+    bool open = 0;
+    u32 i = 0;
+    while (i < l->ninsn) {
+        Insn *ins = &l->insns[i];
+        if (l->leaders[i]) {
+            if (open)
+                try x64.machine.branch_to(l, ins->addr);
+            try x64.machine.line(l, f"{ir.ref_label(ins->addr)}:");
+            try ir.put(l->out, f"  store i64 {ir.ref_u64(ins->addr)},");
+            try x64.machine.line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");
+            open = 1;
+        }
+        try x64.lower.emit_insn(l, ins);
+        if (x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
+            open = 0;
+        i++;
+    }
+    if (open)
+        try x64.machine.emit_trap(l, f->addr + f->size);
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_functions(Prog *p)
+{
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        p->l->elf = m->elf;
+        p->l->mod = m->id;
+        p->l->funcs = m->funcs;
+        p->l->nfunc = m->nfunc;
+        p->l->fixups = p->fixups;
+        p->l->nfixup = p->l->insn_cap;
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            /* A --lift-all CPU-feature skip has no lifted body: the pre-scan
+             * already left it out, and emitting it here would re-hit the same
+             * decoder error. It is simply not part of the module. */
+            if (m->funcs[fi].skip) {
+                fi++;
+                continue;
+            }
+            try lf_decode_function(p, m, &m->funcs[fi]);
+            try lf_fill_fixups(p, m, &m->funcs[fi], 0);
+            try lf_mark_leaders(p, m, &m->funcs[fi]);
+            try lf_emit_function(p, m, &m->funcs[fi]);
+            fi++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+/* ---- entry points -------------------------------------------------------- */
+
+/* Shared setup: everything the one-module wrapper and lift_program have in
+ * common. Does not allocate anything the caller must free. */
+static void!error lf_init_prog(Prog *p, Linker *lk, ir.Buf *out, Lifter *l,
+                               Insn *insns, bool *leaders, Fixup *fixups)
+{
+    memset(p, 0, sizeof(Prog));
+    memset(l, 0, sizeof(Lifter));
+    p->l = l;
+    p->lk = lk;
+    p->nmod = lk->nmod;
+    p->fixups = fixups;
+    l->out = out;
+    l->insns = insns;
+    l->leaders = leaders;
+    l->nmod = p->nmod;
+    /* The caller allocated insns/leaders/fixups with this same value; both
+     * sides derive it from the input through lf_insn_cap. */
+    try lf_insn_cap(lk, &l->insn_cap);
+    u32 i = 0;
+    while (i < p->nmod) {
+        LiftMod *m = &p->mods[i];
+        m->mod = &lk->mods[i];
+        m->elf = m->mod->elf;
+        m->id = m->mod->id;
+        /* Validate the symbol-table bound before decoding anything; the
+         * allocation itself is lazy (lf_grow_funcs) because a module may lift
+         * extra mid-function entries beyond its STT_FUNC count. */
+        u32 cap = 0;
+        try lf_func_cap(m->elf, &cap);
+        m->cap = 0;
+        m->funcs = 0;
+        m->has_text = x64.elf.text_section(m->elf) != 0;
+        i++;
+    }
+    return 0;
+}
+
+void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
+                        bool lift_all, Stats *stats)
+{
+    if (lk == 0 || out == 0)
+        return err(x64.machine.PROGRAM,
+                   diag.plain("lift_program: null linker or IR buffer"));
+    if (lk->nmod == 0)
+        return err(x64.machine.MODULE, diag.plain("the program has no modules"));
+    if (lk->nmod > (u32)MODULE_MAX)
+        return err(x64.machine.MODULE, diag.plain("more modules than MODULE_MAX"));
+    if (main_path == 0)
+        main_path = "<program>";
+    try lf_reject_unsupported_relocs(lk);
+    u32 insn_cap = 0;
+    try lf_insn_cap(lk, &insn_cap);
+    Insn *insns = calloc((usize)insn_cap, sizeof(Insn));
+    if (insns == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the decoded instructions"));
+    defer free(insns);
+    bool *leaders = calloc((usize)insn_cap, sizeof(bool));
+    if (leaders == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the block leaders"));
+    defer free(leaders);
+    Fixup *fixups = calloc((usize)insn_cap, sizeof(Fixup));
+    if (fixups == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the fixup table"));
+    defer free(fixups);
+    Prog *p = calloc(1, sizeof(Prog));
+    if (p == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the lift driver"));
+    /* defer is LIFO: the owned tables run first, p itself last. */
+    defer free(p);
+    defer lf_free_func_tables(p);
+    defer free(p->disp);
+    defer free(p->blocks);
+    defer free(p->exports);
+    defer free(p->ifuncs);
+    defer free(p->plt_aliases);
+    defer free(p->skips);
+    Lifter l = {0};
+    try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
+    p->lift_all = lift_all;
+    try lf_collect_entry(p);
+    try lf_discover(p, lift_all);
+    try lf_finish_funcs(p);
+    lf_finish_skips(p);
+    /* The statistic describes the lifted module: a --lift-all CPU-feature
+     * skip has no body there, so it is not one of the functions. It is
+     * reported separately instead (the `; skipped` lines and --stats). */
+    l.stats.functions = (u64)(p->total_funcs - p->nskips);
+    try lf_prescan(p);
+    try lf_mark_runtime(p);
+    try lf_collect_exports(p);
+    try lf_build_dispatch(p);
+    try lf_emit_globals(p, &p->mods[0], main_path);
+    try lf_emit_metadata(p);
+    try lf_emit_diag_table(p);
+    try lf_emit_program_abi(p);
+    try lf_emit_blobs(p);
+    try lf_emit_declares(p);
+    try lf_emit_addr(p);
+    try lf_emit_probe(p);
+    try lf_emit_state_api(p);
+    try lf_emit_check_range(p);
+    try lf_emit_store_addr(p);
+    try lf_emit_load_image(p);
+    try lf_emit_apply_relocs(p);
+    try lf_emit_apply_ifuncs(p);
+    try lf_emit_dispatcher(p);
+    try lf_emit_plt_aliases(p);
+    u32 rt = 0;
+    while (rt < 4) {
+        if (p->rt_used[rt])
+            try lf_emit_trampoline(p, rt);
+        rt++;
+    }
+    try lf_emit_init_module(p);
+    try lf_emit_fini_module(p);
+    try lf_emit_init_program(p, 0);
+    try lf_emit_init_program(p, 1);
+    try lf_emit_functions(p);
+    try lf_emit_start(p);
+    if (stats != 0) {
+        stats->functions = l.stats.functions;
+        stats->instructions = l.stats.instructions;
+        stats->syscalls = l.stats.syscalls;
+        stats->traps = l.stats.traps;
+        stats->modules = (u64)p->nmod;
+        stats->relocs = (u64)p->nrows;
+        stats->exports = (u64)p->nexports;
+        stats->dispatcher = (u64)p->ndisp;
+        stats->init_null = (u64)p->init_null;
+        stats->ifuncs = (u64)p->nifunc;
+    }
+    return 0;
+}
+
+/* One-module wrapper: the M1 CLI and its tests keep calling this until M2-6
+ * switches the CLI to lift_program. */
+void!error lift(Elf *e, ir.Buf *out, const char *path, Stats *stats)
+{
+    if (e == 0 || out == 0)
+        return err(x64.machine.PROGRAM, diag.plain("lift: null ELF or IR buffer"));
+    Linker lk = {0};
+    x64.link.link_init(&lk);
+    u32 id = try x64.link.link_add_input(&lk, e, path == 0 ? "<input>" : path, 0);
+    if (id != 0)
+        return err(x64.machine.MODULE,
+                   diag.plain("lift: the one-module wrapper got module id 0"));
+    try x64.link.link_assign_bases(&lk);
+    try x64.link.link_build_scope(&lk);
+    try lift_program(&lk, out, path, 0, stats);
+    return 0;
+}
+

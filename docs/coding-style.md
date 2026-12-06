@@ -280,7 +280,7 @@ enum X64Err {
 - 输出必须是**确定性**文本：同输入 -> 同字节；符号、全局、函数顺序排序。
 - 每个 guest 函数一个 `define`；外部符号用 `declare`；命名：
   `x64_<addr>_<sanitized_name>`；`__x64_syscall` 等运行时符号集中在 runtime shim。
-- CPU 状态显式：GPR、RIP、RFLAGS、guest 内存基址/长度；不允许把 guest 寄存器
+- CPU 状态显式：GPR、RIP、RFLAGS、FS/GS 段基址、guest 内存基址/长度；不允许把 guest 寄存器
   直接映射成宿主 LLVM 局部变量后丢失跨指令状态。
 - flags 显式建模；至少 ZF/SF/CF/OF；每条影响 flags 的指令更新；`adc/sbb/cmov/setcc/jcc`
   必须读取同一个 flags 模型。

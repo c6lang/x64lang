@@ -1,0 +1,593 @@
+/* src/x64/decode/addr32.c6 -- part of x64.decode: 0x67 address-size override, was src/x64/decode.c6:4249-4838. */
+module x64.decode;
+
+/* ---- 0x67 address-size override ------------------------------------------ */
+
+test "0x67 相对分支：67 e8 / 67 e9 与无前缀形式一致" {
+    /* 67 e8 rel32 is the encoding gcc emits for a low direct call (the
+     * uya-agent _start). A relative branch has no address operand, so the
+     * prefix must be consumed and change nothing but the length. */
+    u8 pbuf[6] = {0x67, 0xe8, 0x10, 0x00, 0x00, 0x00};
+    u8[:] pview = {pbuf, 6};
+    Insn pins = {0};
+    x64.decode.decode(pview, 0, 0x4014eb, &pins) catch ex {
+        return err(1, "67 e8 must decode");
+    };
+    u8 nbuf[5] = {0xe8, 0x10, 0x00, 0x00, 0x00};
+    u8[:] nview = {nbuf, 5};
+    Insn nins = {0};
+    x64.decode.decode(nview, 0, 0x4014ec, &nins) catch ex {
+        return err(2, "the unprefixed call must still decode");
+    };
+    if (pins.len != 6 || pins.mnem != (int)x64.decode.M_CALL)
+        return err(3, "67 e8 is a six-byte direct call");
+    if (pins.addr32 != 1 || nins.addr32 != 0)
+        return err(4, "only the 67 form records addr32");
+    if (pins.dst.kind != (int)x64.decode.K_REL || nins.dst.kind != (int)x64.decode.K_REL)
+        return err(5, "both forms target a relative address");
+    if (pins.dst.disp != nins.dst.disp)
+        return err(6, "the target must not depend on the address-size prefix");
+    if (pins.dst.disp != 0x401501)     /* next instruction + rel32 */
+        return err(7, "the 67 call target must stay next-instruction + rel32");
+    /* 67 e9 rel32: a negative displacement, same rule. */
+    u8 jbuf[6] = {0x67, 0xe9, 0xf0, 0xff, 0xff, 0xff};
+    u8[:] jview = {jbuf, 6};
+    Insn jins = {0};
+    x64.decode.decode(jview, 0, 0x401000, &jins) catch ex {
+        return err(8, "67 e9 must decode");
+    };
+    if (jins.len != 6 || jins.mnem != (int)x64.decode.M_JMP || jins.dst.disp != 0x400ff6)
+        return err(9, "67 e9 must lift exactly like jmp rel32");
+    return 0;
+}
+
+test "0x67 的 32 位寻址：EIP 相对、SIB 绝对零扩展与 REX 扩展" {
+    /* 67 8b 05 disp32 keeps the instruction-relative encoding, but relative
+     * to EIP: the operand keeps rip = 1 and mem_addr folds the 32-bit wrap. */
+    u8 rbuf[7] = {0x67, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x10};
+    u8[:] rview = {rbuf, 7};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401000, &rins) catch ex {
+        return err(1, "67 8b 05 disp32 must decode");
+    };
+    if (rins.len != 7 || rins.mnem != (int)x64.decode.M_MOV || rins.addr32 != 1)
+        return err(2, "67 8b 05 is a seven-byte mov with addr32");
+    if (rins.src.kind != (int)x64.decode.K_MEM || !rins.src.rip
+        || rins.src.reg != REG_NONE || rins.src.disp != 0x10000000)
+        return err(3, "67 + mod=00,rm=101 must stay instruction-relative");
+
+    /* 67 8b 04 25 disp32: SIB base=5 with mod=0 is absolute, and under 0x67
+     * the displacement is a zero-extended u32, not a sign-extended i32. */
+    u8 abuf[8] = {0x67, 0x8b, 0x04, 0x25, 0xf0, 0xff, 0xff, 0xff};
+    u8[:] aview = {abuf, 8};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401007, &ains) catch ex {
+        return err(4, "67 8b 04 25 disp32 must decode");
+    };
+    if (ains.len != 8 || ains.src.kind != (int)x64.decode.K_MEM || ains.src.rip)
+        return err(5, "the SIB base=5 form is absolute");
+    if (ains.src.disp != (i64)0xfffffff0)
+        return err(6, "a 32-bit absolute address must be zero-extended");
+
+    /* 67 41 8b 00: hardware honours REX.B, so the base is r8d. */
+    u8 bbuf[4] = {0x67, 0x41, 0x8b, 0x00};
+    u8[:] bview = {bbuf, 4};
+    Insn bins = {0};
+    x64.decode.decode(bview, 0, 0x40100f, &bins) catch ex {
+        return err(7, "67 41 8b 00 must decode");
+    };
+    if (bins.src.kind != (int)x64.decode.K_MEM || bins.src.reg != R8
+        || bins.src.size != 4 || bins.addr32 != 1)
+        return err(8, "REX.B must select r8d as the 32-bit base");
+
+    /* 67 42 8b 04 20: REX.X plus SIB index 4 is r12d, not "no index". */
+    u8 xbuf[5] = {0x67, 0x42, 0x8b, 0x04, 0x20};
+    u8[:] xview = {xbuf, 5};
+    Insn xins = {0};
+    x64.decode.decode(xview, 0, 0x401013, &xins) catch ex {
+        return err(9, "67 42 8b 04 20 must decode");
+    };
+    if (xins.src.index != R12 || xins.src.reg != RAX || xins.src.size != 4)
+        return err(10, "REX.X + index 4 must be r12d under 0x67");
+
+    /* 67 8b 40 10: mod=1 keeps the base and sign-extends the disp8; the wrap
+     * happens in mem_addr. */
+    u8 dbuf[4] = {0x67, 0x8b, 0x40, 0x10};
+    u8[:] dview = {dbuf, 4};
+    Insn dins = {0};
+    x64.decode.decode(dview, 0, 0x401018, &dins) catch ex {
+        return err(11, "67 8b 40 10 must decode");
+    };
+    if (dins.src.reg != RAX || dins.src.disp != 0x10 || dins.src.size != 4
+        || dins.src.index != REG_NONE || dins.src.scale != 1)
+        return err(12, "mod=1 must keep the base register and the disp8");
+    return 0;
+}
+
+test "0x67 在无地址操作数与前缀组合上被忽略" {
+    /* No memory operand: the prefix is architecturally ignored. */
+    u8 nop[2] = {0x67, 0x90};
+    u8[:] nop_view = {nop, 2};
+    Insn nins = {0};
+    x64.decode.decode(nop_view, 0, 0x401020, &nins) catch ex {
+        return err(1, "67 90 must decode");
+    };
+    if (nins.len != 2 || nins.mnem != (int)x64.decode.M_NOP || nins.addr32 != 1)
+        return err(2, "67 90 is a two-byte nop with addr32");
+
+    /* A mod=3 operand has no effective address: same instruction, one byte
+     * longer, the register operand unchanged. */
+    u8 imul[4] = {0x67, 0x0f, 0xaf, 0xc0};
+    u8[:] imul_view = {imul, 4};
+    Insn iins = {0};
+    x64.decode.decode(imul_view, 0, 0x401022, &iins) catch ex {
+        return err(3, "67 0f af c0 must decode");
+    };
+    if (iins.len != 4 || iins.mnem != (int)x64.decode.M_IMUL2
+        || iins.src.kind != (int)x64.decode.K_REG || iins.src.reg != RAX)
+        return err(4, "a mod=3 operand must not be changed by 0x67");
+
+    /* endbr64 carries no address: 0x67 is ignored, in either prefix order. */
+    u8 endbr[5] = {0x67, 0xf3, 0x0f, 0x1e, 0xfa};
+    u8[:] endbr_view = {endbr, 5};
+    Insn eins = {0};
+    x64.decode.decode(endbr_view, 0, 0x401026, &eins) catch ex {
+        return err(5, "67 f3 0f 1e fa must decode");
+    };
+    if (eins.len != 5 || eins.mnem != (int)x64.decode.M_NOP)
+        return err(6, "0x67 must not change endbr64");
+
+    /* 0x67 and 0xf0 compose on a memory-destination RMW. */
+    u8 lockadd[4] = {0x67, 0xf0, 0x01, 0x00};
+    u8[:] lock_view = {lockadd, 4};
+    Insn lins = {0};
+    x64.decode.decode(lock_view, 0, 0x40102b, &lins) catch ex {
+        return err(7, "67 f0 01 00 must decode");
+    };
+    if (lins.len != 4 || lins.mnem != (int)x64.decode.M_ADD || lins.locked != 1
+        || lins.addr32 != 1 || lins.dst.kind != (int)x64.decode.K_MEM)
+        return err(8, "67 + lock add [eax] must keep lock and addr32");
+    return 0;
+}
+
+test "0x67 的隐式地址形式是带字节的硬错误，字符串指令除外" {
+    /* The string instructions consume 0x67 as a real address-size change
+     * (ECX/ESI/EDI): 67 a5 is a two-byte movs with addr32 and a 32-bit
+     * element, not an error. */
+    u8 movs[2] = {0x67, 0xa5};
+    u8[:] movs_view = {movs, 2};
+    Insn mins = {0};
+    decode(movs_view, 0, 0x401030, &mins) catch ex {
+        return err(1, "67 a5 must decode as a 32-bit-address movs");
+    };
+    if (mins.len != 2 || mins.mnem != (int)x64.decode.M_MOVS || mins.addr32 != 1
+        || mins.dst.size != 4 || mins.rep != 0)
+        return err(2, "67 a5 is movs%d with addr32 and no rep");
+    /* The moffs moves, ins/outs and loop/jrcxz still cannot be renamed: name
+     * the combination instead of falling through to "unsupported opcode". */
+    u8 moffs[6] = {0x67, 0xa1, 0x00, 0x00, 0x00, 0x00};
+    u8[:] moffs_view = {moffs, 6};
+    if (expect_decode_error(moffs_view, 0x401034, (int)x64.decode.PREFIX,
+                            "0x0000000000401034", "67 a1") != 0)
+        return err(4, "0x67 a1 (moffs) must fail as PREFIX");
+    if (expect_msg(moffs_view, 0x401034, (int)x64.decode.PREFIX,
+                   "0x67 on a moffs/ins/loop form is not supported") != 0)
+        return err(5, "the diagnostic must name the 0x67 implicit-address form");
+    u8 loop[3] = {0x67, 0xe2, 0xfe};
+    u8[:] loop_view = {loop, 3};
+    if (expect_decode_error(loop_view, 0x401038, (int)x64.decode.PREFIX,
+                            "0x0000000000401038", "67 e2") != 0)
+        return err(6, "0x67 e2 (loop) must fail as PREFIX");
+    u8 ins[2] = {0x67, 0x6c};
+    u8[:] ins_view = {ins, 2};
+    if (expect_decode_error(ins_view, 0x40103a, (int)x64.decode.PREFIX,
+                            "0x000000000040103a", "67 6c") != 0)
+        return err(7, "0x67 6c (insb) must fail as PREFIX");
+
+    /* A repeated address-size prefix is idempotent: hardware accepts
+     * `67 67 8b 00` as one 32-bit-effective-address load. */
+    u8 twob[4] = {0x67, 0x67, 0x8b, 0x00};
+    u8[:] twob_view = {twob, 4};
+    Insn twob_ins = {0};
+    decode(twob_view, 0, 0x40103c, &twob_ins) catch ex {
+        return err(8, "67 67 8b must decode as one 32-bit address load");
+    };
+    if (twob_ins.len != 4 || twob_ins.addr32 != 1
+        || twob_ins.mnem != (int)x64.decode.M_MOV || twob_ins.dst.size != 4
+        || twob_ins.src.kind != (int)x64.decode.K_MEM)
+        return err(9, "67 67 8b 00 is mov (%eax),%eax with addr32");
+    /* A CS/SS/DS/ES prefix after 0x67 is consumed too: those bases are 0 in
+     * 64-bit mode, so `67 2e 8b 00` is exactly the 32-bit-effective-address
+     * load of `67 8b 00`, with no segment override recorded. */
+    u8 seg[4] = {0x67, 0x2e, 0x8b, 0x00};
+    u8[:] seg_view = {seg, 4};
+    Insn seg_ins = {0};
+    decode(seg_view, 0, 0x401040, &seg_ins) catch ex {
+        return err(10, "67 2e 8b must decode as a consumed CS prefix");
+    };
+    if (seg_ins.len != 4 || seg_ins.addr32 != 1 || seg_ins.seg != 0
+        || seg_ins.mnem != (int)x64.decode.M_MOV || seg_ins.dst.size != 4
+        || seg_ins.src.kind != (int)x64.decode.K_MEM || seg_ins.src.reg != RAX)
+        return err(11, "67 2e 8b 00 is mov (%eax),%eax with addr32 and no base");
+    return 0;
+}
+
+/* 0x64 (FS) and 0x65 (GS) are the only segment prefixes that still carry a
+ * base in 64-bit mode. The decoder records which one in Insn.seg (1 = FS,
+ * 2 = GS) and keeps the ModRM/SIB operand untouched: the base is the lifter's
+ * business, because only a memory access may add it. The canary shapes gcc and
+ * glibc emit are the real inputs here (`mov %fs:0x28,%rax` and its store
+ * mirror), plus the forms the architecture says the prefix does not change:
+ * a branch, `lea`, and a plain nop. */
+test "0x64/0x65 段覆盖：FS/GS 记在 Insn.seg 上" {
+    /* 64 48 8b 04 25 28 00 00 00 = mov %fs:0x28,%rax (glibc canary read) */
+    u8 fsload[9] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00};
+    u8[:] fsload_view = {fsload, 9};
+    Insn fi = {0};
+    decode(fsload_view, 0, 0x401100, &fi) catch ex {
+        return err(1, "64 48 8b 04 25 28 00 00 00 must decode");
+    };
+    if (fi.len != 9 || fi.mnem != (int)x64.decode.M_MOV || fi.seg != 1)
+        return err(2, "%fs:0x28 is a nine-byte mov with seg = FS");
+    if (fi.rex != 0x48 || fi.dst.kind != (int)x64.decode.K_REG
+        || fi.dst.reg != RAX || fi.dst.size != 8)
+        return err(3, "the canary read targets rax with REX.W");
+    if (fi.src.kind != (int)x64.decode.K_MEM || fi.src.reg != REG_NONE
+        || fi.src.index != REG_NONE || fi.src.disp != 0x28 || fi.src.rip
+        || fi.src.size != 8)
+        return err(4, "%fs:0x28 keeps an absolute disp32 of 0x28, no base/index");
+    if (fi.addr32 != 0)
+        return err(5, "the FS prefix is not an address-size override");
+
+    /* 65 8b 04 25 10 00 00 00 = mov %gs:0x10,%eax without REX.W */
+    u8 gsload[8] = {0x65, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
+    u8[:] gsload_view = {gsload, 8};
+    Insn gi = {0};
+    decode(gsload_view, 0, 0x401120, &gi) catch ex {
+        return err(6, "65 8b 04 25 10 00 00 00 must decode");
+    };
+    if (gi.len != 8 || gi.mnem != (int)x64.decode.M_MOV || gi.seg != 2)
+        return err(7, "%gs:0x10 is an eight-byte mov with seg = GS");
+    if (gi.src.kind != (int)x64.decode.K_MEM || gi.src.size != 4
+        || gi.src.disp != 0x10)
+        return err(8, "the GS load keeps its 32-bit width and disp32");
+
+    /* 64 48 89 04 25 28 00 00 00 = mov %rax,%fs:0x28 (the canary store) */
+    u8 fsstore[9] = {0x64, 0x48, 0x89, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00};
+    u8[:] fsstore_view = {fsstore, 9};
+    Insn si = {0};
+    decode(fsstore_view, 0, 0x401130, &si) catch ex {
+        return err(9, "64 48 89 04 25 28 00 00 00 must decode");
+    };
+    if (si.mnem != (int)x64.decode.M_MOV || si.seg != 1
+        || si.dst.kind != (int)x64.decode.K_MEM || si.dst.disp != 0x28
+        || si.src.kind != (int)x64.decode.K_REG || si.src.reg != RAX)
+        return err(10, "%rax,%fs:0x28 stores through the FS base");
+
+    /* 64 8b 40 28 = mov %fs:0x28(%rax),%eax (base register plus disp8) */
+    u8 fsbase[4] = {0x64, 0x8b, 0x40, 0x28};
+    u8[:] fsbase_view = {fsbase, 4};
+    Insn bi = {0};
+    decode(fsbase_view, 0, 0x401140, &bi) catch ex {
+        return err(11, "64 8b 40 28 must decode");
+    };
+    if (bi.seg != 1 || bi.src.kind != (int)x64.decode.K_MEM
+        || bi.src.reg != RAX || bi.src.disp != 0x28 || bi.src.size != 4)
+        return err(12, "%fs:0x28(%rax) keeps the base register and the disp8");
+
+    /* 67 64 8b 00 = mov %fs:(%eax),%eax: the two prefixes are independent and
+     * must both survive (base added after the 32-bit wrap, by the lifter). */
+    u8 both[4] = {0x67, 0x64, 0x8b, 0x00};
+    u8[:] both_view = {both, 4};
+    Insn ti = {0};
+    decode(both_view, 0, 0x401144, &ti) catch ex {
+        return err(13, "67 64 8b 00 must decode");
+    };
+    if (ti.seg != 1 || ti.addr32 != 1 || ti.src.reg != RAX || ti.src.size != 4)
+        return err(14, "0x67 and 0x64 must both reach the Insn");
+
+    /* A form with no memory operand consumes the prefix and changes nothing:
+     * 64 e8 rel32 is a plain call, exactly like 67 e8. */
+    u8 call[6] = {0x64, 0xe8, 0x00, 0x00, 0x00, 0x00};
+    u8[:] call_view = {call, 6};
+    Insn ci = {0};
+    decode(call_view, 0, 0x401148, &ci) catch ex {
+        return err(15, "64 e8 must decode as a call");
+    };
+    if (ci.len != 6 || ci.mnem != (int)x64.decode.M_CALL || ci.seg != 1
+        || ci.dst.kind != (int)x64.decode.K_REL || ci.dst.disp != 0x40114e)
+        return err(16, "the FS prefix on a call is a consumed no-op");
+    /* 64 90 = nop with an ignored FS prefix. */
+    u8 nop[2] = {0x64, 0x90};
+    u8[:] nop_view = {nop, 2};
+    Insn ni = {0};
+    decode(nop_view, 0, 0x401150, &ni) catch ex {
+        return err(17, "64 90 must decode as a nop");
+    };
+    if (ni.len != 2 || ni.mnem != (int)x64.decode.M_NOP || ni.seg != 1)
+        return err(18, "64 90 is a two-byte nop");
+    /* lea ignores the override, but the decoder still records it: the lifter
+     * is what must not add the base. */
+    u8 lea[9] = {0x64, 0x48, 0x8d, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
+    u8[:] lea_view = {lea, 9};
+    Insn li = {0};
+    decode(lea_view, 0, 0x401152, &li) catch ex {
+        return err(19, "64 48 8d 04 25 10 00 00 00 must decode");
+    };
+    if (li.mnem != (int)x64.decode.M_LEA || li.seg != 1
+        || li.src.kind != (int)x64.decode.K_MEM || li.src.disp != 0x10)
+        return err(20, "the FS prefix on lea is decoded and then ignored");
+
+    /* Repeating the same segment prefix is idempotent and accepted; when both
+     * FS and GS appear the LAST one wins, which is the probed hardware rule
+     * (docs/semantics.md 2.6): `64 65` reads through GS and `65 64` through
+     * FS. Neither keeps the earlier base, so no third possibility exists. */
+    u8 dup[5] = {0x64, 0x64, 0x48, 0x8b, 0x00};
+    u8[:] dup_view = {dup, 5};
+    Insn dupi = {0};
+    decode(dup_view, 0, 0x40115c, &dupi) catch ex {
+        return err(21, "64 64 48 8b 00 must decode as one FS load");
+    };
+    if (dupi.len != 5 || dupi.seg != 1 || dupi.dst.size != 8
+        || dupi.src.kind != (int)x64.decode.K_MEM)
+        return err(22, "a repeated FS prefix keeps one segment override");
+    u8 conflict[5] = {0x64, 0x65, 0x48, 0x8b, 0x00};
+    u8[:] conflict_view = {conflict, 5};
+    Insn hi = {0};
+    decode(conflict_view, 0, 0x401161, &hi) catch ex {
+        return err(23, "64 65 48 8b 00 must decode");
+    };
+    if (hi.len != 5 || hi.seg != 2 || hi.dst.size != 8
+        || hi.src.kind != (int)x64.decode.K_MEM)
+        return err(24, "64 65 is a GS load: hardware keeps the last prefix");
+    u8 reverse[5] = {0x65, 0x64, 0x48, 0x8b, 0x00};
+    u8[:] reverse_view = {reverse, 5};
+    Insn ri = {0};
+    decode(reverse_view, 0, 0x401166, &ri) catch ex {
+        return err(25, "65 64 48 8b 00 must decode");
+    };
+    if (ri.len != 5 || ri.seg != 1 || ri.dst.size != 8)
+        return err(26, "65 64 is an FS load: hardware keeps the last prefix");
+    return 0;
+}
+
+/* 0x26 (ES), 0x2e (CS), 0x36 (SS) and 0x3e (DS) are legal legacy prefixes,
+ * but all four of those segment bases are 0 in 64-bit mode, so they are
+ * consumed and change nothing. The unprefixed instruction is the reference:
+ * mnemonic, operands and flags must match field for field and only the length
+ * grows, which is exactly "consumed, no base invented". `Insn.seg` staying 0
+ * is the half that matters for the lifter -- a nonzero value there would add a
+ * %x64.state base, and a fabricated one would be a wrong address rather than a
+ * missing feature.
+ *
+ * The combinations pin the ordering rule on top of the single prefixes: a
+ * CS/DS/ES/SS byte never cancels an FS/GS one in either order, and the last
+ * FS/GS wins when both appear (probed on the CPU; the executable fixture
+ * tests/segpfx.c re-checks it natively and lifted). The last three arms are the
+ * forms where 0x2e/0x3e are also architecture hints: the jcc branch hint, the
+ * CET NOTRACK spelling of an indirect call/ret, and the long NOP padding that
+ * a real static binary (uya-agent) is built with. */
+test "0x26/0x2e/0x36/0x3e 段前缀：消费掉、不伪造段基址" {
+    /* 8b 00 = mov (%rax),%eax: the reference decode every prefix is compared
+     * against. */
+    u8 base[2] = {0x8b, 0x00};
+    u8[:] base_view = {base, 2};
+    Insn bi = {0};
+    decode(base_view, 0, 0x401200, &bi) catch ex {
+        return err(1, "8b 00 must decode");
+    };
+    u8 pfxs[4] = {0x26, 0x2e, 0x36, 0x3e};
+    u32 i = 0;
+    while (i < 4) {
+        u8 code[3] = {pfxs[i], 0x8b, 0x00};
+        u8[:] view = {code, 3};
+        Insn ins = {0};
+        decode(view, 0, 0x401200, &ins) catch ex {
+            return err(2, "a segment prefix in front of 8b 00 must decode");
+        };
+        if (ins.len != 3)
+            return err(3, "the consumed prefix is part of the length");
+        if (ins.mnem != bi.mnem || ins.seg != 0 || ins.rex != bi.rex
+            || ins.addr32 != bi.addr32)
+            return err(4, "the prefixed form must be the unprefixed load");
+        if (ins.dst.kind != bi.dst.kind || ins.dst.reg != bi.dst.reg
+            || ins.dst.size != bi.dst.size || ins.src.kind != bi.src.kind
+            || ins.src.reg != bi.src.reg || ins.src.size != bi.src.size
+            || ins.src.disp != bi.src.disp)
+            return err(5, "the prefix must not change the operand");
+        i++;
+    }
+
+    /* Repeats and mixed CS/DS/ES/SS runs are idempotent: still one load, still
+     * no base. */
+    u8 two_cs[4] = {0x2e, 0x2e, 0x8b, 0x00};
+    u8[:] two_cs_view = {two_cs, 4};
+    Insn ti = {0};
+    decode(two_cs_view, 0, 0x401210, &ti) catch ex {
+        return err(6, "2e 2e 8b 00 must decode");
+    };
+    if (ti.len != 4 || ti.seg != 0 || ti.src.kind != (int)x64.decode.K_MEM)
+        return err(7, "a repeated CS prefix keeps one prefix and no base");
+    u8 cs_ds[4] = {0x2e, 0x3e, 0x8b, 0x00};
+    u8[:] cs_ds_view = {cs_ds, 4};
+    Insn ci = {0};
+    decode(cs_ds_view, 0, 0x401214, &ci) catch ex {
+        return err(8, "2e 3e 8b 00 must decode");
+    };
+    if (ci.len != 4 || ci.seg != 0 || ci.mnem != (int)x64.decode.M_MOV)
+        return err(9, "2e 3e is two ignored prefixes, not a base");
+
+    /* A CS/DS/ES/SS byte on either side of FS/GS leaves that override alone:
+     * only the last FS/GS prefix decides, and these are the only way 0x26/
+     * 0x2e/0x36/0x3e could wrongly "cancel" one. */
+    u8 cs_fs[5] = {0x2e, 0x64, 0x48, 0x8b, 0x00};
+    u8[:] cs_fs_view = {cs_fs, 5};
+    Insn sf = {0};
+    decode(cs_fs_view, 0, 0x401218, &sf) catch ex {
+        return err(10, "2e 64 48 8b 00 must decode");
+    };
+    if (sf.len != 5 || sf.seg != 1 || sf.dst.size != 8)
+        return err(11, "2e 64 is an FS load, not a lost prefix");
+    u8 fs_cs[5] = {0x64, 0x2e, 0x48, 0x8b, 0x00};
+    u8[:] fs_cs_view = {fs_cs, 5};
+    Insn fc = {0};
+    decode(fs_cs_view, 0, 0x40121d, &fc) catch ex {
+        return err(12, "64 2e 48 8b 00 must decode");
+    };
+    if (fc.len != 5 || fc.seg != 1 || fc.dst.size != 8)
+        return err(13, "a CS prefix after FS does not cancel the FS base");
+    u8 ds_gs[5] = {0x3e, 0x65, 0x48, 0x8b, 0x00};
+    u8[:] ds_gs_view = {ds_gs, 5};
+    Insn dg = {0};
+    decode(ds_gs_view, 0, 0x401222, &dg) catch ex {
+        return err(14, "3e 65 48 8b 00 must decode");
+    };
+    if (dg.len != 5 || dg.seg != 2 || dg.dst.size != 8)
+        return err(15, "3e 65 is a GS load, not a lost prefix");
+    u8 gs_ds[5] = {0x65, 0x3e, 0x48, 0x8b, 0x00};
+    u8[:] gs_ds_view = {gs_ds, 5};
+    Insn gd = {0};
+    decode(gs_ds_view, 0, 0x401227, &gd) catch ex {
+        return err(16, "65 3e 48 8b 00 must decode");
+    };
+    if (gd.len != 5 || gd.seg != 2 || gd.dst.size != 8)
+        return err(17, "a DS prefix after GS does not cancel the GS base");
+
+    /* A legacy prefix after REX kills the REX; with a CS prefix that leaves a
+     * 32-bit load and still no base. */
+    u8 rex_cs[4] = {0x48, 0x2e, 0x8b, 0x00};
+    u8[:] rex_cs_view = {rex_cs, 4};
+    Insn rc = {0};
+    decode(rex_cs_view, 0, 0x40122c, &rc) catch ex {
+        return err(18, "48 2e 8b 00 must decode");
+    };
+    if (rc.len != 4 || rc.rex != 0 || rc.dst.size != 4 || rc.seg != 0)
+        return err(19, "a CS prefix after REX kills the REX and adds no base");
+
+    /* 2e 3e 90: the two prefix bytes are consumed on a form with no memory
+     * operand, leaving the canonical nop. */
+    u8 hintnop[3] = {0x2e, 0x3e, 0x90};
+    u8[:] hintnop_view = {hintnop, 3};
+    Insn hn = {0};
+    decode(hintnop_view, 0, 0x401230, &hn) catch ex {
+        return err(20, "2e 3e 90 must decode");
+    };
+    if (hn.len != 3 || hn.mnem != (int)x64.decode.M_NOP || hn.seg != 0)
+        return err(21, "2e 3e 90 is a three-byte nop");
+
+    /* 2e 0f 85 rel32: the CS byte is the jcc branch-hint spelling and is
+     * ignored, so the target is still next-insn + rel32. */
+    u8 jcc[7] = {0x2e, 0x0f, 0x85, 0x10, 0x00, 0x00, 0x00};
+    u8[:] jcc_view = {jcc, 7};
+    Insn jc = {0};
+    decode(jcc_view, 0, 0x401234, &jc) catch ex {
+        return err(22, "2e 0f 85 rel32 must decode");
+    };
+    if (jc.len != 7 || jc.mnem != (int)x64.decode.M_JCC || jc.cc != 5
+        || jc.dst.kind != (int)x64.decode.K_REL || jc.dst.imm != 0x10)
+        return err(23, "the branch hint must not move the jcc displacement");
+
+    /* 3e on an indirect call is the CET NOTRACK spelling. This model has no
+     * shadow stack to suppress and the M2 dispatcher still validates the
+     * target, so it is consumed and the call is the plain indirect call. */
+    u8 ntcall[3] = {0x3e, 0xff, 0xd0};
+    u8[:] ntcall_view = {ntcall, 3};
+    Insn nc = {0};
+    decode(ntcall_view, 0, 0x401240, &nc) catch ex {
+        return err(24, "3e ff d0 must decode");
+    };
+    if (nc.len != 3 || nc.mnem != (int)x64.decode.M_CALL_IND
+        || nc.dst.kind != (int)x64.decode.K_REG || nc.dst.reg != RAX
+        || nc.seg != 0)
+        return err(25, "3e ff /2 is the plain indirect call");
+    u8 ntret[2] = {0x3e, 0xc3};
+    u8[:] ntret_view = {ntret, 2};
+    Insn nr = {0};
+    decode(ntret_view, 0, 0x401244, &nr) catch ex {
+        return err(26, "3e c3 must decode");
+    };
+    if (nr.len != 2 || nr.mnem != (int)x64.decode.M_RET || nr.seg != 0)
+        return err(27, "3e c3 is a plain ret");
+
+    /* The 11-byte long NOP with a CS prefix: gcc lays this run down between
+     * functions and a real static binary hits it at 0x8564d1. It must be one
+     * NOP of eleven bytes, not eleven bytes of prefix error. */
+    u8 longnop[11] = {0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84,
+                      0x00, 0x00, 0x00, 0x00, 0x00};
+    u8[:] longnop_view = {longnop, 11};
+    Insn ln = {0};
+    decode(longnop_view, 0, 0x401248, &ln) catch ex {
+        return err(28, "66 66 2e 0f 1f 84 00 00 00 00 00 must decode");
+    };
+    if (ln.len != 11 || ln.mnem != (int)x64.decode.M_NOP || ln.seg != 0
+        || ln.addr32 != 0)
+        return err(29, "the long NOP is eleven bytes with no prefix side effect");
+    return 0;
+}
+
+/* hlt is the only privileged instruction in the subset, and the only one whose
+ * #GP must not be confused with #UD: the lifter maps it to trap reason 5, so
+ * the decoder test also pins the length, the silent 0x67/REX prefixes and the
+ * hard errors for the prefixes the table does not accept on a plain form
+ * (0x66 is ignored here by the architecture, so it is consumed, not refused). */
+test "hlt 解码为无操作数的特权指令" {
+    u8 bhl[1] = {0xf4};
+    u8[:] hview = {bhl, 1};
+    Insn hins = {0};
+    x64.decode.decode(hview, 0, 0x401000, &hins) catch ex {
+        return err(1, "hlt must decode");
+    };
+    if (hins.len != 1 || hins.mnem != (int)x64.decode.M_HLT)
+        return err(2, "0xf4 is a one-byte hlt");
+    if (hins.dst.kind != (int)x64.decode.K_NONE
+        || hins.src.kind != (int)x64.decode.K_NONE
+        || hins.aux.kind != (int)x64.decode.K_NONE)
+        return err(3, "hlt has no operands");
+
+    /* 0x67 selects an address size and REX extends operands; hlt has neither,
+     * so both are architecturally ignored (like 67 e8) and must be consumed. */
+    u8 b67[2] = {0x67, 0xf4};
+    u8[:] v67 = {b67, 2};
+    Insn i67 = {0};
+    x64.decode.decode(v67, 0, 0x401002, &i67) catch ex {
+        return err(4, "67 f4 must decode");
+    };
+    if (i67.len != 2 || i67.mnem != (int)x64.decode.M_HLT || i67.addr32 != 1)
+        return err(5, "67 f4 is a two-byte hlt with addr32");
+
+    u8 brex[2] = {0x48, 0xf4};
+    u8[:] vrex = {brex, 2};
+    Insn irex = {0};
+    x64.decode.decode(vrex, 0, 0x401004, &irex) catch ex {
+        return err(6, "48 f4 must decode");
+    };
+    if (irex.len != 2 || irex.mnem != (int)x64.decode.M_HLT || irex.rex != 0x48)
+        return err(7, "REX.W is ignored on hlt, not rejected");
+
+    /* 0x66 has no operand to resize here, so hardware ignores it: `66 f4` is
+     * still a one-byte hlt plus a consumed prefix, exactly like `67 f4`. The
+     * prefixes that stay hard errors carry the address and the consumed bytes:
+     * 0xf3 only means endbr64, and LOCK needs a memory-destination RMW. */
+    u8 b66[2] = {0x66, 0xf4};
+    u8[:] v66 = {b66, 2};
+    Insn i66 = {0};
+    x64.decode.decode(v66, 0, 0x401006, &i66) catch ex {
+        return err(8, "66 f4 must decode as hlt");
+    };
+    if (i66.len != 2 || i66.mnem != (int)x64.decode.M_HLT)
+        return err(11, "66 f4 is a two-byte hlt");
+    /* The 0xf3 arm peeks three bytes to decide endbr64 before it rejects the
+     * prefix, so the buffer carries padding; the error is still the f3 one. */
+    u8 bf3[4] = {0xf3, 0xf4, 0x00, 0x00};
+    u8[:] vf3 = {bf3, 4};
+    if (expect_msg(vf3, 0x401008, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(9, "f3 f4 must fail as an unsupported f3 prefix");
+    u8 bf0[2] = {0xf0, 0xf4};
+    u8[:] vf0 = {bf0, 2};
+    if (expect_msg(vf0, 0x40100a, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(10, "f0 f4 must fail as a non-lockable lock form");
+    return 0;
+}
+

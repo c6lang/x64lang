@@ -1,0 +1,161 @@
+/* src/x64/decode/m6.c6 -- part of x64.decode: M6: one-byte movsxd and cmpxchg, was src/x64/decode.c6:4839-4996. */
+module x64.decode;
+
+/* ---- M6: one-byte movsxd and cmpxchg ------------------------------------- */
+
+test "0x63 是 MOVSXD，0f 63 是 PACKSSWB 而不是 MOVSXD" {
+    /* 48 63 c1 = movslq %ecx,%rax -- the one-byte opcode, not 0f 63. */
+    u8 breg[3] = {0x48, 0x63, 0xc1};
+    u8[:] vreg = {breg, 3};
+    Insn ireg = {0};
+    x64.decode.decode(vreg, 0, 0x401400, &ireg) catch ex {
+        return err(1, "48 63 c1 must decode as movslq");
+    };
+    if (ireg.len != 3 || ireg.mnem != (int)x64.decode.M_MOVSXD)
+        return err(2, "one-byte 0x63 is a three-byte movsxd");
+    if (ireg.dst.kind != (int)x64.decode.K_REG || ireg.dst.reg != RAX
+        || ireg.dst.size != 8)
+        return err(3, "REX.W makes the destination a 64-bit register");
+    if (ireg.src.kind != (int)x64.decode.K_REG || ireg.src.reg != RCX
+        || ireg.src.size != 4)
+        return err(4, "the source is a 32-bit r/m operand");
+    if (ireg.locked != 0)
+        return err(5, "movsxd is not a locked form");
+
+    /* 48 63 45 f8 = movslq -8(%rbp),%rax: the memory form keeps the disp8. */
+    u8 bmem[4] = {0x48, 0x63, 0x45, 0xf8};
+    u8[:] vmem = {bmem, 4};
+    Insn imem = {0};
+    x64.decode.decode(vmem, 0, 0x401403, &imem) catch ex {
+        return err(6, "48 63 45 f8 must decode");
+    };
+    if (imem.len != 4 || imem.src.kind != (int)x64.decode.K_MEM
+        || imem.src.disp != -8 || imem.src.size != 4)
+        return err(7, "the memory source must be a 32-bit [rbp-8] operand");
+
+    /* 63 c1 (no REX.W) is movsxd r32, r/m32: the sign extension is a no-op and
+     * the 32-bit destination is still architecturally defined. */
+    u8 b32[2] = {0x63, 0xc1};
+    u8[:] v32 = {b32, 2};
+    Insn i32 = {0};
+    x64.decode.decode(v32, 0, 0x401407, &i32) catch ex {
+        return err(8, "63 c1 must decode as the 32-bit movsxd form");
+    };
+    if (i32.len != 2 || i32.mnem != (int)x64.decode.M_MOVSXD || i32.dst.size != 4)
+        return err(9, "without REX.W the destination is 32 bits");
+
+    /* 0f 63 is PACKSSWB (MMX). Decoding it as a sign-extending load would
+     * misread an MMX opcode as a register load, so it must be a hard error that
+     * names the real instruction and carries the address and the bytes. */
+    u8 bp[3] = {0x0f, 0x63, 0xc1};
+    u8[:] vp = {bp, 3};
+    Insn ip = {0};
+    x64.decode.decode(vp, 0, 0x401409, &ip) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE)
+            return err(10, "0f 63 must fail as an OPCODE error");
+        if (ex.msg == 0 || strstr(ex.msg, "PACKSSWB") == 0)
+            return err(11, "the diagnostic must name PACKSSWB");
+        if (strstr(ex.msg, "0x0000000000401409") == 0 || strstr(ex.msg, "0f 63") == 0)
+            return err(12, "the diagnostic must carry the address and the bytes");
+        return 0;
+    };
+    return err(13, "0f 63 must not be accepted as MOVSXD");
+}
+
+test "0f b0/0f b1 解出 CMPXCHG 的宽度、操作数与 lock 位" {
+    u8 code[21] = {
+        0x0f, 0xb0, 0x0b,                        /* cmpxchg %cl,(%rbx)     */
+        0x0f, 0xb1, 0x0b,                        /* cmpxchg %ecx,(%rbx)    */
+        0x48, 0x0f, 0xb1, 0x0b,                  /* cmpxchg %rcx,(%rbx)    */
+        0x0f, 0xb1, 0xc8,                        /* cmpxchg %ecx,%eax      */
+        0x48, 0x0f, 0xb1, 0xc8,                  /* cmpxchg %rcx,%rax      */
+        0xf0, 0x0f, 0xb1, 0x0b,                  /* lock cmpxchg %ecx,(%rbx) */
+    };
+    u8[:] view = {code, 21};
+    u8 want_size[6] = {1, 4, 8, 4, 8, 4};
+    u8 want_lock[6] = {0, 0, 0, 0, 0, 1};
+    u32 want_len[6] = {3, 3, 4, 3, 4, 4};
+    u8 want_dst_size[6] = {1, 4, 8, 4, 8, 4};
+    u8 want_mem[6] = {1, 1, 1, 0, 0, 1};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 6) {
+        Insn ins = {0};
+        x64.decode.decode(view, pos, 0x401500 + pos, &ins) catch ex {
+            return err(1, "a cmpxchg form must decode");
+        };
+        if (ins.mnem != (int)x64.decode.M_CMPXCHG)
+            return err(2, "0f b0/b1 must decode as cmpxchg");
+        if (ins.len != want_len[i] || ins.locked != want_lock[i])
+            return err(3, "the length and the lock bit must match the encoding");
+        if (ins.dst.size != want_dst_size[i] || ins.src.size != want_size[i])
+            return err(4, "the destination and source share the operand width");
+        if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RCX)
+            return err(5, "the source is the ModRM.reg operand (rcx here)");
+        if (want_mem[i]) {
+            if (ins.dst.kind != (int)x64.decode.K_MEM || ins.dst.reg != RBX)
+                return err(6, "the memory destination is [rbx]");
+        } else if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != RAX) {
+            return err(7, "the register destination is rax/eax");
+        }
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 21)
+        return err(8, "every form must consume its whole encoding");
+}
+
+test "lock cmpxchg 只接受内存目的地，neg/not 被明确拒绝" {
+    /* f0 48 0f b1 0d disp32 = lock cmpxchg %rcx,disp(%rip): the valid form,
+     * and the only one where LOCK changes the emitted atomic operation. */
+    u8 bmem[9] = {0xf0, 0x48, 0x0f, 0xb1, 0x0d, 0x34, 0x12, 0x00, 0x00};
+    u8[:] vmem = {bmem, 9};
+    Insn imem = {0};
+    x64.decode.decode(vmem, 0, 0x401600, &imem) catch ex {
+        return err(1, "lock cmpxchg with a memory destination must decode");
+    };
+    if (imem.locked != 1 || imem.mnem != (int)x64.decode.M_CMPXCHG || imem.len != 9)
+        return err(2, "the lock bit and the RIP-relative length must be recorded");
+    /* The byte form is lockable too. */
+    u8 b8[4] = {0xf0, 0x0f, 0xb0, 0x0b};
+    u8[:] v8 = {b8, 4};
+    Insn i8 = {0};
+    x64.decode.decode(v8, 0, 0x401609, &i8) catch ex {
+        return err(3, "lock cmpxchg8 must decode");
+    };
+    if (i8.locked != 1 || i8.dst.size != 1 || i8.mnem != (int)x64.decode.M_CMPXCHG)
+        return err(4, "the byte form keeps its width under lock");
+    /* f0 0f b1 c8 = lock cmpxchg %ecx,%eax: a register destination is #UD. */
+    u8 breg[4] = {0xf0, 0x0f, 0xb1, 0xc8};
+    u8[:] vreg = {breg, 4};
+    if (expect_decode_error(vreg, 0x40160d, (int)x64.decode.PREFIX,
+                            "0x000000000040160d", "f0 0f b1 c8") != 0)
+        return err(5, "lock on a register cmpxchg must fail as PREFIX");
+    /* NEG and NOT are architecturally lockable, so they must not be reported
+     * as "non-lockable"; the subset cannot lower them atomically and says so. */
+    u8 bneg[4] = {0xf0, 0x48, 0xf7, 0x18};
+    u8[:] vneg = {bneg, 4};
+    if (expect_msg(vneg, 0x401611, (int)x64.decode.PREFIX,
+                   "cannot lower atomically") != 0)
+        return err(6, "lock neg must name the atomicity gap, not claim non-lockable");
+    u8 bnot[4] = {0xf0, 0x48, 0xf7, 0x10};
+    u8[:] vnot = {bnot, 4};
+    if (expect_msg(vnot, 0x401615, (int)x64.decode.PREFIX,
+                   "cannot lower atomically") != 0)
+        return err(7, "lock not must name the atomicity gap");
+    /* A register destination stays the plain non-lockable error. */
+    u8 bnegq[4] = {0xf0, 0x48, 0xf7, 0xd8};
+    u8[:] vnegq = {bnegq, 4};
+    if (expect_msg(vnegq, 0x401619, (int)x64.decode.PREFIX,
+                   "non-lockable form") != 0)
+        return err(8, "lock neg with a register destination is not lockable");
+    /* lock with a non-RMW two-byte opcode still fails, and the error carries
+     * the whole prefix run plus the opcode bytes. */
+    u8 bmov[4] = {0xf0, 0x48, 0x8b, 0x03};
+    u8[:] vmov = {bmov, 4};
+    if (expect_decode_error(vmov, 0x40161d, (int)x64.decode.PREFIX,
+                            "0x000000000040161d", "f0 48 8b 03") != 0)
+        return err(9, "lock on a plain load must fail as PREFIX with its bytes");
+    return 0;
+}
+

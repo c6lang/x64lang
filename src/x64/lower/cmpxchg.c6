@@ -1,0 +1,324 @@
+/* src/x64/lower/cmpxchg.c6 -- part of x64.lower: M6: cmpxchg, was src/x64/lower.c6:5027-5347. */
+module x64.lower;
+
+/* ---- M6: cmpxchg --------------------------------------------------------- */
+
+/* A locked cmpxchg is the one form where the prefix changes the emitted
+ * operation: it must be a single seq_cst LLVM `cmpxchg`, never a load followed
+ * by a plain store (which is what the unlocked form is). The old word feeds
+ * both the accumulator and the subtraction flags, so the result struct is
+ * unpacked with extractvalue. */
+test "lock cmpxchg 是一条 seq_cst cmpxchg，旧值进 rax 与 flags" {
+    u8 code[9] = {0xf0, 0x48, 0x0f, 0xb1, 0x0d, 0x34, 0x12, 0x00, 0x00};
+    u8[:] view = {code, 9};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "lock cmpxchg %rcx,disp(%rip) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a locked cmpxchg must lower");
+    };
+    bool at = strstr(b.p, "= cmpxchg ptr") != 0;
+    bool sc = strstr(b.p, "seq_cst seq_cst") != 0;
+    bool i64 = strstr(b.p, "= cmpxchg ptr") != 0 && strstr(b.p, "i64 %t") != 0;
+    u32 nold = count_of(b.p, "= extractvalue { i64, i1 }");
+    bool sub_ok = strstr(b.p, "= sub i64") != 0;
+    bool flags_ok = strstr(b.p, "-2246") != 0;   /* CF/OF/PF/ZF/SF all replaced */
+    bool no_volatile = strstr(b.p, "store volatile") == 0;
+    x64.ir.release(&b);
+    if (!at || !sc || !i64)
+        return err(3, "a locked cmpxchg must be one seq_cst i64 cmpxchg");
+    if (nold != 2)
+        return err(4, "both the old word and the success flag must be extracted");
+    if (!sub_ok || !flags_ok)
+        return err(5, "the flags must come from the acc - dest subtraction");
+    if (!no_volatile)
+        return err(6, "the cmpxchg must be the only memory write");
+    return 0;
+}
+
+/* The unlocked memory form is a load, a select and a plain store: single-thread
+ * semantics on purpose, like the architecture's non-locked cmpxchg. The byte
+ * width proves the width follows 0f b0 and not REX.W. */
+test "无 lock 的 cmpxchg 是 load/select/store，宽度按 0f b0 走 i8" {
+    u8 code[3] = {0x0f, 0xb0, 0x0b};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "cmpxchg %cl,(%rbx) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a byte cmpxchg must lower");
+    };
+    bool ld = strstr(b.p, "= load volatile i8,") != 0;
+    bool sel = strstr(b.p, "= select i1 %t") != 0;
+    bool st = strstr(b.p, "store volatile i8") != 0;
+    bool sub_ok = strstr(b.p, "= sub i8") != 0;
+    bool no_atomic = strstr(b.p, "= cmpxchg ptr") == 0
+                     && strstr(b.p, "atomicrmw") == 0;
+    x64.ir.release(&b);
+    if (!ld || !st)
+        return err(3, "the unlocked memory form must load and store an i8");
+    if (!sel)
+        return err(4, "the destination value must be selected on the compare");
+    if (!sub_ok)
+        return err(5, "the flags must be an i8 subtraction acc - dest");
+    if (!no_atomic)
+        return err(6, "without lock the form must not emit an atomic operation");
+    return 0;
+}
+
+/* The register form writes the accumulator and the destination with the
+ * ordinary 32-bit zero-extending register write, and takes no memory path. */
+test "寄存器 cmpxchg 只写寄存器且 32 位写清零高半" {
+    u8 code[3] = {0x0f, 0xb1, 0xc8};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "cmpxchg %ecx,%eax must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a register cmpxchg must lower");
+    };
+    bool eq = strstr(b.p, "= icmp eq i32") != 0;
+    bool sel = strstr(b.p, "= select i1 %t") != 0;
+    bool mask = strstr(b.p, "= and i64 %t") != 0
+                && strstr(b.p, "4294967295") != 0;
+    bool sub_ok = strstr(b.p, "= sub i32") != 0;
+    bool no_mem = strstr(b.p, "store volatile") == 0
+                  && strstr(b.p, "x64_store_addr") == 0;
+    x64.ir.release(&b);
+    if (!eq || !sel)
+        return err(3, "the register form compares and selects on 32 bits");
+    if (!mask)
+        return err(4, "a 32-bit register write must mask with 0xffffffff");
+    if (!sub_ok)
+        return err(5, "the flags must be an i32 subtraction");
+    if (!no_mem)
+        return err(6, "the register form must not touch guest memory");
+    return 0;
+}
+
+/* f7 03 00 80 00 00 = test dword ptr [rbx], 0x8000 (group-3 /0): the
+ * destination is read through @x64_addr at the operand width, the AND result
+ * only feeds the flags, and nothing is stored. The flag commit is the AND one
+ * (CF=OF=0), not the subtraction path. */
+test "f7 /0 的 test 只读内存并提交 and 的 flags" {
+    u8 code[6] = {0xf7, 0x03, 0x00, 0x80, 0x00, 0x00};
+    u8[:] view = {code, 6};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "f7 03 imm32 (test [rbx], 0x8000) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "test [rbx], 0x8000 must lower");
+    };
+    bool read_ok = strstr(b.p, "call ptr @x64_addr(i64 %t") != 0;
+    bool width_ok = strstr(b.p, "i64 4)") != 0;
+    bool load_ok = strstr(b.p, "load volatile i32") != 0;
+    bool imm_ok = strstr(b.p, "= add i64 0, 32768") != 0;
+    bool trunc_ok = strstr(b.p, "= trunc i64 %t") != 0
+                    && strstr(b.p, "to i32") != 0;
+    bool and_ok = strstr(b.p, "= and i32 %t") != 0;
+    bool zf_ok = strstr(b.p, "= icmp eq i32 %t") != 0;
+    bool sf_ok = strstr(b.p, "= icmp slt i32 %t") != 0;
+    /* CF and OF are both the constant false from the AND path. */
+    bool cfof_ok = count_of(b.p, "icmp eq i1 true, false") == 2;
+    bool flags_ok = strstr(b.p, "-2246") != 0;
+    bool no_write = strstr(b.p, "store volatile") == 0
+                    && strstr(b.p, "@x64_store_addr") == 0;
+    u32 nstore = count_of(b.p, "store");
+    x64.ir.release(&b);
+    if (!read_ok || !width_ok || !load_ok)
+        return err(3, "the memory operand must be a 4-byte volatile load "
+                      "through @x64_addr");
+    if (!imm_ok || !trunc_ok)
+        return err(4, "the imm32 must be materialised and truncated to i32");
+    if (!and_ok)
+        return err(5, "test must compute a W-bit and, not a sub");
+    if (!zf_ok || !sf_ok)
+        return err(6, "ZF/SF must come from the and result");
+    if (!cfof_ok || !flags_ok)
+        return err(7, "CF=OF=0 must be committed like the AND path");
+    if (!no_write || nstore != 1)
+        return err(8, "test must not write the destination; only the flags "
+                      "store is allowed");
+    return 0;
+}
+
+/* The widths of the group's two forms: the 0xf6 byte immediate, the 16-bit
+ * 0x66 form, the REX.W qword form, and the mod=3 (register r/m) form. */
+test "test 的 8/16/32/64 位与寄存器形式" {
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+
+    /* f6 03 80 = test byte ptr [rbx], 0x80: 8-bit load at width 1. */
+    u8 cb[3] = {0xf6, 0x03, 0x80};
+    u8[:] vb = {cb, 3};
+    if (lower_setup(vb, &ins, &l, &b) != 0)
+        return err(1, "f6 03 80 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "test byte [rbx], 0x80 must lower");
+    };
+    bool load8 = strstr(b.p, "load volatile i8") != 0;
+    bool and8 = strstr(b.p, "= and i8 %t") != 0;
+    bool w1 = strstr(b.p, "i64 1)") != 0;
+    /* 0x80 sign-extends to 0xffffffffffffff80 before the trunc to i8. */
+    bool imm8 = strstr(b.p, "= add i64 0, 18446744073709551488") != 0;
+    bool trunc8 = strstr(b.p, "= trunc i64 %t") != 0
+                  && strstr(b.p, "to i8") != 0;
+    if (!load8 || !and8 || !w1 || !imm8 || !trunc8) {
+        x64.ir.release(&b);
+        return err(3, "the 0xf6 form must be an 8-bit load, an i8 and and the "
+                      "sign-extended imm8");
+    }
+
+    /* 66 f7 03 34 12 = test word ptr [rbx], 0x1234: 0x66 selects 16 bits. */
+    u8 cw[5] = {0x66, 0xf7, 0x03, 0x34, 0x12};
+    u8[:] vw = {cw, 5};
+    if (lower_setup(vw, &ins, &l, &b) != 0) {
+        x64.ir.release(&b);
+        return err(4, "66 f7 03 must decode into a fresh buffer");
+    };
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(5, "test word [rbx], 0x1234 must lower");
+    };
+    bool load16 = strstr(b.p, "load volatile i16") != 0;
+    bool and16 = strstr(b.p, "= and i16 %t") != 0;
+    bool w2 = strstr(b.p, "i64 2)") != 0;
+    bool imm16 = strstr(b.p, "= add i64 0, 4660") != 0;
+    bool flags16 = strstr(b.p, "-2246") != 0;
+    if (!load16 || !and16 || !w2 || !imm16 || !flags16) {
+        x64.ir.release(&b);
+        return err(6, "66 f7 /0 must be a 16-bit load, an i16 and and imm16");
+    }
+
+    /* 48 f7 03 fe ff ff ff = test qword ptr [rbx], -2: REX.W widens the r/m to
+     * 8 bytes and sign-extends the imm32 to 0xfffffffffffffffe. */
+    u8 cq[7] = {0x48, 0xf7, 0x03, 0xfe, 0xff, 0xff, 0xff};
+    u8[:] vq = {cq, 7};
+    if (lower_setup(vq, &ins, &l, &b) != 0) {
+        x64.ir.release(&b);
+        return err(7, "48 f7 03 must decode into a fresh buffer");
+    };
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(8, "test qword [rbx], -2 must lower");
+    };
+    bool load64 = strstr(b.p, "load volatile i64") != 0;
+    bool and64 = strstr(b.p, "= and i64 %t") != 0;
+    bool w8 = strstr(b.p, "i64 8)") != 0;
+    bool imm64 = strstr(b.p, "18446744073709551614") != 0;
+    bool no_store64 = strstr(b.p, "store volatile") == 0
+                      && strstr(b.p, "@x64_store_addr") == 0;
+    if (!load64 || !and64 || !w8 || !imm64 || !no_store64) {
+        x64.ir.release(&b);
+        return err(9, "the REX.W form must be an i64 load and and with the "
+                      "sign-extended imm32");
+    }
+
+    /* f7 c0 0f 00 00 00 = test eax, 0xf: mod=3 makes the r/m a register, so
+     * there is no guest memory access at all, and the register is not written
+     * (the only store is the flag word). */
+    u8 cr[6] = {0xf7, 0xc0, 0x0f, 0x00, 0x00, 0x00};
+    u8[:] vr = {cr, 6};
+    if (lower_setup(vr, &ins, &l, &b) != 0) {
+        x64.ir.release(&b);
+        return err(10, "f7 c0 imm32 must decode into a fresh buffer");
+    };
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(11, "test eax, 0xf must lower");
+    };
+    bool andreg = strstr(b.p, "= and i32 %t") != 0;
+    bool immreg = strstr(b.p, "= add i64 0, 15") != 0;
+    bool no_mem = strstr(b.p, "@x64_addr") == 0
+                  && strstr(b.p, "@x64_store_addr") == 0;
+    u32 nstore = count_of(b.p, "store");
+    if (!andreg || !immreg || !no_mem) {
+        x64.ir.release(&b);
+        return err(12, "the register r/m form must and the immediate without "
+                       "touching guest memory");
+    }
+    if (nstore != 1) {
+        x64.ir.release(&b);
+        return err(13, "the register form must only store the flags");
+    }
+
+    /* 85 c8 = test eax, ecx: the canonical register-register encoding also
+     * stops after the flags (no GPR store). */
+    u8 cc[2] = {0x85, 0xc8};
+    u8[:] vc = {cc, 2};
+    if (lower_setup(vc, &ins, &l, &b) != 0) {
+        x64.ir.release(&b);
+        return err(14, "85 c8 must decode into a fresh buffer");
+    };
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(15, "test eax, ecx must lower");
+    };
+    bool and85 = strstr(b.p, "= and i32 %t") != 0;
+    bool no_mem85 = strstr(b.p, "@x64_addr") == 0;
+    u32 nstore85 = count_of(b.p, "store");
+    x64.ir.release(&b);
+    if (!and85 || !no_mem85)
+        return err(16, "the 0x85 form must and the two registers");
+    if (nstore85 != 1)
+        return err(17, "the 0x85 form must only store the flags");
+    return 0;
+}
+
+/* One-byte movsxd: trunc to i32 then sext to i64, and a 32-bit (no REX.W)
+ * destination still masks. The two-byte 0f 63 never reaches the lifter. */
+test "movsxd 的 0x63 形式截断再符号扩展" {
+    u8 code[3] = {0x48, 0x63, 0xc1};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "48 63 c1 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "movsxd must lower");
+    };
+    bool tr = strstr(b.p, "= trunc i64 %t") != 0 && strstr(b.p, "to i32") != 0;
+    bool sx = strstr(b.p, "= sext i32 %t") != 0 && strstr(b.p, "to i64") != 0;
+    bool st = strstr(b.p, "store i64 %t") != 0;
+    bool no_mask = strstr(b.p, "4294967295") == 0;
+    x64.ir.release(&b);
+    if (!tr || !sx)
+        return err(3, "movsxd must trunc to i32 and sign-extend to i64");
+    if (!st)
+        return err(4, "the sign-extended value must be stored into the register");
+    if (!no_mask)
+        return err(5, "a 64-bit destination must not mask to 32 bits");
+
+    /* Without REX.W the destination is 32 bits, so the write masks. */
+    u8 c32[2] = {0x63, 0xc1};
+    u8[:] v32 = {c32, 2};
+    Insn i32 = {0};
+    if (lower_setup(v32, &i32, &l, &b) != 0)
+        return err(6, "63 c1 must decode");
+    x64.lower.emit_insn(&l, &i32) catch ex {
+        x64.ir.release(&b);
+        return err(7, "the 32-bit movsxd form must lower");
+    };
+    bool mask = strstr(b.p, "4294967295") != 0;
+    x64.ir.release(&b);
+    if (!mask)
+        return err(8, "the no-REX.W form writes a 32-bit register (masked)");
+    return 0;
+}
+

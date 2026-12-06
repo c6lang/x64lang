@@ -1,0 +1,407 @@
+/* src/x64/lift/initfini.c6 -- part of x64.lift: init/fini entry resolution (m2-design.md 7.2), was src/x64/lift.c6:766-966. */
+module x64.lift;
+
+/* ---- init/fini entry resolution (m2-design.md 7.2) ----------------------- */
+
+static Reloc *lf_reloc_at(Elf *e, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < e->nreloc) {
+        Reloc *r = &e->relocs[i];
+        if (r->offset == vaddr
+            && (r->type == (u32)LF_R_64 || r->type == (u32)LF_R_RELATIVE))
+            return r;
+        i++;
+    }
+    return 0;
+}
+
+static u64!error lf_read_u64(Elf *e, u64 vaddr)
+{
+    u64 off = try x64.elf.vaddr_to_file(e, vaddr, 8);
+    u64 v = 0;
+    u32 i = 0;
+    while (i < 8) {
+        v |= ((u64)e->raw[off + (u64)i]) << (u32)(8 * i);
+        i++;
+    }
+    return v;
+}
+
+/* One pointer array. A RELATIVE/64 relocation wins over the file bytes; a
+ * zero slot is linker padding (skipped and counted); a non-zero ET_DYN slot
+ * with no relocation is a hard error because the load bias is unknowable. */
+static void!error lf_resolve_array(Prog *p, LiftMod *m, u64 vaddr, u64 bytes,
+                                   u64 *out, u32 *n, const char *what, u32 *nulls)
+{
+    Elf *e = m->elf;
+    if (vaddr == 0 || bytes == 0)
+        return 0;
+    if (bytes % 8 != 0) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: %s size 0x%llx is not a multiple of 8",
+                 m->mod->name, what, bytes);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    u64 count = bytes / 8;
+    if (count > (u64)LF_INITFN_MAX) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: more than %d %s entries",
+                 m->mod->name, (int)LF_INITFN_MAX, what);
+        return err(x64.machine.TOO_MANY, lf_msg);
+    }
+    u64 i = 0;
+    while (i < count) {
+        u64 slot = vaddr + i * 8;
+        Reloc *r = lf_reloc_at(e, slot);
+        u64 val = 0;
+        if (r != 0) {
+            u64 v = 0;
+            u8 w = 0;
+            u8 k = 0;
+            SymbolView view = {0};
+            try x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view);
+            val = v;
+        } else {
+            val = try lf_read_u64(e, slot);
+            if (val != 0 && e->type == (u16)LF_ET_DYN) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: %s at 0x%016llx has no relocation",
+                         m->mod->name, what, slot);
+                return err(x64.machine.PROGRAM, lf_msg);
+            }
+        }
+        if (val == 0) {
+            if (nulls != 0)
+                *nulls = *nulls + 1;
+        } else {
+            try lf_seed_abs(p, val, what);
+            out[*n] = val;
+            *n = *n + 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Static ET_EXEC images carry no PT_DYNAMIC, so their constructors live only
+ * in the section headers and in the linker-provided __init_array_start/__end
+ * symbols. Resolve one array from exactly those two places:
+ *
+ *   - `.init_array`/`.fini_array` is the primary source when the section exists
+ *     with SHF_ALLOC and bytes;
+ *   - `__init_array_start`/`__init_array_end` (same for fini) cross-check the
+ *     section when both are present, and are the fallback when the section
+ *     header is absent;
+ *   - a mismatch, a lone boundary symbol, a bad range, a size that is not a
+ *     multiple of 8 or a table over LF_INITFN_MAX is a deterministic hard
+ *     error, never a clamped or guessed table. `*vaddr`/`*bytes` stay zero
+ *     when the image has no such array.
+ *
+ * Only ET_EXEC uses this: a dynamic image's PT_DYNAMIC values remain the sole
+ * authority for its arrays. */
+static void!error lf_static_array(LiftMod *m, const char *secname,
+                                  const char *startname, const char *endname,
+                                  u64 *vaddr, u64 *bytes)
+{
+    Elf *e = m->elf;
+    *vaddr = 0;
+    *bytes = 0;
+    Section *sec = x64.elf.find_section(e, secname);
+    Symbol *start = x64.elf.find_symbol(e, startname);
+    Symbol *end = x64.elf.find_symbol(e, endname);
+    if (start != 0 && start->shndx == (u16)LF_SHN_UNDEF)
+        start = 0;
+    if (end != 0 && end->shndx == (u16)LF_SHN_UNDEF)
+        end = 0;
+    if (sec != 0 && (sec->flags & (u64)SHF_ALLOC) == 0) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: %s is not an allocated section",
+                 m->mod->name, secname);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    bool have_sec = sec != 0 && sec->size != 0;
+    bool have_syms = start != 0 && end != 0;
+    if ((start == 0) != (end == 0)) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: only one of %s and %s is defined",
+                 m->mod->name, startname, endname);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    if (have_sec && !x64.elf.has_bytes(e, sec)) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: %s has no file bytes",
+                 m->mod->name, secname);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    u64 saddr = 0;
+    u64 nbytes = 0;
+    bool have = 0;
+    if (have_sec) {
+        saddr = sec->addr;
+        nbytes = sec->size;
+        have = 1;
+        if (have_syms
+            && (end->value < start->value
+                || end->value - start->value != nbytes
+                || start->value != saddr)) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s [0x%016llx,0x%016llx) disagrees with %s/%s "
+                     "[0x%016llx,0x%016llx)", m->mod->name, secname, saddr,
+                     saddr + nbytes, startname, endname, start->value,
+                     end->value);
+            return err(x64.machine.PROGRAM, lf_msg);
+        }
+    } else if (have_syms) {
+        if (end->value < start->value) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s 0x%016llx precedes %s 0x%016llx", m->mod->name,
+                     endname, end->value, startname, start->value);
+            return err(x64.machine.PROGRAM, lf_msg);
+        }
+        saddr = start->value;
+        nbytes = end->value - start->value;
+        have = nbytes != 0;
+    }
+    if (!have)
+        return 0;
+    if (nbytes % 8 != 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s size 0x%llx is not a multiple of 8", m->mod->name,
+                 secname, nbytes);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    if (nbytes / 8 > (u64)LF_INITFN_MAX) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: more than %d %s entries",
+                 m->mod->name, (int)LF_INITFN_MAX, secname);
+        return err(x64.machine.TOO_MANY, lf_msg);
+    }
+    if (saddr < e->image_base || saddr - e->image_base > e->image_size
+        || nbytes > e->image_size - (saddr - e->image_base)) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s range [0x%016llx,0x%016llx) is outside the image",
+                 m->mod->name, secname, saddr, saddr + nbytes);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    *vaddr = saddr;
+    *bytes = nbytes;
+    return 0;
+}
+
+static void!error lf_resolve_init(Prog *p, LiftMod *m)
+{
+    Elf *e = m->elf;
+    if (e->dyn.init != 0) {
+        u64 abs = lf_abs(m, e->dyn.init);
+        try lf_seed_abs(p, abs, "DT_INIT target");
+        m->init_target = abs;
+    }
+    if (e->dyn.fini != 0) {
+        u64 abs = lf_abs(m, e->dyn.fini);
+        try lf_seed_abs(p, abs, "DT_FINI target");
+        m->fini_target = abs;
+    }
+    u64 init_array = e->dyn.init_array;
+    u64 init_arraysz = e->dyn.init_arraysz;
+    u64 fini_array = e->dyn.fini_array;
+    u64 fini_arraysz = e->dyn.fini_arraysz;
+    /* Dynamic first, exactly as before; only an empty dynamic value falls
+     * back to the static section/symbol pair. */
+    if ((init_array == 0 || init_arraysz == 0)
+        && e->type == (u16)LF_ET_EXEC)
+        try lf_static_array(m, ".init_array", "__init_array_start",
+                            "__init_array_end", &init_array, &init_arraysz);
+    if ((fini_array == 0 || fini_arraysz == 0)
+        && e->type == (u16)LF_ET_EXEC)
+        try lf_static_array(m, ".fini_array", "__fini_array_start",
+                            "__fini_array_end", &fini_array, &fini_arraysz);
+    try lf_resolve_array(p, m, init_array, init_arraysz,
+                         m->init_array, &m->ninit, "init_array entry",
+                         &p->init_null);
+    try lf_resolve_array(p, m, fini_array, fini_arraysz,
+                         m->fini_array, &m->nfini, "fini_array entry", 0);
+    return 0;
+}
+
+/* ---- IFUNC slots (R_X86_64_IRELATIVE) ------------------------------------
+ *
+ * A static executable keeps its IFUNC selection in an allocated .rela.plt
+ * (x64.elf.parse_static_irelocs reads it without a PT_DYNAMIC). Each entry's
+ * r_offset is a GOT slot and its r_addend is the resolver address; the value in
+ * the slot is whatever that resolver returns, so it cannot be known at lift
+ * time and M2 never guesses it. Instead:
+ *
+ *   - every resolver becomes part of the reachable set here, before the
+ *     reachable-set walk, because @x64_apply_ifuncs calls it before the guest
+ *     entry -- not only when a call happens to name its slot;
+ *   - every sized function the resolver's own code can return is seeded the
+ *     same way (lf_ifunc_candidates). The resolver only runs at startup, so
+ *     the reachable walk can never find its implementations by itself; seeding
+ *     them is what puts the resolver-selected code in the dispatcher. The
+ *     discovery is a linear decode of the resolver body and recognises a
+ *     direct address reference only: a RIP-relative `lea`, or a `mov` of an
+ *     absolute immediate (the non-PIE spelling of the same C source). The
+ *     target must be exactly a sized STT_FUNC entry, so nothing is keyed on a
+ *     name or a known address, and no return value is guessed -- a resolver
+ *     that computes its answer any other way leaves a non-lifted target and
+ *     the existing reason-4 trap is the honest result if the guest selects it;
+ *   - a candidate whose body uses a not-yet-implemented CPU-feature encoding
+ *     is recorded and skipped in reachable mode (lf_skip_scan is the same
+ *     classification --lift-all uses; every other error stays hard), so one
+ *     unsupported variant never aborts the lift of the supported ones;
+ *   - the slot is recorded in p->ifuncs (module then file order) and a call
+ *     through the PLT stub that owns it lowers to an indirect branch through
+ *     the slot (x64.machine.FX_SLOT);
+ *   - anything that cannot be executed is a hard error naming the slot and the
+ *     resolver address: an addend outside the image, an address that is not a
+ *     sized STT_FUNC symbol (nothing says where its bytes end), two entries for
+ *     one slot, or a resolver that itself calls an IFUNC slot (a resolution
+ *     cycle: the value it reads may not be resolved yet).
+ *
+ * A resolved implementation is reached through a function pointer, so before
+ * this it was only lifted when the normal rules lifted it (--lift-all covered
+ * a stripped, local implementation). With the candidates seeded, the supported
+ * variants are in the dispatcher and only a CPU-feature variant is missing,
+ * where the dispatcher traps with reason 4 exactly like any other function
+ * pointer target (docs/semantics.md 12.3). */
+
+/* Seed one implementation a resolver can return. A direct address reference is
+ * only a candidate when it names a sized STT_FUNC entry exactly: anything else
+ * (a data label, a mid-symbol address, an address outside every image) is not
+ * something this pass can prove is a return value. */
+static void!error lf_ifunc_candidate(Prog *p, u64 addr)
+{
+    LiftMod *tm = lf_module_of(p, addr);
+    if (tm == 0)
+        return 0;
+    Symbol *s = lf_sized_func(tm, addr);
+    if (s == 0 || s->size == 0)
+        return 0;
+    try lf_seed_at(p, tm->id, addr, "IFUNC candidate", x64.machine.FIXUP, 0, 1);
+    return 0;
+}
+
+/* Linear decode of one resolver body: every instruction that names an address
+ * in its own encoding contributes a candidate. The walk stops at the first
+ * instruction this decoder cannot decode; the resolver itself is lifted by the
+ * normal reachable walk, which raises the authoritative diagnostic (or records
+ * its own CPU-feature skip), so this pass adds nothing that would change it. */
+static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver)
+{
+    Symbol *rs = lf_sized_func(m, resolver);
+    if (rs == 0 || rs->size == 0)
+        return 0;
+    u64 vaddr = m->elf->image_base + (resolver - m->mod->base);
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0)
+        return 0;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 off = vaddr - sec->addr;
+    if (off + rs->size > code.len || rs->size > sec->size - off)
+        return 0;
+    u64 pos = 0;
+    while (pos < rs->size) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, resolver + pos, &ins) catch ex {
+            return 0;
+        };
+        u64 target = 0;
+        bool found = 0;
+        if (ins.mnem == M_LEA && ins.src.kind == K_MEM && ins.src.rip) {
+            /* RIP-relative lea: dst is the destination register and src is
+             * the address expression; disp is relative to the next
+             * instruction. */
+            target = ins.addr + (u64)ins.len + (u64)ins.src.disp;
+            found = 1;
+        } else if (ins.mnem == M_MOV && ins.dst.kind == K_REG
+                   && ins.src.kind == K_IMM) {
+            /* Absolute immediate (`mov $impl,%eax` in a non-PIE link). A
+             * 32-bit destination zero-extends the immediate. */
+            target = ins.src.size == 4 ? (ins.src.imm & (u64)0xffffffffu)
+                                       : ins.src.imm;
+            found = 1;
+        }
+        if (found)
+            try lf_ifunc_candidate(p, target);
+        if (ins.len == 0)
+            return 0;
+        pos += (u64)ins.len;
+    }
+    return 0;
+}
+
+static void!error lf_collect_ifuncs(Prog *p)
+{
+    u64 total = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            if (e->relocs[ri].type == (u32)LF_R_IRELATIVE)
+                total++;
+            ri++;
+        }
+        mid++;
+    }
+    if (total == 0)
+        return 0;
+    /* Bounded by the reader: at most RELOC_MAX entries per module. */
+    p->ifuncs = calloc((usize)total, sizeof(Ifunc));
+    if (p->ifuncs == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the IFUNC table"));
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        Elf *e = m->elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            Reloc *r = &e->relocs[ri];
+            ri++;
+            if (r->type != (u32)LF_R_IRELATIVE)
+                continue;
+            u64 slot = 0;
+            if (!lf_reloc_abs(m, r, &slot)) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: R_X86_64_IRELATIVE slot 0x%016llx is outside the image",
+                         m->mod->name, r->offset);
+                return err(x64.machine.FIXUP, lf_msg);
+            }
+            u64 resolver = lf_abs(m, (u64)r->addend);
+            if (!lf_has_abs(m, resolver)) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
+                         "0x%016llx, outside the image",
+                         m->mod->name, slot, resolver);
+                return err(x64.machine.FIXUP, lf_msg);
+            }
+            u32 k = 0;
+            while (k < p->nifunc) {
+                if (p->ifuncs[k].slot == slot) {
+                    snprintf(lf_msg, sizeof(lf_msg),
+                             "%s: two R_X86_64_IRELATIVE relocations fill the "
+                             "same slot 0x%016llx", m->mod->name, slot);
+                    return err(x64.machine.FIXUP, lf_msg);
+                }
+                k++;
+            }
+            if (lf_sized_func(m, resolver) == 0) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
+                         "0x%016llx, which is not a sized function symbol",
+                         m->mod->name, slot, resolver);
+                return err(x64.machine.FIXUP, lf_msg);
+            }
+            try lf_seed_at(p, m->id, resolver, "IFUNC resolver", x64.machine.FIXUP,
+                           0, 0);
+            try lf_ifunc_candidates(p, m, resolver);
+            /* A function pointer may name this slot's PLT stub instead of the
+             * IFUNC symbol; record those stubs as dispatcher aliases so the
+             * pointer keeps its guest address and still follows the slot. */
+            try lf_plt_collect_slot(p, m, slot);
+            p->ifuncs[p->nifunc].mod = m->id;
+            p->ifuncs[p->nifunc].slot = slot;
+            p->ifuncs[p->nifunc].resolver = resolver;
+            p->nifunc++;
+        }
+        mid++;
+    }
+    return 0;
+}
+

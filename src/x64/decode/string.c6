@@ -1,0 +1,279 @@
+/* src/x64/decode/string.c6 -- part of x64.decode: strings and rep, was src/x64/decode.c6:4997-5272. */
+module x64.decode;
+
+/* ---- strings and rep ----------------------------------------------------- */
+
+/* The string opcodes have no ModRM byte: all of their registers are
+ * architectural, so the decoder's whole job is the element width (1 for the
+ * byte opcodes, 2/4/8 otherwise from 0x66/REX.W), the rep prefix (F3/F2) and
+ * the segment override, which hardware applies to the source operand. The
+ * fixtures compare the resulting semantics against hardware; this test pins the
+ * byte-level facts those semantics are built on. */
+test "字符串指令：元素宽度、rep 前缀与段覆盖的编码" {
+    /* a4 = movsb: one byte, no operand width to speak of. */
+    u8 movsb[1] = {0xa4};
+    u8[:] vmovsb = {movsb, 1};
+    Insn imsb = {0};
+    decode(vmovsb, 0, 0x401700, &imsb) catch ex {
+        return err(1, "a4 must decode as movsb");
+    };
+    if (imsb.len != 1 || imsb.mnem != (int)x64.decode.M_MOVS || imsb.dst.size != 1
+        || imsb.rep != 0 || imsb.addr32 != 0 || imsb.seg != 0)
+        return err(2, "movsb is a one-byte, one-element instruction");
+
+    /* a5 = movs: 4 bytes by default, 2 with 0x66, 8 with REX.W. The 64-bit
+     * default operand size is 32, not 64, so `48 a5` is what movsq means. */
+    u8 movs[2] = {0xa5, 0x00};
+    u8[:] vmovs = {movs, 1};
+    Insn i4 = {0};
+    decode(vmovs, 0, 0x401701, &i4) catch ex {
+        return err(3, "a5 must decode as movsd");
+    };
+    if (i4.len != 1 || i4.dst.size != 4 || i4.mnem != (int)x64.decode.M_MOVS)
+        return err(4, "a5 without prefixes is a 4-byte element");
+    u8 m66[2] = {0x66, 0xa5};
+    u8[:] vm66 = {m66, 2};
+    Insn i2 = {0};
+    decode(vm66, 0, 0x401702, &i2) catch ex {
+        return err(5, "66 a5 must decode as movsw");
+    };
+    if (i2.len != 2 || i2.dst.size != 2)
+        return err(6, "0x66 selects a 16-bit element");
+    u8 mrex[2] = {0x48, 0xa5};
+    u8[:] vmrex = {mrex, 2};
+    Insn i8 = {0};
+    decode(vmrex, 0, 0x401704, &i8) catch ex {
+        return err(7, "48 a5 must decode as movsq");
+    };
+    if (i8.len != 2 || i8.dst.size != 8)
+        return err(8, "REX.W selects a 64-bit element");
+    /* REX.W on a byte opcode is ignored by hardware: it stays one byte. */
+    u8 mrexb[2] = {0x48, 0xa4};
+    u8[:] vmrexb = {mrexb, 2};
+    Insn i8b = {0};
+    decode(vmrexb, 0, 0x401706, &i8b) catch ex {
+        return err(9, "48 a4 must decode as movsb");
+    };
+    if (i8b.dst.size != 1 || i8b.len != 2)
+        return err(10, "REX.W must not widen a byte string opcode");
+
+    /* The remaining opcode pairs map to their own mnemonics. */
+    u8 rest[6] = {0xa6, 0xa7, 0xaa, 0xac, 0xae, 0xaf};
+    u8[:] vrest = {rest, 6};
+    int want[6] = {(int)x64.decode.M_CMPS, (int)x64.decode.M_CMPS,
+                   (int)x64.decode.M_STOS, (int)x64.decode.M_LODS,
+                   (int)x64.decode.M_SCAS, (int)x64.decode.M_SCAS};
+    u8 wsize[6] = {1, 4, 1, 1, 1, 4};
+    u32 i = 0;
+    while (i < 6) {
+        Insn ins = {0};
+        decode(vrest, i, 0x401708 + i, &ins) catch ex {
+            return err(11, "a string opcode must decode");
+        };
+        if (ins.mnem != want[i] || ins.dst.size != wsize[i] || ins.len != 1)
+            return err(12, "a string opcode must map to its mnemonic and width");
+        i++;
+    }
+
+    /* f3 = rep/repe, f2 = repne; either prefix order before 0x66 works and the
+     * element width still comes from the 0x66. */
+    u8 rep1[2] = {0xf3, 0xa4};
+    u8[:] vrep1 = {rep1, 2};
+    Insn r1 = {0};
+    decode(vrep1, 0, 0x401710, &r1) catch ex {
+        return err(13, "f3 a4 must decode");
+    };
+    if (r1.len != 2 || r1.rep != 1 || r1.mnem != (int)x64.decode.M_MOVS)
+        return err(14, "F3 must record rep = 1");
+    u8 repn[2] = {0xf2, 0xae};
+    u8[:] vrepn = {repn, 2};
+    Insn rn = {0};
+    decode(vrepn, 0, 0x401712, &rn) catch ex {
+        return err(15, "f2 ae must decode");
+    };
+    if (rn.len != 2 || rn.rep != 2 || rn.mnem != (int)x64.decode.M_SCAS)
+        return err(16, "F2 must record rep = 2");
+    u8 r66a[3] = {0x66, 0xf3, 0xa5};
+    u8[:] vr66a = {r66a, 3};
+    Insn r66 = {0};
+    decode(vr66a, 0, 0x401714, &r66) catch ex {
+        return err(17, "66 f3 a5 must decode");
+    };
+    if (r66.len != 3 || r66.rep != 1 || r66.dst.size != 2)
+        return err(18, "0x66 and F3 compose in either order");
+    u8 r66b[3] = {0xf3, 0x66, 0xa5};
+    u8[:] vr66b = {r66b, 3};
+    Insn r66bins = {0};
+    decode(vr66b, 0, 0x401717, &r66bins) catch ex {
+        return err(19, "f3 66 a5 must decode");
+    };
+    if (r66bins.len != 3 || r66bins.rep != 1 || r66bins.dst.size != 2)
+        return err(20, "the 0x66 must be honoured after F3 too");
+
+    /* 0x67 renames the implicit registers to ecx/esi/edi; it does not change
+     * the element width, and it composes with rep. */
+    u8 r67[3] = {0x67, 0xf3, 0xa5};
+    u8[:] vr67 = {r67, 3};
+    Insn r67i = {0};
+    decode(vr67, 0, 0x40171a, &r67i) catch ex {
+        return err(21, "67 f3 a5 must decode");
+    };
+    if (r67i.len != 3 || r67i.addr32 != 1 || r67i.rep != 1 || r67i.dst.size != 4)
+        return err(22, "0x67 + rep keeps the 32-bit element and sets addr32");
+
+    /* A segment override is recorded on the source operand's side: MOVS, LODS
+     * and CMPS may carry it. */
+    u8 fs[2] = {0x64, 0xa4};
+    u8[:] vfs = {fs, 2};
+    Insn fsi = {0};
+    decode(vfs, 0, 0x40171d, &fsi) catch ex {
+        return err(23, "64 a4 must decode");
+    };
+    if (fsi.len != 2 || fsi.seg != 1 || fsi.mnem != (int)x64.decode.M_MOVS)
+        return err(24, "FS before movsb is a source override");
+    u8 gs[2] = {0x65, 0xad};
+    u8[:] vgs = {gs, 2};
+    Insn gsi = {0};
+    decode(vgs, 0, 0x40171f, &gsi) catch ex {
+        return err(25, "65 ad must decode");
+    };
+    if (gsi.seg != 2 || gsi.dst.size != 4)
+        return err(26, "GS before lodsd is a source override");
+    /* STOS/SCAS address ES, whose base is 0 and cannot be overridden: the
+     * prefix must not be silently dropped, so the combination is refused. */
+    u8 st[2] = {0x64, 0xab};
+    u8[:] vst = {st, 2};
+    if (expect_msg(vst, 0x401721, (int)x64.decode.PREFIX,
+                   "ES-destination string form") != 0)
+        return err(27, "a segment override on stos must be refused by name");
+    u8 sc[2] = {0x65, 0xae};
+    u8[:] vsc = {sc, 2};
+    if (expect_decode_error(vsc, 0x401723, (int)x64.decode.PREFIX,
+                            "0x0000000000401723", "65 ae") != 0)
+        return err(28, "a segment override on scas must carry address and bytes");
+
+    /* A repeated rep prefix is idempotent and accepted; a conflicting F2/F3
+     * pair changes REPE into REPNE and is refused by name. */
+    u8 two[3] = {0xf3, 0xf3, 0xa5};
+    u8[:] vtwo = {two, 3};
+    Insn two_ins = {0};
+    decode(vtwo, 0, 0x401725, &two_ins) catch ex {
+        return err(29, "f3 f3 a5 must decode as one rep movs");
+    };
+    if (two_ins.len != 3 || two_ins.rep != 1
+        || two_ins.mnem != (int)x64.decode.M_MOVS)
+        return err(30, "f3 f3 a5 keeps the single rep and the movs mnemonic");
+    u8 conflict[3] = {0xf3, 0xf2, 0xa5};
+    u8[:] vconflict = {conflict, 3};
+    if (expect_msg(vconflict, 0x401728, (int)x64.decode.PREFIX,
+                   "conflicting 0xf2/0xf3 rep prefixes") != 0)
+        return err(31, "f3 f2 must be refused as a conflicting rep pair");
+    /* LOCK is meaningless on a string form and is never silently dropped. */
+    u8 lock[3] = {0xf0, 0xf3, 0xa5};
+    u8[:] vlock = {lock, 3};
+    if (expect_msg(vlock, 0x401728, (int)x64.decode.PREFIX,
+                   "non-lockable form") != 0)
+        return err(30, "lock on a rep movs must be refused");
+    return 0;
+}
+
+test "f3 90 是 pause，f3 c3 是 rep ret，其它 F3/F2 是带字节的硬错误" {
+    /* f3 90 = pause: a nop with no guest-visible effect in a single-threaded
+     * guest. f3 c3 = rep ret: the AMD return-thunk spelling, a plain ret. */
+    u8 pause[2] = {0xf3, 0x90};
+    u8[:] vpause = {pause, 2};
+    Insn pi = {0};
+    decode(vpause, 0, 0x401740, &pi) catch ex {
+        return err(1, "f3 90 must decode as pause");
+    };
+    if (pi.len != 2 || pi.mnem != (int)x64.decode.M_NOP || pi.rep != 1)
+        return err(2, "pause is a two-byte nop carrying F3");
+    u8 repret[2] = {0xf3, 0xc3};
+    u8[:] vrepret = {repret, 2};
+    Insn ri = {0};
+    decode(vrepret, 0, 0x401742, &ri) catch ex {
+        return err(3, "f3 c3 must decode as rep ret");
+    };
+    if (ri.len != 2 || ri.mnem != (int)x64.decode.M_RET || ri.rep != 1)
+        return err(4, "rep ret is a plain ret");
+    /* endbr64 keeps working, in either prefix order with 0x67, and is still a
+     * no-op. */
+    u8 endbr[5] = {0x67, 0xf3, 0x0f, 0x1e, 0xfa};
+    u8[:] vendbr = {endbr, 5};
+    Insn ei = {0};
+    decode(vendbr, 0, 0x401744, &ei) catch ex {
+        return err(5, "67 f3 0f 1e fa must decode");
+    };
+    if (ei.len != 5 || ei.mnem != (int)x64.decode.M_NOP)
+        return err(6, "endbr64 is a no-op");
+    u8 endbr32[4] = {0xf3, 0x0f, 0x1e, 0xfb};
+    u8[:] vendbr32 = {endbr32, 4};
+    if (expect_msg(vendbr32, 0x401749, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(7, "endbr32 is outside the subset and must be named");
+    /* F2 is never a pause or a rep ret: those spellings are F3-only, and the
+     * prefix must not be dropped. */
+    u8 f2ret[2] = {0xf2, 0xc3};
+    u8[:] vf2ret = {f2ret, 2};
+    if (expect_msg(vf2ret, 0x40174d, (int)x64.decode.PREFIX,
+                   "unsupported 0xf2 prefix") != 0)
+        return err(8, "f2 c3 must fail as an f2 prefix");
+    u8 f2nop[2] = {0xf2, 0x90};
+    u8[:] vf2nop = {f2nop, 2};
+    if (expect_decode_error(vf2nop, 0x40174f, (int)x64.decode.PREFIX,
+                            "0x000000000040174f", "f2 90") != 0)
+        return err(9, "f2 90 is not pause and must carry its bytes");
+    /* A rep prefix on a plain instruction is a hard error with its bytes. The
+     * error is raised at the prefix, so the bytes are the ones consumed up to
+     * that point (F3 and the opcode byte): that is exactly the prefix run the
+     * guest has to look at, and nothing past it was decoded. */
+    u8 f3add[3] = {0xf3, 0x01, 0xc0};
+    u8[:] vf3add = {f3add, 3};
+    if (expect_decode_error(vf3add, 0x401751, (int)x64.decode.PREFIX,
+                            "0x0000000000401751", "f3 01") != 0)
+        return err(10, "f3 on add must fail as PREFIX with its bytes");
+    /* rep with 0x66 on a non-string form is refused too. */
+    u8 r66nop[3] = {0xf3, 0x66, 0x90};
+    u8[:] vr66nop = {r66nop, 3};
+    if (expect_msg(vr66nop, 0x401754, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(11, "f3 66 90 must not silently lose the rep prefix");
+    return 0;
+}
+
+test "cld/std 维护 DF，重复前缀与 0x66 被拒绝而不是丢掉" {
+    u8 cld[1] = {0xfc};
+    u8[:] vcld = {cld, 1};
+    Insn ci = {0};
+    decode(vcld, 0, 0x401760, &ci) catch ex {
+        return err(1, "fc must decode as cld");
+    };
+    if (ci.len != 1 || ci.mnem != (int)x64.decode.M_CLD)
+        return err(2, "cld has no operands");
+    u8 std[1] = {0xfd};
+    u8[:] vstd = {std, 1};
+    Insn si = {0};
+    decode(vstd, 0, 0x401761, &si) catch ex {
+        return err(3, "fd must decode as std");
+    };
+    if (si.len != 1 || si.mnem != (int)x64.decode.M_STD)
+        return err(4, "std has no operands");
+    /* cld has no operand, so the architecture ignores 0x66: `66 fc` is still
+     * a cld with a consumed prefix. F3, by contrast, is not a rep form of cld
+     * and stays a hard error. */
+    u8 c66[2] = {0x66, 0xfc};
+    u8[:] vc66 = {c66, 2};
+    Insn c66i = {0};
+    decode(vc66, 0, 0x401762, &c66i) catch ex {
+        return err(5, "66 fc must decode as cld");
+    };
+    if (c66i.len != 2 || c66i.mnem != (int)x64.decode.M_CLD)
+        return err(7, "66 fc is a two-byte cld");
+    u8 crep[2] = {0xf3, 0xfd};
+    u8[:] vcrep = {crep, 2};
+    if (expect_msg(vcrep, 0x401764, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(6, "rep std must not lose the prefix");
+    return 0;
+}
+

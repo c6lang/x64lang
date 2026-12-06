@@ -42,8 +42,8 @@ M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 FAIL）�
 
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
-| image | ELF `image_base`（`ET_EXEC` 通常 `0x400000`） | `image_size`（≤ 8 MiB） | `PT_LOAD` 映像，只由 `x64_load_image()` 写入 |
-| stack | `0x7fffff800000` | 64 KiB | guest `rsp` 初值 = 基址 + 大小 |
+| image | ELF `image_base`（`ET_EXEC` 通常 `0x400000`） | `image_size`（M1 原文 ≤ 8 MiB；当前 `IMAGE_MAX` = 16 MiB，见 `docs/m2-design.md` §3.1） | `PT_LOAD` 映像，只由 `x64_load_image()` 写入 |
+| stack | `0x7fffff010000` | 8 MiB | guest `rsp` 初值 = 基址 + 大小 |
 | heap | `0x0000000004000000` | 4 MiB | `brk` |
 | mmap | `0x0000000005000000` | 16 MiB | `mmap` 匿名映射 bump 分配 |
 
@@ -53,8 +53,8 @@ M1 验收（`./tests/run.sh` 末行 `PASS: x64lang M1`，93 个 ok / 0 FAIL）�
 ```llvm
 @x64_image_base = global i64 <image_base>
 @x64_image_size = global i64 <image_size>
-@x64_stack_base = global i64 140737479966720
-@x64_stack_size = global i64 65536
+@x64_stack_base = global i64 140737471643648
+@x64_stack_size = global i64 8388608
 @x64_heap_base  = global i64 67108864
 @x64_heap_size  = global i64 4194304
 @x64_mmap_base  = global i64 83886080
@@ -121,8 +121,13 @@ declare void @__x64_trap(i64 where, i64 reason)
 **native x86-64**（差分参考）：
 
 - 不依赖 libc：自带 `memcpy`/`memset`，只用内置类型（`unsigned long long`）；
-- 导出 `i64 __x64_syscall(nr, a1..a6)`：按 Linux x86-64 ABI，`rax` 返回值，
-  错误返回 `-errno`；
+- 导出 `i64 __x64_syscall(ptr st, i64 nr, i64 a1..a6)`：第一个参数是本次执行的
+  `%x64.state`（运行时只通过它读写客户机状态，没有全局变量），其余按
+  Linux x86-64 ABI，`rax` 返回值，错误返回 `-errno`；
+- `arch_prctl`(158)：FS/GS 基址就住在 `%x64.state` 的最后两个成员里，
+  `ARCH_SET_FS`/`ARCH_SET_GS`/`ARCH_GET_FS`/`ARCH_GET_GS` 读写它们，
+  其它 `code` → `-EINVAL`，越界基址 → `-EPERM`，GET 的指针不在窗口内 →
+  `-EFAULT`（基址本身只存数，不是线程局部存储）；
 - 导出 `__x64_bad_addr(addr, width)` / `__x64_trap(where, reason)`，打印
   `x64lang: ...` 到 fd 2 后退出（native）或调用宿主 exit（wasm）；
 - `brk`：当前 break 从布局常量读，失败返回旧 break（Linux 语义）；

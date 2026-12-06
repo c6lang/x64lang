@@ -1,0 +1,1550 @@
+/* src/x64/lift/tests.c6 -- part of x64.lift: tests, was src/x64/lift.c6:3574-4492. */
+module x64.lift;
+
+/* ---- tests ---------------------------------------------------------------
+ *
+ * The fixture tests are this module's boundary tests: they lift real ELFs end
+ * to end and check the shape of the IR. They need the fixtures that
+ * tests/run.sh builds first; without them the error says so instead of passing
+ * silently. The fabricated two-module test is the only place the module
+ * metadata, the m<id> naming and the dispatcher can be checked without a
+ * toolchain, so M2-4 does not depend on M2-6's CLI switch.
+ *
+ * There is deliberately no test that pins every metadata global byte for byte:
+ * the M2-6 CLI tests will do that against the whole-program lift, and a second
+ * copy here would only have to be updated twice.
+ */
+
+test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/hello") catch ex {
+        return err(1, "cannot load build/fixtures/hello (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/hello", &st) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "lift failed on the hello fixture");
+    };
+    bool has_state = strstr(b.p, "%x64.state = type") != 0;
+    bool has_addr = strstr(b.p, "define ptr @x64_addr(i64 %addr, i64 %width)") != 0;
+    bool has_range = strstr(b.p, "define void @x64_check_range(i64 %addr, i64 %len)") != 0;
+    bool has_store = strstr(b.p,
+                            "define ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width)") != 0;
+    bool has_call = strstr(b.p, "define void @__x64_call(i64 %target, ptr %st)") != 0;
+    bool has_smc = strstr(b.p, "declare void @__x64_smc(i64, i64, i64)") != 0;
+    bool has_load = strstr(b.p, "define void @x64_load_image()") != 0;
+    bool has_reloc = strstr(b.p, "define void @x64_apply_relocs()") != 0;
+    bool has_ifunc = strstr(b.p, "define void @x64_apply_ifuncs()") != 0;
+    bool has_init = strstr(b.p, "define void @x64_init_program()") != 0;
+    bool has_fini = strstr(b.p, "define void @x64_fini_program()") != 0;
+    bool has_start = strstr(b.p, "define i64 @_start()") != 0;
+    bool has_fn = strstr(b.p, "define internal void @x64_") != 0
+        && strstr(b.p, "x64_0000000000401000__start(ptr %st)") != 0;
+    bool has_sys = strstr(b.p, "call i64 @__x64_syscall") != 0;
+    bool has_mem = strstr(b.p, "@x64_mem = global [") != 0
+        && strstr(b.p, "@x64_stack = global [8388608 x i8]") != 0
+        && strstr(b.p, "@x64_heap = global [4194304 x i8]") != 0
+        && strstr(b.p, "@x64_mmap = global [16777216 x i8]") != 0;
+    bool has_consts = strstr(b.p, "@x64_image_base = global i64 ") != 0
+        && strstr(b.p, "@x64_image_size = global i64 ") != 0
+        && strstr(b.p, "@x64_stack_base = global i64 140737471643648, align 8") != 0
+        && strstr(b.p, "@x64_stack_size = global i64 8388608, align 8") != 0
+        && strstr(b.p, "@x64_heap_base = global i64 67108864, align 8") != 0
+        && strstr(b.p, "@x64_heap_size = global i64 4194304, align 8") != 0
+        && strstr(b.p, "@x64_mmap_base = global i64 83886080, align 8") != 0
+        && strstr(b.p, "@x64_mmap_size = global i64 16777216, align 8") != 0;
+    bool has_meta = strstr(b.p, "@x64_mod_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_mod_base = global [1 x i64] [i64 4194304], align 8") != 0
+        && strstr(b.p, "@x64_sym_count = global i64 0, align 8") != 0;
+    /* M3 ABI 3: one program probe and one diagnostic table entry for the only
+     * lifted function (_start at 0x401000), named with its ELF symbol. The
+     * string constant escapes every byte as hex, so the expected name is the
+     * escaped form of "_start". */
+    bool has_abi = strstr(b.p,
+                          "define i64 @x64_program_abi() {\nentry:\n  ret i64 3\n}") != 0;
+    u32 abi_defs = 0;
+    char *abi_scan = b.p;
+    while (abi_scan != 0) {
+        abi_scan = strstr(abi_scan, "define i64 @x64_program_abi()");
+        if (abi_scan == 0)
+            break;
+        abi_defs++;
+        abi_scan++;
+    }
+    bool has_diag = strstr(b.p, "@x64_diag_fn_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_diag_fn_addr = global [1 x i64] [i64 4198400], align 8") != 0
+        && strstr(b.p, "@x64_diag_fn_size = global [1 x i64] [i64 ") != 0
+        && strstr(b.p,
+                  "@x64_diag_fn_name = global [1 x ptr] [ptr @x64_diag_name_0], align 8") != 0
+        && strstr(b.p, "@x64_diag_name_0 = private unnamed_addr constant [7 x i8] "
+                       "c\"\\5f\\73\\74\\61\\72\\74\\00\"") != 0;
+    /* M3 ABI 3: exactly one declaration of the initial-stack entry point and
+     * no leftover M2 constant store inside the emitted @_start. The constant
+     * still appears in @x64_init_module / @x64_init_program, which keep their
+     * own scratch state, so the search is bounded by @_start's end. */
+    bool has_init_stack = strstr(b.p, "declare i64 @x64_init_stack()") != 0;
+    u32 init_stack_decls = 0;
+    char *decl_scan = b.p;
+    while (decl_scan != 0) {
+        decl_scan = strstr(decl_scan, "declare i64 @x64_init_stack()");
+        if (decl_scan == 0)
+            break;
+        init_stack_decls++;
+        decl_scan++;
+    }
+    /* The entry must load, relocate, construct, run the guest entry, destruct.
+     * Searching inside the @_start definition keeps the dispatcher's identical
+     * call site from matching first. */
+    bool has_order = 0;
+    bool has_sp_const = 0;
+    char *start = strstr(b.p, "define i64 @_start()");
+    if (start != 0) {
+        char *li = strstr(start, "call void @x64_load_image()");
+        char *ar = strstr(start, "call void @x64_apply_relocs()");
+        char *ai = strstr(start, "call void @x64_apply_ifuncs()");
+        char *is = strstr(start, "call i64 @x64_init_stack()");
+        char *ip = strstr(start, "call void @x64_init_program()");
+        char *en = strstr(start, "call void @x64_0000000000401000__start(ptr %st)");
+        char *fp = strstr(start, "call void @x64_fini_program()");
+        if (li != 0 && ar != 0 && ai != 0 && is != 0 && ip != 0 && en != 0 && fp != 0
+            && li < ar && ar < ai && ai < is && is < ip && ip < en && en < fp)
+            has_order = 1;
+        char *stop = strstr(start, "attributes #0");
+        char *hit = strstr(start, "store i64 140737480032256");
+        if (hit != 0 && (stop == 0 || hit < stop))
+            has_sp_const = 1;
+    }
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!has_state)
+        return err(4, "the module must define %x64.state");
+    if (!has_addr)
+        return err(5, "the module must define @x64_addr(i64, i64)");
+    if (!has_range)
+        return err(6, "the module must define @x64_check_range(i64, i64)");
+    if (!has_store)
+        return err(7, "the module must define the frozen @x64_store_addr signature");
+    if (!has_call)
+        return err(8, "the module must define the frozen @__x64_call signature");
+    if (!has_smc)
+        return err(9, "the module must declare @__x64_smc for @x64_store_addr");
+    if (!has_load || !has_reloc)
+        return err(10, "the module must define @x64_load_image and @x64_apply_relocs");
+    if (!has_ifunc)
+        return err(27, "the module must define @x64_apply_ifuncs");
+    if (!has_init || !has_fini)
+        return err(11, "the module must define @x64_init_program and @x64_fini_program");
+    if (!has_start)
+        return err(12, "the module must export @_start");
+    if (!has_fn)
+        return err(13, "the entry function must be lifted under its own name");
+    if (!has_sys)
+        return err(14, "syscalls must cross into the runtime");
+    if (!has_mem)
+        return err(15, "the module must define all four guest memory windows");
+    if (!has_consts)
+        return err(16, "the module must emit the eight layout constants");
+    if (!has_meta)
+        return err(17, "a single-module lift must still emit the module metadata");
+    if (!has_order)
+        return err(18, "@_start must load, relocate, construct, run, destruct in order");
+    if (st.functions < 1)
+        return err(19, "the hello fixture must lift at least one function");
+    if (st.instructions == 0)
+        return err(20, "the hello fixture must decode instructions");
+    if (st.syscalls != 2)
+        return err(21, "the hello fixture makes exactly two syscalls");
+    if (st.modules != 1)
+        return err(22, "the one-module wrapper must report one module");
+    if (!has_init_stack || init_stack_decls != 1)
+        return err(23, "the module must declare @x64_init_stack exactly once");
+    if (has_sp_const)
+        return err(24, "@_start must not store the M2 rsp constant any more");
+    if (!has_abi || abi_defs != 1)
+        return err(25, "the module must define @x64_program_abi() exactly once");
+    if (!has_diag)
+        return err(26, "the module must emit the M3 diagnostic function table");
+    return 0;
+}
+
+/* Guest accesses carry their real width into @x64_addr: aluops has 8/32/64-bit
+ * memory operands and a stack frame, so widths 1, 4 and 8 must all appear.
+ * (hello has neither a stack frame nor a memory operand, which is why this
+ * check needs a fixture that does.) Stores go through @x64_store_addr, whose
+ * width travels as an SSA value, so the literal widths come from loads and
+ * from push/pop; the store path is checked by its own prefix. */
+test "访存与 push/pop 的 x64_addr 调用携带真实宽度" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/aluops") catch ex {
+        return err(1, "cannot load build/fixtures/aluops (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 65536) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/aluops", &st) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "lift failed on the aluops fixture");
+    };
+    bool has_call = strstr(b.p, "call ptr @x64_addr(i64 ") != 0;
+    bool has_store = strstr(b.p, "call ptr @x64_store_addr(ptr %st, i64 ") != 0;
+    bool w1 = strstr(b.p, ", i64 1)") != 0;
+    bool w4 = strstr(b.p, ", i64 4)") != 0;
+    bool w8 = strstr(b.p, ", i64 8)") != 0;
+    bool smc = strstr(b.p, "call void @__x64_smc(i64 ") != 0;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!has_call)
+        return err(4, "guest memory accesses must go through @x64_addr");
+    if (!has_store)
+        return err(5, "guest stores must go through @x64_store_addr");
+    if (!smc)
+        return err(6, "a write into executable bytes must reach @__x64_smc");
+    if (!w1 || !w4 || !w8)
+        return err(7, "the access width must reach @x64_addr (1/4/8)");
+    return 0;
+}
+
+/* Synthetic ELF for the reachable-set test: `_start` calls `helper`, while
+ * `dead` starts with 0x06, an opcode the decoder rejects. Only the reachable
+ * pair may be decoded and emitted, so this lifts and emits no `dead`. The
+ * push/pop around the call also prove @x64_addr gets width 8. */
+test "可达集只提升入口可达的函数，不可达坏指令不阻塞" {
+    u8 raw[768] = {0};
+    raw[0x100] = 0x50;                 /* push rax */
+    raw[0x101] = 0xe8;                 /* call 0x401020 */
+    raw[0x102] = 0x1a;
+    raw[0x103] = 0x00;
+    raw[0x104] = 0x00;
+    raw[0x105] = 0x00;
+    raw[0x106] = 0x58;                 /* pop rax */
+    raw[0x107] = 0xc3;                 /* ret */
+    raw[0x120] = 0xc3;                 /* helper: ret */
+    raw[0x200] = 0x06;                 /* dead: unsupported opcode */
+    Section text = {0};
+    text.name = ".text";
+    text.type = 1;
+    text.flags = 6;
+    text.addr = 0x401000;
+    text.off = 0x100;
+    text.size = 0x200;
+    Segment seg = {0};
+    seg.type = 1;
+    seg.vaddr = 0x401000;
+    seg.off = 0x100;
+    seg.filesz = 0x200;
+    seg.memsz = 0x200;
+    Symbol syms[3] = {0};
+    syms[0].name = "_start";
+    syms[0].type = x64.elf.STT_FUNC;
+    syms[0].value = 0x401000;
+    syms[0].size = 8;
+    syms[1].name = "helper";
+    syms[1].type = x64.elf.STT_FUNC;
+    syms[1].value = 0x401020;
+    syms[1].size = 1;
+    syms[2].name = "dead";
+    syms[2].type = x64.elf.STT_FUNC;
+    syms[2].value = 0x401100;
+    syms[2].size = 1;
+    Elf e = {0};
+    e.raw = raw;
+    e.raw_len = sizeof(raw);
+    e.type = 2;
+    e.entry = 0x401000;
+    e.segs = &seg;
+    e.nseg = 1;
+    e.secs = &text;
+    e.nsec = 1;
+    e.syms = syms;
+    e.nsym = 3;
+    e.image_base = 0x400000;
+    e.image_size = 0x2000;
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(1, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "synthetic", &st) catch ex {
+        x64.ir.release(&b);
+        return err(2, "lift must succeed when only unreachable code is unsupported");
+    };
+    bool has_start = strstr(b.p, "@x64_0000000000401000__start") != 0;
+    bool has_helper = strstr(b.p, "@x64_0000000000401020_helper") != 0;
+    bool has_call = strstr(b.p, "call ptr @x64_addr(i64 ") != 0;
+    bool has_w8 = strstr(b.p, ", i64 8)") != 0;
+    bool has_dead = strstr(b.p, "dead") != 0;
+    bool has_dead_addr = strstr(b.p, "401100") != 0;
+    x64.ir.release(&b);
+    if (!has_start)
+        return err(3, "the reachable entry must be emitted");
+    if (!has_helper)
+        return err(4, "the directly called helper must be emitted");
+    if (!has_call || !has_w8)
+        return err(5, "push/pop must call @x64_addr with width 8");
+    if (has_dead)
+        return err(6, "an unreachable function must not be emitted by name");
+    if (has_dead_addr)
+        return err(7, "an unreachable function must not be decoded or emitted");
+    if (st.functions != 2)
+        return err(8, "discovery must count the two reachable functions once");
+    if (st.instructions != 5)
+        return err(9, "discovery must count each decoded instruction exactly once");
+    return 0;
+}
+
+/* One fabricated static ET_EXEC with an R_X86_64_IRELATIVE, the uya-agent
+ * shape:
+ *
+ *   0x401000  _start:  call 0x401300 ; ret
+ *   0x401020  pick:    ret                        (the resolver)
+ *   0x401300  stub:    ff 25 fa 0c 00 00          jmp *[0x402000]
+ *   0x402000  the relocation's r_offset; the addend is 0x401020
+ *
+ * There is no PT_DYNAMIC, no JUMP_SLOT and nothing in the image writes the
+ * slot, so the old driver failed at the stub. The lift must accept the slot,
+ * seed pick before the reachable-set walk, keep the slot out of the data-reloc
+ * table and lower the call to an indirect dispatch through the slot. */
+test "静态 IRELATIVE：接纳 IFUNC 槽、先提升 resolver、调用改为间接分派" {
+    u8 raw[2048] = {0};
+    raw[0x100] = 0xe8;                 /* _start: call 0x401300 */
+    raw[0x101] = 0xfb;
+    raw[0x102] = 0x02;
+    raw[0x103] = 0x00;
+    raw[0x104] = 0x00;
+    raw[0x105] = 0xc3;                 /* ret */
+    raw[0x120] = 0xc3;                 /* pick: ret */
+    raw[0x400] = 0xff;                 /* jmp *[rip+0xcfa] -> 0x402000 */
+    raw[0x401] = 0x25;
+    raw[0x402] = 0xfa;
+    raw[0x403] = 0x0c;
+    raw[0x404] = 0x00;
+    raw[0x405] = 0x00;
+    Section secs[2] = {0};
+    secs[0].name = ".text";
+    secs[0].type = 1;
+    secs[0].flags = 6;
+    secs[0].addr = 0x401000;
+    secs[0].off = 0x100;
+    secs[0].size = 0x400;
+    secs[1].name = ".plt";
+    secs[1].type = 1;
+    secs[1].flags = 6;
+    secs[1].addr = 0x401300;
+    secs[1].off = 0x400;               /* vaddr_to_file is segment-based */
+    secs[1].size = 16;
+    Segment seg = {0};
+    seg.type = 1;
+    seg.vaddr = 0x401000;
+    seg.off = 0x100;
+    seg.filesz = 0x400;
+    seg.memsz = 0x400;
+    Symbol syms[2] = {0};
+    syms[0].name = "_start";
+    syms[0].type = x64.elf.STT_FUNC;
+    syms[0].value = 0x401000;
+    syms[0].size = 8;
+    syms[1].name = "pick";
+    syms[1].type = x64.elf.STT_FUNC;
+    syms[1].value = 0x401020;
+    syms[1].size = 1;
+    Reloc rel = {0};
+    rel.offset = 0x402000;             /* the GOT slot */
+    rel.type = (u32)x64.elf.IRELATIVE;
+    rel.addend = 0x401020;             /* the resolver */
+    Elf e = {0};
+    e.raw = raw;
+    e.raw_len = sizeof(raw);
+    e.type = 2;
+    e.entry = 0x401000;
+    e.segs = &seg;
+    e.nseg = 1;
+    e.secs = secs;
+    e.nsec = 2;
+    e.syms = syms;
+    e.nsym = 2;
+    e.relocs = &rel;
+    e.nreloc = 1;
+    e.image_base = 0x400000;
+    e.image_size = 0x4000;
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(1, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "synthetic-ifunc", &st) catch ex {
+        x64.ir.release(&b);
+        return err(2, ex.msg);
+    };
+    bool has_slot = strstr(b.p, "@x64_ifunc_slot = private constant [1 x i64] [i64 4202496]") != 0;
+    bool has_res = strstr(b.p, "@x64_ifunc_resolver = private constant [1 x i64] [i64 4198432]") != 0;
+    bool has_apply = strstr(b.p, "define void @x64_apply_ifuncs()") != 0;
+    bool has_order = strstr(b.p, "call void @x64_apply_ifuncs()") != 0;
+    bool has_resolver = strstr(b.p, "@x64_0000000000401020_pick") != 0;
+    bool has_alias = strstr(b.p,
+        "define internal void @x64_plt_0000000000401300(ptr %st)") != 0;
+    bool no_rows = strstr(b.p, "@x64_reloc_addr") == 0;
+    bool ind = strstr(b.p, "load volatile i64, ptr") != 0
+               && strstr(b.p, "call void @__x64_call(i64 ") != 0;
+    x64.ir.release(&b);
+    if (!has_slot || !has_res)
+        return err(3, "the slot and resolver tables must record 0x402000 and 0x401020");
+    if (!has_apply || !has_order)
+        return err(4, "@_start must call @x64_apply_ifuncs");
+    if (!has_resolver)
+        return err(5, "the resolver must be part of the reachable set");
+    if (!no_rows)
+        return err(6, "an IRELATIVE slot must not become a data-reloc row");
+    if (!ind)
+        return err(7, "a call through an IFUNC slot must dispatch the loaded value");
+    if (st.ifuncs != 1)
+        return err(8, "stats must count the one IFUNC slot");
+    if (st.relocs != 0)
+        return err(9, "the slot must not be counted as a data relocation");
+    if (st.functions != 2)
+        return err(10, "the entry and the resolver are the only functions");
+    if (!has_alias)
+        return err(11, "the IRELATIVE .plt stub must become a dispatcher alias");
+    return 0;
+}
+
+/* uya-agent reaches an IFUNC through a tail jump: __memcpy_chk+0x9 is
+ * `jmp 0x401018`, a .plt stub whose GOT slot has R_X86_64_IRELATIVE. The
+ * pre-scan records FX_SLOT for that slot exactly as it does for a call, and
+ * x64.lower already lowers the kind to "load the slot + @__x64_call" plus the
+ * `ret void` tail. The fixture proves the whole path: the bridge is reachable
+ * from _start, so no --lift-all is needed, and its body must be the slot
+ * dispatch, never a direct call to the resolver or to an implementation. */
+test "ifunc_tail 夹具：tail jmp 经 IFUNC 槽降低为读槽 + 分派 + ret" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/ifunc_tail") catch ex {
+        return err(1, "cannot load build/fixtures/ifunc_tail (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 32768) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/ifunc_tail", &st) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, ex.msg);
+    };
+    bool has_slot = strstr(b.p, "@x64_ifunc_slot = private constant [1 x i64]") != 0;
+    bool has_res = strstr(b.p, "@x64_ifunc_resolver = private constant [1 x i64]") != 0;
+    bool has_apply = strstr(b.p, "call void @x64_apply_ifuncs()") != 0;
+    Symbol *br = x64.elf.find_symbol(&e, "pick_via_tail");
+    bool tail = 0;
+    bool direct = 0;
+    bool lifted = 0;
+    if (br != 0) {
+        char fn[MAX_NAME] = {0};
+        x64.machine.func_ir_name(fn, MAX_NAME, 0, 1, br->value, "pick_via_tail");
+        char def[2 * MAX_NAME] = {0};
+        snprintf(def, sizeof(def), "define internal void @%s(ptr %%st) {", fn);
+        const char *body = strstr(b.p, def);
+        if (body != 0) {
+            lifted = 1;
+            /* Cut the body at its closing brace so the checks cannot see a
+             * neighbouring function. */
+            const char *end = strstr(body, "\n}");
+            if (end != 0) {
+                const char *a = strstr(body, "load volatile i64, ptr");
+                const char *c = strstr(body, "call void @__x64_call(i64 ");
+                const char *r = strstr(body, "ret void");
+                const char *d = strstr(body, "call void @x64_");
+                tail = a != 0 && a < end && c != 0 && c < end && r != 0 && r < end;
+                direct = d != 0 && d < end;
+            }
+        }
+    }
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!has_slot || !has_res || !has_apply)
+        return err(4, "the IFUNC slot/resolver and @x64_apply_ifuncs must be emitted");
+    if (br == 0 || !lifted)
+        return err(5, "the reachable tail bridge pick_via_tail must be lifted");
+    if (direct)
+        return err(6, "the tail jump must not become a direct call");
+    if (!tail)
+        return err(7, "the tail jump must load the slot, dispatch it and ret void");
+    /* The resolver names both implementations it can return (`mov $impl`
+     * in this non-PIE fixture), so the reachable set is the entry, the
+     * bridge, the resolver and the two seeded IFUNC candidates. */
+    if (st.functions != 5)
+        return err(8, "the entry, the bridge, the resolver and the two IFUNC "
+                      "candidates are the five functions");
+    return 0;
+}
+
+/* Run lf_mark_leaders once and report whether it failed, with the id and text
+ * copied out. The catch body must end in a return, so the probe is a helper
+ * instead of an inline catch that only assigns flags. */
+static bool lf_test_mark_fail(Prog *p, LiftMod *m, Func *f, int *id,
+                              char *msg, usize cap)
+{
+    lf_mark_leaders(p, m, f) catch ex {
+        *id = ex.id;
+        snprintf(msg, cap, "%s", ex.msg == 0 ? "" : ex.msg);
+        return 1;
+    };
+    return 0;
+}
+
+/* The tail-jump whitelist is what rejected 0x876aa9: the pre-scan records
+ * FX_SLOT for the IFUNC .plt stub, and only FX_FUNC/FX_RT used to pass. Drive
+ * lf_mark_leaders with one out-of-function tail jump and flip its fixup kind,
+ * so FX_SLOT's acceptance and the unchanged hard error for every other kind
+ * are pinned without depending on a toolchain. */
+test "tail jmp 白名单：接受 IFUNC 槽，未知 fixup 种类仍是硬错误" {
+    Insn ins = {0};
+    ins.addr = 0x401000;
+    ins.len = 5;
+    ins.mnem = M_JMP;
+    ins.dst.kind = K_REL;
+    ins.dst.disp = 0x402000;    /* outside this one-instruction function */
+    ins.fixup = 0;
+    bool leaders[1] = {0};
+    Fixup fx = {0};
+    Lifter l = {0};
+    l.insns = &ins;
+    l.ninsn = 1;
+    l.leaders = leaders;
+    l.fixups = &fx;
+    l.nfixup = 1;
+    l.insn_cap = 1;
+    Prog p = {0};
+    p.l = &l;
+    LiftMod m = {0};
+    Func f = {0};
+    f.addr = 0x401000;
+    f.size = 5;
+
+    /* An unsupported kind must stay the same hard error with the same text. */
+    fx.kind = x64.machine.FX_ABS;
+    int eid = 0;
+    char msg[256] = {0};
+    bool rejected = lf_test_mark_fail(&p, &m, &f, &eid, msg, sizeof(msg));
+    if (!rejected || eid != (int)x64.machine.TARGET)
+        return err(1, "an FX_ABS tail jump must stay a TARGET error");
+    if (strstr(msg, "tail jump target is not a lifted function entry") == 0)
+        return err(2, "the tail-jump diagnostic must stay unchanged");
+
+    /* A value outside enum FixupKind is never accepted either. */
+    fx.kind = 200;
+    rejected = lf_test_mark_fail(&p, &m, &f, &eid, msg, sizeof(msg));
+    if (!rejected)
+        return err(3, "an unknown fixup kind must stay a hard error");
+    if (leaders[0] != 1)
+        return err(4, "the first instruction is always a leader");
+
+    /* FX_SLOT names the GOT slot @x64_apply_ifuncs fills; that is the one new
+     * accepted kind, and it marks no target instruction as a leader. */
+    fx.kind = x64.machine.FX_SLOT;
+    fx.value = 0x402000;
+    rejected = lf_test_mark_fail(&p, &m, &f, &eid, msg, sizeof(msg));
+    if (rejected)
+        return err(5, "an FX_SLOT tail jump must be accepted");
+    if (leaders[0] != 1)
+        return err(6, "the FX_SLOT slot address is not an instruction leader");
+    return 0;
+}
+
+/* ---- dispatcher shape ----------------------------------------------------
+ *
+ * @__x64_call is a table plus one binary search, never a switch: a
+ * whole-program lift has ~216k indirect targets, and one switch case per target
+ * made that function a 216k-block CFG that clang could not compile in
+ * reasonable time. These helpers read the emitted text back the way a user
+ * would and assert the invariant the search depends on -- a strictly ascending
+ * address table, a function and a kind row per address, and a reason-4 trap
+ * for anything the table does not name. */
+
+/* Why lf_test_dispatch_shape objected, for the failing test's err(). */
+static char lf_shape_msg[256];
+
+/* One decimal integer at `p`. Returns the number of bytes consumed (0 when
+ * there is no digit) and the value in `*out`. */
+static u32 lf_test_dec(const char *p, u64 *out)
+{
+    u64 v = 0;
+    u32 k = 0;
+    while (p[k] >= '0' && p[k] <= '9') {
+        v = v * 10 + (u64)(p[k] - '0');
+        k++;
+    }
+    if (k == 0)
+        return 0;
+    *out = v;
+    return k;
+}
+
+/* `needle` inside the first `len` bytes of `hay`, or 0. strstr cannot be used
+ * on a function body that the IR buffer continues past, and a hit outside the
+ * body would be a wrong answer. */
+static bool lf_test_has(const char *hay, u32 len, const char *needle)
+{
+    u32 nl = (u32)strlen(needle);
+    u32 i = 0;
+    while (nl != 0 && i + nl <= len) {
+        u32 k = 0;
+        while (k < nl && hay[i + k] == needle[k])
+            k++;
+        if (k == nl)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* The element list of `@<name> = private constant [`, or NULL. `*n` gets the
+ * declared row count and the return value points at the first row. */
+static const char *lf_test_table(const char *ir, const char *name, u32 *n)
+{
+    char head[160] = {0};
+    snprintf(head, sizeof(head), "@%s = private constant [", name);
+    const char *p = strstr(ir, head);
+    if (p == 0)
+        return 0;
+    p += strlen(head);
+    u64 cnt = 0;
+    u32 used = lf_test_dec(p, &cnt);
+    if (used == 0)
+        return 0;
+    p += used;
+    /* " x <type>] [" -- the emitter writes the count, the type and the list
+     * opener, so the first "] [" after the count opens the rows. */
+    const char *open = strstr(p, "] [");
+    if (open == 0)
+        return 0;
+    *n = (u32)cnt;
+    p = open + 3;
+    if (*p == '\n')
+        p++;
+    return p;
+}
+
+/* One leading-`tag` row: the number after the tag is written to `*addr` and
+ * the return value is the text after the row's newline, or NULL. The rows the
+ * emitter writes are "    i64 <n>", "    ptr @x64_<name>" and "    i8 <k>",
+ * each with an optional trailing comma. */
+static const char *lf_test_row(const char *p, u64 *addr, const char *tag)
+{
+    u32 tl = (u32)strlen(tag);
+    u32 k = 0;
+    while (k < tl) {
+        if (p[k] != tag[k])
+            return 0;
+        k++;
+    }
+    p += tl;
+    u32 used = lf_test_dec(p, addr);
+    if (used == 0)
+        return 0;
+    p += used;
+    if (*p == ',')
+        p++;
+    if (*p != '\n')
+        return 0;
+    return p + 1;
+}
+
+/* Every row of the address table; `*sorted` reports whether each address is
+ * strictly greater than the one before it. Returns the text after the last row,
+ * or NULL when a row is malformed or the count does not match. */
+static const char *lf_test_scan_addrs(const char *list, u32 n, bool *sorted)
+{
+    const char *p = list;
+    u64 prev = 0;
+    bool asc = 1;
+    u32 i = 0;
+    while (i < n) {
+        u64 a = 0;
+        p = lf_test_row(p, &a, "    i64 ");
+        if (p == 0)
+            return 0;
+        if (i != 0 && a <= prev)
+            asc = 0;
+        prev = a;
+        i++;
+    }
+    *sorted = asc;
+    return p;
+}
+
+/* Whether `addr` is one of the dispatcher's addresses. */
+static bool lf_test_dispatch_has(const char *ir, u64 addr)
+{
+    u32 n = 0;
+    const char *p = lf_test_table(ir, "x64_dispatch_addr", &n);
+    if (p == 0)
+        return 0;
+    u32 i = 0;
+    while (i < n) {
+        u64 a = 0;
+        p = lf_test_row(p, &a, "    i64 ");
+        if (p == 0)
+            return 0;
+        if (a == addr)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* The text of one function body (from its `define` line through the closing
+ * `}`), or NULL. `*len` is the body length. */
+static const char *lf_test_body(const char *ir, const char *define, u32 *len)
+{
+    const char *p = strstr(ir, define);
+    if (p == 0)
+        return 0;
+    const char *end = strstr(p, "\n}\n");
+    if (end == 0)
+        return 0;
+    *len = (u32)(end - p) + 3;
+    return p;
+}
+
+/* 0 when the dispatcher has the documented shape, else 1 with lf_shape_msg
+ * naming the first thing that is wrong. `ncases` is the --stats row count, so a
+ * table that disagrees with the reported dispatcher size is caught too. */
+static u32 lf_test_dispatch_shape(const char *ir, u64 ncases)
+{
+    u32 na = 0;
+    const char *a = lf_test_table(ir, "x64_dispatch_addr", &na);
+    if (a == 0) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "the IR has no @x64_dispatch_addr table");
+        return 1;
+    }
+    if ((u64)na != ncases) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "@x64_dispatch_addr declares %u rows, --stats says %llu",
+                 (unsigned)na, (unsigned long long)ncases);
+        return 1;
+    }
+    bool sorted = 0;
+    if (lf_test_scan_addrs(a, na, &sorted) == 0) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "an @x64_dispatch_addr row is not \"    i64 <addr>[,\"");
+        return 1;
+    }
+    if (!sorted) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "@x64_dispatch_addr is not strictly ascending: the binary "
+                 "search would miss targets");
+        return 1;
+    }
+    u32 nf = 0;
+    const char *f = lf_test_table(ir, "x64_dispatch_fn", &nf);
+    if (f == 0 || nf != na) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "@x64_dispatch_fn is missing or has %u rows for %u addresses",
+                 (unsigned)nf, (unsigned)na);
+        return 1;
+    }
+    u32 i = 0;
+    while (i < na) {
+        u64 v = 0;
+        f = lf_test_row(f, &v, "    ptr @x64_");
+        if (f == 0) {
+            snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                     "@x64_dispatch_fn row %u does not name a lifted function",
+                     (unsigned)i);
+            return 1;
+        }
+        i++;
+    }
+    u32 nk = 0;
+    const char *k = lf_test_table(ir, "x64_dispatch_kind", &nk);
+    if (k == 0 || nk != na) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "@x64_dispatch_kind is missing or has %u rows for %u addresses",
+                 (unsigned)nk, (unsigned)na);
+        return 1;
+    }
+    i = 0;
+    while (i < na) {
+        u64 v = 0;
+        k = lf_test_row(k, &v, "    i8 ");
+        if (k == 0 || v > 1) {
+            snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                     "@x64_dispatch_kind row %u is not 0 or 1", (unsigned)i);
+            return 1;
+        }
+        i++;
+    }
+    /* The lookup itself: no switch (the whole point of the table), the table is
+     * what is searched, and a miss is still the frozen reason-4 trap. */
+    u32 blen = 0;
+    const char *body = lf_test_body(ir, "define void @__x64_call(i64 %target, ptr %st) {",
+                                    &blen);
+    if (body == 0) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "the IR has no @__x64_call(i64, ptr) definition");
+        return 1;
+    }
+    bool has_switch = lf_test_has(body, blen, "switch i64");
+    bool has_cases = lf_test_has(body, blen, "label %c");
+    bool has_search = lf_test_has(body, blen, "@x64_dispatch_addr")
+        && lf_test_has(body, blen, "@x64_dispatch_fn")
+        && lf_test_has(body, blen, "phi i64");
+    bool has_trap = lf_test_has(body, blen,
+                                "  call void @__x64_trap(i64 %target, i64 4)\n"
+                                "  unreachable\n");
+    if (has_switch || has_cases) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "@__x64_call still contains a switch or per-case labels");
+        return 1;
+    }
+    if (!has_search) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "@__x64_call does not binary-search @x64_dispatch_addr");
+        return 1;
+    }
+    if (!has_trap) {
+        snprintf(lf_shape_msg, sizeof(lf_shape_msg),
+                 "an unknown target is not the reason-4 trap");
+        return 1;
+    }
+    return 0;
+}
+
+/* The dispatcher on a real lift: every dispatched address is a row, the
+ * addresses ascend, and @__x64_call is the search above, not a switch. hello is
+ * the smallest input with a real dispatcher, so this runs anywhere. */
+test "dispatcher：@__x64_call 是排序去重的分派表与二分查找，未知目标是 reason-4" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/hello") catch ex {
+        return err(1, "cannot load build/fixtures/hello (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/hello", &st) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "lift failed on the hello fixture");
+    };
+    u32 bad = lf_test_dispatch_shape(b.p, st.dispatcher);
+    /* The fixture's one dispatcher case is _start, so the table must name it. */
+    bool has_start = lf_test_dispatch_has(b.p, 0x401000);
+    bool no_zero = !lf_test_dispatch_has(b.p, 0);
+    u32 disp = (u32)st.dispatcher;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (disp != 1)
+        return err(4, "hello must dispatch exactly one address");
+    if (bad != 0)
+        return err(5, lf_shape_msg);
+    if (!has_start)
+        return err(6, "the dispatcher table must contain _start at 0x401000");
+    if (!no_zero)
+        return err(7, "the dispatcher table must not contain address 0");
+    return 0;
+}
+
+/* Two fabricated ET_DYN modules: module 0 is `_start` (a bare `ret`), module 1
+ * is a preloaded DSO exporting one sized `add`. No relocation is needed to
+ * exercise the M2-4 paths: the naming, the metadata, the export table and the
+ * dispatcher all key off the module graph. */
+test "多模块：命名、元数据、导出表与 dispatcher" {
+    u8 raw0[512] = {0};
+    raw0[0x100] = 0xc3;                /* _start: ret */
+    u8 raw1[512] = {0};
+    raw1[0x100] = 0x48;                /* add: mov rax, rdi */
+    raw1[0x101] = 0x89;
+    raw1[0x102] = 0xf8;
+    raw1[0x103] = 0xc3;                /* ret */
+    Section text0 = {0};
+    text0.name = ".text";
+    text0.type = 1;
+    text0.flags = 6;
+    text0.addr = 0x1000;
+    text0.off = 0x100;
+    text0.size = 0x100;
+    Segment seg0 = {0};
+    seg0.type = 1;
+    seg0.flags = 5;
+    seg0.vaddr = 0x1000;
+    seg0.off = 0x100;
+    seg0.filesz = 0x100;
+    seg0.memsz = 0x100;
+    Symbol syms0[1] = {0};
+    syms0[0].name = "_start";
+    syms0[0].type = x64.elf.STT_FUNC;
+    syms0[0].value = 0x1000;
+    syms0[0].size = 1;
+    syms0[0].shndx = 1;
+    Elf e0 = {0};
+    e0.raw = raw0;
+    e0.raw_len = sizeof(raw0);
+    e0.type = 3;
+    e0.entry = 0x1000;
+    e0.segs = &seg0;
+    e0.nseg = 1;
+    e0.secs = &text0;
+    e0.nsec = 1;
+    e0.syms = syms0;
+    e0.nsym = 1;
+    e0.image_base = 0;
+    e0.image_size = 0x2000;
+    Section text1 = {0};
+    text1.name = ".text";
+    text1.type = 1;
+    text1.flags = 6;
+    text1.addr = 0x1000;
+    text1.off = 0x100;
+    text1.size = 0x100;
+    Segment seg1 = {0};
+    seg1.type = 1;
+    seg1.flags = 5;
+    seg1.vaddr = 0x1000;
+    seg1.off = 0x100;
+    seg1.filesz = 0x100;
+    seg1.memsz = 0x100;
+    Symbol syms1[1] = {0};
+    syms1[0].name = "add";
+    syms1[0].type = x64.elf.STT_FUNC;
+    syms1[0].bind = 1;
+    syms1[0].value = 0x1000;
+    syms1[0].size = 4;
+    syms1[0].shndx = 1;
+    Elf e1 = {0};
+    e1.raw = raw1;
+    e1.raw_len = sizeof(raw1);
+    e1.type = 3;
+    e1.entry = 0x1000;
+    e1.segs = &seg1;
+    e1.nseg = 1;
+    e1.secs = &text1;
+    e1.nsec = 1;
+    e1.syms = syms1;
+    e1.nsym = 1;
+    e1.dynsyms = syms1;
+    e1.ndynsym = 1;
+    e1.image_base = 0;
+    e1.image_size = 0x2000;
+    Linker lk = {0};
+    x64.link.link_init(&lk);
+    u32 id0 = x64.link.link_add_input(&lk, &e0, "main", 0) catch ex {
+        return err(1, "adding the main module must succeed");
+    };
+    u32 id1 = x64.link.link_add_input(&lk, &e1, "libx.so", 1) catch ex {
+        return err(2, "adding the DSO must succeed");
+    };
+    if (id0 != 0 || id1 != 1)
+        return err(3, "input order must decide the module ids");
+    x64.link.link_assign_bases(&lk) catch ex {
+        return err(4, "base assignment must succeed");
+    };
+    x64.link.link_build_scope(&lk) catch ex {
+        return err(5, "scope building must succeed");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(6, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift_program(&lk, &b, "main", 0, &st) catch ex {
+        x64.ir.release(&b);
+        return err(7, "lift_program must accept the two-module program");
+    };
+    u64 base0 = (u64)MODULE_BASE;
+    u64 base1 = (u64)MODULE_BASE + (u64)MODULE_SLOT;
+    u64 start_abs = base0 + 0x1000;
+    u64 add_abs = base1 + 0x1000;
+    char modbase[128] = {0};
+    snprintf(modbase, sizeof(modbase),
+             "@x64_mod_base = global [2 x i64] [i64 %llu, i64 %llu], align 8",
+             (unsigned long long)base0, (unsigned long long)base1);
+    /* The dispatcher is a table, so the DSO function is a row of
+     * @x64_dispatch_addr and its owning function a row of @x64_dispatch_fn. */
+    char dispatch[128] = {0};
+    snprintf(dispatch, sizeof(dispatch), "    i64 %llu",
+             (unsigned long long)add_abs);
+    char diagaddr[192] = {0};
+    snprintf(diagaddr, sizeof(diagaddr),
+             "@x64_diag_fn_addr = global [2 x i64] [i64 %llu, i64 %llu], align 8",
+             (unsigned long long)start_abs, (unsigned long long)add_abs);
+    bool has_count = strstr(b.p, "@x64_mod_count = global i64 2, align 8") != 0;
+    bool has_names = strstr(b.p,
+        "@x64_mod_names = global [2 x ptr] [ptr @x64_mod_name_0, ptr @x64_mod_name_1]") != 0;
+    bool has_bases = strstr(b.p, modbase) != 0;
+    bool has_preload = strstr(b.p,
+        "@x64_mod_preload = global [2 x i64] [i64 0, i64 1], align 8") != 0;
+    bool has_window = strstr(b.p, "ptr @x64_mod_1,") != 0;
+    bool has_syms = strstr(b.p, "@x64_sym_count = global i64 1, align 8") != 0
+        && strstr(b.p, "@x64_sym_kind = global [1 x i64] [i64 1], align 8") != 0;
+    bool has_m0 = strstr(b.p, "@x64_m0_0000000010001000__start(ptr %st)") != 0;
+    bool has_m1 = strstr(b.p, "@x64_m1_0000000011001000_add(ptr %st)") != 0;
+    bool has_switch = strstr(b.p, dispatch) != 0
+        && lf_test_dispatch_has(b.p, add_abs)
+        && strstr(b.p, "    ptr @x64_m1_") != 0;
+    /* The M3 diagnostic table follows module id then function address, so it
+     * is _start (module 0) and then add (module 1), and the program probe is
+     * present exactly as in the single-module path. */
+    bool has_diag = strstr(b.p, "@x64_diag_fn_count = global i64 2, align 8") != 0
+        && strstr(b.p, diagaddr) != 0
+        && strstr(b.p,
+                  "@x64_diag_fn_name = global [2 x ptr] "
+                  "[ptr @x64_diag_name_0, ptr @x64_diag_name_1], align 8") != 0
+        && strstr(b.p, "@x64_diag_name_1 = private unnamed_addr constant [4 x i8] "
+                       "c\"\\61\\64\\64\\00\"") != 0
+        && strstr(b.p,
+                  "define i64 @x64_program_abi() {\nentry:\n  ret i64 3\n}") != 0;
+    x64.ir.release(&b);
+    x64.link.link_release(&lk);
+    if (!has_count)
+        return err(8, "two modules must report @x64_mod_count = 2");
+    if (!has_names)
+        return err(9, "the module-name table must have one entry per module");
+    if (!has_bases)
+        return err(10, "the module bases must follow the module-slot layout");
+    if (!has_preload)
+        return err(11, "a preloaded DSO must be marked in @x64_mod_preload");
+    if (!has_window)
+        return err(12, "@x64_addr must include the DSO window");
+    if (!has_syms)
+        return err(13, "the exported sized function must reach the export table");
+    if (!has_m0)
+        return err(14, "single-module ids must keep the M1 name spelling");
+    if (!has_m1)
+        return err(15, "a DSO function must carry its module id in the IR name");
+    if (!has_switch)
+        return err(16, "the dispatcher table must name the DSO function address");
+    if (!has_diag)
+        return err(17, "both modules must reach the M3 diagnostic table and ABI probe");
+    if (st.modules != 2)
+        return err(18, "the stats must report two modules");
+    if (st.functions != 2)
+        return err(19, "both modules' seeded functions must be lifted");
+    if (st.exports != 1)
+        return err(20, "only the DSO's exported function is exported");
+    if (st.dispatcher != 2)
+        return err(21, "the dispatcher must have one case per lifted function");
+    return 0;
+}
+
+test "错误码段跨模块不重叠，且模块内序号连续" {
+    int elf_io = (int)x64.elf.IO;
+    int elf_trunc = (int)x64.elf.TRUNCATED;
+    int dec_trunc = (int)x64.decode.TRUNCATED;
+    int ir_oom = (int)x64.ir.OOM;
+    int mach_oom = (int)x64.machine.OOM;
+    int mach_bad = (int)x64.machine.BAD_SYM;
+    if (elf_trunc != elf_io + 1)
+        return err(1, "ordinals inside one module must stay consecutive");
+    if (mach_bad != mach_oom + 11)
+        return err(2, "x64.machine ordinals shifted: append new codes at the end");
+    if (elf_io == dec_trunc || elf_io == ir_oom || dec_trunc == mach_oom)
+        return err(3, "two modules must never share an error id");
+    /* OK is the only id that may be zero: err(0) would look like success. */
+    if (x64.elf.OK != 0 || x64.decode.OK != 0 || x64.ir.OK != 0 || x64.machine.OK != 0)
+        return err(4, "every module's OK must be zero");
+    if (elf_io == 0 || mach_oom == 0 || dec_trunc == 0)
+        return err(5, "error ids must not be zero");
+    return 0;
+}
+
+/* A fabricated ET_DYN with DT_INIT/DT_FINI and one RELATIVE-relocated entry in
+ * each array. The constructor must run before the init_array entry and the
+ * destructor after the reversed fini_array; the driver has to seed all four
+ * targets before the reachable-set walk. */
+test "init/fini：DT_INIT 与 init_array 的展开顺序" {
+    u8 raw[0x1400] = {0};
+    raw[0x100] = 0xc3;                 /* _start: ret */
+    raw[0x110] = 0xc3;                 /* ctor: ret */
+    raw[0x120] = 0xc3;                 /* dtor: ret */
+    Section text = {0};
+    text.name = ".text";
+    text.type = 1;
+    text.flags = 6;
+    text.addr = 0x1000;
+    text.off = 0x100;
+    text.size = 0x100;
+    Section data = {0};
+    data.name = ".data";
+    data.type = 1;
+    data.flags = 3;
+    data.addr = 0x3000;
+    data.off = 0x300;
+    data.size = 0x1000;
+    Segment segs[2] = {0};
+    segs[0].type = 1;
+    segs[0].flags = 5;
+    segs[0].vaddr = 0x1000;
+    segs[0].off = 0x100;
+    segs[0].filesz = 0x100;
+    segs[0].memsz = 0x100;
+    segs[1].type = 1;
+    segs[1].flags = 6;
+    segs[1].vaddr = 0x3000;
+    segs[1].off = 0x300;
+    segs[1].filesz = 0x1000;
+    segs[1].memsz = 0x1000;
+    Symbol syms[3] = {0};
+    syms[0].name = "_start";
+    syms[0].type = x64.elf.STT_FUNC;
+    syms[0].value = 0x1000;
+    syms[0].size = 1;
+    syms[1].name = "ctor";
+    syms[1].type = x64.elf.STT_FUNC;
+    syms[1].value = 0x1010;
+    syms[1].size = 1;
+    syms[2].name = "dtor";
+    syms[2].type = x64.elf.STT_FUNC;
+    syms[2].value = 0x1020;
+    syms[2].size = 1;
+    Reloc rel[2] = {0};
+    rel[0].offset = 0x3e00;
+    rel[0].type = 8;                   /* R_X86_64_RELATIVE */
+    rel[0].addend = 0x1010;
+    rel[1].offset = 0x3e08;
+    rel[1].type = 8;
+    rel[1].addend = 0x1020;
+    Elf e = {0};
+    e.raw = raw;
+    e.raw_len = sizeof(raw);
+    e.type = 3;
+    e.entry = 0x1000;
+    e.segs = segs;
+    e.nseg = 2;
+    e.secs = &text;
+    e.nsec = 1;
+    e.syms = syms;
+    e.nsym = 3;
+    e.relocs = rel;
+    e.nreloc = 2;
+    e.has_dyn = 1;
+    e.dyn.init = 0x1010;
+    e.dyn.fini = 0x1020;
+    e.dyn.init_array = 0x3e00;
+    e.dyn.init_arraysz = 8;
+    e.dyn.fini_array = 0x3e08;
+    e.dyn.fini_arraysz = 8;
+    e.image_base = 0;
+    e.image_size = 0x4000;
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(1, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "initfini", &st) catch ex {
+        x64.ir.release(&b);
+        return err(2, "lift failed on the fabricated init/fini module");
+    };
+    bool has_init_mod = strstr(b.p, "define void @x64_init_module(i64 %mod)") != 0
+        && strstr(b.p, "i64 0, label %init0") != 0;
+    bool has_fini_mod = strstr(b.p, "define void @x64_fini_module(i64 %mod)") != 0
+        && strstr(b.p, "i64 0, label %fini0") != 0;
+    bool has_init_prog = strstr(b.p, "call void @x64_init_module(i64 0)") != 0;
+    bool has_fini_prog = strstr(b.p, "call void @x64_fini_module(i64 0)") != 0;
+    const char *ctor = "call void @x64_0000000010001010_ctor(ptr %st)";
+    const char *dtor = "call void @x64_0000000010001020_dtor(ptr %st)";
+    u32 nctor = 0;
+    u32 ndtor = 0;
+    const char *q = b.p;
+    while ((q = strstr(q, ctor)) != 0) {
+        nctor++;
+        q++;
+    }
+    q = b.p;
+    while ((q = strstr(q, dtor)) != 0) {
+        ndtor++;
+        q++;
+    }
+    char cname[MAX_NAME] = {0};
+    char dname[MAX_NAME] = {0};
+    x64.machine.func_ir_name(cname, MAX_NAME, 0, 1, 0x10001010, "ctor");
+    x64.machine.func_ir_name(dname, MAX_NAME, 0, 1, 0x10001020, "dtor");
+    char cdef[2 * MAX_NAME] = {0};
+    char ddef[2 * MAX_NAME] = {0};
+    char cpair[3 * MAX_NAME] = {0};
+    char dpair[3 * MAX_NAME] = {0};
+    snprintf(cdef, sizeof(cdef), "define internal void @%s(ptr %%st) {", cname);
+    snprintf(ddef, sizeof(ddef), "define internal void @%s(ptr %%st) {", dname);
+    snprintf(cpair, sizeof(cpair), "  call void @%s(ptr %%st)\n  call void @%s(ptr %%st)",
+             cname, cname);
+    snprintf(dpair, sizeof(dpair), "  call void @%s(ptr %%st)\n  call void @%s(ptr %%st)",
+             dname, dname);
+    bool has_defs = strstr(b.p, cdef) != 0 && strstr(b.p, ddef) != 0;
+    bool has_cpair = strstr(b.p, cpair) != 0;
+    bool has_dpair = strstr(b.p, dpair) != 0;
+    x64.ir.release(&b);
+    if (!has_defs)
+        return err(3, "the DT_INIT/DT_FINI targets must be lifted");
+    if (!has_init_mod || !has_fini_mod)
+        return err(4, "both module hooks must switch on the module id");
+    if (!has_init_prog || !has_fini_prog)
+        return err(5, "@x64_init_program/@x64_fini_program must call the right hook");
+    if (!has_cpair)
+        return err(6, "DT_INIT must run immediately before the init_array entry");
+    if (!has_dpair)
+        return err(7, "the fini_array entry must run immediately before DT_FINI");
+    if (st.functions != 3)
+        return err(8, "the entry, constructor and destructor are the three functions");
+    if (st.init_null != 0)
+        return err(9, "no init_array slot is zero here");
+    if (st.dispatcher != 3)
+        return err(10, "the dispatcher must cover the seeded init/fini entries");
+    return 0;
+}
+
+/* The classification is the only thing that brings an unsupported relocation
+ * to x64.link before decoding, so both sides are pinned: every TLS/IFUNC
+ * spelling must match, and the supported sample must fall through untouched. */
+/* IRELATIVE used to be rejected here with TLS. It is not a reason to refuse an
+ * image any more: lf_collect_ifuncs consumes it, seeds the resolver and leaves
+ * the slot to @x64_apply_ifuncs. TLS is still refused before decoding. */
+test "解码前只拒绝 TLS 重定位，IRELATIVE 归 IFUNC 路径" {
+    if (!lf_reloc_is_unsupported((u32)LR_TLSGD)
+        || !lf_reloc_is_unsupported((u32)LR_TLSLD)
+        || !lf_reloc_is_unsupported((u32)LR_DTPMOD64)
+        || !lf_reloc_is_unsupported((u32)LR_DTPOFF64)
+        || !lf_reloc_is_unsupported((u32)LR_DTPOFF32)
+        || !lf_reloc_is_unsupported((u32)LR_TPOFF64)
+        || !lf_reloc_is_unsupported((u32)LR_TPOFF32)
+        || !lf_reloc_is_unsupported((u32)LR_GOTTPOFF)
+        || !lf_reloc_is_unsupported((u32)LR_GOTPC32_TLSDESC)
+        || !lf_reloc_is_unsupported((u32)LR_TLSDESC)
+        || !lf_reloc_is_unsupported((u32)LR_TLSDESC_CALL))
+        return err(1, "every TLS relocation spelling must be rejected");
+    if (lf_reloc_is_unsupported((u32)LR_IRELATIVE))
+        return err(2, "IRELATIVE must be handled by the IFUNC path, not refused");
+    if (strcmp(lf_reloc_name((u32)LR_IRELATIVE), "R_X86_64_IRELATIVE") != 0)
+        return err(4, "IRELATIVE diagnostics must name the relocation");
+    if (lf_reloc_is_unsupported((u32)LR_64)
+        || lf_reloc_is_unsupported((u32)LR_PC32)
+        || lf_reloc_is_unsupported((u32)LR_PLT32)
+        || lf_reloc_is_unsupported((u32)LR_GLOB_DAT)
+        || lf_reloc_is_unsupported((u32)LR_JUMP_SLOT)
+        || lf_reloc_is_unsupported((u32)LR_RELATIVE)
+        || lf_reloc_is_unsupported((u32)LR_32)
+        || lf_reloc_is_unsupported((u32)LR_32S))
+        return err(3, "supported relocations must not be resolved before decoding");
+    return 0;
+}
+
+/* Lift one fixture that is expected to be refused, and copy the failure text
+ * out before the module-static lf_msg buffer is reused. Returns true when the
+ * lift failed (the expected outcome). The catch blocks end in return, which is
+ * what c6c requires of a fallible helper. */
+static bool lf_lift_failure(Elf *e, const char *path, char *out, usize cap)
+{
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        snprintf(out, cap, "%s", "out of memory");
+        return 0;
+    };
+    x64.lift.lift(e, &b, path, 0) catch ex {
+        snprintf(out, cap, "%s", ex.msg == 0 ? "lift failed" : ex.msg);
+        x64.ir.release(&b);
+        return 1;
+    };
+    x64.ir.release(&b);
+    return 0;
+}
+
+/* docs/m3-design.md §6.5: a decoder error keeps its M1/M2 text byte-identical
+ * ("unsupported opcode at 0x<16hex> [..bytes..]") and only gains " in <sym>",
+ * naming the function whose instruction failed. The badop fixture puts 0x06
+ * at the very start of _start. */
+test "badop：解码错误追加函数符号，前缀与字节保持不变" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/badop") catch ex {
+        return err(1, "cannot load build/fixtures/badop (run tests/run.sh first)");
+    };
+    char msg[512] = {0};
+    bool failed = lf_lift_failure(&e, "build/fixtures/badop", msg, sizeof(msg));
+    x64.elf.release(&e);
+    if (!failed)
+        return err(2, "the badop fixture must be refused");
+    if (strstr(msg, "unsupported opcode at 0x") == 0)
+        return err(3, "the decoder prefix must stay unchanged");
+    if (strstr(msg, "[06]") == 0)
+        return err(4, "the decoder byte list must stay unchanged");
+    if (strstr(msg, " in _start") == 0)
+        return err(5, "the decode error must name the failing function symbol");
+    return 0;
+}
+
+/* The crt puts _fini in its own .fini section with st_size 0, and a tail jump
+ * (or a call) names it as a real entry. The narrow rule seeds it from st_value,
+ * decodes to the first ret and records that exact end: 9 bytes for the
+ * fixture's sub/add/ret. The diagnostic table is where the size becomes
+ * observable, so the test checks it there. */
+test "零长度的 .fini 入口按解码到的 ret 定界" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/fini_zero") catch ex {
+        return err(1, "cannot load build/fixtures/fini_zero (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 65536) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    x64.lift.lift(&e, &b, "build/fixtures/fini_zero", 0) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "a zero-sized .fini inside its section must lift");
+    };
+    bool lifted = strstr(b.p, "_fini(ptr %st)") != 0;
+    /* _start is emitted first (lower address); _fini's decoded size is last. */
+    bool sized = strstr(b.p, "i64 9], align 8") != 0;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!lifted)
+        return err(4, "the .fini entry must become its own lifted function");
+    if (!sized)
+        return err(5, "the diagnostic table must record the decoded 9-byte end");
+    return 0;
+}
+
+/* The same crt shape without a terminator: the end cannot be verified, so the
+ * lift must stay a hard error instead of inventing a size or decoding into
+ * whatever follows the section. */
+test "无法定界的零长度 .fini 仍是硬错误" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/fini_bad") catch ex {
+        return err(1, "cannot load build/fixtures/fini_bad (run tests/run.sh first)");
+    };
+    char msg[512] = {0};
+    bool failed = lf_lift_failure(&e, "build/fixtures/fini_bad", msg, sizeof(msg));
+    x64.elf.release(&e);
+    if (!failed)
+        return err(2, "a zero-sized .fini without ret/hlt must be refused");
+    if (strstr(msg, "zero-sized") == 0 || strstr(msg, "no ret/hlt") == 0)
+        return err(3, "the error must say the end could not be verified");
+    return 0;
+}
+
+/* The linker resolves an undefined weak function to 0 and the static link
+ * drops the relocation that named it, so the dead arm of a guarded weak call
+ * is a bare `call 0`. It must lift -- a null direct branch is a runtime trap,
+ * not a missing function entry -- and the block must stay valid: the call's
+ * `unreachable` closes the block, so the instruction after it needs its own
+ * label and no `br` may follow the terminator. */
+test "nullcall 夹具：死分支里的 call 0 是运行期陷阱而不是提升期错误" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/nullcall_dead") catch ex {
+        return err(1, "cannot load build/fixtures/nullcall_dead (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    Stats st = {0};
+    x64.lift.lift(&e, &b, "build/fixtures/nullcall_dead", &st) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "a dead direct call to address 0 must not fail the lift");
+    };
+    bool trap_ok = strstr(b.p, "  call void @__x64_call(i64 0, ptr %st)\n  unreachable\n")
+                   != 0;
+    bool no_br_after = strstr(b.p, "  unreachable\n  br ") == 0;
+    bool zero_case = !lf_test_dispatch_has(b.p, 0);
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!trap_ok)
+        return err(4, "the dead null call must lower to the dispatcher's reason-4 trap");
+    if (!no_br_after)
+        return err(5, "the instruction after the null call needs a label, not a br");
+    if (!zero_case)
+        return err(6, "the dispatcher must not contain a case at address 0");
+    return 0;
+}
+
+/* Fixture symbol by name, or NULL. The midjcc test needs the containing
+ * symbol's start and size to prove that a mid entry was seeded from the branch
+ * target instead of from the symbol entry. */
+static Symbol *lf_test_symbol(Elf *e, const char *name)
+{
+    u32 i = 0;
+    while (i < e->nsym) {
+        if (e->syms[i].name != 0 && strcmp(e->syms[i].name, name) == 0)
+            return &e->syms[i];
+        i++;
+    }
+    return 0;
+}
+
+/* uya-agent's reachable path contains `je __libc_message.cold` at 0x8618b9: a
+ * conditional branch that leaves its function. The midjcc fixture pins the
+ * shape with both encodings: a rel8 and a rel32 jcc into the middle of another
+ * sized function. Both targets must be lifted as their own entries from the
+ * target address (never rewritten to the containing symbol entry), and the
+ * conditional branch must stay a two-successor `br i1` whose taken block calls
+ * the new entry: the fall-through edge is the other successor and must not
+ * disappear into an unconditional jump. */
+test "条件分支跨函数：中段按边界提升并保留两个后继" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/midjcc") catch ex {
+        return err(1, "cannot load build/fixtures/midjcc (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 65536) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    x64.lift.lift(&e, &b, "build/fixtures/midjcc", 0) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "a cross-function conditional branch must lift");
+    };
+    Symbol *t8 = lf_test_symbol(&e, "midjcc_target");
+    Symbol *t32 = lf_test_symbol(&e, "midjcc_target32");
+    if (t8 == 0 || t32 == 0) {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(4, "the fixture lost its midjcc_target symbols");
+    }
+    /* Fixture layout, pinned by tests/fixtures/midjcc.c: the rel8 branch skips
+     * a 5-byte mov and one nop (+6); the rel32 branch skips a 5-byte mov and
+     * 200 bytes of padding (+205). */
+    char mid8[MAX_NAME] = {0};
+    char mid32[MAX_NAME] = {0};
+    char entry8[MAX_NAME] = {0};
+    char entry32[MAX_NAME] = {0};
+    x64.machine.func_ir_name(mid8, MAX_NAME, 0, 1, t8->value + 6, "midjcc_target");
+    x64.machine.func_ir_name(mid32, MAX_NAME, 0, 1, t32->value + 205, "midjcc_target32");
+    x64.machine.func_ir_name(entry8, MAX_NAME, 0, 1, t8->value, "midjcc_target");
+    x64.machine.func_ir_name(entry32, MAX_NAME, 0, 1, t32->value, "midjcc_target32");
+    char def8[160] = {0};
+    char def32[160] = {0};
+    char call8[160] = {0};
+    char call32[160] = {0};
+    char sym_def8[160] = {0};
+    char sym_def32[160] = {0};
+    snprintf(def8, sizeof(def8), "define internal void @%s(ptr %%st)", mid8);
+    snprintf(def32, sizeof(def32), "define internal void @%s(ptr %%st)", mid32);
+    snprintf(sym_def8, sizeof(sym_def8), "define internal void @%s(ptr %%st)", entry8);
+    snprintf(sym_def32, sizeof(sym_def32), "define internal void @%s(ptr %%st)", entry32);
+    snprintf(call8, sizeof(call8), "call void @%s(ptr %%st)\n  ret void\n", mid8);
+    snprintf(call32, sizeof(call32), "call void @%s(ptr %%st)\n  ret void\n", mid32);
+    bool mid_lifted = strstr(b.p, def8) != 0 && strstr(b.p, def32) != 0;
+    bool sym_not_lifted = strstr(b.p, sym_def8) == 0 && strstr(b.p, sym_def32) == 0;
+    bool both_edges = strstr(b.p, "br i1 ") != 0 && strstr(b.p, ", label %x64x") != 0;
+    bool taken_calls = strstr(b.p, call8) != 0 && strstr(b.p, call32) != 0;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!mid_lifted)
+        return err(5, "the jcc targets must be lifted from their target addresses");
+    if (!sym_not_lifted)
+        return err(6, "a cross-function jcc must not be rewritten to the symbol entry");
+    if (!both_edges)
+        return err(7, "the conditional branch must keep both successors");
+    if (!taken_calls)
+        return err(8, "the taken edge must call the seeded entry and return");
+    return 0;
+}
+
+/* uya-agent reaches `74 01` (je +1) at 0x8b6602: the taken edge skips the 0xf0
+ * of `lock incl 0x40b9f5(%rip)`, inside the very same symbol. That byte is not
+ * an instruction boundary of the symbol's linear decode, but it is the first
+ * byte after a run of legacy prefixes, so it is a real instruction start. The
+ * prefix-skipped rule seeds it as its own entry (never rewriting the branch,
+ * never running the prefix), and the lock stays on the fall-through only: the
+ * module may contain exactly one atomicrmw and it must live in the outer
+ * function, before the mid entry's definition. */
+test "jcc 跳过 LOCK 前缀：目标单独提升且 LOCK 只留在落空边" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/lockskip") catch ex {
+        return err(1, "cannot load build/fixtures/lockskip (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 65536) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    x64.lift.lift(&e, &b, "build/fixtures/lockskip", 0) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "a jcc over a LOCK prefix must lift");
+    };
+    Symbol *s = lf_test_symbol(&e, "lockskip_entry");
+    if (s == 0) {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(4, "the fixture lost its lockskip_entry symbol");
+    }
+    /* Fixture layout, pinned by tests/fixtures/lockskip.c: `test` (2 bytes),
+     * the 2-byte je, the 0xf0, then the incl the je enters at +5. */
+    char mid[MAX_NAME] = {0};
+    char def_mid[160] = {0};
+    char je_label[48] = {0};
+    char call_mid[200] = {0};
+    x64.machine.func_ir_name(mid, MAX_NAME, 0, 1, s->value + 5, "lockskip_entry");
+    snprintf(def_mid, sizeof(def_mid), "define internal void @%s(ptr %%st)", mid);
+    snprintf(je_label, sizeof(je_label), "label %%x64x%016llx", s->value + 2);
+    snprintf(call_mid, sizeof(call_mid), "call void @%s(ptr %%st)\n  ret void\n", mid);
+    char *mid_at = strstr(b.p, def_mid);
+    char *rmw = strstr(b.p, "atomicrmw");
+    bool mid_lifted = mid_at != 0;
+    bool taken_edges = strstr(b.p, "br i1 ") != 0 && strstr(b.p, je_label) != 0;
+    bool taken_calls = strstr(b.p, call_mid) != 0;
+    /* Exactly one RMW, inside the outer function: the taken entry starts after
+     * the LOCK prefix, so it must not contain an atomic operation. */
+    bool lock_kept = rmw != 0 && mid_at != 0 && rmw < mid_at
+                     && strstr(mid_at, "atomicrmw") == 0
+                     && strstr(rmw + 1, "atomicrmw") == 0;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!mid_lifted)
+        return err(5, "the byte after the LOCK prefix must be its own lifted entry");
+    if (!taken_edges)
+        return err(6, "the jcc must keep its two successors, never rewritten");
+    if (!taken_calls)
+        return err(7, "the taken edge must call the seeded entry and return");
+    if (!lock_kept)
+        return err(8, "the LOCK prefix must stay on the fall-through only");
+    return 0;
+}
+
+/* The negative sibling: the same `je` lands on the first byte of the locked
+ * instruction's disp32. The skipped bytes are LOCK + opcode + ModRM, not a run
+ * of legacy prefixes, so the target is not an instruction start and the rule
+ * must not stretch to it: a hard error with the exact address and bytes, and
+ * no .ll. */
+test "jcc 落进 LOCK 指令的位移：不是指令起点，仍是硬错误" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/lockskip_bad") catch ex {
+        return err(1, "cannot load build/fixtures/lockskip_bad "
+                      "(run tests/run.sh first)");
+    };
+    Symbol *s = lf_test_symbol(&e, "lockskip_bad_entry");
+    if (s == 0) {
+        x64.elf.release(&e);
+        return err(2, "the fixture lost its lockskip_bad_entry symbol");
+    }
+    char want[96] = {0};
+    snprintf(want, sizeof(want), "0x%016llx is inside lockskip_bad_entry (+0x7)",
+             s->value + 7);
+    char msg[512] = {0};
+    bool failed = lf_lift_failure(&e, "build/fixtures/lockskip_bad", msg, sizeof(msg));
+    x64.elf.release(&e);
+    if (!failed)
+        return err(3, "a jcc into a LOCK instruction's displacement must be refused");
+    if (strstr(msg, want) == 0)
+        return err(4, "the error must name the exact target address");
+    if (strstr(msg, "not an instruction boundary") == 0)
+        return err(5, "the error must say the target is not an instruction boundary");
+    if (strstr(msg, "[00 00 00 00 b8 01") == 0)
+        return err(6, "the error must carry the exact bytes at the target");
+    return 0;
+}

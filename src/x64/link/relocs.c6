@@ -1,0 +1,484 @@
+/* src/x64/link/relocs.c6 -- part of x64.link: relocation symbol resolution (4.2), was src/x64/link.c6:1018-1498. */
+module x64.link;
+
+/* ---- relocation symbol resolution (4.2) ---------------------------------- */
+
+static void lk_undef_msg(Module *m, Reloc *r, const char *name)
+{
+    snprintf(g_msg, sizeof(g_msg),
+             "%s: relocation at 0x%016llx (%s) needs symbol '%s', "
+             "which no module defines",
+             m->name, r->offset, lk_type_name(r->type), name);
+}
+
+/* Is module `mid` in the global scope built by link_build_scope()? */
+static bool lk_in_scope(Linker *lk, u32 mid)
+{
+    u32 i = 0;
+    while (i < lk->nscope) {
+        if (lk->scope[i] == mid)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* A default-visibility global/weak definition of `name` in module `m` alone.
+ * Used for the "preloaded but not in the global scope" rule of 4.2: such a
+ * module resolves its own relocations in [self] + global scope, self first. */
+static bool!error lk_own_global(Module *m, const char *name, SymbolView *out)
+{
+    u32 k = 0;
+    while (k < m->elf->ndynsym) {
+        Symbol *s = &m->elf->dynsyms[k];
+        if (s->name == 0 || strcmp(s->name, name) != 0) {
+            k++;
+            continue;
+        }
+        if (s->shndx == (u16)SHN_UNDEF || s->bind == (u8)STB_LOCAL ||
+            lk_vis(m->elf, k) != (u8)STV_DEFAULT) {
+            k++;
+            continue;
+        }
+        if (s->type == (u8)STT_GNU_IFUNC) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: symbol '%s' is STT_GNU_IFUNC; IFUNC is not supported in M2",
+                     m->name, name);
+            return err(IFUNC, g_msg);
+        }
+        out->mod = m->id;
+        out->sym = s;
+        out->addr = 0;
+        lk_abs(m, s, &out->addr) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot compute a symbol address" : ex.msg);
+        };
+        return 1;
+    }
+    return 0;
+}
+
+/* Resolve one symbol of module `mid` as a relocation sees it (4.2). Fills the
+ * view (the definition for COPY) and *addr. A NULL symbol or an unresolved weak
+ * undefined symbol yields view.sym == 0 / addr == 0; the caller decides whether
+ * that is an error. */
+static void!error lk_symbol(Linker *lk, u32 mid, Reloc *r, SymbolView *view, u64 *addr)
+{
+    Module *m = &lk->mods[mid];
+    Symbol *s = x64.elf.dynsym_at(m->elf, r->sym);
+    const char *sname = 0;
+    view->mod = mid;
+    view->sym = s;
+    view->addr = 0;
+    *addr = 0;
+    if (s == 0)
+        return;
+    sname = s->name == 0 ? "" : s->name;
+    if (s->type == (u8)STT_GNU_IFUNC) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: symbol '%s' is STT_GNU_IFUNC; IFUNC is not supported in M2",
+                 m->name, sname);
+        return err(IFUNC, g_msg);
+    }
+    if (s->shndx == (u16)SHN_UNDEF) {
+        SymbolView g = {0};
+        bool found = 0;
+        found = find_global(lk, sname, &g) catch ex {
+            return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
+        };
+        if (found) {
+            view->mod = g.mod;
+            view->sym = g.sym;
+            view->addr = g.addr;
+            *addr = g.addr;
+            return;
+        }
+        if (s->bind == (u8)STB_WEAK) {
+            *addr = 0;
+            return;
+        }
+        lk_undef_msg(m, r, sname);
+        return err(UNDEF, g_msg);
+    }
+    if (s->bind == (u8)STB_LOCAL || lk_vis(m->elf, (u32)r->sym) != (u8)STV_DEFAULT) {
+        lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
+        return;
+    }
+    /* Defined, global/weak, default visibility. A module outside the global
+     * scope (preloaded, not DT_NEEDED) sees itself first; an active module is
+     * preempted by earlier modules in the scope order. */
+    if (!lk_in_scope(lk, mid)) {
+        bool own_def = 0;
+        own_def = lk_own_global(m, sname, view) catch ex {
+            return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
+        };
+        if (own_def) {
+            *addr = view->addr;
+            return;
+        }
+    }
+    {
+        SymbolView g = {0};
+        bool found = 0;
+        found = find_global(lk, sname, &g) catch ex {
+            return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
+        };
+        if (found) {
+            view->mod = g.mod;
+            view->sym = g.sym;
+            view->addr = g.addr;
+            *addr = g.addr;
+            return;
+        }
+    }
+    lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
+}
+
+/* ---- relocation values (5.2) --------------------------------------------- */
+
+/* Compute S + A - P for a GOTPCREL encoding that is already final, then prove
+ * it points at a GOT slot some dynamic relocation fills (5.2). The instruction
+ * bytes are never rewritten. */
+static void!error lk_gotpcrel(Module *m, Reloc *r, u64 place, u64 *value)
+{
+    u64 field = 0;
+    u64 raw = 0;
+    u64 target = 0;
+    u64 slot_va = 0;
+    if (m->elf->raw == 0 || m->elf->raw_len == 0) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: GOTPCREL at 0x%016llx has no file bytes to validate",
+                 m->name, r->offset);
+        return err(RELOC, g_msg);
+    }
+    field = x64.elf.vaddr_to_file(m->elf, r->offset, 4) catch ex {
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: GOTPCREL at 0x%016llx has no file bytes to validate",
+                 m->name, r->offset);
+        return err(RELOC, g_msg);
+    };
+    raw = (u64)m->elf->raw[field]
+        | ((u64)m->elf->raw[field + 1] << 8)
+        | ((u64)m->elf->raw[field + 2] << 16)
+        | ((u64)m->elf->raw[field + 3] << 24);
+    target = place + 4 + (u64)(i64)(i32)(u32)raw;
+    if (target < m->base || m->image_size == 0 || target - m->base >= m->image_size) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: GOTPCREL at 0x%016llx points at 0x%016llx outside the module",
+                 m->name, r->offset, target);
+        return err(RELOC, g_msg);
+    }
+    slot_va = m->elf->image_base + (target - m->base);
+    if (!lk_reloc_at(m->elf, slot_va)) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: GOTPCREL at 0x%016llx has no relocation at slot 0x%016llx",
+                 m->name, r->offset, slot_va);
+        return err(RELOC, g_msg);
+    }
+    *value = target;
+    return;
+}
+
+/* Compute the value/width/kind of one relocation (docs/m2-design.md 5.2).
+ * RK_DATA entries are table rows for @x64_apply_relocs; RK_CODE_FIXUP entries
+ * are consumed by the lifter's fixup pre-scan; RK_COPY entries belong to
+ * link_copy_plan; RK_NONE writes nothing. Errors carry module, type, offset and
+ * symbol as required by 5.6.
+ *
+ * `view` is optional (NULL keeps the old shape). When non-NULL it receives the
+ * definition the value came from, for Fixup.kind/mod/value/name: the same
+ * lk_symbol() result used for the arithmetic, so the driver does not resolve
+ * twice. R_X86_64_NONE and R_X86_64_RELATIVE have no symbol and leave it
+ * zeroed; R_X86_64_COPY fills the source definition the COPY plan copies from.
+ * An unresolved weak undefined reference has no definition, so its view is
+ * cleared (sym == NULL, addr == 0) even though the computed value is 0. */
+void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
+                       u8 *kind, SymbolView *view)
+{
+    SymbolView v = {0};
+    u64 S = 0;
+    u64 P = 0;
+    u64 addend = 0;
+    u32 type = 0;
+
+    if (view != 0) {
+        view->mod = 0;
+        view->sym = 0;
+        view->addr = 0;
+    }
+    if (value == 0 || width == 0 || kind == 0)
+        return err(RELOC, "reloc_value: null output pointer");
+    *value = 0;
+    *width = 0;
+    *kind = (u8)RK_NONE;
+    if (mod_id >= lk->nmod) {
+        snprintf(g_msg, sizeof(g_msg), "relocation names module %u, but there are %u",
+                 (unsigned)mod_id, (unsigned)lk->nmod);
+        return err(TOO_MANY, g_msg);
+    }
+    Module *m = &lk->mods[mod_id];
+    type = r->type;
+    if (type == (u32)LR_NONE)
+        return;
+    P = lk_place(m, r->offset) catch ex {
+        return err(ex.id, ex.msg == 0 ? "relocation offset is out of range" : ex.msg);
+    };
+    if (type == (u32)LR_RELATIVE) {
+        addend = (u64)r->addend;
+        *value = m->base + addend;
+        *width = 8;
+        *kind = (u8)RK_DATA;
+        return;
+    }
+    if (type == (u32)LR_COPY) {
+        /* The referencing module defines its own placeholder; the definition
+         * to copy from lives elsewhere in the scope (5.5). */
+        Symbol *ref = x64.elf.dynsym_at(m->elf, r->sym);
+        const char *nm = (ref == 0 || ref->name == 0) ? "" : ref->name;
+        SymbolView g = {0};
+        bool found = 0;
+        found = lk_find_global(lk, nm, mod_id, 1, &g) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot resolve a COPY" : ex.msg);
+        };
+        if (!found || g.sym == 0) {
+            lk_undef_msg(m, r, nm);
+            return err(UNDEF, g_msg);
+        }
+        *value = g.addr;
+        *width = 0;
+        *kind = (u8)RK_COPY;
+        if (view != 0) {
+            view->mod = g.mod;
+            view->sym = g.sym;
+            view->addr = g.addr;
+        }
+        return;
+    }
+    lk_symbol(lk, mod_id, r, &v, &S) catch ex {
+        return err(ex.id, ex.msg == 0 ? "cannot resolve the relocation symbol" : ex.msg);
+    };
+    if (v.sym == 0) {
+        lk_undef_msg(m, r, "(none)");
+        return err(UNDEF, g_msg);
+    }
+    if (view != 0) {
+        if (v.sym->shndx == (u16)SHN_UNDEF) {
+            /* Unresolved weak reference: no definition to report. */
+            view->mod = 0;
+            view->sym = 0;
+            view->addr = 0;
+        } else {
+            view->mod = v.mod;
+            view->sym = v.sym;
+            view->addr = v.addr;
+        }
+    }
+    addend = (u64)r->addend;
+    switch (type) {
+    case LR_64:
+        *value = S + addend;
+        *width = 8;
+        *kind = (u8)RK_DATA;
+        return;
+    case LR_PC32:
+    case LR_PLT32:
+        *value = S + addend - P;
+        *width = 4;
+        *kind = lk_in_exec(m, r->offset) ? (u8)RK_CODE_FIXUP : (u8)RK_DATA;
+        if (!lk_fits_i32(*value)) {
+            lk_range_msg(m, r, *value);
+            return err(RELOC, g_msg);
+        }
+        return;
+    case LR_GLOB_DAT:
+    case LR_JUMP_SLOT:
+        *value = S;
+        *width = 8;
+        *kind = (u8)RK_DATA;
+        return;
+    case LR_32:
+        *value = S + addend;
+        *width = 4;
+        *kind = (u8)RK_DATA;
+        if (!lk_fits_u32(*value)) {
+            lk_range_msg(m, r, *value);
+            return err(RELOC, g_msg);
+        }
+        return;
+    case LR_32S:
+        *value = S + addend;
+        *width = 4;
+        *kind = (u8)RK_DATA;
+        if (!lk_fits_i32(*value)) {
+            lk_range_msg(m, r, *value);
+            return err(RELOC, g_msg);
+        }
+        return;
+    case LR_PC64:
+        *value = S + addend - P;
+        *width = 8;
+        *kind = (u8)RK_DATA;
+        return;
+    case LR_GOTPCREL:
+    case LR_GOTPCRELX:
+    case LR_REX_GOTPCRELX:
+        lk_gotpcrel(m, r, P, value) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot validate a GOTPCREL" : ex.msg);
+        };
+        *width = 4;
+        *kind = (u8)RK_NONE;
+        return;
+    default:
+        if (type >= (u32)LR_DTPMOD64 && type <= (u32)LR_TPOFF32) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: unsupported relocation %s at 0x%016llx "
+                     "(TLS is not supported in M2)",
+                     m->name, lk_type_name(type), r->offset);
+            return err(RELOC, g_msg);
+        }
+        if (type == (u32)LR_IRELATIVE) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: unsupported relocation %s at 0x%016llx "
+                     "(IFUNC is not supported in M2)",
+                     m->name, lk_type_name(type), r->offset);
+            return err(RELOC, g_msg);
+        }
+        if (type == (u32)LR_GOTPC32_TLSDESC || type == (u32)LR_TLSDESC_CALL ||
+            type == (u32)LR_TLSDESC) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: unsupported relocation %s at 0x%016llx "
+                     "(TLS is not supported in M2)",
+                     m->name, lk_type_name(type), r->offset);
+            return err(RELOC, g_msg);
+        }
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: unsupported relocation %s at 0x%016llx",
+                 m->name, lk_type_name(type), r->offset);
+        return err(RELOC, g_msg);
+    }
+}
+
+/* ---- COPY plan (5.5) ----------------------------------------------------- */
+
+void!error link_copy_plan(Linker *lk, Copy *out, u32 cap, u32 *n)
+{
+    u32 i = 0;
+    if (n == 0)
+        return err(RELOC, "link_copy_plan: null count");
+    *n = 0;
+    while (i < lk->nmod) {
+        Module *m = &lk->mods[i];
+        u32 k = 0;
+        while (k < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[k];
+            k++;
+            if (r->type != (u32)LR_COPY)
+                continue;
+            /* The executable defines its own .bss placeholder for a COPY
+             * target, so the source definition must be searched with the
+             * referencing module excluded (glibc's skip_map = main map). */
+            Symbol *ref = x64.elf.dynsym_at(m->elf, r->sym);
+            if (ref == 0) {
+                lk_undef_msg(m, r, "(none)");
+                return err(UNDEF, g_msg);
+            }
+            const char *name = ref->name == 0 ? "" : ref->name;
+            SymbolView v = {0};
+            bool found = 0;
+            found = lk_find_global(lk, name, i, 1, &v) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot resolve a COPY" : ex.msg);
+            };
+            if (!found || v.sym == 0) {
+                lk_undef_msg(m, r, name);
+                return err(UNDEF, g_msg);
+            }
+            if (v.sym->size == 0) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: COPY relocation for '%s' has st_size 0", m->name, name);
+                return err(RELOC, g_msg);
+            }
+            if (*n >= cap) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: more than %u COPY relocations", m->name, (unsigned)cap);
+                return err(TOO_MANY, g_msg);
+            }
+            u64 dst = lk_place(m, r->offset) catch ex {
+                return err(ex.id, ex.msg == 0 ? "COPY destination is out of range" : ex.msg);
+            };
+            Copy *c = &out[*n];
+            c->dst_mod = i;
+            c->dst = dst;
+            c->src_mod = v.mod;
+            c->src = v.addr;
+            c->size = v.sym->size;
+            lk_copy(c->name, LINK_NAME_MAX, name);
+            *n = *n + 1;
+        }
+        i++;
+    }
+}
+
+/* ---- init order (7.1) ---------------------------------------------------- */
+
+/* Post-order over the dependency graph, visiting each module once: a module is
+ * appended after everything it needs, and cycles terminate deterministically.
+ * The DFS starts at the main program and then continues in module-id order, so
+ * --lib-only modules are included too (their constructors wait for dlopen). */
+void!error link_init_order(Linker *lk, u32 *order, u32 cap, u32 *n)
+{
+    bool seen[MODULE_MAX] = {0};
+    bool done[MODULE_MAX] = {0};
+    bool expanded[MODULE_MAX] = {0};
+    u32 stack[MODULE_MAX] = {0};
+    u32 root = 0;
+    if (order == 0 || n == 0)
+        return err(RELOC, "link_init_order: null output");
+    *n = 0;
+    if (lk->nmod > cap) {
+        snprintf(g_msg, sizeof(g_msg), "more than %u modules in the init order",
+                 (unsigned)cap);
+        return err(TOO_MANY, g_msg);
+    }
+    while (root < lk->nmod) {
+        if (done[root]) {
+            root++;
+            continue;
+        }
+        u32 sp = 0;
+        stack[sp] = root;
+        sp++;
+        seen[root] = 1;
+        while (sp > 0) {
+            u32 mid = stack[sp - 1];
+            if (done[mid]) {
+                sp--;
+                continue;
+            }
+            Module *m = &lk->mods[mid];
+            if (!expanded[mid]) {
+                /* First visit: push the dependencies in reverse file order so
+                 * the first DT_NEEDED is processed first. `seen` breaks cycles
+                 * and duplicate edges keep the stack bounded by MODULE_MAX. */
+                expanded[mid] = 1;
+                u32 k = m->nneeded;
+                while (k > 0) {
+                    k--;
+                    u32 d = m->needed[k];
+                    if (d < lk->nmod && !seen[d]) {
+                        seen[d] = 1;
+                        stack[sp] = d;
+                        sp++;
+                    }
+                }
+                continue;
+            }
+            /* Everything this module needs is done (or is an ancestor, i.e. a
+             * cycle): emit it. Post-order means dependencies come first. */
+            done[mid] = 1;
+            order[*n] = mid;
+            *n = *n + 1;
+            sp--;
+        }
+        root++;
+    }
+}
+

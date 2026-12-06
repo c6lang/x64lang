@@ -1,0 +1,201 @@
+/* src/x64/lower/bittest.c6 -- part of x64.lower: bit test, was src/x64/lower.c6:6897-7094. */
+module x64.lower;
+
+/* ---- bit test ------------------------------------------------------------ */
+
+/* bt only writes CF. A register destination masks the offset modulo the
+ * operand width (the `and` with 63), extracts the old bit with a right shift,
+ * and commits CF through the -2 flag mask; the destination register and every
+ * other flag bit are untouched. No memory and no atomic operation may appear. */
+test "BT 寄存器目的地：按宽度取模、只写 CF、不写回操作数" {
+    u8 code[4] = {0x48, 0x0f, 0xa3, 0xc1};       /* bt %rax,%rcx */
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 8192) != 0)
+        return err(1, "48 0f a3 c1 (bt %rax,%rcx) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "bt must lower");
+    };
+    u32 shifts = count_of(b.p, "= lshr i64 ");
+    u32 ands = count_of(b.p, "= and i64 ");
+    u32 cf_bit = count_of(b.p, "= icmp ne i64 ");
+    u32 cf_mask = count_of(b.p, ", -2");
+    u32 full_mask = count_of(b.p, "-2246");
+    u32 zf_mask = count_of(b.p, "-65");
+    u32 loads = count_of(b.p, "load ");
+    u32 stores = count_of(b.p, "store i64 ");
+    u32 atomics = count_of(b.p, "atomicrmw ");
+    bool width_mask = strstr(b.p, ", 63\n") != 0;
+    x64.ir.release(&b);
+    if (shifts != 1 || ands != 3)
+        return err(3, "the offset mask, the bit mask and the CF commit must be the only ands");
+    if (!width_mask)
+        return err(4, "the register offset must be masked modulo 64");
+    if (cf_bit != 1 || cf_mask != 1)
+        return err(5, "CF must be the old bit and the commit must mask only bit 0");
+    if (full_mask != 0 || zf_mask != 0)
+        return err(6, "bt must not touch the other arithmetic flags");
+    if (loads != 3 || stores != 1)
+        return err(7, "bt loads both operands and the flag word, and stores only the flags");
+    if (atomics != 0)
+        return err(8, "bt has no atomic form and must not emit one");
+}
+
+/* A memory destination with a register offset is a bit *string*: the word
+ * index is a signed division by the operand width and the selected bit is the
+ * offset modulo that width. The word is read and written at full width, which
+ * is why the access is one volatile i64 through @x64_addr/@x64_store_addr, not
+ * a byte. bts sets the bit with an OR; no atomicrmw appears without LOCK. */
+test "BTS 内存位串：有符号字偏移、整字读写、无锁时非原子" {
+    u8 code[4] = {0x48, 0x0f, 0xab, 0x08};       /* bts %rcx,(%rax) */
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 8192) != 0)
+        return err(1, "48 0f ab 08 (bts %rcx,(%rax)) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "the memory bts must lower");
+    };
+    u32 ashr = count_of(b.p, "= ashr i64 ");
+    u32 shl3 = count_of(b.p, ", 3\n");
+    u32 mask63 = count_of(b.p, ", 63\n");
+    u32 load = count_of(b.p, "load volatile i64");
+    u32 store = count_of(b.p, "store volatile i64");
+    u32 ors = count_of(b.p, "= or i64 ");
+    u32 cf_mask = count_of(b.p, ", -2");
+    u32 addrs = count_of(b.p, "call ptr @x64_addr");
+    u32 store_addrs = count_of(b.p, "call ptr @x64_store_addr");
+    u32 atomics = count_of(b.p, "atomicrmw ");
+    x64.ir.release(&b);
+    if (ashr != 1 || shl3 != 1)
+        return err(3, "a register offset must be divided by 64 and scaled by 8");
+    if (mask63 != 1)
+        return err(4, "the selected bit must be the offset modulo 64");
+    if (load != 1 || store != 1)
+        return err(5, "the operand word must be read and written at full width");
+    if (ors != 2 || cf_mask != 1)
+        return err(6, "bts must OR the bit in and OR the CF commit, touching no other flag");
+    if (addrs != 1 || store_addrs != 1)
+        return err(7, "the load and the store must both go through the runtime");
+    if (atomics != 0)
+        return err(8, "an unlocked bts must stay the plain non-atomic RMW");
+}
+
+/* The immediate encoding takes a different address path: the imm8 is masked
+ * modulo the operand width by the lifter and never becomes a word offset, so
+ * there is no ashr and no signed scaling. */
+test "BTS 立即数访存：imm8 先按宽度取模，不走位串字偏移" {
+    u8 code[6] = {0x48, 0x0f, 0xba, 0x6d, 0x00, 0x34};  /* btsq $0x34,0(%rbp) */
+    u8[:] view = {code, 6};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 8192) != 0)
+        return err(1, "48 0f ba 6d 00 34 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "the immediate bts must lower");
+    };
+    u32 ashr = count_of(b.p, "= ashr i64 ");
+    u32 imm52 = count_of(b.p, ", 52\n");
+    u32 load = count_of(b.p, "load volatile i64");
+    u32 store = count_of(b.p, "store volatile i64");
+    u32 cf_mask = count_of(b.p, ", -2");
+    x64.ir.release(&b);
+    if (ashr != 0)
+        return err(3, "an immediate offset must not become a signed bit string");
+    if (imm52 != 1)
+        return err(4, "0x34 must be masked to 52 before the shift");
+    if (load != 1 || store != 1 || cf_mask != 1)
+        return err(5, "the immediate bts is still one word RMW and a CF commit");
+}
+
+/* LOCK bts/btr/btc must be one atomicrmw of the operand word, with CF taken
+ * from the old value the atomic operation returns rather than from a second,
+ * racy load. The BTR mask is the complement of the selected bit; BTC is XOR. */
+test "LOCK BTS/BTR/BTC：单条 atomicrmw，CF 取自原子旧值" {
+    u8 bts[4] = {0xf0, 0x48, 0x0f, 0xab, 0x08};
+    u8[:] btsv = {bts, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(btsv, &ins, &l, &b, 8192) != 0)
+        return err(1, "lock bts %rcx,(%rax) must decode");
+    if (ins.locked != 1)
+        return err(2, "the decoded instruction must remember LOCK");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(3, "the locked bts must lower");
+    };
+    u32 atomic_or = count_of(b.p, "atomicrmw or ptr");
+    u32 load = count_of(b.p, "load volatile");
+    u32 store = count_of(b.p, "store ");
+    u32 shift = count_of(b.p, "= lshr i64 ");
+    u32 cf_mask = count_of(b.p, ", -2");
+    u32 store_addrs = count_of(b.p, "call ptr @x64_store_addr");
+    x64.ir.release(&b);
+    if (atomic_or != 1)
+        return err(4, "lock bts must be one atomicrmw or");
+    if (load != 0)
+        return err(5, "CF must come from atomicrmw's old value, not a separate load");
+    if (shift != 1 || cf_mask != 1)
+        return err(6, "the locked form must still extract CF and commit it");
+    if (store != 1)
+        return err(7, "the only store must be the flag word");
+    if (store_addrs != 1)
+        return err(8, "the atomic pointer must come from the runtime store path");
+
+    u8 btr[5] = {0xf0, 0x48, 0x0f, 0xb3, 0x08};
+    u8[:] btrv = {btr, 5};
+    if (lower_setup_cap(btrv, &ins, &l, &b, 8192) != 0)
+        return err(9, "lock btr %rcx,(%rax) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(10, "the locked btr must lower");
+    };
+    u32 atomic_and = count_of(b.p, "atomicrmw and ptr");
+    u32 complement = count_of(b.p, "xor i64 ");
+    u32 btr_cf = count_of(b.p, ", -2");
+    x64.ir.release(&b);
+    if (atomic_and != 1 || complement != 1)
+        return err(11, "lock btr must atomicrmw and with a complemented bit mask");
+    if (btr_cf != 1)
+        return err(12, "lock btr must still commit CF alone");
+
+    u8 btc[5] = {0xf0, 0x48, 0x0f, 0xbb, 0x08};
+    u8[:] btcv = {btc, 5};
+    if (lower_setup_cap(btcv, &ins, &l, &b, 8192) != 0)
+        return err(13, "lock btc %rcx,(%rax) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(14, "the locked btc must lower");
+    };
+    u32 atomic_xor = count_of(b.p, "atomicrmw xor ptr");
+    u32 btc_cf = count_of(b.p, ", -2");
+    x64.ir.release(&b);
+    if (atomic_xor != 1)
+        return err(15, "lock btc must be one atomicrmw xor");
+    if (btc_cf != 1)
+        return err(16, "lock btc must still commit CF alone");
+
+    /* A 16-bit locked form stays atomic at i16, not a widened i64 access. */
+    u8 bts16[6] = {0xf0, 0x66, 0x0f, 0xab, 0x08};
+    u8[:] bts16v = {bts16, 5};
+    if (lower_setup_cap(bts16v, &ins, &l, &b, 8192) != 0)
+        return err(17, "lock bts %cx,(%rax) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(18, "the 16-bit locked bts must lower");
+    };
+    u32 atomic16 = count_of(b.p, "atomicrmw or ptr");
+    u32 load16 = count_of(b.p, "load volatile");
+    x64.ir.release(&b);
+    if (atomic16 != 1 || load16 != 0)
+        return err(19, "a 16-bit locked bts must be one i16 atomicrmw");
+}
+

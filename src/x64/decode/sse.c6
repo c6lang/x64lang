@@ -1,0 +1,2053 @@
+/* src/x64/decode/sse.c6 -- part of x64.decode: SSE/SSE2, was src/x64/decode.c6:989-2733. */
+module x64.decode;
+
+/* ---- SSE/SSE2 ------------------------------------------------------------
+ *
+ * One mandatory prefix, one escape (0F, or 0F 38) and one opcode byte name an
+ * SSE instruction. The prefix is *part of the opcode*: `0f 10` is movups,
+ * `f3 0f 10` is movss, `f2 0f 10` is movsd, `66 0f 10` is movupd -- four
+ * different instructions sharing one byte. So the dispatch below is keyed on
+ * (prefix class, opcode byte) and every arm checks the prefix class instead of
+ * assuming 0x66 is the operand-size override.
+ *
+ * Only the encodings listed in `enum SseOp` decode. Anything else -- including
+ * the same opcode byte under a prefix the survey did not find -- falls back to
+ * the caller's existing hard error, which names the address and the consumed
+ * bytes. Nothing is decoded "by analogy".
+ */
+
+/* Mandatory-prefix class from the two prefix bits the scan collected. Only one
+ * of 0x66/F2/F3 may be present: `66 f3 0f ..` was already refused as two
+ * prefixes on one instruction, which is also what hardware does (#UD). */
+static u8 sse_prefid(bool p66, u8 rep)
+{
+    if (p66)
+        return SP_66;
+    if (rep == 0xf3)
+        return SP_F3;
+    if (rep == 0xf2)
+        return SP_F2;
+    return SP_NONE;
+}
+
+/* r/m operand of a 128-bit form: an XMM register when mod = 3, memory of 16
+ * bytes otherwise. The register file is what distinguishes the two, so the
+ * lifter can tell `movaps %xmm0,%xmm1` from `movaps (%rax),%xmm1` without
+ * looking at the bytes again. */
+static void!error read_rm_xmm(Cur *c, u8 rex, Operand *out, u8 *reg_out)
+{
+    try read_rm(c, rex, 16, out, reg_out);
+    if (out->kind == K_REG)
+        out->file = 1;
+}
+
+/* r/m operand of a scalar form: an XMM register when mod = 3 (the instruction
+ * reads the low 32/64 bits of the 128-bit register, so the operand is the
+ * whole register), memory of `mem_size` bytes otherwise. `mem_size` is the
+ * encoded access width, never a guess: it is what @x64_addr validates. */
+static void!error read_rm_xmm_or(Cur *c, u8 rex, u8 mem_size, Operand *out, u8 *reg_out)
+{
+    try read_rm(c, rex, mem_size, out, reg_out);
+    if (out->kind == K_REG) {
+        out->file = 1;
+        out->size = 16;
+    }
+}
+
+/* ModRM byte of the instruction being decoded, without consuming it. Used by
+ * the arms whose semantics depend on mod (the reg/mem overloads of 0f 12/16/17
+ * and the register-only groups), so that the shared read_rm still parses the
+ * SIB and displacement. */
+static u8!error sse_modrm(Cur *c)
+{
+    return try cur_peek(c);
+}
+
+static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
+{
+    u8 px = sse_prefid(p66, rep);
+    u8 reg = 0;
+    switch (op2) {
+    /* ---- full and scalar moves ------------------------------------------- */
+    case 0x10:
+    case 0x11: {
+        /* Load form (0f 10) writes the reg field, store form (0f 11) writes
+         * r/m. movups is the unaligned 128-bit move; movss/movsd move the low
+         * scalar and (from memory) zero everything above it -- the lifter owns
+         * that distinction, the decoder only records which operand is
+         * written. */
+        bool load = op2 == 0x10;
+        u8 bits = px == SP_F3 ? 4 : 8;
+        if (px == SP_NONE) {
+            try read_rm_xmm(c, rex, load ? &out->src : &out->dst, &reg);
+            if (load) {
+                op_xmm(&out->dst, reg);
+                out->sse_op = SS_MOVUPS_LD;
+            } else {
+                op_xmm(&out->src, reg);
+                out->sse_op = SS_MOVUPS_ST;
+            }
+            return 1;
+        }
+        if (px != SP_F3 && px != SP_F2)
+            return 0;                       /* 66 0f 10/11 = movupd */
+        try read_rm_xmm_or(c, rex, bits, load ? &out->src : &out->dst, &reg);
+        if (load) {
+            op_xmm(&out->dst, reg);
+            out->sse_op = px == SP_F3 ? SS_MOVSS_LD : SS_MOVSD_LD;
+        } else {
+            op_xmm(&out->src, reg);
+            out->sse_op = px == SP_F3 ? SS_MOVSS_ST : SS_MOVSD_ST;
+        }
+        return 1;
+    }
+    case 0x12:
+    case 0x16: {
+        /* 0f 12 / 0f 16 are the partial 64-bit moves: memory when mod != 3,
+         * and one of the two "high/low half" register moves when mod = 3.
+         * 0f 12 reg is movhlps (low <- high), 0f 16 reg is movlhps (high <-
+         * low). With 0x66 the memory form is movlpd/movhpd; the register form
+         * of those two is a different instruction with a different
+         * upper-half rule, so it is refused rather than guessed at. */
+        bool high = op2 == 0x16;
+        u8 modrm = try sse_modrm(c);
+        bool regform = (modrm >> 6) == 3;
+        if (px == SP_NONE) {
+            try read_rm_xmm_or(c, rex, 8, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            /* movhps and movlhps are the same data movement (high <- low of
+             * the source, low preserved), so they share one sse_op. */
+            if (high)
+                out->sse_op = SS_MOVHPS;
+            else
+                out->sse_op = regform ? SS_MOVHLPS : SS_MOVLPS;
+            return 1;
+        }
+        if (px != SP_66)
+            return 0;
+        if (regform)
+            return err(OPCODE, diag.at_insn(high
+                                            ? "66 0f 16 with a register operand "
+                                              "(movhpd xmm,xmm) is not supported"
+                                            : "66 0f 12 with a register operand "
+                                              "(movlpd xmm,xmm) is not supported",
+                                            out->addr, consumed(c)));
+        try read_rm(c, rex, 8, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = high ? SS_MOVHPD : SS_MOVLPD;
+        return 1;
+    }
+    case 0x17:
+        /* m64 <- high 64 bits of the XMM. The register form is a different
+         * instruction (movhps xmm,xmm) that this subset does not carry. */
+        if (px != SP_NONE)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) == 3)
+                return err(OPCODE, diag.at_insn("0f 17 with a register operand "
+                                                "(movhps xmm,xmm) is not supported",
+                                                out->addr, consumed(c)));
+            try read_rm(c, rex, 8, &out->dst, &reg);
+            op_xmm(&out->src, reg);
+            out->sse_op = SS_MOVHPS_ST;
+            return 1;
+        }
+    case 0x18:
+        /* prefetcht0/t1/... : a hint. The operand is still parsed exactly (it
+         * can carry a SIB and a displacement), because the instruction length
+         * has to be right, but it is never dereferenced: a prefetch never
+         * faults, so an address outside the guest windows is not an error. */
+        if (px != SP_NONE)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if (((modrm >> 3) & 7) > 3)
+                return err(OPCODE, diag.at_insn("unsupported 0f 18 prefetch form",
+                                                out->addr, consumed(c)));
+            try read_rm(c, rex, 1, &out->dst, &reg);
+            out->sse_op = SS_PREFETCH;
+            return 1;
+        }
+    case 0x28:
+    case 0x29: {
+        /* 0f 28 / 0f 29: movaps (no prefix) and movapd (0x66). Both are the
+         * same 128-bit move with the same 16-byte alignment requirement; the
+         * two mnemonics differ only in the packed element type. */
+        bool load = op2 == 0x28;
+        if (px != SP_NONE && px != SP_66)
+            return 0;
+        try read_rm_xmm(c, rex, load ? &out->src : &out->dst, &reg);
+        if (load) {
+            op_xmm(&out->dst, reg);
+            out->sse_op = px == SP_66 ? SS_MOVAPD_LD : SS_MOVAPS_LD;
+        } else {
+            op_xmm(&out->src, reg);
+            out->sse_op = px == SP_66 ? SS_MOVAPD_ST : SS_MOVAPS_ST;
+        }
+        return 1;
+    }
+    case 0x6e:
+        /* 66 0f 6e: movd/movq xmm, r/m32|r/m64. The source is a GPR or
+         * memory, never an XMM, and REX.W widens it to 64 bits. */
+        if (px != SP_66)
+            return 0;
+        try read_rm(c, rex, (rex & 0x08) != 0 ? 8 : 4, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = SS_MOVD_XMM;
+        return 1;
+    case 0x6f:
+    case 0x7f: {
+        /* 66 = movdqa / f3 = movdqu: the aligned and unaligned 128-bit moves.
+         * No prefix is the MMX movq, which is not in this subset. */
+        bool load = op2 == 0x6f;
+        if (px != SP_66 && px != SP_F3)
+            return 0;
+        try read_rm_xmm(c, rex, load ? &out->src : &out->dst, &reg);
+        if (load) {
+            op_xmm(&out->dst, reg);
+            out->sse_op = px == SP_66 ? SS_MOVDQA_LD : SS_MOVDQU_LD;
+        } else {
+            op_xmm(&out->src, reg);
+            out->sse_op = px == SP_66 ? SS_MOVDQA_ST : SS_MOVDQU_ST;
+        }
+        return 1;
+    }
+    case 0x7e:
+        /* Two different instructions share this byte:
+         *   66 0f 7e  movd/movq r/m32|r/m64, xmm  (r/m is a GPR)
+         *   f3 0f 7e  movq xmm, xmm/m64           (r/m is an XMM) */
+        if (px == SP_66) {
+            try read_rm(c, rex, (rex & 0x08) != 0 ? 8 : 4, &out->dst, &reg);
+            op_xmm(&out->src, reg);
+            out->sse_op = SS_MOVD_RM;
+            return 1;
+        }
+        if (px == SP_F3) {
+            try read_rm_xmm_or(c, rex, 8, &out->src, &reg);
+            op_xmm(&out->dst, reg);
+            out->sse_op = SS_MOVQ_XMM;
+            return 1;
+        }
+        return 0;
+    case 0xd6:
+        /* 66 0f d6: movq xmm/m64, xmm. The register form zeroes the upper 64
+         * bits of the destination, exactly like the load form. */
+        if (px != SP_66)
+            return 0;
+        try read_rm_xmm_or(c, rex, 8, &out->dst, &reg);
+        op_xmm(&out->src, reg);
+        out->sse_op = SS_MOVQ_RM;
+        return 1;
+    case 0xe7:
+        /* 66 0f e7: movntdq m128, xmm. A non-temporal store is still a store:
+         * the caching hint is dropped, the bytes and the 16-byte alignment
+         * requirement are kept. mod = 3 does not exist (#UD). */
+        if (px != SP_66)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) == 3)
+                return err(OPCODE, diag.at_insn("66 0f e7 with a register operand "
+                                                "(movntdq needs memory)",
+                                                out->addr, consumed(c)));
+            try read_rm(c, rex, 16, &out->dst, &reg);
+            op_xmm(&out->src, reg);
+            out->sse_op = SS_MOVNTDQ_ST;
+            return 1;
+        }
+    case 0x54:
+        /* andps (0f 54) / andpd (66 0f 54): the packed bitwise AND, with the
+         * same shape as the xorps/xorpd pair below -- the destination is also
+         * the first source, the second source is an XMM or a full 16-byte
+         * memory operand, and the legacy memory form requires 16-byte
+         * alignment (#GP), unlike the unaligned movups/movdqu pair. F2/F3
+         * are not andps/andpd under another prefix (SSE3 has no such
+         * spelling), so they fall back to the caller's hard error instead of
+         * being decoded by analogy. */
+        if (px == SP_F3 || px == SP_F2)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_66 ? SS_ANDPD : SS_ANDPS;
+        return 1;
+    case 0x57:
+        /* xorps (0f 57) / xorpd (66 0f 57): a full 128-bit bitwise XOR whose
+         * destination is also the first source. Both forms take an XMM or a
+         * 16-byte memory operand and both require that operand to be
+         * 16-byte aligned (#GP), unlike the movups/movdqu pair -- this was
+         * probed on the CPU, not inferred (docs/semantics.md 2.13). F2/F3
+         * are not xorps/xorpd under another prefix (such an encoding is not
+         * this instruction at all), so they fall back to the caller's hard
+         * error instead of being decoded by analogy. */
+        if (px == SP_F3 || px == SP_F2)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_66 ? SS_XORPD : SS_XORPS;
+        return 1;
+    /* ---- bitwise, compare, lanes ---------------------------------------- */
+    case 0xef:
+    case 0xdb:
+    case 0xdf:
+    case 0xeb:
+    case 0x74:
+    case 0x75:
+    case 0x76:
+    case 0x64:
+    case 0xfc:
+    case 0xfe:
+    case 0xd4:
+    case 0xf8:
+    case 0xfb:
+    case 0xda:
+    case 0xde:
+    case 0x60:
+    case 0x61:
+    case 0x62:
+    case 0x6a:
+    case 0x6c:
+    case 0x6d: {
+        /* The two-operand integer SIMD set: dst is both the first source and
+         * the destination, src is an XMM or a full 128-bit memory operand. */
+        u8 op = 0;
+        if (px != SP_66)
+            return 0;
+        switch (op2) {
+        case 0xef: op = SS_PXOR; break;
+        case 0xdb: op = SS_PAND; break;
+        case 0xdf: op = SS_PANDN; break;
+        case 0xeb: op = SS_POR; break;
+        case 0x74: op = SS_PCMPEQB; break;
+        case 0x75: op = SS_PCMPEQW; break;
+        case 0x76: op = SS_PCMPEQD; break;
+        case 0x64: op = SS_PCMPGTB; break;
+        case 0xfc: op = SS_PADDB; break;
+        case 0xfe: op = SS_PADDD; break;
+        case 0xd4: op = SS_PADDQ; break;
+        case 0xf8: op = SS_PSUBB; break;
+        case 0xfb: op = SS_PSUBQ; break;
+        case 0xda: op = SS_PMINUB; break;
+        case 0xde: op = SS_PMAXUB; break;
+        case 0x60: op = SS_PUNPCKLBW; break;
+        case 0x61: op = SS_PUNPCKLWD; break;
+        case 0x62: op = SS_PUNPCKLDQ; break;
+        case 0x6a: op = SS_PUNPCKHDQ; break;
+        case 0x6c: op = SS_PUNPCKLQDQ; break;
+        case 0x6d: op = SS_PUNPCKHQDQ; break;
+        default: return 0;
+        }
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = op;
+        return 1;
+    }
+    /* ---- imm8 forms ------------------------------------------------------ */
+    case 0x70:
+        /* 66 0f 70: pshufd xmm, xmm/m128, imm8. */
+        if (px != SP_66)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        op_imm(&out->aux, try cur_byte(c), 1);
+        out->sse_op = SS_PSHUFD;
+        return 1;
+    case 0xc6:
+        /* 66 0f c6: shufpd xmm, xmm/m128, imm8 (dst is also the first
+         * source: the mask picks one qword from each side). */
+        if (px != SP_66)
+            return 0;
+        try read_rm_xmm(c, rex, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        op_imm(&out->aux, try cur_byte(c), 1);
+        out->sse_op = SS_SHUFPD;
+        return 1;
+    case 0x73: {
+        /* 66 0f 73 /3 psrldq, /7 pslldq. A group: the reg field is the opcode
+         * extension, so it is read from the raw ModRM byte and REX.R must not
+         * turn it into a register number. mod must be 3 (there is no memory
+         * form). */
+        if (px != SP_66)
+            return 0;
+        u8 modrm = try sse_modrm(c);
+        u8 digit = (u8)((modrm >> 3) & 7);
+        if ((modrm >> 6) != 3)
+            return err(OPCODE, diag.at_insn("66 0f 73 needs a register operand",
+                                            out->addr, consumed(c)));
+        if (digit != 3 && digit != 7)
+            return err(OPCODE, diag.at_insn("unsupported 66 0f 73 group member "
+                                            "(only /3 psrldq and /7 pslldq)",
+                                            out->addr, consumed(c)));
+        try cur_byte(c);
+        u8 xmm = (u8)((modrm & 7) | ((rex & 0x01) != 0 ? 8 : 0));
+        op_xmm(&out->dst, xmm);
+        op_imm(&out->aux, try cur_byte(c), 1);
+        out->sse_op = digit == 3 ? SS_PSRLDQ : SS_PSLLDQ;
+        return 1;
+    }
+    case 0xd7:
+        /* 66 0f d7: pmovmskb r32, xmm. Register source only, always a 32-bit
+         * write (REX.W is architecturally ignored), REX.R still selects the
+         * destination GPR. */
+        if (px != SP_66)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) != 3)
+                return err(OPCODE, diag.at_insn("66 0f d7 needs a register operand "
+                                                "(pmovmskb)",
+                                                out->addr, consumed(c)));
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_reg(&out->dst, reg, 4);
+            out->sse_op = SS_PMOVMSKB;
+            return 1;
+        }
+    case 0x50:
+        /* movmskps (0f 50) / movmskpd (66 0f 50): extract one sign bit per
+         * float/double lane into the low bits of a GPR. The source is an XMM
+         * register only -- the ModRM memory form is #UD -- so a non-register
+         * ModRM is refused by name instead of being loaded as m128. REX.R
+         * extends the destination GPR; REX.W selects a 64-bit destination,
+         * which hardware feeds the zero-extended mask to as well (probed: the
+         * upper bits become 0, never the sign extension of bit 3/1). The
+         * mask width itself comes from the encoding, so the lifter never has
+         * to guess it. */
+        if (px != SP_NONE && px != SP_66)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) != 3)
+                return err(OPCODE, diag.at_insn(px == SP_66
+                                                ? "66 0f 50 needs a register operand "
+                                                  "(movmskpd)"
+                                                : "0f 50 needs a register operand "
+                                                  "(movmskps)",
+                                                out->addr, consumed(c)));
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_reg(&out->dst, reg, (rex & 0x08) != 0 ? 8 : 4);
+            out->sse_op = px == SP_66 ? SS_MOVMSKPD : SS_MOVMSKPS;
+            return 1;
+        }
+    /* ---- scalar floating point ------------------------------------------ */
+    case 0x58:
+    case 0x59:
+    case 0x5c:
+    case 0x5e:
+    case 0x5a: {
+        /* add/sub/mul/div and the two float-width conversions. All of them
+         * read-modify-write the destination register: only the low 32 (ss) or
+         * 64 (sd) bits of the destination are written and the rest is
+         * preserved, which is why the destination is an XMM operand even when
+         * src is memory. */
+        u8 op = 0;
+        if (px != SP_F3 && px != SP_F2)
+            return 0;
+        u8 msize = px == SP_F3 ? 4 : 8;
+        try read_rm_xmm_or(c, rex, msize, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        if (op2 == 0x5a)
+            op = px == SP_F3 ? SS_CVTSS2SD : SS_CVTSD2SS;
+        else if (op2 == 0x58)
+            op = px == SP_F3 ? SS_ADDSS : SS_ADDSD;
+        else if (op2 == 0x59)
+            op = px == SP_F3 ? SS_MULSS : SS_MULSD;
+        else if (op2 == 0x5c)
+            op = px == SP_F3 ? SS_SUBSS : SS_SUBSD;
+        else
+            op = px == SP_F3 ? SS_DIVSS : SS_DIVSD;
+        out->sse_op = op;
+        return 1;
+    }
+    case 0x2a:
+        /* cvtsi2ss / cvtsi2sd: a GPR or memory integer source, 32 bits, or 64
+         * under REX.W. */
+        if (px != SP_F3 && px != SP_F2)
+            return 0;
+        try read_rm(c, rex, (rex & 0x08) != 0 ? 8 : 4, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        out->sse_op = px == SP_F3 ? SS_CVTSI2SS : SS_CVTSI2SD;
+        return 1;
+    case 0x2c:
+        /* cvttss2si / cvttsd2si: the destination is a GPR (4 bytes, or 8
+         * under REX.W), the source an XMM or memory scalar. */
+        if (px != SP_F3 && px != SP_F2)
+            return 0;
+        try read_rm_xmm_or(c, rex, px == SP_F3 ? 4 : 8, &out->src, &reg);
+        op_reg(&out->dst, reg, (rex & 0x08) != 0 ? 8 : 4);
+        out->sse_op = px == SP_F3 ? SS_CVTTSS2SI : SS_CVTTSD2SI;
+        return 1;
+    case 0x2e:
+    case 0x2f:
+        /* ucomiss/comiss and their double forms differ only in the FP
+         * exception they raise on a QNaN, which this model does not have (no
+         * MXCSR), so they share one lowering and keep distinct sse_op values
+         * so the difference is visible. */
+        if (px != SP_NONE && px != SP_66)
+            return 0;
+        try read_rm_xmm_or(c, rex, px == SP_66 ? 8 : 4, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        if (op2 == 0x2e)
+            out->sse_op = px == SP_66 ? SS_UCOMISD : SS_UCOMISS;
+        else
+            out->sse_op = px == SP_66 ? SS_COMISD : SS_COMISS;
+        return 1;
+    /* ---- three-byte escape ---------------------------------------------- */
+    case 0x38:
+        /* 0f 38 xx: the only two members of this map the survey found. */
+        if (px != SP_66)
+            return 0;
+        {
+            u8 op3 = try cur_byte(c);
+            if (op3 == 0x00) {          /* pshufb xmm, xmm/m128 */
+                try read_rm_xmm(c, rex, &out->src, &reg);
+                op_xmm(&out->dst, reg);
+                out->sse_op = SS_PSHUFB;
+                return 1;
+            }
+            if (op3 == 0x3b) {          /* pminud xmm, xmm/m128 */
+                try read_rm_xmm(c, rex, &out->src, &reg);
+                op_xmm(&out->dst, reg);
+                out->sse_op = SS_PMINUD;
+                return 1;
+            }
+            /* A real 0f 38 member outside the subset: fall back to the
+             * caller's hard error, which now names these bytes too. */
+            return 0;
+        }
+    default:
+        return 0;
+    }
+}
+
+/* Decode an SSE instruction whose two-byte escape (0x0f) and opcode byte have
+ * already been consumed. Returns 1 when `op2` is one of the modelled
+ * encodings and `out` is filled, 0 when it is not -- in which case the caller
+ * keeps its own error path, so "not SSE" never becomes "silently skipped". */
+static int!error sse_0f(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
+{
+    int got = try sse_form(c, out, op2, rex, p66, rep);
+    if (got) {
+        out->mnem = M_SSE;
+        /* F3/F2 on an SSE encoding is a mandatory prefix. Leaving it in
+         * Insn.rep would make the instruction look like a string form to
+         * every later consumer. */
+        out->rep = 0;
+    }
+    return got;
+}
+
+/* Report an unmodelled x87 form by name, with every byte of it consumed. Two
+ * spellings: `x87_refuse_tail` when the ModRM byte has already been consumed
+ * (the register forms, where that byte is the operation), and `x87_refuse`
+ * when it has only been peeked (the memory forms, whose addressing bytes must
+ * still be parsed so the diagnostic carries them -- and so a truncated ModRM
+ * is reported as a truncation, not as an unsupported opcode). */
+static void!error x87_refuse_tail(Cur *c, const char *what)
+{
+    return err(OPCODE, diag.at_insn(what, c->base + c->start, consumed(c)));
+}
+
+static void!error x87_refuse(Cur *c, u8 rex, const char *what)
+{
+    u8 reg = 0;
+    Operand dropped = {0};
+    try read_rm(c, rex, 1, &dropped, &reg);
+    return x87_refuse_tail(c, what);
+}
+
+/* One x87 instruction: opcode 0xd8..0xdf (the FPU escape group).
+ *
+ * The x87 group encodes its operation twice over. ModRM.reg (the /digit) picks
+ * the operation for the memory forms, and for the register forms (mod = 3) the
+ * *whole* ModRM byte is the operation -- `d9 c0+i` is "fld %st(i)", where the
+ * three low bits are the stack index and there is no register operand to read.
+ * So the ModRM byte is peeked here and read through read_rm only when it
+ * describes a memory operand; on a mod = 3 byte REX.R and REX.B are ignored
+ * (the stack has eight registers, so there is nothing for them to extend),
+ * while on a memory form REX.B/REX.X still extend the base/index as they do
+ * everywhere else.
+ *
+ * Every accepted encoding is spelled out and every other one is refused by
+ * name; nothing falls through to a neighbour. The refusals are the forms the
+ * survey of the 7.6 MiB uya-agent did not find -- in particular *all* x87
+ * arithmetic -- and they are refused rather than approximated, because a
+ * floating-point operation lowered without an exact 80-bit rounding model
+ * would be a silent precision loss, not a feature. */
+static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
+{
+    u8 modrm = try cur_peek(c);
+    u8 mod = (u8)(modrm >> 6);
+    u8 digit = (u8)((modrm >> 3) & 7);
+    u8 st = (u8)(modrm & 7);
+    if (mod == 3) {
+        try cur_byte(c);
+        out->mnem = M_X87;
+        if (op == 0xd9 && digit == 0) {
+            /* d9 c0+i fld %st(i): push a copy of ST(i). i = 0 is the
+             * `fld %st(0)` duplicate gcc emits to test a value for NaN. */
+            out->x87_op = X87_FLD_ST;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
+        if (op == 0xd9 && digit == 1) {
+            out->x87_op = X87_FXCH;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
+        if (op == 0xd9 && digit == 4 && st == 0)
+            return x87_refuse_tail(c, "x87 fchs (d9 e0) is not in this subset");
+        if (op == 0xd9 && digit == 4 && st == 1) {
+            out->x87_op = X87_FABS;
+            return 0;
+        }
+        if (op == 0xd9 && digit == 4 && st == 5) {
+            out->x87_op = X87_FXAM;
+            return 0;
+        }
+        if (op == 0xd9 && digit == 4)
+            return x87_refuse_tail(c, "x87 ftst/fxam-reserved (d9 e4/e6/e7) is not "
+                                      "in this subset");
+        if (op == 0xd9 && digit == 5)
+            return x87_refuse_tail(c, "x87 fld constant (d9 e8..ee: fld1/fldz/...) is "
+                                      "not in this subset");
+        if (op == 0xdb && digit == 5) {
+            /* db e8+i fucomi %st(i),%st: compare ST(0) with ST(i) into EFLAGS,
+             * no pop. */
+            out->x87_op = X87_FUCOMI;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
+        if (op == 0xdb && digit == 6)
+            return x87_refuse_tail(c, "x87 fucomi-not-a-pop variant (db f0..f7) is not "
+                                      "in this subset");
+        if (op == 0xdd && digit == 3) {
+            out->x87_op = X87_FSTP_ST;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
+        if (op == 0xdf && digit == 4 && st == 0) {
+            out->x87_op = X87_FNSTSW_AX;
+            return 0;
+        }
+        if (op == 0xdf && digit == 5) {
+            out->x87_op = X87_FUCOMIP;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
+        if (op == 0xdf && digit == 6)
+            return x87_refuse_tail(c, "x87 fcomip (df f0..f7) is not in this subset");
+        if (op == 0xd8 || op == 0xdc)
+            return x87_refuse_tail(c, "x87 arithmetic (d8/dc fadd/fmul/fcom/fcomp/fsub/"
+                                      "fsubr/fdiv/fdivr) is not in this subset");
+        if (op == 0xda || op == 0xde)
+            return x87_refuse_tail(c, "x87 integer arithmetic/fcmov (da/de group) is not "
+                                      "in this subset");
+        return x87_refuse_tail(c, "unsupported x87 register form");
+    }
+    /* Memory forms. The access width is a property of the opcode, never of a
+     * prefix: d9 /5 is m16, d9 /4 and d9 /6 are the 28-byte environment, db /5
+     * and db /7 are the 10-byte extended value. */
+    if (op == 0xd9 && (digit == 4 || digit == 5 || digit == 6 || digit == 7)) {
+        u8 width = (digit == 5 || digit == 7) ? 2 : 28;
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = digit == 4 ? X87_FLDENV
+                    : digit == 5 ? X87_FLDCW
+                    : digit == 6 ? X87_FNSTENV
+                                 : X87_FNSTCW;
+        try read_rm(c, rex, width, &out->dst, &reg);
+        return 0;
+    }
+    if (op == 0xdb && (digit == 5 || digit == 7)) {
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = digit == 5 ? X87_FLD_M80 : X87_FSTP_M80;
+        try read_rm(c, rex, 10, &out->dst, &reg);
+        return 0;
+    }
+    if (op == 0xd9 && (digit == 0 || digit == 2 || digit == 3))
+        return x87_refuse(c, rex, "x87 fld/fst/fstp m32 (d9 /0,/2,/3) is not in this "
+                                  "subset");
+    if (op == 0xdb && digit < 4)
+        return x87_refuse(c, rex, "x87 fild/fist/fistp m32int (db /0../3) is not in "
+                                  "this subset");
+    if (op == 0xdb)
+        return x87_refuse(c, rex, "x87 fbld/fbstp (db /4,/6) is not in this subset");
+    if (op == 0xdd && digit != 7)
+        return x87_refuse(c, rex, "x87 fld/fst/fstp m64 (dd /0../3) is not in this "
+                                  "subset");
+    if (op == 0xdd)
+        return x87_refuse(c, rex, "x87 fnstsw m16 (dd /7) is not in this subset; only "
+                                  "df e0 (fnstsw %ax) is");
+    if (op == 0xdf)
+        return x87_refuse(c, rex, "x87 fild/fistp m64int and fbld/fbstp (df /4../7) are "
+                                  "not in this subset");
+    if (op == 0xd8 || op == 0xdc)
+        return x87_refuse(c, rex, "x87 arithmetic (d8/dc fadd/fmul/fcom/fcomp/fsub/"
+                                  "fsubr/fdiv/fdivr) is not in this subset");
+    return x87_refuse(c, rex, "x87 integer arithmetic (da/de group) is not in this "
+                              "subset");
+}
+
+void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
+{
+    out->addr = vaddr;
+    out->len = 0;
+    out->mnem = M_BAD;
+    out->cc = 0;
+    out->rex = 0;
+    out->locked = 0;
+    out->addr32 = 0;
+    out->seg = 0;
+    out->rep = 0;
+    out->sse_op = 0;
+    out->x87_op = 0;
+    out->fall_entry = 0;
+    op_clear(&out->dst);
+    op_clear(&out->src);
+    op_clear(&out->aux);
+    u8[:] empty = {buf.data + pos, 0};
+    out->raw = empty;
+    Cur c = {buf, vaddr - pos, pos, pos};
+    u8 rex = 0;
+    bool prefix66 = 0;
+    bool locked = 0;
+    bool addr32 = 0;
+    u8 seg = 0;
+    u8 rep = 0;
+    u8 op = try cur_byte(&c);
+    /* 0x66 is not a REX prefix: it is the operand-size override, and M1
+     * accepts it only on the nop forms handled below. Both 66 [REX] and
+     * [REX] 66 orderings are consumed here so the following dispatch sees the
+     * real opcode.
+     *
+     * Repeating a legacy prefix is architecturally tolerated (the long NOP
+     * spellings glibc emits are the everyday example: `66 66 2e 0f 1f ..`).
+     * A repeat of the *same* prefix is idempotent -- `66 66` still selects a
+     * 16-bit operand, `67 67` still selects a 32-bit address, `f0 f0` still
+     * means LOCK, `f3 f3`/`f2 f2` still repeat, `64 64`/`65 65` still name
+     * the same segment base -- so the scan keeps the flag it already had. The
+     * one repeat that is *not* idempotent is a conflicting rep pair: `f2 f3`
+     * and `f3 f2` change REPE to REPNE (or back), and hardware silently keeps
+     * the last one. Unlike FS+GS (where the last one wins, as hardware does),
+     * a conflicting rep pair is refused by name rather than silently changing
+     * the semantics of the instruction; see the rep-prefix error below.
+     *
+     * The 0xf0 LOCK prefix is collected here too and validated against the
+     * decoded instruction in the dispatch epilogue, because only the memory-
+     * destination RMW forms may carry it. 0x67 (the address-size override) is
+     * collected the same way: it is a real 32-bit effective address for the
+     * forms read_rm decodes, and a consumed no-op for the ones that have no
+     * memory operand -- see docs/semantics.md 2.5. 0x64/0x65 (FS/GS) are
+     * collected as a segment override: a real base for the forms that access
+     * memory (added by the lifter, never by `lea`), a consumed no-op
+     * otherwise. When both FS and GS appear, the last one wins -- that is the
+     * probed hardware rule, not a choice made here (`64 65` reads GS, `65 64`
+     * reads FS). 0x26/0x2e/0x36/0x3e (ES/CS/SS/DS) are the other half of the
+     * segment family: legal prefixes whose bases are all 0 in 64-bit mode, so
+     * they are consumed here and leave `seg` untouched, which is why a run
+     * like `2e 64` or `64 2e` is still an FS access. 0xf3/0xf2 (rep/repne) are
+     * collected here as the last legacy-prefix family: their only loop forms
+     * are the string instructions, and every other pairing is either one of the
+     * three architectural no-op/ret spellings handled after the loop or a hard
+     * error below. Two REX prefixes stay a hard error: unlike the legacy
+     * prefixes, REX is not a repeatable prefix (#UD in hardware is not what
+     * happens -- the earlier REX is simply ignored -- but a guest that spells
+     * two is refused by name rather than silently getting one of them).
+     *
+     * A REX byte followed by a legacy prefix is dead: hardware honours only a
+     * REX that immediately precedes the opcode, so `48 66 98` is `66 98` = cbw
+     * and `48 66 99` is cwd (verified on hardware, not inferred). The legacy
+     * arms below therefore clear `rex` when they run after one, which makes
+     * both prefix orders mean what the CPU means: `66 48 98` is cdqe (REX.W
+     * wins because it is the last prefix) and `48 66 98` is cbw. */
+    while ((op >= 0x40 && op <= 0x4f) || op == 0x66 || op == 0xf0 || op == 0x67
+           || op == 0x64 || op == 0x65 || op == 0xf2 || op == 0xf3
+           || op == 0x26 || op == 0x2e || op == 0x36 || op == 0x3e) {
+        if (op == 0x66) {
+            rex = 0;
+            prefix66 = 1;
+        } else if (op == 0x67) {
+            rex = 0;
+            addr32 = 1;
+        } else if (op == 0x64 || op == 0x65) {
+            rex = 0;
+            /* Hardware takes the last FS/GS prefix in the run and discards the
+             * earlier one (`64 65` is GS, `65 64` is FS; probed on the CPU, so
+             * see docs/semantics.md 2.6). Overwriting is therefore the
+             * architecture's rule, and it is the one thing that keeps `64 65`
+             * from silently meaning "no base" or "the first one". */
+            seg = op;
+        } else if (op == 0x26 || op == 0x2e || op == 0x36 || op == 0x3e) {
+            /* ES/CS/SS/DS. Their base is 0 in 64-bit mode, so the prefix is
+             * consumed and changes nothing: `seg` is deliberately *not*
+             * touched, which is what makes `2e 64`/`64 2e` an FS access and
+             * what keeps a base from being invented for them. A REX before
+             * one of these is dead, exactly as before 0x66/0x67. */
+            rex = 0;
+        } else if (op == 0xf0) {
+            rex = 0;
+            locked = 1;
+        } else if (op == 0xf2 || op == 0xf3) {
+            rex = 0;
+            if (rep != 0 && rep != op)
+                return err(PREFIX, diag.at_insn("conflicting 0xf2/0xf3 rep prefixes",
+                                                vaddr, consumed(&c)));
+            rep = op;
+        } else {
+            if (rex != 0)
+                return err(PREFIX, diag.at_insn("two REX prefixes on one instruction",
+                                                vaddr, consumed(&c)));
+            rex = op;
+        }
+        op = try cur_byte(&c);
+    }
+    out->rex = rex;
+    out->addr32 = addr32 ? 1 : 0;
+    out->seg = seg == 0x64 ? 1 : (seg == 0x65 ? 2 : 0);
+    out->rep = rep == 0 ? 0 : (rep == 0xf3 ? 1 : 2);
+    c.addr32 = out->addr32;
+    /* 0x67 on a form whose address register is implicit and cannot be renamed
+     * by this subset (the moffs moves, ins/outs and the loop forms) would
+     * change which register names the address. Those forms are outside the
+     * subset, so name the combination instead of letting the prefix fall into
+     * the generic "unsupported opcode". JRCXZ (e3) is *not* in this list any
+     * more: 0x67 selects ECX instead of RCX, and both forms are decoded and
+     * lowered exactly (docs/semantics.md 2.3). The string instructions are not
+     * in the list either: 0x67 selects ECX/ESI/EDI for them. */
+    if (addr32 && ((op >= 0x6c && op <= 0x6f) || (op >= 0xa0 && op <= 0xa3)
+                   || (op >= 0xe0 && op <= 0xe2)))
+        return err(PREFIX, diag.at_insn("0x67 on a moffs/ins/loop form is not supported",
+                                        vaddr, consumed(&c)));
+
+    /* String instructions: the RSI/RDI/RCX operands are architectural, so the
+     * decoder only records the element width, the rep prefix and the segment
+     * override. They come before the 0x66 / rep-prefix validation below
+     * because 0x66 selects the 16-bit element and F3/F2 select the repeat. */
+    if (string_op(op)) {
+        out->mnem = string_mnem(op);
+        out->dst.size = string_size(op, prefix66, rex);
+        /* The destination of STOS/SCAS is ES:[RDI] and the ES base is always 0
+         * in 64-bit mode, so hardware ignores a segment override on them.
+         * Dropping the prefix silently would hide a guest whose author
+         * expected a base, so refuse the combination with its bytes. */
+        if (out->seg != 0 && (out->mnem == M_STOS || out->mnem == M_SCAS))
+            return err(PREFIX, diag.at_insn("segment override on an ES-destination "
+                                            "string form is not supported",
+                                            vaddr, consumed(&c)));
+        goto finish;
+    }
+    /* 0xf3/0xf2 that did not reach a string instruction. Three spellings are
+     * architectural and must not be refused: `f3 90` is `pause` (a no-op for a
+     * single-threaded guest), `f3 c3` is `rep ret` (the AMD return-thunk
+     * spelling, which behaves exactly like `ret`), and `f3 0f 1e fa` is
+     * endbr64 (a no-op because a lifted function is never called through its
+     * guest address; gcc emits it on every function entry with
+     * -fcf-protection=branch). Two further F3 spellings are a *mandatory*
+     * prefix rather than a repeat, exactly like the SSE encodings: `f3 0f bc`
+     * and `f3 0f bd` are tzcnt/lzcnt, whose zero-source result is defined and
+     * differs from bsf/bsr, so they are decoded (with 0x66 still selecting the
+     * 16-bit operand) instead of being refused as a stray repeat; and
+     * `f3 [REX.W] 0f 1e /1` is rdsspd/rdsspq, the CET shadow-stack read that
+     * this model lowers to the architectural disabled-shadow-stack value 0
+     * (docs/semantics.md 2.17). Everything else -- f3 on an arbitrary opcode,
+     * f2 on anything but a string compare, a rep-prefixed 0x66 form -- is a
+     * hard error carrying the address and the consumed bytes. The prefix is
+     * never silently dropped: a form accepted here has to consume its prefix
+     * in the decode itself. */
+    if (out->rep != 0) {
+        const char *bad = out->rep == 1 ? "unsupported 0xf3 prefix"
+                                        : "unsupported 0xf2 prefix";
+        /* f3 0f bc/bd: tzcnt/lzcnt. F3 is the mandatory prefix, so this has
+         * to run before the prefix66 rejection below (`66 f3 0f bc` is the
+         * real 16-bit tzcnt) and before sse_0f, which renames every form it
+         * claims to M_SSE. Only 0xf3 is a count scan: `f2 0f bc/bd` is not an
+         * encoding and keeps the generic hard error. */
+        if (out->rep == 1 && op == 0x0f) {
+            u8 op2 = try cur_peek(&c);
+            if (op2 == 0xbc || op2 == 0xbd) {
+                c.pos += 1;
+                u8 size = op_size(prefix66, rex);
+                u8 reg = 0;
+                Operand rm = {0};
+                try read_rm(&c, rex, size, &rm, &reg);
+                out->mnem = op2 == 0xbc ? M_TZCNT : M_LZCNT;
+                /* Mandatory prefix: clear the rep bit like sse_0f does, so no
+                 * later consumer mistakes this for a string form. */
+                out->rep = 0;
+                op_reg(&out->dst, reg, size);
+                out->src = rm;
+                goto finish;
+            }
+        }
+        if (prefix66)
+            return err(PREFIX, diag.at_insn(bad, vaddr, consumed(&c)));
+        if (out->rep == 1 && op == 0x90) {
+            out->mnem = M_NOP;
+            goto finish;
+        }
+        if (out->rep == 1 && op == 0xc3) {
+            out->mnem = M_RET;
+            goto finish;
+        }
+        if (op == 0x0f) {
+            u8 op2 = try cur_byte(&c);
+            /* f3 0f 1e /r is the CET group, so the ModRM byte selects the
+             * instruction instead of an SSE direction. Only three encodings
+             * are architectural, and each one is claimed by its *complete*
+             * register/digit pair:
+             *
+             *   /7, mod=3, rm=2   `f3 0f 1e fa` endbr64: the exact old no-op
+             *                     (kept byte-for-byte so nothing about the
+             *                     dispatcher's ENDBR handling changes).
+             *   /1, mod=3         `f3 [REX.W] 0f 1e ca` rdsspd/rdsspq: the
+             *                     destination is ModRM.r/m and REX.B extends
+             *                     it; REX.W selects the 64-bit form. REX.R is
+             *                     part of the /1 digit and is ignored, exactly
+             *                     like every other /digit opcode. There is no
+             *                     shadow stack in this model, so the lifter
+             *                     writes 0 (the architectural "shadow stack
+             *                     disabled" answer); see M_RDSSP.
+             *   /7, mod=3, rm=3   `f3 0f 1e fb` endbr32 stays refused: the
+             *                     dispatcher never relies on ENDBR32 and the
+             *                     32-bit form is outside the subset.
+             *
+             * Everything else -- /0, /2../6, /7 with another r/m, and the /1
+             * memory form (mod != 3), which hardware #UDs because the
+             * destination is a register -- keeps the named hard error with
+             * the consumed bytes. The prefix is never silently dropped and no
+             * other 0f 1e digit is aliased to RDSSP or to the no-op. */
+            if (out->rep == 1 && op2 == 0x1e) {
+                u8 b2 = try cur_byte(&c);
+                u8 mmod = (u8)(b2 >> 6);
+                u8 mreg = (u8)((b2 >> 3) & 7);
+                u8 mrm = (u8)(b2 & 7);
+                if (mmod == 3 && mreg == 7 && mrm == 2) {
+                    out->mnem = M_NOP;
+                    goto finish;
+                }
+                if (mmod == 3 && mreg == 1) {
+                    out->mnem = M_RDSSP;
+                    /* Mandatory prefix: clear the rep bit like sse_0f and the
+                     * f3 0f bc/bd arms do, so no later consumer mistakes this
+                     * for a string form. */
+                    out->rep = 0;
+                    op_reg(&out->dst, (u8)(mrm | ((rex & 0x01) != 0 ? 8 : 0)),
+                           (rex & 0x08) != 0 ? 8 : 4);
+                    goto finish;
+                }
+                return err(PREFIX, diag.at_insn(bad, vaddr, consumed(&c)));
+            }
+            /* f3 [REX.W] 0f ae /5 is incsspd/incsspq: the CET shadow-stack
+             * increment. F3 is again a mandatory prefix, and the digit/mod
+             * pair is the whole opcode:
+             *
+             *   /5, mod=3   incsspd r32 (`f3 0f ae e9` = incsspd %ecx), or
+             *               incsspq r64 with REX.W (`f3 48 0f ae e9` =
+             *               incsspq %rcx, the shape in _Unwind_Resume). The
+             *               count is ModRM.r/m; REX.R is part of the /5 digit
+             *               and is ignored, REX.B extends the register.
+             *
+             * /4 is *not* incsspd and must never be aliased to it: with F3 it
+             * is ptwrite (`f3 0f ae /4`) and without F3 the same digit is
+             * xsave on a memory operand. Every other digit is a different
+             * instruction on the same group byte (with F3, /0../3 mod=3 is
+             * fsgsbase and /6 on memory is clrssbsy), and /5 with a memory
+             * operand is #UD because incssp's count is a register. They are
+             * refused by name with the consumed bytes: the prefix is never
+             * silently dropped, and the unprefixed fxsave/fxrstor/ldmxcsr/
+             * stmxcsr forms are untouched because this arm only runs when the
+             * scan recorded an F3. */
+            if (out->rep == 1 && op2 == 0xae) {
+                u8 b2 = try cur_byte(&c);
+                u8 ammod = (u8)(b2 >> 6);
+                u8 amreg = (u8)((b2 >> 3) & 7);
+                u8 amrm = (u8)(b2 & 7);
+                if (ammod == 3 && amreg == 5) {
+                    out->mnem = M_INCSSP;
+                    /* Mandatory prefix: clear the rep bit like sse_0f and the
+                     * rdssp arm do, so no later consumer mistakes this for a
+                     * string form. */
+                    out->rep = 0;
+                    op_reg(&out->src, (u8)(amrm | ((rex & 0x01) != 0 ? 8 : 0)),
+                           (rex & 0x08) != 0 ? 8 : 4);
+                    goto finish;
+                }
+                const char *why = "unsupported f3 0f ae form (only /5 mod=3 is "
+                                  "incsspd/incsspq)";
+                if (amreg == 4)
+                    why = "unsupported f3 0f ae /4 (ptwrite, not incsspd/incsspq)";
+                else if (amreg == 5)
+                    why = "unsupported f3 0f ae /5 with a memory operand "
+                          "(#UD: incssp reads a register)";
+                else if (ammod == 3 && amreg <= 3)
+                    why = "unsupported f3 0f ae /0../3 mod=3 (fsgsbase, not in "
+                          "this subset)";
+                else if (ammod != 3 && amreg <= 3)
+                    why = "unsupported f3 prefix before fxsave/fxrstor/"
+                          "ldmxcsr/stmxcsr";
+                else if (ammod != 3 && amreg == 6)
+                    why = "unsupported f3 0f ae /6 (clrssbsy, not in this subset)";
+                return err(PREFIX, diag.at_insn(why, vaddr, consumed(&c)));
+            }
+            /* F3/F2 in front of an SSE opcode is a mandatory prefix, not a
+             * repeat: those decode as the instruction they spell. Anything the
+             * SSE subset does not model falls through to the hard error. */
+            if (try sse_0f(&c, out, op2, rex, 0, rep))
+                goto finish;
+            return err(PREFIX, diag.at_insn(bad, vaddr, consumed(&c)));
+        }
+        return err(PREFIX, diag.at_insn(bad, vaddr, consumed(&c)));
+    }
+    /* 0x66 is the operand-size override. By the architecture it selects 16-bit
+     * operands on every form that has an operand size, is ignored on forms
+     * whose width is fixed (the byte encodings, the near branches -- 64-bit
+     * mode forces those to 64 bits -- and `ret`, whose immediate is always 16
+     * bits), and is a *mandatory prefix* on the 0x0f map's SSE directions,
+     * which `sse_0f` claims before any arm below can read it as an operand
+     * size. The two families that *do* change size under 0x66 and still cannot
+     * be lowered here are named below with their bytes instead of being
+     * dropped, and every other pairing runs through op_size(): 16-bit forms are
+     * real in this decoder and in the lifter, not a widened 32-bit
+     * approximation. */
+    if (prefix66 && op == 0x63)
+        return err(OPERAND, diag.at_insn("66 63 (movsxd r16) has no 16-bit encoding",
+                                        vaddr, consumed(&c)));
+    if (prefix66 && op == 0x0f) {
+        /* Reject the 16-bit encodings the 0x0f arms below cannot express before
+         * those arms see the opcode, so a wrong-size decode is impossible. */
+        u8 op2 = 0;
+        if (c.pos < c.buf.len)
+            op2 = c.buf[c.pos];
+        if (op2 >= 0xc8 && op2 <= 0xcf)
+            return err(OPERAND, diag.at_insn("66 0f c8..cf (bswap r16) is not supported",
+                                            vaddr, consumed(&c)));
+    }
+    /* CS/SS/DS/ES (0x26/0x2e/0x36/0x3e) never reach here: the prefix scan
+     * consumes them, because in 64-bit mode their bases are 0 and hardware
+     * applies no override for them. FS/GS (0x64/0x65) are decoded above and are
+     * the only prefixes that set `Insn.seg`; the rep prefixes (0xf2/0xf3) are
+     * consumed by the scan too. A leftover one of those bytes here can only be
+     * a third prefix family and is rejected by the range checks below. */
+
+    if (op == 0x90) {
+        /* 0x90 with REX.B is `xchg rax, r8`; without it this is the canonical
+         * nop (including 0x48 0x90, `xchg rax, rax`). */
+        if ((rex & 0x01) != 0) {
+            out->mnem = M_XCHG;
+            op_reg(&out->dst, RAX, op_size(prefix66, rex));
+            op_reg(&out->src, R8, op_size(prefix66, rex));
+            goto finish;
+        }
+        out->mnem = M_NOP;
+        goto finish;
+    }
+    if (op >= 0x91 && op <= 0x97) {
+        /* xchg rax, r: REX.W widens the pair to 64 bits and REX.B extends rd. */
+        out->mnem = M_XCHG;
+        op_reg(&out->dst, RAX, op_size(prefix66, rex));
+        op_reg(&out->src, (u8)((op & 7) | ((rex & 1) != 0 ? 8 : 0)), op_size(prefix66, rex));
+        goto finish;
+    }
+    if (op == 0x6a || op == 0x68) {
+        /* push imm8/imm16/imm32: the pushed slot is 64 bits by default (a
+         * 32-bit push is not encodable in 64-bit mode) and 16 bits under 0x66;
+         * 0x68's immediate is 16 bits under 0x66 and 32 bits otherwise (never
+         * 64: the 64-bit form sign-extends imm32), and the value is
+         * sign-extended into the pushed slot. */
+        u8 size = prefix66 ? 2 : 8;
+        u8 ibytes = op == 0x6a ? 1 : (size == 2 ? 2 : 4);
+        u8 ibits = (u8)(8 * ibytes);
+        u64 raw = try cur_imm(&c, ibytes);
+        out->mnem = M_PUSH_IMM;
+        op_imm(&out->dst, (u64)sext(raw, ibits), size);
+        goto finish;
+    }
+    if (op >= 0x50 && op <= 0x57) {
+        /* push r64 (the default in 64-bit mode, no REX.W needed), or push r16
+         * under 0x66, where rsp moves by 2. */
+        out->mnem = M_PUSH;
+        op_reg(&out->dst, (u8)((op & 7) | ((rex & 1) != 0 ? 8 : 0)), prefix66 ? 2 : 8);
+        goto finish;
+    }
+    if (op >= 0x58 && op <= 0x5f) {
+        /* pop r64, or pop r16 under 0x66 (the upper 48 bits are preserved). */
+        out->mnem = M_POP;
+        op_reg(&out->dst, (u8)((op & 7) | ((rex & 1) != 0 ? 8 : 0)), prefix66 ? 2 : 8);
+        goto finish;
+    }
+    if (op == 0x8f) {
+        /* 8F /0 pop r/m: the ModRM form of pop. In 64-bit mode the slot is 64
+         * bits by default (a 32-bit pop r/m is not encodable), 16 bits under
+         * 0x66 -- unless REX.W is also present, where REX.W wins and the form
+         * stays 64-bit. That precedence is the architecture's (REX.W overrides
+         * the 66H operand-size prefix) and was checked on the CPU: `66 48 8f
+         * c0` moves rsp by 8, not by 2. `ff /6` (push r/m) follows the same
+         * rule for the same reason. Both mod=3 (a register destination) and
+         * the memory forms are valid. With a memory destination hardware
+         * increments RSP *before* it computes the effective address; that
+         * order is the lifter's, and tests/fixtures/poprm.c pins it against
+         * hardware. ../1../7 are not pop encodings in 64-bit mode and are
+         * refused by name, with the consumed bytes, instead of being guessed
+         * at. */
+        u8 size = (prefix66 && (rex & 0x08) == 0) ? 2 : 8;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        if ((reg & 7) != 0)
+            return err(MODRM, diag.at_insn("unsupported 8f /digit (only /0 is pop)",
+                                           vaddr, consumed(&c)));
+        out->mnem = M_POP_RM;
+        out->dst = rm;
+        goto finish;
+    }
+    if (op >= 0x70 && op <= 0x7f) {
+        out->mnem = M_JCC;
+        out->cc = (u8)(op & 0x0f);
+        op_rel(&out->dst, try cur_imm(&c, 1), 8);
+        goto finish;
+    }
+    if (op >= 0xb8 && op <= 0xbf) {
+        /* mov r, imm: 64-bit immediate with REX.W, 16-bit under 0x66, and the
+         * 32-bit immediate of the default form sign-extends into the register
+         * (which is identity for the 32-bit write). */
+        u8 size = op_size(prefix66, rex);
+        u8 ibytes = size == 8 ? 8 : (size == 2 ? 2 : 4);
+        u8 ibits = (u8)(8 * ibytes);
+        out->mnem = M_MOV;
+        op_reg(&out->dst, (u8)((op & 7) | ((rex & 1) != 0 ? 8 : 0)), size);
+        u64 raw = try cur_imm(&c, ibytes);
+        op_imm(&out->src, (u64)sext(raw, ibits), size);
+        goto finish;
+    }
+
+    if (op == 0x0f) {
+        u8 op2 = try cur_byte(&c);
+        /* SSE/SSE2 in front of every other 0f arm: on those encodings 0x66 is
+         * a mandatory prefix rather than the operand-size override, so they
+         * have to be recognised before any arm interprets the prefix. A "no"
+         * answer leaves `op2` consumed and the arms below unchanged. */
+        if (try sse_0f(&c, out, op2, rex, prefix66, 0))
+            goto finish;
+        if (op2 == 0xa2) {
+            /* cpuid: no operands. EAX names the leaf, ECX the subleaf, and
+             * all four of EAX/EBX/ECX/EDX are written. The lifter owns the
+             * answer (a fixed, documented feature model, docs/semantics.md
+             * 2.10), so the decoder only records the instruction. Hardware
+             * ignores REX/0x66/0x67 and the FS/GS prefixes here; the generic
+             * prefix scan has already consumed them, and LOCK/repeated
+             * prefixes keep their usual hard-error rules. */
+            out->mnem = M_CPUID;
+            goto finish;
+        }
+        if (op2 == 0x05) {
+            out->mnem = M_SYSCALL;
+            goto finish;
+        }
+        if (op2 == 0x31) {
+            /* rdtsc: no encoded operands. EDX:EAX receive the counter halves
+             * (docs/semantics.md 2.14); the lifter owns the value, so the
+             * decoder only records the instruction. Hardware ignores REX,
+             * 0x66 and 0x67 here -- they are consumed by the generic prefix
+             * scan and change nothing -- while F2/F3 and LOCK keep their
+             * usual hard-error rules. RDTSCP is the *different* `0f 01 f9`
+             * form and stays refused by the 0f 01 arm below, never aliased
+             * to this mnemonic. */
+            out->mnem = M_RDTSC;
+            goto finish;
+        }
+        if (op2 == 0x01) {
+            /* The 0f 01 group. The binary surveyed for this subset contains
+             * exactly three members -- xgetbv (d0), xend (d5) and xtest (d6) --
+             * and the fixed CPUID model advertises neither XSAVE/OSXSAVE nor
+             * RTM, so all three are #UD for it. They still decode (a dead
+             * function must not block a lift); the lifter emits the
+             * deterministic reason-3 trap and never reads host state. The
+             * privileged group-7 forms user mode cannot execute (sgdt/sidt/
+             * lgdt/lidt/smsw/lmsw/invlpg/...) are *not* in the binary and stay
+             * hard errors with the exact consumed bytes instead of being
+             * guessed at or faked. rdtscp (`0f 01 f9`) is refused the same
+             * way: it writes an AUX register this model does not define, so
+             * aliasing it to the 0f 31 rdtsc semantics would hide a real
+             * difference. REX/0x66/0x67 are ignored by hardware on these
+             * no-operand forms, like cpuid, so the generic prefix scan
+             * consuming them is exact. */
+            u8 modrm = try cur_byte(&c);
+            if (modrm == 0xd0) {
+                out->mnem = M_XGETBV;
+            } else if (modrm == 0xd5) {
+                out->mnem = M_XEND;
+            } else if (modrm == 0xd6) {
+                out->mnem = M_XTEST;
+            } else {
+                return err(OPCODE, diag.at_insn("unsupported 0f 01 group-7 form",
+                                                vaddr, consumed(&c)));
+            }
+            goto finish;
+        }
+        if (op2 == 0x0b) {
+            /* ud2: the lifter turns it into a trap instead of falling through. */
+            out->mnem = M_UD2;
+            goto finish;
+        }
+        if (op2 == 0x1f) {
+            /* Multi-byte nop: parse the whole ModRM/SIB/disp so the length is
+             * exact, then insist on the architectural /0 digit. */
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, 4, &rm, &reg);
+            if (reg != 0)
+                return err(MODRM, diag.at_insn("0f 1f with a non-zero /digit",
+                                               vaddr, consumed(&c)));
+            out->mnem = M_NOP;
+            goto finish;
+        }
+        if (op2 >= 0x40 && op2 <= 0x4f) {
+            /* cmovcc r, r/m: operand size 4, or 8 with REX.W. */
+            u8 size = op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = M_CMOVCC;
+            out->cc = (u8)(op2 & 0x0f);
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
+            goto finish;
+        }
+        if (op2 >= 0x80 && op2 <= 0x8f) {
+            out->mnem = M_JCC;
+            out->cc = (u8)(op2 & 0x0f);
+            op_rel(&out->dst, try cur_imm(&c, 4), 32);
+            goto finish;
+        }
+        if (op2 >= 0x90 && op2 <= 0x9f) {
+            /* setcc r/m8: the reg field is the /0 digit, not an operand. */
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, 1, &rm, &reg);
+            if (reg != 0)
+                return err(MODRM, diag.at_insn("setcc with a non-zero /digit",
+                                               vaddr, consumed(&c)));
+            out->mnem = M_SETCC;
+            out->cc = (u8)(op2 & 0x0f);
+            out->dst = rm;
+            goto finish;
+        }
+        if (op2 == 0xb0 || op2 == 0xb1) {
+            /* cmpxchg r/m, r: 0f b0 is the byte form and 0f b1 the 4-byte form,
+             * 8 bytes with REX.W. The accumulator (al/eax/rax) is implicit and
+             * architectural; the lifter owns the compare/store/swap semantics
+             * and its flags. Both memory and register destinations are valid,
+             * but only the memory form may carry 0xf0. */
+            u8 size = op2 == 0xb0 ? 1 : op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = M_CMPXCHG;
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+            goto finish;
+        }
+        if (op2 == 0xc0 || op2 == 0xc1) {
+            /* xadd r/m, r: 0f c0 is the byte form and 0f c1 the 4-byte form,
+             * 8 bytes with REX.W and 2 under 0x66. The source register
+             * receives the destination's *old* value, so unlike every other
+             * ALU member of this family it is a destination too. Both memory
+             * and register destinations are valid, but only the memory form
+             * may carry 0xf0 (a register destination with LOCK is #UD). */
+            u8 size = op2 == 0xc0 ? 1 : op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = M_XADD;
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+            goto finish;
+        }
+        if (op2 == 0xae) {
+            /* The 0f ae group holds fxsave/fxrstor/ldmxcsr/stmxcsr, the three
+             * fences and clflush. Seven members are in this subset: the three
+             * fences (mod=3, /5 lfence, /6 mfence, /7 sfence), fxsave (/0) and
+             * fxrstor (/1) with a memory operand for the x87 state model, and
+             * ldmxcsr (/2) / stmxcsr (/3), which are the two the guest uses to
+             * save and restore the MXCSR word around a call. Every other ModRM
+             * byte is still refused; the group is not one class, because the
+             * ModRM row and the /digit select the instruction.
+             *
+             * The fences ignore ModRM.r/m and every REX field: hardware
+             * executes `0f ae e9`, `0f ae f1`, `0f ae f9` and
+             * `41 0f ae e8/f0/f8` as the same three fences (probed), while a
+             * register form of /0../4 is #UD (`0f ae c0`, `0f ae e0` and the
+             * ldmxcsr/stmxcsr register forms all SIGILL). The memory forms
+             * honour REX.B/REX.X as base/index extensions like any other
+             * memory operand (REX.R is part of the /digit and must be ignored,
+             * or `44 0f ae 00` would decode as /8). 0x66 changes the
+             * instruction (it selects SSE forms of the group), so it is
+             * refused instead of dropped -- probed on the host:
+             * `66 0f ae /2`, `66 0f ae /3` and `66 0f ae f0/e8/f8` are #UD
+             * there, so refusing is what the hardware does, not an
+             * approximation.
+             *
+             * ldmxcsr and stmxcsr take one m32 operand and have no register
+             * form: ModRM.mod = 3 is #UD (also probed), so `0f ae d1` stays
+             * the refused form it already was. REX.W does not widen them --
+             * the operand is always 32 bits. */
+            u8 modrm = try cur_peek(&c);
+            u8 amod = (u8)(modrm >> 6);
+            u8 adigit = (u8)((modrm >> 3) & 7);
+            if (amod == 3 && adigit >= 5) {
+                /* The whole mod=3 /5../7 row is a fence; only the digit
+                 * selects which one. The ModRM byte is consumed, no operand
+                 * is decoded, and the lifter touches no register or flag. */
+                try cur_byte(&c);
+                if (prefix66)
+                    return err(PREFIX, diag.at_insn("66 before lfence/mfence/sfence is "
+                                                    "not in this subset", vaddr,
+                                                    consumed(&c)));
+                out->mnem = adigit == 5 ? M_LFENCE
+                          : adigit == 6 ? M_MFENCE : M_SFENCE;
+                goto finish;
+            }
+            if (amod != 3 && (adigit == 0 || adigit == 1)) {
+                u8 areg = 0;
+                if (prefix66)
+                    return err(PREFIX, diag.at_insn("66 before fxsave/fxrstor is not "
+                                                    "in this subset", vaddr,
+                                                    consumed(&c)));
+                out->mnem = M_X87;
+                out->x87_op = adigit == 0 ? X87_FXSAVE : X87_FXRSTOR;
+                /* size 16 is the chunk width the lifter walks the 512-byte
+                 * area in; Operand.size is a u8 and cannot hold 512. */
+                try read_rm(&c, rex, 16, &out->dst, &areg);
+                goto finish;
+            }
+            if (amod != 3 && (adigit == 2 || adigit == 3)) {
+                u8 areg = 0;
+                if (prefix66)
+                    return err(PREFIX, diag.at_insn("66 before ldmxcsr/stmxcsr is not "
+                                                    "in this subset", vaddr,
+                                                    consumed(&c)));
+                out->mnem = adigit == 2 ? M_LDMXCSR : M_STMXCSR;
+                /* The one operand is always 4 bytes; REX.W does not widen
+                 * MXCSR and REX.R is the /digit. */
+                try read_rm(&c, rex, 4, &out->dst, &areg);
+                goto finish;
+            }
+            /* Mod=3 /0../4 and the memory forms /4 xsave, /5 xrstor,
+             * /6 xsaveopt and /7 clflush stay unsupported: they save or
+             * restore extended state this model does not carry, or invalidate
+             * a cache line the model has no cache for. */
+            try cur_byte(&c);
+            return err(OPCODE, diag.at_insn("unsupported 0f ae form", vaddr,
+                                            consumed(&c)));
+        }
+        if (op2 == 0xaf) {
+            /* imul r, r/m: the two-operand form; AUX stays K_NONE. */
+            u8 size = op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = M_IMUL2;
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
+            goto finish;
+        }
+        if (op2 == 0xb6 || op2 == 0xb7) {
+            u8 srcsize = op2 == 0xb6 ? 1 : 2;
+            u8 reg = 0;
+            out->mnem = M_MOVZX;
+            try read_rm(&c, rex, srcsize, &out->src, &reg);
+            op_reg(&out->dst, reg, op_size(prefix66, rex));
+            goto finish;
+        }
+        if (op2 == 0xbe || op2 == 0xbf) {
+            /* movsx r, r/m8/16: destination size 4, or 8 with REX.W. */
+            u8 srcsize = op2 == 0xbe ? 1 : 2;
+            u8 reg = 0;
+            out->mnem = M_MOVSX;
+            try read_rm(&c, rex, srcsize, &out->src, &reg);
+            op_reg(&out->dst, reg, op_size(prefix66, rex));
+            goto finish;
+        }
+        if (op2 == 0xbc || op2 == 0xbd) {
+            /* bsf/bsr r, r/m: the bit-scan pair behind the 0f byte. 0x66
+             * selects a 16-bit operand, REX.W 64 bits and the 64-bit-mode
+             * default is 32, exactly like every other form with an operand
+             * size. Only the source may be memory: ModRM.reg is the
+             * destination register. F3 in front of these two opcodes is
+             * TZCNT/LZCNT -- different instructions whose zero-source result
+             * differs from `undefined` -- and is claimed by the F3 dispatcher
+             * in decode() *before* this map is reached, so this arm only ever
+             * sees the plain non-repeat encodings. It never aliases a
+             * count-scan form to bsf/bsr. */
+            u8 size = op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = op2 == 0xbc ? M_BSF : M_BSR;
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
+            goto finish;
+        }
+        if (op2 == 0xa3 || op2 == 0xab || op2 == 0xb3 || op2 == 0xbb) {
+            /* bt/bts/btr/btc r/m, r: the bit-test family behind the 0f byte.
+             * 0x66 selects a 16-bit operand, REX.W 64 bits and the default is
+             * 32, exactly like every other form with an operand size. Both a
+             * register and a memory destination are valid; only the memory
+             * destination of bts/btr/btc may carry LOCK (bt writes nothing,
+             * so hardware #UDs on every LOCK bt form, and the dispatch
+             * epilogue rejects it). The bit offset stays in src; the lifter
+             * owns the architectural masking rule. */
+            u8 size = op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            if (op2 == 0xa3)
+                out->mnem = M_BT;
+            else if (op2 == 0xab)
+                out->mnem = M_BTS;
+            else if (op2 == 0xb3)
+                out->mnem = M_BTR;
+            else
+                out->mnem = M_BTC;
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+            goto finish;
+        }
+        if (op2 == 0xba) {
+            /* 0f ba /4../7 bt/bts/btr/btc r/m, imm8: the immediate bit-index
+             * half of the family. /0../3 are not bit-test encodings in any
+             * mode and stay a MODRM hard error. The immediate is a raw imm8:
+             * the lifter masks it to the operand width exactly like hardware
+             * (the register offset of the r/m, r forms is *not* masked: for a
+             * memory destination it is a signed bit string). */
+            u8 size = op_size(prefix66, rex);
+            u8 modrm = try cur_peek(&c);
+            u8 digit = (u8)((modrm >> 3) & 7);
+            if (digit < 4)
+                return err(MODRM, diag.at_insn("0f ba /0../3 are not bit-test encodings",
+                                               vaddr, consumed(&c)));
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            if (digit == 4)
+                out->mnem = M_BT;
+            else if (digit == 5)
+                out->mnem = M_BTS;
+            else if (digit == 6)
+                out->mnem = M_BTR;
+            else
+                out->mnem = M_BTC;
+            out->dst = rm;
+            op_imm(&out->src, try cur_imm(&c, 1), 1);
+            goto finish;
+        }
+        if (op2 == 0xa4 || op2 == 0xa5 || op2 == 0xac || op2 == 0xad) {
+            /* shld/shrd r/m, r, imm8|cl: the double-precision shifts behind
+             * the 0f byte. 0xa4/0xa5 shift the destination left and feed in
+             * bits from the source's MSB end, 0xac/0xad shift right and feed
+             * in the source's LSB end; the odd opcode is the CL form and the
+             * even one carries an imm8. 0x66 selects a 16-bit operand, REX.W
+             * 64 bits, and the 64-bit-mode default is 32 -- exactly like the
+             * single-operand shifts. The second source is ModRM.reg (never
+             * extended by REX.R into a different operand role: REX.R extends
+             * that register, which is what read_rm does); the count stays in
+             * aux so the lifter can mask it (0x1f, or 0x3f for a 64-bit
+             * operand) like every other shift. */
+            bool left = op2 == 0xa4 || op2 == 0xa5;
+            bool clform = (op2 & 1) != 0;
+            u8 size = op_size(prefix66, rex);
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            out->mnem = left ? M_SHLD : M_SHRD;
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+            if (clform)
+                op_reg(&out->aux, RCX, 1);
+            else
+                op_imm(&out->aux, try cur_imm(&c, 1), 1);
+            goto finish;
+        }
+        if (op2 >= 0xc8 && op2 <= 0xcf) {
+            /* bswap r32/r64: REX.B extends rd, REX.W widens the operand. */
+            out->mnem = M_BSWAP;
+            op_reg(&out->dst, (u8)((op2 & 7) | ((rex & 1) != 0 ? 8 : 0)), op_size(prefix66, rex));
+            goto finish;
+        }
+        if (op2 == 0x63) {
+            /* 0f 63 is PACKSSWB (an MMX instruction), never MOVSXD: the
+             * sign-extending load this subset lifts is the *one-byte* 0x63.
+             * Decoding 0f 63 as a register-source MOVSXD would silently
+             * misread an MMX opcode as a load, so name the real instruction
+             * and refuse it instead. */
+            return err(OPCODE, diag.at_insn("unsupported 0f 63 (PACKSSWB, MMX)",
+                                            vaddr, consumed(&c)));
+        }
+        return err(OPCODE, diag.at_insn("unsupported two-byte opcode 0x0f", vaddr, consumed(&c)));
+    }
+
+    if (op == 0x86 || op == 0x87) {
+        /* xchg r/m, r: both operands have the same size (1 byte for 0x86). */
+        u8 size = op == 0x87 ? op_size(prefix66, rex) : 1;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        out->mnem = M_XCHG;
+        out->dst = rm;
+        op_reg(&out->src, reg, size);
+        goto finish;
+    }
+    if (op == 0x69 || op == 0x6b) {
+        /* imul r, r/m, imm: the only three-operand form in M1, so the
+         * immediate goes to AUX, sign-extended to the operand width. */
+        u8 size = op_size(prefix66, rex);
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        u8 ibytes = op == 0x6b ? 1 : (size == 2 ? 2 : 4);
+        u8 ibits = (u8)(8 * ibytes);
+        u64 raw = try cur_imm(&c, ibytes);
+        out->mnem = M_IMUL3;
+        op_reg(&out->dst, reg, size);
+        out->src = rm;
+        op_imm(&out->aux, (u64)sext(raw, ibits), size);
+        goto finish;
+    }
+    if (op == 0x8d) {
+        u8 reg = 0;
+        out->mnem = M_LEA;
+        try read_rm(&c, rex, op_size(prefix66, rex), &out->src, &reg);
+        if (out->src.kind != K_MEM)
+            return err(MODRM, diag.at_insn("lea with a register source (mod=3)",
+                                           vaddr, consumed(&c)));
+        op_reg(&out->dst, reg, op_size(prefix66, rex));
+        goto finish;
+    }
+    if (op == 0x89 || op == 0x8b || op == 0x88 || op == 0x8a) {
+        u8 size = (op & 1) != 0 ? op_size(prefix66, rex) : 1;
+        u8 reg = 0;
+        Operand rm = {0};
+        out->mnem = M_MOV;
+        try read_rm(&c, rex, size, &rm, &reg);
+        if ((op & 2) != 0) {
+            /* 8b/8a: mov reg, r/m */
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
+        } else {
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+        }
+        goto finish;
+    }
+    if (op == 0xc7 || op == 0xc6) {
+        /* C7 F8 and C6 F8 are not the mov-immediate forms: /7 with this exact
+         * ModRM byte is the RTM pair. XBEGIN (C7 F8) takes a relative fallback
+         * target, rel32 by default and rel16 under 0x66 -- the hardware
+         * encoding, probed with objdump and on the CPU, and unlike a near
+         * branch the 0x66 form does not truncate the target: the rel16 is
+         * sign-extended to 64 bits. REX.W does not apply to XBEGIN and a REX
+         * prefix is accepted as the usual no-op. XABORT (C6 F8) takes an imm8;
+         * outside a transaction it is architecturally a no-op, which is the
+         * only state this model has (it never enters a transaction), so the
+         * lifter emits nothing for it. Its imm8 is still decoded and kept.
+         * Other D6/C7 /7 ModRM bytes are not documented forms and keep the
+         * generic non-zero-/digit hard error. */
+        u8 modrm = try sse_modrm(&c);
+        if (op == 0xc7 && modrm == 0xf8) {
+            c.pos += 1;
+            out->mnem = M_XBEGIN;
+            op_rel(&out->dst, try cur_imm(&c, prefix66 ? 2 : 4),
+                   prefix66 ? 16 : 32);
+            goto finish;
+        }
+        if (op == 0xc6 && modrm == 0xf8) {
+            c.pos += 1;
+            out->mnem = M_XABORT;
+            op_imm(&out->dst, try cur_imm(&c, 1), 1);
+            goto finish;
+        }
+        u8 size = op == 0xc7 ? op_size(prefix66, rex) : 1;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        if (reg != 0)
+            return err(MODRM, diag.at_insn("c6/c7 with a non-zero /digit", vaddr, consumed(&c)));
+        u8 ibytes = op == 0xc7 ? (size == 2 ? 2 : 4) : 1;
+        u64 raw = try cur_imm(&c, ibytes);
+        out->mnem = M_MOV;
+        out->dst = rm;
+        op_imm(&out->src, (u64)sext(raw, (u8)(8 * ibytes)), size);
+        goto finish;
+    }
+    if (op == 0x81 || op == 0x83 || op == 0x80) {
+        /* group-1 r/m, imm: 0x80 is the byte group whatever the prefixes say,
+         * 0x83 takes a sign-extended imm8, and 0x81's immediate is 16 bits
+         * under 0x66 and 32 bits otherwise. */
+        u8 size = op == 0x80 ? 1 : op_size(prefix66, rex);
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        out->mnem = try group1_mnem((u8)(reg & 7));
+        out->dst = rm;
+        u8 ibytes = op == 0x81 ? (size == 2 ? 2 : 4) : 1;
+        u8 ibits = (u8)(8 * ibytes);
+        u64 raw = try cur_imm(&c, ibytes);
+        op_imm(&out->src, (u64)sext(raw, ibits), size);
+        goto finish;
+    }
+    if (op == 0xf6 || op == 0xf7) {
+        /* Group 3. /0 is `test r/m, imm` -- the encoding gas and LLVM MC
+         * emit, e.g. `f7 03 00 80 00 00` = test dword ptr [rbx], 0x8000 --
+         * and it is the one member that updates flags without writing the
+         * destination. /2 not, /3 neg, /4 mul, /5 imul, /6 div, /7 idiv are
+         * the unary forms.
+         *
+         * /1 is not a documented encoding: LLVM MC rejects `f7 cb` and
+         * `f7 0b ...`, while binutils decodes /1 + imm32 as the /0 immediate
+         * form (it ignores the /digit of a TEST). Intel's tables list only /0
+         * for the immediate form, and the canonical `test r/m, r` is
+         * 0x84/0x85, so /1 stays a hard error instead of guessing which of the
+         * two readings the guest meant.
+         *
+         * 0xf6 is always a byte operand. 0xf7 takes its width from 0x66 (16
+         * bits), REX.W (64) or the 32-bit default, for every /digit: `66 f7
+         * /0` is `test r/m16, imm16`, `66 f7 /3` is `neg r/m16` and so on. */
+        u8 size = op == 0xf7 ? op_size(prefix66, rex) : 1;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 0) {
+            /* The immediate is 8 bits for 0xf6, 16 for `66 f7` and 32
+             * otherwise; it is sign-extended to the operand width exactly
+             * like group-1 /1, which is what hardware does to the 32-bit
+             * immediate of the 64-bit form. */
+            u8 ibytes = op == 0xf6 ? 1 : (size == 2 ? 2 : 4);
+            u64 raw = try cur_imm(&c, ibytes);
+            u8 ibits = (u8)(8 * ibytes);
+            out->mnem = M_TEST;
+            out->dst = rm;
+            op_imm(&out->src, (u64)sext(raw, ibits), size);
+            goto finish;
+        }
+        if (digit == 1)
+            return err(MODRM, diag.at_insn("f6/f7 /1 is the undocumented test alias; "
+                                           "0x84/0x85 is the canonical test r/m, r",
+                                           vaddr, consumed(&c)));
+        if (digit == 2)
+            out->mnem = M_NOT;
+        else if (digit == 3)
+            out->mnem = M_NEG;
+        else if (digit == 4)
+            out->mnem = M_MUL1;
+        else if (digit == 5)
+            out->mnem = M_IMUL1;
+        else if (digit == 6)
+            out->mnem = M_DIV;
+        else
+            /* digit == 7: the /digit field is three bits and 0..6 are
+             * handled above, so there is no "other /digit" left to refuse. */
+            out->mnem = M_IDIV;
+        out->dst = rm;
+        goto finish;
+    }
+    if (op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1
+        || op == 0xd2 || op == 0xd3) {
+        /* Shifts and rotates: /0 rol, /1 ror, /4 and /6 shl/sal, /5 shr,
+         * /7 sar; /2 rcl and /3 rcr stay unsupported (they need CF as an
+         * input, which this subset does not model for them). 0xc0/0xd0/0xd2
+         * are byte operands whatever the prefixes say; the other three use
+         * the operand size (16 under 0x66, 32 by default, 64 with REX.W).
+         * The count operand is 8-bit in every form: K_IMM size 1 (1 or the raw
+         * imm8) or K_REG RCX size 1. */
+        bool byte = op == 0xc0 || op == 0xd0 || op == 0xd2;
+        u8 size = byte ? 1 : op_size(prefix66, rex);
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 0)
+            out->mnem = M_ROL;
+        else if (digit == 1)
+            out->mnem = M_ROR;
+        else if (digit == 4 || digit == 6)
+            out->mnem = M_SHL;
+        else if (digit == 5)
+            out->mnem = M_SHR;
+        else if (digit == 7)
+            out->mnem = M_SAR;
+        else
+            return err(MODRM, diag.at_insn("unsupported shift /digit", vaddr, consumed(&c)));
+        out->dst = rm;
+        if (op == 0xd2 || op == 0xd3) {
+            op_reg(&out->src, RCX, 1);
+        } else if (op == 0xc0 || op == 0xc1) {
+            op_imm(&out->src, try cur_imm(&c, 1), 1);
+        } else {
+            op_imm(&out->src, 1, 1);
+        }
+        goto finish;
+    }
+    if (op == OP_INCDEC_RM8) {
+        /* inc/dec r/m8: the byte group. REX.W never widens this form; /0 is
+         * inc, /1 is dec, and the remaining digits stay hard errors. */
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, 1, &rm, &reg);
+        u8 digit = (u8)(reg & 7);
+        if (digit == 0)
+            out->mnem = M_INC;
+        else if (digit == 1)
+            out->mnem = M_DEC;
+        else
+            return err(MODRM, diag.at_insn("unsupported FE /digit", vaddr, consumed(&c)));
+        out->dst = rm;
+        goto finish;
+    }
+    if (op == OP_INCDEC_RM) {
+        /* FF /0 inc, /1 dec, /2 call, /4 jmp, /6 push. The r/m size must be
+         * chosen before read_rm consumes the ModRM byte: in 64-bit mode near
+         * indirect call and jmp are forced to a 64-bit operand (0x66 is
+         * ignored on a near branch), /6 push is 64 bits by default (a 32-bit
+         * push r/m is not encodable in 64-bit mode) and 16 bits under 0x66
+         * without REX.W, while /0,/1 take the operand size. The /digit is the
+         * top three bits of the raw ModRM byte, so REX.R never changes which
+         * group member this is (it only extends ModRM.reg). */
+        u8 modrm = try cur_peek(&c);
+        u8 digit = (u8)((modrm >> 3) & 7);
+        u8 size = (digit == 2 || digit == 4) ? 8 : op_size(prefix66, rex);
+        if (digit == 6)
+            size = (prefix66 && (rex & 0x08) == 0) ? 2 : 8;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        if (digit == 0) {
+            out->mnem = M_INC;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 1) {
+            out->mnem = M_DEC;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 2) {
+            out->mnem = M_CALL_IND;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 4) {
+            out->mnem = M_JMP_IND;
+            out->dst = rm;
+            goto finish;
+        }
+        if (digit == 6) {
+            /* push r/m64 (the 64-bit-mode default, with or without REX.W) or
+             * push r/m16 under 0x66; REX.W wins over 0x66. The 8-byte memory
+             * load and the 8-byte stack slot are the lifter's job. */
+            out->mnem = M_PUSH_RM;
+            out->dst = rm;
+            goto finish;
+        }
+        return err(MODRM, diag.at_insn("unsupported ff /digit", vaddr, consumed(&c)));
+    }
+    if (op == 0x85 || op == 0x84 || op == 0x01 || op == 0x03 || op == 0x00 || op == 0x02
+        || op == 0x11 || op == 0x13 || op == 0x10 || op == 0x12
+        || op == 0x19 || op == 0x1b || op == 0x18 || op == 0x1a
+        || op == 0x29 || op == 0x2b || op == 0x28 || op == 0x2a
+        || op == 0x31 || op == 0x33 || op == 0x30 || op == 0x32
+        || op == 0x21 || op == 0x23 || op == 0x20 || op == 0x22
+        || op == 0x09 || op == 0x0b || op == 0x08 || op == 0x0a
+        || op == 0x39 || op == 0x3b || op == 0x38 || op == 0x3a) {
+        int mnem = M_BAD;
+        /* The eight ALU families as one byte map: add 0x00, or 0x08, adc
+         * 0x10, sbb 0x18, and 0x20, sub 0x28, xor 0x30, cmp 0x38, each with
+         * four encodings -- base+0 r/m8,r8, base+1 r/m16|32|64,r16|32|64,
+         * base+2 r8,r/m8 and base+3 r16|32|64,r/m16|32|64. So masking the low
+         * two bits selects the family and leaves bit 1 as the direction and
+         * bit 0 as the width class (0 = byte whatever the prefixes say, 1 =
+         * the operand size). All four encodings of every family are decoded
+         * here, including adc/sbb, whose flags read CF as an input: the lifter
+         * reuses the one ALU/flag implementation for all of them
+         * (docs/semantics.md 2.2), and the group-1 *immediate* spellings of
+         * adc/sbb (0x80/0x81/0x83 /2,/3) decode through the same
+         * `group1_mnem` map. LOCK on any of these memory destinations is
+         * refused by the dispatch epilogue because no atomicrmw can carry CF
+         * in. */
+        u8 base = (u8)(op & 0xfc);
+        if (base == 0x84) {
+            mnem = M_TEST;
+        } else if (base == 0x00) {
+            mnem = M_ADD;
+        } else if (base == 0x10) {
+            mnem = M_ADC;
+        } else if (base == 0x18) {
+            mnem = M_SBB;
+        } else if (base == 0x28) {
+            mnem = M_SUB;
+        } else if (base == 0x30) {
+            mnem = M_XOR;
+        } else if (base == 0x20) {
+            mnem = M_AND;
+        } else if (base == 0x08) {
+            mnem = M_OR;
+        } else {
+            mnem = M_CMP;
+        }
+        u8 size = (op & 1) != 0 ? op_size(prefix66, rex) : 1;
+        u8 reg = 0;
+        Operand rm = {0};
+        try read_rm(&c, rex, size, &rm, &reg);
+        out->mnem = mnem;
+        if ((op & 2) != 0) {
+            op_reg(&out->dst, reg, size);
+            out->src = rm;
+        } else {
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+        }
+        goto finish;
+    }
+    if (op == 0x04 || op == 0x05 || op == 0x0c || op == 0x0d
+        || op == 0x14 || op == 0x15 || op == 0x1c || op == 0x1d
+        || op == 0x24 || op == 0x25 || op == 0x2c || op == 0x2d
+        || op == 0x34 || op == 0x35 || op == 0x3c || op == 0x3d
+        || op == 0xa8 || op == 0xa9) {
+        /* Accumulator, immediate: the AL/AX/EAX/RAX operand takes the operand
+         * size, and the immediate is 8 bits on a byte form, 16 under 0x66 and
+         * 32 otherwise -- the 64-bit form sign-extends imm32, exactly like
+         * group-1 /1, because hardware defines no 64-bit immediate here.
+         *
+         * The family is one contiguous opcode run per operation (add 0x00,
+         * or 0x08, adc 0x10, sbb 0x18, and 0x20, sub 0x28, xor 0x30, cmp
+         * 0x38, plus test's 0xa8), so masking off the three low bits selects
+         * the operation and bit 0 the width: every even opcode is the AL
+         * form, and 0x66 cannot widen an 8-bit encoding. The mask must be
+         * 0xf8, not the r/m arm's 0xfc: these forms live at base+4/base+5,
+         * so `op & 0xfc` lands on base+4, matches none of the values below,
+         * and silently decodes every add as a cmp. */
+        u8 grp = (u8)(op & 0xf8);
+        bool byte = (op & 1) == 0;
+        u8 size = byte ? 1 : op_size(prefix66, rex);
+        int mnem = M_BAD;
+        if (grp == 0xa8)
+            mnem = M_TEST;
+        else if (grp == 0x00)
+            mnem = M_ADD;
+        else if (grp == 0x08)
+            mnem = M_OR;
+        else if (grp == 0x10)
+            mnem = M_ADC;
+        else if (grp == 0x18)
+            mnem = M_SBB;
+        else if (grp == 0x20)
+            mnem = M_AND;
+        else if (grp == 0x28)
+            mnem = M_SUB;
+        else if (grp == 0x30)
+            mnem = M_XOR;
+        else
+            mnem = M_CMP;
+        u8 ibytes = byte ? 1 : (size == 2 ? 2 : 4);
+        u64 raw = try cur_imm(&c, ibytes);
+        out->mnem = mnem;
+        op_reg(&out->dst, RAX, size);
+        op_imm(&out->src, (u64)sext(raw, (u8)(8 * ibytes)), size);
+        goto finish;
+    }
+    if (op == 0xe3) {
+        /* JRCXZ/JECXZ rel8. The tested register is architectural and selected
+         * by the *address-size* prefix, not the operand-size one: in 64-bit
+         * mode the default address size is 64, so bare e3 tests RCX, while
+         * 0x67 selects the 32-bit address size and tests ECX. 0x66 has no
+         * effect on this form and REX is a no-op (both probed on hardware:
+         * with rcx = 0x100000000, `e3` does not jump, `67 e3` and `66 e3`
+         * behave as RCX and RCX respectively), so the decoder only records
+         * the already-parsed addr32 bit and the target. The displacement is
+         * relative to the next instruction and sign-extended to 64 bits; the
+         * branch target itself is never truncated. loop/loope/loopne
+         * (e0..e2) stay outside this subset and keep their hard errors. */
+        out->mnem = M_JRCXZ;
+        op_rel(&out->dst, try cur_imm(&c, 1), 8);
+        goto finish;
+    }
+    if (op == 0xeb || op == 0xe9) {
+        out->mnem = M_JMP;
+        op_rel(&out->dst, try cur_imm(&c, op == 0xeb ? 1 : 4), op == 0xeb ? 8 : 32);
+        goto finish;
+    }
+    if (op == 0xe8) {
+        out->mnem = M_CALL;
+        op_rel(&out->dst, try cur_imm(&c, 4), 32);
+        goto finish;
+    }
+    if (op == 0xc3) {
+        out->mnem = M_RET;
+        goto finish;
+    }
+    if (op == 0xc2) {
+        /* ret imm16: the immediate is the number of bytes to add to rsp. */
+        out->mnem = M_RET_IMM;
+        op_imm(&out->dst, try cur_imm(&c, 2), 2);
+        goto finish;
+    }
+    if (op == 0xc9) {
+        /* leave: mov rsp, rbp; pop rbp -- the lifter emits both. */
+        out->mnem = M_LEAVE;
+        goto finish;
+    }
+    if (op == 0x99) {
+        /* cdq/cqo/cwd: the implicit source and destination width is the
+         * operand size, so 0x66 selects `cwd` (DX from the sign of AX) and
+         * REX.W selects `cqo`. The lifter reads dst.size. */
+        out->mnem = M_CDQ;
+        out->dst.size = op_size(prefix66, rex);
+        goto finish;
+    }
+    if (op == 0xfc) {
+        /* cld: clear DF, the direction flag the string instructions read.
+         * Modelled as a real flag update (unlike AF/IF/TF, which nothing in
+         * the subset reads). */
+        out->mnem = M_CLD;
+        goto finish;
+    }
+    if (op == 0xfd) {
+        /* std: set DF. */
+        out->mnem = M_STD;
+        goto finish;
+    }
+    if (op == 0xcc) {
+        /* int3: a trap, like ud2, not a call to any handler. */
+        out->mnem = M_INT3;
+        goto finish;
+    }
+    if (op == 0xf4) {
+        /* hlt: no operands. The prefix run above already consumed 0x67 and
+         * REX, which the architecture ignores on a form with no operand (no
+         * address, nothing for REX to extend), so both are accepted here like
+         * they are on `67 e8`. 0x66/0xf2/0xf3 and the segment prefixes are
+         * hard errors before this point (the 0x66 and 0xf3 arms above, the
+         * shared legacy-prefix check below), and 0xf0 is rejected by the
+         * epilogue as "lock prefix on a non-lockable form": no prefix is
+         * silently dropped. */
+        out->mnem = M_HLT;
+        goto finish;
+    }
+    if (op == 0x98 && (rex & 0x08) != 0) {
+        /* cdqe/cltq: sign-extend eax into rax. gcc emits it for every
+         * int -> long widening, so it is not optional in practice. REX.W wins
+         * over 0x66 because the prefix loop keeps the REX that is last, which
+         * is the one hardware honours (`66 48 98` is cdqe). */
+        out->mnem = M_CDQE;
+        goto finish;
+    }
+    if (op == 0x98 && prefix66) {
+        /* cbw: 0x66 selects the 16-bit form, which sign-extends AL into AX.
+         * REX.W took the arm above; `48 66 98` arrives here because the 0x66
+         * cleared the dead REX, which is what hardware executes (cbw). */
+        out->mnem = M_CBW;
+        goto finish;
+    }
+    if (op == 0x98) {
+        /* cwde: the 64-bit-mode default of 0x98, sign-extend AX into EAX. The
+         * destination is 32 bits, so the lifter's store clears the upper half
+         * of rax -- unlike cbw above, whose 16-bit write merges. */
+        out->mnem = M_CWDE;
+        goto finish;
+    }
+    if (op == 0x63) {
+        /* movslq: the *one-byte* 0x63 sign-extends a 32-bit r/m into a 64-bit
+         * register (REX.W) or into a 32-bit register (no REX.W, where the
+         * sign-extension is a no-op and hardware still defines the form;
+         * assemblers call it movsxd r32, r/m32). In 64-bit mode 0x63 is always
+         * this instruction -- arpl only exists in 32-bit mode -- so there is
+         * no ambiguity to guess at. The two-byte 0f 63 is PACKSSWB and is
+         * rejected above. */
+        u8 reg = 0;
+        out->mnem = M_MOVSXD;
+        try read_rm(&c, rex, 4, &out->src, &reg);
+        op_reg(&out->dst, reg, op_size(prefix66, rex));
+        goto finish;
+    }
+    if (op == 0x9b) {
+        /* WAIT/FWAIT. The model raises no floating-point exceptions, so it has
+         * nothing to wait for and the instruction is a no-op -- but it is
+         * decoded as an instruction, not swallowed as a prefix: the waiting
+         * spellings of the control and status instructions are literally this
+         * byte followed by the no-wait encoding (9b d9 /7 = fstcw, 9b dd /7 =
+         * fstsw, 9b d9 /6 = fstenv, 9b d9 /4 = fldenv), which the linear
+         * decoder then produces as two instructions with the same meaning. */
+        out->mnem = M_FWAIT;
+        goto finish;
+    }
+    if (op >= 0xd8 && op <= 0xdf) {
+        /* The x87 escape group: the memory forms take no size from a prefix
+         * (the width belongs to the opcode), so a 0x66 in front is not a size
+         * override and is refused instead of silently dropped. */
+        if (prefix66)
+            return err(PREFIX, diag.at_insn("66 before an x87 instruction is not in "
+                                            "this subset", vaddr, consumed(&c)));
+        try x87_insn(&c, out, op, rex);
+        goto finish;
+    }
+    return err(OPCODE, diag.at_insn("unsupported opcode", vaddr, consumed(&c)));
+
+/* Opcode dispatch ends here. This is a *dispatch epilogue*, not a cleanup
+ * path: decode() owns no resources and has no `defer`, so coding-style 6
+ * ("do not mix goto-cleanup with defer") does not apply -- a single `goto
+ * finish` from each opcode arm avoids repeating the length/raw fixup ten
+ * times, which is the kind of repetition that hides bugs. */
+finish:
+    out->len = (u32)(c.pos - c.start);
+    out->raw = consumed(&c);
+    /* 8-bit register codes 4..7 are ambiguous: without a REX prefix they name
+     * AH/CH/DH/BH, with one they name SPL/BPL/SIL/DIL. Resolve it here, in the
+     * single dispatch epilogue, so no opcode arm has to repeat the rule: the
+     * legacy high byte is the register slot 0..3 (RAX..RBX) with `high` set,
+     * and the lifter then reads or writes bits 8..15 of that slot. This is not
+     * cosmetic -- `mov %bh, m8` in glibc's strtod stores the exponent of a
+     * long double through BH, and reading the slot as a plain 8-bit register
+     * writes zero instead. */
+    if (rex == 0) {
+        if (out->dst.kind == K_REG && out->dst.file == 0 && out->dst.size == 1
+            && out->dst.reg >= 4 && out->dst.reg <= 7) {
+            out->dst.reg = (u8)(out->dst.reg - 4);
+            out->dst.high = 1;
+        }
+        if (out->src.kind == K_REG && out->src.file == 0 && out->src.size == 1
+            && out->src.reg >= 4 && out->src.reg <= 7) {
+            out->src.reg = (u8)(out->src.reg - 4);
+            out->src.high = 1;
+        }
+        if (out->aux.kind == K_REG && out->aux.file == 0 && out->aux.size == 1
+            && out->aux.reg >= 4 && out->aux.reg <= 7) {
+            out->aux.reg = (u8)(out->aux.reg - 4);
+            out->aux.high = 1;
+        }
+    }
+    /* LOCK is only architecturally valid on a read-modify-write instruction
+     * whose destination is memory. Everything else (a register destination, a
+     * plain load/mov/test/cmp, a mnemonic the lifter cannot make atomic) is a
+     * structured error naming the address and the consumed bytes, never a
+     * silently dropped prefix. xchg with a memory operand is checked by the
+     * same rule even though it is implicitly locked. */
+    if (locked) {
+        if (out->dst.kind != K_MEM || !lock_lowered(out->mnem)) {
+            /* A register destination is #UD in hardware for *every* locked
+             * form, including the ones whose memory form is lockable. */
+            if (out->dst.kind == K_MEM && lock_arch_only(out->mnem))
+                return err(PREFIX, diag.at_insn("lock prefix on a form this subset "
+                                                "cannot lower atomically (neg/not/adc/sbb)",
+                                                vaddr, out->raw));
+            return err(PREFIX, diag.at_insn("lock prefix on a non-lockable form", vaddr,
+                                            out->raw));
+        }
+        out->locked = 1;
+    }
+    /* Relative branch displacements are relative to the *next* instruction. */
+    if (out->dst.kind == K_REL) {
+        out->dst.disp = (i64)(vaddr + (u64)out->len) + (i64)out->dst.imm;
+    }
+}
+

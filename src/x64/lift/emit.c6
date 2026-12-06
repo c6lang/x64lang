@@ -1,0 +1,89 @@
+/* src/x64/lift/emit.c6 -- part of x64.lift: IR emission helpers, was src/x64/lift.c6:1871-1956. */
+module x64.lift;
+
+/* ---- IR emission helpers ------------------------------------------------- */
+
+static void!error lf_put_hex_bytes(Lifter *l, const u8 *p, u64 n)
+{
+    u64 k = 0;
+    while (k < n) {
+        u8 v = p[k];
+        char hex[4] = {'\\', 0, 0, 0};
+        hex[1] = DIGITS[(v >> 4) & 0xf];
+        hex[2] = DIGITS[v & 0xf];
+        hex[3] = 0;
+        try ir.put(l->out, hex);
+        k++;
+    }
+    return 0;
+}
+
+/* One private string constant. `prefix` + index names it. */
+static void!error lf_emit_str_const(Lifter *l, const char *prefix, u32 idx,
+                                    const char *s)
+{
+    char head[160] = {0};
+    snprintf(head, sizeof(head), "@%s_%u = private unnamed_addr constant [",
+             prefix, (unsigned)idx);
+    try ir.put(l->out, head);
+    try ir.put(l->out, f"{ir.ref_u64((u64)strlen(s) + 1)} x i8] c\"");
+    try lf_put_hex_bytes(l, (const u8 *)s, (u64)strlen(s));
+    try x64.machine.line(l, "\\00\", align 1");
+    return 0;
+}
+
+static void!error lf_emit_ptr_array(Lifter *l, const char *gname,
+                                    const char *cprefix, u32 n)
+{
+    if (n == 0) {
+        try ir.put(l->out, gname);
+        try ir.put(l->out, " = global [0 x ptr] zeroinitializer, align 8\n");
+        return 0;
+    }
+    try ir.put(l->out, gname);
+    try ir.put(l->out, " = global [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x ptr] [");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "ptr @");
+        try ir.put(l->out, cprefix);
+        try ir.put(l->out, "_");
+        try ir.put(l->out, f"{ir.ref_u64((u64)i)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+static void!error lf_emit_u64_array(Lifter *l, const char *gname,
+                                    const u64 *vals, u32 n)
+{
+    if (n == 0) {
+        try ir.put(l->out, gname);
+        try ir.put(l->out, " = global [0 x i64] zeroinitializer, align 8\n");
+        return 0;
+    }
+    try ir.put(l->out, gname);
+    try ir.put(l->out, " = global [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(vals[i])}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+static void!error lf_emit_comment_hex(Lifter *l, const char *label, u64 v)
+{
+    try ir.put(l->out, label);
+    try x64.machine.line(l, f"0x{ir.ref_hex(v, 16)}");
+    return 0;
+}
+

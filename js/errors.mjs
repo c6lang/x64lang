@@ -30,6 +30,7 @@ const REASON_TEXT = {
     2: 'divide error',
     3: 'undefined instruction',
     4: 'unknown control-flow target',
+    5: 'privileged instruction',
 };
 
 function toNumber(value) {

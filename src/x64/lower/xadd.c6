@@ -1,0 +1,183 @@
+/* src/x64/lower/xadd.c6 -- part of x64.lower: xadd and pop r/m, was src/x64/lower.c6:6502-6681. */
+module x64.lower;
+
+/* ---- xadd and pop r/m ---------------------------------------------------- */
+
+/* The last occurrence of `needle`, or 0 when it does not appear. The IR is
+ * plain text and a single instruction is lifted into a fresh buffer, so the
+ * last reference to a slot is the one the final store uses. */
+static const char *last_of(const char *text, const char *needle)
+{
+    const char *p = strstr(text, needle);
+    const char *last = p;
+    while (p != 0) {
+        last = p;
+        p = strstr(p + 1, needle);
+    }
+    return last;
+}
+
+/* The SSA name `= atomicrmw ...` defines, e.g. "%t11". Used to prove the old
+ * value the atomic operation returns is what feeds both the source register
+ * and the flag arithmetic instead of a second load the CPU never saw. */
+static bool rmw_dest(const char *text, char *out, u32 cap)
+{
+    const char *at = strstr(text, "= atomicrmw");
+    if (at == 0)
+        return 0;
+    const char *b = at;
+    while (b > text && b[-1] != '\n')
+        b--;
+    while (*b == ' ')
+        b++;
+    u32 n = 0;
+    while (b[n] != 0 && b[n] != ' ' && b[n] != '\n' && n + 1 < cap) {
+        out[n] = b[n];
+        n++;
+    }
+    out[n] = 0;
+    return n != 0;
+}
+
+test "LOCK XADD 降成一条 atomicrmw add，旧值写回源寄存器并参与 flags" {
+    /* f0 0f c1 10 = lock xadd %edx,(%rax): the exact bytes libc's
+     * pthread_mutex_unlock emits, and the reason this form had to be decoded. */
+    u8 code[4] = {0xf0, 0x0f, 0xc1, 0x10};
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 1024) != 0)
+        return err(1, "lock xadd %edx,(%rax) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a locked xadd must lower");
+    };
+    char *at = strstr(b.p, "= atomicrmw add ptr");
+    bool atomic_ok = at != 0 && strstr(at, ", i32 %t") != 0 && strstr(at, "seq_cst") != 0;
+    u32 natomic = count_of(b.p, "atomicrmw");
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    /* No volatile load either: the old value can only have come from the
+     * atomicrmw, so the source register and the flags describe the word the
+     * atomic operation really replaced. */
+    bool no_vload = strstr(b.p, "load volatile") == 0;
+    bool cf_ok = strstr(b.p, "= icmp ult i32") != 0;
+    char name[16] = {0};
+    char want_add[48] = {0};
+    char want_zext[64] = {0};
+    bool have_name = rmw_dest(b.p, name, 16);
+    if (have_name) {
+        snprintf(want_add, sizeof(want_add), "= add i32 %s,", name);
+        snprintf(want_zext, sizeof(want_zext), "= zext i32 %s to i64", name);
+    }
+    bool flags_from_rmw = have_name && strstr(b.p, want_add) != 0;
+    bool src_from_rmw = have_name && strstr(b.p, want_zext) != 0;
+    x64.ir.release(&b);
+    if (!atomic_ok)
+        return err(3, "lock xadd must emit one seq_cst atomicrmw add on an i32");
+    if (natomic != 1)
+        return err(4, "the RMW must be the only atomic operation emitted");
+    if (!no_store || !no_vload)
+        return err(5, "the atomicrmw must be the only memory access of the slot");
+    if (!flags_from_rmw)
+        return err(6, "the ADD flags must come from the atomicrmw's old value");
+    if (!src_from_rmw)
+        return err(7, "the source register must receive the atomicrmw's old value");
+    if (!cf_ok)
+        return err(8, "xadd sets the add carry, not an inherited one");
+    return 0;
+}
+
+test "寄存器 XADD 无原子指令，且先写源再写目的" {
+    /* 48 0f c1 c8 = xadd %rcx,%rax. Hardware stores SRC (the old destination)
+     * before DEST (the sum), which is what `xadd %rax,%rax` observes. */
+    u8 code[4] = {0x48, 0x0f, 0xc1, 0xc8};
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 1024) != 0)
+        return err(1, "xadd %rcx,%rax must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a register xadd must lower");
+    };
+    bool no_atomic = strstr(b.p, "atomicrmw") == 0;
+    bool no_mem = strstr(b.p, "@x64_addr") == 0 && strstr(b.p, "@x64_store_addr") == 0;
+    /* The two gpr-slot pointers: rcx (i64 1) carries the old value, rax
+     * (i64 0) the sum. Their last references are the two stores. */
+    const char *src_slot = last_of(b.p, "i32 0, i64 1");
+    const char *dst_slot = last_of(b.p, "i32 0, i64 0");
+    bool order_ok = src_slot != 0 && dst_slot != 0 && src_slot < dst_slot;
+    /* Two register writes plus the shared flags word: xadd writes both of its
+     * operands, which is what separates it from every other ALU member. */
+    u32 stores = count_of(b.p, "store i64");
+    bool cf_ok = strstr(b.p, "= icmp ult i64") != 0;
+    x64.ir.release(&b);
+    if (!no_atomic)
+        return err(3, "the register form must not become an atomic operation");
+    if (!no_mem)
+        return err(4, "the register form must not touch guest memory");
+    if (stores != 3)
+        return err(5, "xadd writes both register operands once plus the flags word");
+    if (!order_ok)
+        return err(6, "the source register must be written before the destination");
+    if (!cf_ok)
+        return err(7, "xadd sets the add flags");
+    return 0;
+}
+
+test "POP r/m 的内存目的地用自增后的 rsp 计算有效地址" {
+    /* 8f 44 24 08 = popq 8(%rsp): the popped word comes from the old rsp and
+     * the destination address from the *incremented* one, so the two reads of
+     * the rsp slot are what the IR has to show. */
+    u8 code[4] = {0x8f, 0x44, 0x24, 0x08};
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 1024) != 0)
+        return err(1, "popq 8(%rsp) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "pop r/m with a memory destination must lower");
+    };
+    bool lv = strstr(b.p, "load volatile i64") != 0;
+    bool load_addr = strstr(b.p, "@x64_addr(i64 ") != 0 && strstr(b.p, "i64 8)") != 0;
+    const char *commit = strstr(b.p, "store i64 %t");
+    const char *second = last_of(b.p, "= load i64, ptr %t");
+    const char *storecall = strstr(b.p, "call ptr @x64_store_addr");
+    bool order_ok = commit != 0 && second != 0 && storecall != 0
+                    && commit < second && second < storecall;
+    bool width8 = strstr(b.p, "= add i64 0, 8") != 0;
+    u32 rsp_loads = count_of(b.p, "= load i64, ptr %t");
+    x64.ir.release(&b);
+    if (!lv || !load_addr)
+        return err(3, "the word must be loaded from the old rsp through @x64_addr");
+    if (rsp_loads != 2)
+        return err(4, "the destination EA must re-read rsp after the increment");
+    if (!order_ok)
+        return err(5, "the destination store must use the post-increment rsp");
+    if (!width8)
+        return err(6, "the destination store keeps the eight-byte stack width");
+
+    /* 66 8f 44 24 08 = popw 8(%rsp): the same order at the 16-bit slot width. */
+    u8 wcode[5] = {0x66, 0x8f, 0x44, 0x24, 0x08};
+    u8[:] wview = {wcode, 5};
+    Insn wins = {0};
+    if (lower_setup_cap(wview, &wins, &l, &b, 1024) != 0)
+        return err(7, "popw 8(%rsp) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &wins) catch ex {
+        x64.ir.release(&b);
+        return err(8, "pop r/m16 must lower");
+    };
+    bool lv16 = strstr(b.p, "load volatile i16") != 0;
+    bool zx = strstr(b.p, "zext i16") != 0;
+    bool width2 = strstr(b.p, "= add i64 0, 2") != 0;
+    bool add2 = strstr(b.p, "= add i64 %t") != 0 && strstr(b.p, ", 2") != 0;
+    x64.ir.release(&b);
+    if (!lv16 || !zx || !width2 || !add2)
+        return err(9, "popw must move rsp by two bytes and store an i16");
+    return 0;
+}
+

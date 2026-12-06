@@ -1,0 +1,806 @@
+/* src/x64/decode/opsize16.c6 -- part of x64.decode: 0x66: 16-bit operand size, was src/x64/decode.c6:5273-6075. */
+module x64.decode;
+
+/* ---- 0x66: 16-bit operand size ------------------------------------------ */
+
+/* The byte strings below are the exact forms uya-agent's static binary uses
+ * (objdump over /home/winger/uya-agent/build/uya-agent: 1916 non-SSE
+ * 0x66-prefixed instructions in 21 opcode families), so this test pins the
+ * shapes the re-lift depends on instead of invented encodings. */
+
+test "0x66 的 mov 16 位形式（uya-agent 的真实字节）" {
+    /* 66 89 45 fe = mov %ax,-0x2(%rbp): the instruction at 0x403748 that the
+     * lifter used to refuse. */
+    u8 m1[4] = {0x66, 0x89, 0x45, 0xfe};
+    u8[:] v1 = {m1, 4};
+    Insn i1 = {0};
+    decode(v1, 0, 0x403748, &i1) catch ex {
+        return err(1, "66 89 45 fe must decode");
+    };
+    if (i1.len != 4 || i1.mnem != (int)x64.decode.M_MOV)
+        return err(2, "66 89 45 fe is a four-byte mov");
+    if (i1.dst.kind != (int)x64.decode.K_MEM || i1.dst.size != 2
+        || i1.dst.reg != RBP || i1.dst.disp != -2)
+        return err(3, "the destination is the 16-bit slot -0x2(%rbp)");
+    if (i1.src.kind != (int)x64.decode.K_REG || i1.src.reg != RAX || i1.src.size != 2)
+        return err(4, "the source is ax");
+
+    /* 66 8b 36 = mov (%rsi),%si -- the load mirror. */
+    u8 m2[3] = {0x66, 0x8b, 0x36};
+    u8[:] v2 = {m2, 3};
+    Insn i2 = {0};
+    decode(v2, 0, 0x8606ab, &i2) catch ex {
+        return err(5, "66 8b 36 must decode");
+    };
+    if (i2.len != 3 || i2.dst.reg != RSI || i2.dst.size != 2)
+        return err(6, "66 8b 36 is mov (%rsi),%si");
+    if (i2.src.kind != (int)x64.decode.K_MEM || i2.src.size != 2 || i2.src.reg != RSI)
+        return err(7, "the source is the 16-bit load from (%rsi)");
+
+    /* 66 b8 34 12 = mov $0x1234,%ax: the immediate is 16 bits, not 32. */
+    u8 m3[4] = {0x66, 0xb8, 0x34, 0x12};
+    u8[:] v3 = {m3, 4};
+    Insn i3 = {0};
+    decode(v3, 0, 0x401000, &i3) catch ex {
+        return err(8, "66 b8 must decode");
+    };
+    if (i3.len != 4 || i3.dst.reg != RAX || i3.dst.size != 2)
+        return err(9, "66 b8 34 12 is a four-byte mov ax, imm16");
+    if (i3.src.kind != (int)x64.decode.K_IMM || i3.src.imm != 0x1234 || i3.src.size != 2)
+        return err(10, "the immediate must be the 16-bit 0x1234");
+
+    /* 66 c7 45 d4 00 00 = movw $0,-0x2c(%rbp), and the -0x2 form with the
+     * non-zero immediate the binary also contains. */
+    u8 m4[6] = {0x66, 0xc7, 0x45, 0xd4, 0x00, 0x00};
+    u8[:] v4 = {m4, 6};
+    Insn i4 = {0};
+    decode(v4, 0, 0x40ac9d, &i4) catch ex {
+        return err(11, "66 c7 45 d4 must decode");
+    };
+    if (i4.len != 6 || i4.dst.kind != (int)x64.decode.K_MEM || i4.dst.size != 2
+        || i4.dst.disp != -0x2c || i4.src.imm != 0)
+        return err(12, "66 c7 45 d4 00 00 is movw $0,-0x2c(%rbp)");
+    u8 m5[6] = {0x66, 0xc7, 0x45, 0xfe, 0xe5, 0x8f};
+    u8[:] v5 = {m5, 6};
+    Insn i5 = {0};
+    decode(v5, 0, 0x72306b, &i5) catch ex {
+        return err(13, "66 c7 45 fe e5 8f must decode");
+    };
+    if (i5.len != 6 || i5.src.imm != 0xffffffffffff8fe5ull || i5.src.size != 2)
+        return err(14, "the movw immediate is 0x8fe5 sign-extended from 16 bits");
+}
+
+test "0x66 的 ALU 与 flags 16 位形式" {
+    /* add: 66 01 d8 = add %bx,%ax (r/m, r) and 66 03 c3 = add %bx,%ax (r, r/m).
+     * Both encode the same architectural operation from opposite directions. */
+    u8 a1[3] = {0x66, 0x01, 0xd8};
+    u8[:] va1 = {a1, 3};
+    Insn ia1 = {0};
+    decode(va1, 0, 0x401000, &ia1) catch ex {
+        return err(1, "66 01 d8 must decode");
+    };
+    if (ia1.mnem != (int)x64.decode.M_ADD || ia1.dst.reg != RAX || ia1.src.reg != RBX
+        || ia1.dst.size != 2 || ia1.src.size != 2)
+        return err(2, "66 01 d8 is add %bx,%ax at 16 bits");
+    u8 a2[3] = {0x66, 0x03, 0xc3};
+    u8[:] va2 = {a2, 3};
+    Insn ia2 = {0};
+    decode(va2, 0, 0x401003, &ia2) catch ex {
+        return err(3, "66 03 c3 must decode");
+    };
+    if (ia2.mnem != (int)x64.decode.M_ADD || ia2.dst.reg != RAX || ia2.src.reg != RBX
+        || ia2.dst.size != 2)
+        return err(4, "66 03 c3 is add %bx,%ax at 16 bits");
+
+    /* 66 23 85 2a ff ff ff = and -0xd6(%rbp),%ax: a 16-bit memory source. */
+    u8 n1[7] = {0x66, 0x23, 0x85, 0x2a, 0xff, 0xff, 0xff};
+    u8[:] vn1 = {n1, 7};
+    Insn in1 = {0};
+    decode(vn1, 0, 0x5b1232, &in1) catch ex {
+        return err(5, "66 23 must decode");
+    };
+    if (in1.len != 7 || in1.mnem != (int)x64.decode.M_AND || in1.src.size != 2
+        || in1.src.kind != (int)x64.decode.K_MEM || in1.src.disp != -0xd6)
+        return err(6, "66 23 85 2a ff ff ff is and -0xd6(%rbp),%ax");
+
+    /* cmp dx,ax (66 39 d0) and cmp -0x1c(%rbp),%ax (66 3b 45 e4). */
+    u8 c1[3] = {0x66, 0x39, 0xd0};
+    u8[:] vc1 = {c1, 3};
+    Insn ic1 = {0};
+    decode(vc1, 0, 0x5853d0, &ic1) catch ex {
+        return err(7, "66 39 d0 must decode");
+    };
+    if (ic1.mnem != (int)x64.decode.M_CMP || ic1.dst.reg != RAX || ic1.src.reg != RDX
+        || ic1.dst.size != 2)
+        return err(8, "66 39 d0 is cmp %dx,%ax");
+    u8 c2[4] = {0x66, 0x3b, 0x45, 0xe4};
+    u8[:] vc2 = {c2, 4};
+    Insn ic2 = {0};
+    decode(vc2, 0, 0x7bcc2a, &ic2) catch ex {
+        return err(9, "66 3b 45 e4 must decode");
+    };
+    if (ic2.mnem != (int)x64.decode.M_CMP || ic2.src.kind != (int)x64.decode.K_MEM
+        || ic2.src.size != 2 || ic2.src.disp != -0x1c)
+        return err(10, "66 3b 45 e4 is cmp -0x1c(%rbp),%ax");
+
+    /* test ax,ax (66 85 c0) and the group-1 immediates: 66 83 /7 imm8 sign-
+     * extends, while 66 81 /7 reads a real imm16 (0x7ff, not 0x7ff0000..). */
+    u8 t1[3] = {0x66, 0x85, 0xc0};
+    u8[:] vt1 = {t1, 3};
+    Insn it1 = {0};
+    decode(vt1, 0, 0x423a46, &it1) catch ex {
+        return err(11, "66 85 c0 must decode");
+    };
+    if (it1.mnem != (int)x64.decode.M_TEST || it1.dst.reg != RAX || it1.src.reg != RAX
+        || it1.dst.size != 2)
+        return err(12, "66 85 c0 is test %ax,%ax");
+    u8 g1[5] = {0x66, 0x83, 0x7d, 0xb6, 0x00};
+    u8[:] vg1 = {g1, 5};
+    Insn ig1 = {0};
+    decode(vg1, 0, 0x43e417, &ig1) catch ex {
+        return err(13, "66 83 7d b6 00 must decode");
+    };
+    if (ig1.len != 5 || ig1.mnem != (int)x64.decode.M_CMP || ig1.src.imm != 0
+        || ig1.dst.size != 2)
+        return err(14, "66 83 7d b6 00 is cmpw $0,-0x4a(%rbp)");
+    u8 g2[5] = {0x66, 0x81, 0xf9, 0xff, 0x07};
+    u8[:] vg2 = {g2, 5};
+    Insn ig2 = {0};
+    decode(vg2, 0, 0x8a03c8, &ig2) catch ex {
+        return err(15, "66 81 f9 ff 07 must decode");
+    };
+    if (ig2.len != 5 || ig2.mnem != (int)x64.decode.M_CMP || ig2.src.imm != 0x7ff
+        || ig2.dst.reg != RCX || ig2.dst.size != 2)
+        return err(16, "66 81 f9 ff 07 is cmp $0x7ff,%cx");
+    /* The negative imm8 form the binary uses: 66 83 7a 06 f1 = cmpw $0xfff1. */
+    u8 g3[5] = {0x66, 0x83, 0x7a, 0x06, 0xf1};
+    u8[:] vg3 = {g3, 5};
+    Insn ig3 = {0};
+    decode(vg3, 0, 0x876440, &ig3) catch ex {
+        return err(17, "66 83 7a 06 f1 must decode");
+    };
+    if (ig3.src.imm != 0xfffffffffffffff1ull || ig3.dst.size != 2)
+        return err(18, "83's imm8 sign-extends to 16 bits (0xfff1)");
+
+    /* Accumulator immediates: 66 3d / 66 25 / 66 a9 read 16-bit immediates. */
+    u8 am[4] = {0x66, 0x3d, 0x53, 0x22};
+    u8[:] vam = {am, 4};
+    Insn iam = {0};
+    decode(vam, 0, 0x72bf9e, &iam) catch ex {
+        return err(19, "66 3d must decode");
+    };
+    if (iam.len != 4 || iam.mnem != (int)x64.decode.M_CMP || iam.dst.reg != RAX
+        || iam.src.imm != 0x2253 || iam.dst.size != 2)
+        return err(20, "66 3d 53 22 is cmp $0x2253,%ax");
+    u8 an[4] = {0x66, 0x25, 0x00, 0x0c};
+    u8[:] van = {an, 4};
+    Insn ian = {0};
+    decode(van, 0, 0x859b79, &ian) catch ex {
+        return err(21, "66 25 must decode");
+    };
+    if (ian.len != 4 || ian.mnem != (int)x64.decode.M_AND || ian.src.imm != 0xc00)
+        return err(22, "66 25 00 0c is and $0xc00,%ax");
+    u8 at[4] = {0x66, 0xa9, 0xf8, 0x07};
+    u8[:] vat = {at, 4};
+    Insn iat = {0};
+    decode(vat, 0, 0x8c67e2, &iat) catch ex {
+        return err(23, "66 a9 must decode");
+    };
+    if (iat.len != 4 || iat.mnem != (int)x64.decode.M_TEST || iat.src.imm != 0x7f8)
+        return err(24, "66 a9 f8 07 is test $0x7f8,%ax");
+    /* 66 f7 /0 with a memory operand: testw $0x7f8,0x20(%rbx). */
+    u8 tm[7] = {0x66, 0xf7, 0x43, 0x20, 0xf8, 0x07, 0x00};
+    u8[:] vtm = {tm, 7};
+    Insn itm = {0};
+    decode(vtm, 0, 0x8c6e1e, &itm) catch ex {
+        return err(25, "66 f7 /0 must decode");
+    };
+    if (itm.len != 6 || itm.mnem != (int)x64.decode.M_TEST || itm.src.imm != 0x7f8
+        || itm.dst.size != 2)
+        return err(26, "66 f7 43 20 f8 07 is testw $0x7f8,0x20(%rbx)");
+}
+
+test "0x66 的 inc/dec/neg/not 与 16 位移位、旋转" {
+    u8 i1[3] = {0x66, 0xff, 0xc1};
+    u8[:] vi1 = {i1, 3};
+    Insn ii1 = {0};
+    decode(vi1, 0, 0x865851, &ii1) catch ex {
+        return err(1, "66 ff c1 must decode");
+    };
+    if (ii1.mnem != (int)x64.decode.M_INC || ii1.dst.reg != RCX || ii1.dst.size != 2)
+        return err(2, "66 ff c1 is inc %cx");
+    u8 i2[3] = {0x66, 0xff, 0xc9};
+    u8[:] vi2 = {i2, 3};
+    Insn ii2 = {0};
+    decode(vi2, 0, 0x401000, &ii2) catch ex {
+        return err(3, "66 ff c9 must decode");
+    };
+    if (ii2.mnem != (int)x64.decode.M_DEC || ii2.dst.size != 2)
+        return err(4, "66 ff c9 is dec %cx");
+    u8 n1[3] = {0x66, 0xf7, 0xd8};
+    u8[:] vn1 = {n1, 3};
+    Insn in1 = {0};
+    decode(vn1, 0, 0x401000, &in1) catch ex {
+        return err(5, "66 f7 /3 must decode");
+    };
+    if (in1.mnem != (int)x64.decode.M_NEG || in1.dst.reg != RAX || in1.dst.size != 2)
+        return err(6, "66 f7 d8 is neg %ax");
+    u8 n2[3] = {0x66, 0xf7, 0xd0};
+    u8[:] vn2 = {n2, 3};
+    Insn in2 = {0};
+    decode(vn2, 0, 0x401000, &in2) catch ex {
+        return err(7, "66 f7 /2 must decode");
+    };
+    if (in2.mnem != (int)x64.decode.M_NOT || in2.dst.size != 2)
+        return err(8, "66 f7 d0 is not %ax");
+
+    /* 66 c1 e8 08 = shr $8,%ax, the byte-swap half of the glibc ucs2 paths. */
+    u8 s1[4] = {0x66, 0xc1, 0xe8, 0x08};
+    u8[:] vs1 = {s1, 4};
+    Insn is1 = {0};
+    decode(vs1, 0, 0x43f9fa, &is1) catch ex {
+        return err(9, "66 c1 /5 must decode");
+    };
+    if (is1.mnem != (int)x64.decode.M_SHR || is1.dst.size != 2 || is1.src.imm != 8)
+        return err(10, "66 c1 e8 08 is shr $8,%ax");
+    /* 66 c1 c0 08 = rol $8,%ax: the rotate the ucs2 transforms use for the
+     * endian swap. ROL/ROR are real mnemonics now, not "unsupported /digit". */
+    u8 s2[4] = {0x66, 0xc1, 0xc0, 0x08};
+    u8[:] vs2 = {s2, 4};
+    Insn is2 = {0};
+    decode(vs2, 0, 0x8a17fb, &is2) catch ex {
+        return err(11, "66 c1 /0 must decode as rol");
+    };
+    if (is2.mnem != (int)x64.decode.M_ROL || is2.dst.size != 2 || is2.src.imm != 8)
+        return err(12, "66 c1 c0 08 is rol $8,%ax");
+    u8 s3[4] = {0x66, 0xc1, 0xc8, 0x03};
+    u8[:] vs3 = {s3, 4};
+    Insn is3 = {0};
+    decode(vs3, 0, 0x401000, &is3) catch ex {
+        return err(13, "66 c1 /1 must decode as ror");
+    };
+    if (is3.mnem != (int)x64.decode.M_ROR || is3.dst.size != 2)
+        return err(14, "66 c1 c8 03 is ror $3,%ax");
+    /* The one-bit and CL forms keep their own count encoding. */
+    u8 s4[3] = {0x66, 0xd1, 0xe0};
+    u8[:] vs4 = {s4, 3};
+    Insn is4 = {0};
+    decode(vs4, 0, 0x401000, &is4) catch ex {
+        return err(15, "66 d1 /4 must decode");
+    };
+    if (is4.mnem != (int)x64.decode.M_SHL || is4.src.imm != 1 || is4.dst.size != 2)
+        return err(16, "66 d1 e0 is shl %ax,1");
+    u8 s5[3] = {0x66, 0xd3, 0xe0};
+    u8[:] vs5 = {s5, 3};
+    Insn is5 = {0};
+    decode(vs5, 0, 0x401000, &is5) catch ex {
+        return err(17, "66 d3 /4 must decode");
+    };
+    if (is5.mnem != (int)x64.decode.M_SHL || is5.src.kind != (int)x64.decode.K_REG
+        || is5.src.reg != RCX || is5.src.size != 1)
+        return err(18, "66 d3 e0 is shl %ax,%cl");
+    /* rcl/rcr stay outside the subset: /2 and /3 are still hard errors. */
+    u8 s6[3] = {0x66, 0xd1, 0xd0};
+    u8[:] vs6 = {s6, 3};
+    if (expect_msg(vs6, 0x401000, (int)x64.decode.MODRM, "unsupported shift /digit") != 0)
+        return err(19, "66 d1 /2 (rcl) must stay an unsupported shift");
+}
+
+test "0x66 的 movzx/movsx/cmovcc/cmpxchg/imul 目标宽度" {
+    /* 0f b7 is movzx with a 16-bit source: the destination is 32 bits by
+     * default and 16 under 0x66, and never gets widened by mistake. */
+    u8 z1[3] = {0x0f, 0xb7, 0xc1};
+    u8[:] vz1 = {z1, 3};
+    Insn iz1 = {0};
+    decode(vz1, 0, 0x401000, &iz1) catch ex {
+        return err(1, "0f b7 c1 must decode");
+    };
+    if (iz1.mnem != (int)x64.decode.M_MOVZX || iz1.dst.size != 4 || iz1.src.size != 2)
+        return err(2, "0f b7 c1 is movzx %cx,%eax");
+    u8 z2[4] = {0x66, 0x0f, 0xb7, 0xc1};
+    u8[:] vz2 = {z2, 4};
+    Insn iz2 = {0};
+    decode(vz2, 0, 0x401000, &iz2) catch ex {
+        return err(3, "66 0f b7 c1 must decode");
+    };
+    if (iz2.mnem != (int)x64.decode.M_MOVZX || iz2.dst.size != 2 || iz2.src.size != 2
+        || iz2.len != 4)
+        return err(4, "66 0f b7 c1 is movzx %cx,%ax");
+    u8 z3[4] = {0x66, 0x0f, 0xb6, 0xc1};
+    u8[:] vz3 = {z3, 4};
+    Insn iz3 = {0};
+    decode(vz3, 0, 0x401000, &iz3) catch ex {
+        return err(5, "66 0f b6 c1 must decode");
+    };
+    if (iz3.dst.size != 2 || iz3.src.size != 1)
+        return err(6, "66 0f b6 c1 is movzx %cl,%ax");
+    u8 z4[4] = {0x66, 0x0f, 0xbf, 0xc1};
+    u8[:] vz4 = {z4, 4};
+    Insn iz4 = {0};
+    decode(vz4, 0, 0x401000, &iz4) catch ex {
+        return err(7, "66 0f bf c1 must decode");
+    };
+    if (iz4.mnem != (int)x64.decode.M_MOVSX || iz4.dst.size != 2 || iz4.src.size != 2)
+        return err(8, "66 0f bf c1 is movsx %cx,%ax");
+
+    /* cmovcc r16, 66 0f 40 c1 = cmovo %cx,%ax. */
+    u8 cm[4] = {0x66, 0x0f, 0x40, 0xc1};
+    u8[:] vcm = {cm, 4};
+    Insn icm = {0};
+    decode(vcm, 0, 0x401000, &icm) catch ex {
+        return err(9, "66 0f 40 c1 must decode");
+    };
+    if (icm.mnem != (int)x64.decode.M_CMOVCC || icm.dst.size != 2 || icm.cc != 0)
+        return err(10, "66 0f 40 c1 is cmovo %cx,%ax");
+
+    /* cmpxchg r/m16, r16: 66 0f b1 c8 = cmpxchg %cx,%ax. */
+    u8 cx[4] = {0x66, 0x0f, 0xb1, 0xc8};
+    u8[:] vcx = {cx, 4};
+    Insn icx = {0};
+    decode(vcx, 0, 0x401000, &icx) catch ex {
+        return err(11, "66 0f b1 c8 must decode");
+    };
+    if (icx.mnem != (int)x64.decode.M_CMPXCHG || icx.dst.size != 2 || icx.src.size != 2
+        || icx.dst.reg != RAX || icx.src.reg != RCX)
+        return err(12, "66 0f b1 c8 is cmpxchg %cx,%ax");
+
+    /* imul r16, r/m16: 66 0f af c1 = imul %cx,%ax. */
+    u8 im[4] = {0x66, 0x0f, 0xaf, 0xc1};
+    u8[:] vim = {im, 4};
+    Insn iim = {0};
+    decode(vim, 0, 0x401000, &iim) catch ex {
+        return err(13, "66 0f af c1 must decode");
+    };
+    if (iim.mnem != (int)x64.decode.M_IMUL2 || iim.dst.size != 2 || iim.src.size != 2)
+        return err(14, "66 0f af c1 is imul %cx,%ax");
+    /* 69's imm16 form: 66 69 c1 34 12 = imul $0x1234,%cx,%ax. */
+    u8 im3[6] = {0x66, 0x69, 0xc1, 0x34, 0x12, 0x00};
+    u8[:] vim3 = {im3, 6};
+    Insn iim3 = {0};
+    decode(vim3, 0, 0x401000, &iim3) catch ex {
+        return err(15, "66 69 must decode");
+    };
+    if (iim3.mnem != (int)x64.decode.M_IMUL3 || iim3.len != 5
+        || iim3.aux.imm != 0x1234 || iim3.dst.size != 2)
+        return err(16, "66 69 c1 34 12 is imul $0x1234,%cx,%ax");
+}
+
+test "0x66+REX.W 是 64 位，0x66+REX.B 是 16 位扩展寄存器" {
+    /* REX.W wins over 0x66 on hardware: `66 48 89 45 fe` is a 64-bit store,
+     * not a 16-bit one. */
+    u8 w1[5] = {0x66, 0x48, 0x89, 0x45, 0xfe};
+    u8[:] vw1 = {w1, 5};
+    Insn iw1 = {0};
+    decode(vw1, 0, 0x401000, &iw1) catch ex {
+        return err(1, "66 48 89 must decode");
+    };
+    if (iw1.dst.size != 8 || iw1.src.size != 8 || iw1.len != 5)
+        return err(2, "66 48 89 45 fe is a 64-bit mov");
+    /* The immediate follows the winning width: 66 48 c7 takes imm32, 66 48 b8
+     * takes imm64. */
+    u8 w2[9] = {0x66, 0x48, 0xc7, 0x45, 0xf8, 0x78, 0x56, 0x34, 0x12};
+    u8[:] vw2 = {w2, 9};
+    Insn iw2 = {0};
+    decode(vw2, 0, 0x401000, &iw2) catch ex {
+        return err(3, "66 48 c7 must decode");
+    };
+    if (iw2.len != 9 || iw2.dst.size != 8 || iw2.src.imm != 0x12345678)
+        return err(4, "66 48 c7 45 f8 imm32 is a nine-byte 64-bit mov");
+    u8 w3[11] = {0x66, 0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8};
+    u8[:] vw3 = {w3, 11};
+    Insn iw3 = {0};
+    decode(vw3, 0, 0x401000, &iw3) catch ex {
+        return err(5, "66 48 b8 must decode");
+    };
+    if (iw3.len != 11 || iw3.dst.size != 8 || iw3.src.imm != 0x0807060504030201ull)
+        return err(6, "66 48 b8 takes the eight-byte immediate");
+
+    /* REX.B/REX.R without REX.W keep the 16-bit width and extend the register
+     * numbers: 66 41 09 6c 24 0e = or %bp,0xe(%r12) from the binary, and
+     * 66 44 89 c1 = mov %r8w,%cx. */
+    u8 b1[6] = {0x66, 0x41, 0x09, 0x6c, 0x24, 0x0e};
+    u8[:] vb1 = {b1, 6};
+    Insn ib1 = {0};
+    decode(vb1, 0, 0x8b800d, &ib1) catch ex {
+        return err(7, "66 41 09 must decode");
+    };
+    if (ib1.len != 6 || ib1.mnem != (int)x64.decode.M_OR || ib1.src.reg != RBP
+        || ib1.src.size != 2 || ib1.dst.reg != R12 || ib1.dst.disp != 0x0e
+        || ib1.dst.size != 2)
+        return err(8, "66 41 09 6c 24 0e is or %bp,0xe(%r12)");
+    u8 b2[4] = {0x66, 0x44, 0x89, 0xc1};
+    u8[:] vb2 = {b2, 4};
+    Insn ib2 = {0};
+    decode(vb2, 0, 0x401000, &ib2) catch ex {
+        return err(9, "66 44 89 c1 must decode");
+    };
+    if (ib2.dst.reg != RCX || ib2.src.reg != R8 || ib2.src.size != 2)
+        return err(10, "66 44 89 c1 is mov %r8w,%cx");
+    /* 66 41 90 with REX.B is xchg %ax,%r8w; plain 66 90 is the nop. */
+    u8 b3[3] = {0x66, 0x41, 0x90};
+    u8[:] vb3 = {b3, 3};
+    Insn ib3 = {0};
+    decode(vb3, 0, 0x401000, &ib3) catch ex {
+        return err(11, "66 41 90 must decode");
+    };
+    if (ib3.mnem != (int)x64.decode.M_XCHG || ib3.len != 3 || ib3.dst.reg != RAX
+        || ib3.src.reg != R8 || ib3.dst.size != 2)
+        return err(12, "66 41 90 is xchg %ax,%r8w");
+}
+
+test "0x66 与 0x67 正交：32 位地址 + 16 位操作数" {
+    /* 67 66 89 45 fe = mov %ax,-0x2(%ebp): the address-size prefix shortens
+     * the base register, the operand-size prefix shortens the stored value. */
+    u8 d1[5] = {0x67, 0x66, 0x89, 0x45, 0xfe};
+    u8[:] vd1 = {d1, 5};
+    Insn id1 = {0};
+    decode(vd1, 0, 0x401000, &id1) catch ex {
+        return err(1, "67 66 89 45 fe must decode");
+    };
+    if (id1.len != 5 || id1.addr32 != 1)
+        return err(2, "67 66 89 45 fe consumes both prefixes");
+    if (id1.dst.kind != (int)x64.decode.K_MEM || id1.dst.size != 2
+        || id1.dst.reg != RBP || id1.dst.disp != -2)
+        return err(3, "the address uses ebp and the operand is 16-bit");
+    if (id1.src.reg != RAX || id1.src.size != 2)
+        return err(4, "the source is ax");
+    /* The other prefix order is the same instruction. */
+    u8 d2[4] = {0x66, 0x67, 0x8b, 0x00};
+    u8[:] vd2 = {d2, 4};
+    Insn id2 = {0};
+    decode(vd2, 0, 0x401000, &id2) catch ex {
+        return err(5, "66 67 8b 00 must decode");
+    };
+    if (id2.len != 4 || id2.addr32 != 1 || id2.dst.reg != RAX || id2.dst.size != 2
+        || id2.src.size != 2 || id2.src.reg != RAX)
+        return err(6, "66 67 8b 00 is mov (%eax),%ax");
+    /* lea with both prefixes: 32-bit address arithmetic, 16-bit destination. */
+    u8 d3[5] = {0x66, 0x67, 0x8d, 0x40, 0x10};
+    u8[:] vd3 = {d3, 5};
+    Insn id3 = {0};
+    decode(vd3, 0, 0x401000, &id3) catch ex {
+        return err(7, "66 67 8d 40 10 must decode");
+    };
+    if (id3.len != 5 || id3.addr32 != 1 || id3.mnem != (int)x64.decode.M_LEA
+        || id3.dst.size != 2 || id3.src.disp != 0x10)
+        return err(8, "66 67 8d 40 10 is lea 0x10(%eax),%ax");
+}
+
+test "0x66 对字节形式与近分支是空操作" {
+    /* No 8-bit encoding has a 16-bit variant, so hardware ignores the prefix
+     * and the width stays 1. */
+    u8 e1[3] = {0x66, 0x88, 0xc0};
+    u8[:] ve1 = {e1, 3};
+    Insn ie1 = {0};
+    decode(ve1, 0, 0x401000, &ie1) catch ex {
+        return err(1, "66 88 c0 must decode");
+    };
+    if (ie1.dst.size != 1 || ie1.src.size != 1 || ie1.len != 3)
+        return err(2, "66 88 c0 is still mov %al,%al");
+    u8 e2[3] = {0x66, 0x84, 0xc0};
+    u8[:] ve2 = {e2, 3};
+    Insn ie2 = {0};
+    decode(ve2, 0, 0x401000, &ie2) catch ex {
+        return err(3, "66 84 c0 must decode");
+    };
+    if (ie2.dst.size != 1 || ie2.len != 3)
+        return err(4, "66 84 c0 is still test %al,%al");
+    u8 e3[4] = {0x66, 0x80, 0xc0, 0x01};
+    u8[:] ve3 = {e3, 4};
+    Insn ie3 = {0};
+    decode(ve3, 0, 0x401000, &ie3) catch ex {
+        return err(5, "66 80 c0 01 must decode");
+    };
+    if (ie3.dst.size != 1 || ie3.src.imm != 1 || ie3.len != 4)
+        return err(6, "66 80 c0 01 is still add $1,%al");
+    u8 e4[4] = {0x66, 0xc0, 0xe0, 0x01};
+    u8[:] ve4 = {e4, 4};
+    Insn ie4 = {0};
+    decode(ve4, 0, 0x401000, &ie4) catch ex {
+        return err(7, "66 c0 e0 01 must decode");
+    };
+    if (ie4.dst.size != 1 || ie4.mnem != (int)x64.decode.M_SHL)
+        return err(8, "66 c0 e0 01 is still shl $1,%al");
+    u8 e5[3] = {0x66, 0xa8, 0x12};
+    u8[:] ve5 = {e5, 3};
+    Insn ie5 = {0};
+    decode(ve5, 0, 0x401000, &ie5) catch ex {
+        return err(9, "66 a8 must decode");
+    };
+    if (ie5.dst.size != 1 || ie5.src.imm != 0x12 || ie5.len != 3)
+        return err(10, "66 a8 12 is still test $0x12,%al");
+    u8 e6[4] = {0x66, 0xf6, 0xc0, 0x01};
+    u8[:] ve6 = {e6, 4};
+    Insn ie6 = {0};
+    decode(ve6, 0, 0x401000, &ie6) catch ex {
+        return err(11, "66 f6 must decode");
+    };
+    if (ie6.dst.size != 1 || ie6.mnem != (int)x64.decode.M_TEST)
+        return err(12, "66 f6 /0 is still the byte test");
+
+    /* Near branches are forced to 64 bits in 64-bit mode, so the prefix is
+     * consumed and changes nothing. */
+    u8 br1[6] = {0x66, 0xe8, 0x10, 0x00, 0x00, 0x00};
+    u8[:] vbr1 = {br1, 6};
+    Insn ibr1 = {0};
+    decode(vbr1, 0, 0x401000, &ibr1) catch ex {
+        return err(13, "66 e8 must decode");
+    };
+    if (ibr1.len != 6 || ibr1.mnem != (int)x64.decode.M_CALL)
+        return err(14, "66 e8 is a six-byte direct call");
+    u8 br2[3] = {0x66, 0xff, 0xd0};
+    u8[:] vbr2 = {br2, 3};
+    Insn ibr2 = {0};
+    decode(vbr2, 0, 0x401000, &ibr2) catch ex {
+        return err(15, "66 ff d0 must decode");
+    };
+    if (ibr2.mnem != (int)x64.decode.M_CALL_IND || ibr2.dst.size != 8 || ibr2.len != 3)
+        return err(16, "66 ff /2 is still a 64-bit indirect call");
+    u8 br3[2] = {0x66, 0xc3};
+    u8[:] vbr3 = {br3, 2};
+    Insn ibr3 = {0};
+    decode(vbr3, 0, 0x401000, &ibr3) catch ex {
+        return err(17, "66 c3 must decode");
+    };
+    if (ibr3.mnem != (int)x64.decode.M_RET || ibr3.len != 2)
+        return err(18, "66 c3 is a two-byte ret");
+}
+
+test "0x66 的 push/pop/cbw/cwd 宽度" {
+    u8 p1[2] = {0x66, 0x50};
+    u8[:] vp1 = {p1, 2};
+    Insn ip1 = {0};
+    decode(vp1, 0, 0x401000, &ip1) catch ex {
+        return err(1, "66 50 must decode");
+    };
+    if (ip1.mnem != (int)x64.decode.M_PUSH || ip1.dst.reg != RAX
+        || ip1.dst.size != 2 || ip1.len != 2)
+        return err(2, "66 50 is push %ax");
+    u8 p2[2] = {0x66, 0x58};
+    u8[:] vp2 = {p2, 2};
+    Insn ip2 = {0};
+    decode(vp2, 0, 0x401000, &ip2) catch ex {
+        return err(3, "66 58 must decode");
+    };
+    if (ip2.mnem != (int)x64.decode.M_POP || ip2.dst.size != 2)
+        return err(4, "66 58 is pop %ax");
+    /* The default stays the 64-bit push: 50 is push %rax. */
+    u8 p3[1] = {0x50};
+    u8[:] vp3 = {p3, 1};
+    Insn ip3 = {0};
+    decode(vp3, 0, 0x401000, &ip3) catch ex {
+        return err(5, "50 must decode");
+    };
+    if (ip3.dst.size != 8 || ip3.len != 1)
+        return err(6, "50 is still the 64-bit push %rax");
+    /* push imm16 / imm8: 0x68's immediate is 16 bits under 0x66. */
+    u8 p4[4] = {0x66, 0x68, 0x34, 0x12};
+    u8[:] vp4 = {p4, 4};
+    Insn ip4 = {0};
+    decode(vp4, 0, 0x401000, &ip4) catch ex {
+        return err(7, "66 68 must decode");
+    };
+    if (ip4.mnem != (int)x64.decode.M_PUSH_IMM || ip4.len != 4
+        || ip4.dst.size != 2 || ip4.dst.imm != 0x1234)
+        return err(8, "66 68 34 12 is push $0x1234 at 16 bits");
+    u8 p5[3] = {0x66, 0x6a, 0xff};
+    u8[:] vp5 = {p5, 3};
+    Insn ip5 = {0};
+    decode(vp5, 0, 0x401000, &ip5) catch ex {
+        return err(9, "66 6a must decode");
+    };
+    if (ip5.len != 3 || ip5.dst.size != 2 || ip5.dst.imm != 0xffffffffffffffffull)
+        return err(10, "66 6a ff sign-extends the imm8 into the 16-bit slot");
+    /* push r/m64 is the 64-bit-mode default and needs no REX.W. */
+    u8 p7[2] = {0xff, 0x36};
+    u8[:] vp7 = {p7, 2};
+    Insn ip7 = {0};
+    decode(vp7, 0, 0x401000, &ip7) catch ex {
+        return err(13, "ff /6 without REX.W must decode as a 64-bit push");
+    };
+    if (ip7.len != 2 || ip7.mnem != (int)x64.decode.M_PUSH_RM || ip7.dst.size != 8
+        || ip7.dst.reg != RSI)
+        return err(14, "ff 36 is pushq (%rsi) without any prefix");
+    /* 66 48 ff /6 is the 64-bit push, REX.W winning again. */
+    u8 p8[3] = {0x66, 0x48, 0xff};
+    u8[:] vp8 = {p8, 3};
+    Insn ip8 = {0};
+    u8 p8b[4] = {0x66, 0x48, 0xff, 0x36};
+    u8[:] vp8b = {p8b, 4};
+    decode(vp8b, 0, 0x401000, &ip8) catch ex {
+        return err(14, "66 48 ff /6 must decode");
+    };
+    if (ip8.dst.size != 8 || ip8.mnem != (int)x64.decode.M_PUSH_RM)
+        return err(15, "66 48 ff 36 is pushq (%rsi)");
+
+    /* cbw / cwd: 0x66 selects the 16-bit forms of 0x98 / 0x99. */
+    u8 q1[2] = {0x66, 0x98};
+    u8[:] vq1 = {q1, 2};
+    Insn iq1 = {0};
+    decode(vq1, 0, 0x401000, &iq1) catch ex {
+        return err(16, "66 98 must decode");
+    };
+    if (iq1.mnem != (int)x64.decode.M_CBW || iq1.len != 2)
+        return err(17, "66 98 is a two-byte cbw");
+    u8 q2[2] = {0x66, 0x99};
+    u8[:] vq2 = {q2, 2};
+    Insn iq2 = {0};
+    decode(vq2, 0, 0x401000, &iq2) catch ex {
+        return err(18, "66 99 must decode");
+    };
+    if (iq2.mnem != (int)x64.decode.M_CDQ || iq2.dst.size != 2 || iq2.len != 2)
+        return err(19, "66 99 is cwd, a 16-bit write");
+    u8 q3[1] = {0x99};
+    u8[:] vq3 = {q3, 1};
+    Insn iq3 = {0};
+    decode(vq3, 0, 0x401000, &iq3) catch ex {
+        return err(20, "99 must decode");
+    };
+    if (iq3.dst.size != 4)
+        return err(21, "99 is cdq, a 32-bit write");
+    u8 q4[2] = {0x48, 0x99};
+    u8[:] vq4 = {q4, 2};
+    Insn iq4 = {0};
+    decode(vq4, 0, 0x401000, &iq4) catch ex {
+        return err(22, "48 99 must decode");
+    };
+    if (iq4.dst.size != 8)
+        return err(23, "48 99 is cqo, a 64-bit write");
+}
+
+/* One 0x98/0x99 form: <prefixes> must decode to <mnem> in exactly the bytes
+ * given, with no operands at all. `dsize` is the implicit write width the 0x99
+ * family carries in dst.size (0 for the 0x98 family, whose mnemonic already
+ * names the width). */
+static int sx_case(u8[:] code, int mnem, u8 dsize)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x401000, &ins) catch ex {
+        return 1;
+    };
+    if (ins.mnem != mnem)
+        return 2;
+    if (ins.len != (u32)code.len)
+        return 3;
+    if (ins.dst.kind != (u8)x64.decode.K_NONE || ins.dst.size != dsize)
+        return 4;
+    if (ins.src.kind != (u8)x64.decode.K_NONE)
+        return 5;
+    if (ins.aux.kind != (u8)x64.decode.K_NONE)
+        return 6;
+    return 0;
+}
+
+test "0x98/0x99：六种累加器符号扩展形式与前缀顺序" {
+    /* The write width *is* the semantics of this family, so the three forms of
+     * one opcode are three mnemonics: plain 98 is cwde (32-bit write, clears
+     * the upper half of rax), 66 98 is cbw (16-bit write, merges into the upper
+     * 48 bits) and REX.W 98 is cdqe (64-bit write). The 0x99 family is the
+     * mirror image and carries its width in dst.size: 4 (cdq), 2 (cwd), 8
+     * (cqo). Every one of them is a no-operand form: no ModRM byte is read and
+     * the length is exactly the prefix run plus the opcode. */
+    u8 cwde[1] = {0x98};
+    u8 cbw[2] = {0x66, 0x98};
+    u8 cdqe[2] = {0x48, 0x98};
+    u8 cdq[1] = {0x99};
+    u8 cwd[2] = {0x66, 0x99};
+    u8 cqo[2] = {0x48, 0x99};
+    u8[:] v1 = {cwde, 1};
+    u8[:] v2 = {cbw, 2};
+    u8[:] v3 = {cdqe, 2};
+    u8[:] v4 = {cdq, 1};
+    u8[:] v5 = {cwd, 2};
+    u8[:] v6 = {cqo, 2};
+    if (sx_case(v1, (int)x64.decode.M_CWDE, 0) != 0)
+        return err(1, "98 is cwde, the 32-bit default of the family");
+    if (sx_case(v2, (int)x64.decode.M_CBW, 0) != 0)
+        return err(2, "66 98 is cbw, the 16-bit write");
+    if (sx_case(v3, (int)x64.decode.M_CDQE, 0) != 0)
+        return err(3, "48 98 is cdqe, the 64-bit write");
+    if (sx_case(v4, (int)x64.decode.M_CDQ, 4) != 0)
+        return err(4, "99 is cdq, a 32-bit write");
+    if (sx_case(v5, (int)x64.decode.M_CDQ, 2) != 0)
+        return err(5, "66 99 is cwd, a 16-bit write");
+    if (sx_case(v6, (int)x64.decode.M_CDQ, 8) != 0)
+        return err(6, "48 99 is cqo, a 64-bit write");
+
+    /* Prefix order decides who wins, exactly like the hardware: only the REX
+     * that immediately precedes the opcode counts, so `66 48 98` is cdqe (the
+     * REX is last) while `48 66 98` is cbw (the 0x66 kills the dead REX).
+     * Both orders were executed on a real CPU: `66 48 98` on rax =
+     * 0x1122334455668000 gives 0x0000000055668000 (cdqe of eax bit 31 = 0)
+     * and `48 66 98` gives 0x1122334455660000 (cbw of al = 0, upper 48 bits
+     * kept). */
+    u8 w1[3] = {0x66, 0x48, 0x98};
+    u8 w2[3] = {0x48, 0x66, 0x98};
+    u8[:] vw1 = {w1, 3};
+    u8[:] vw2 = {w2, 3};
+    if (sx_case(vw1, (int)x64.decode.M_CDQE, 0) != 0)
+        return err(7, "66 48 98 must be cdqe: REX.W is the last prefix");
+    if (sx_case(vw2, (int)x64.decode.M_CBW, 0) != 0)
+        return err(8, "48 66 98 must be cbw: a legacy prefix after REX kills it");
+    u8 y1[3] = {0x66, 0x48, 0x99};
+    u8 y2[3] = {0x48, 0x66, 0x99};
+    u8[:] vy1 = {y1, 3};
+    u8[:] vy2 = {y2, 3};
+    if (sx_case(vy1, (int)x64.decode.M_CDQ, 8) != 0)
+        return err(9, "66 48 99 must be cqo (REX.W last)");
+    if (sx_case(vy2, (int)x64.decode.M_CDQ, 2) != 0)
+        return err(10, "48 66 99 must be cwd (the 0x66 kills the REX)");
+
+    /* 0x67 has no address to rename here, so it is consumed and changes
+     * nothing but the length -- the same rule the other operand-less forms
+     * follow (67 e8, 66 90). */
+    u8 a67[2] = {0x67, 0x98};
+    u8[:] va67 = {a67, 2};
+    if (sx_case(va67, (int)x64.decode.M_CWDE, 0) != 0)
+        return err(11, "67 98 is cwde after a consumed no-op prefix");
+
+    /* LOCK is not valid on any of them (the destination is architectural, and
+     * not memory), so it is a named hard error, never a dropped prefix. */
+    u8 lk[2] = {0xf0, 0x98};
+    u8[:] vlk = {lk, 2};
+    if (expect_msg(vlk, 0x401000, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(12, "f0 98 must be refused as a lock on a non-lockable form");
+    u8 lk9[2] = {0xf0, 0x99};
+    u8[:] vlk9 = {lk9, 2};
+    if (expect_msg(vlk9, 0x401000, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(13, "f0 99 must be refused as a lock on a non-lockable form");
+}
+
+test "0x66 与前缀组合的既有规则不变" {
+    /* A repeated 0x66 is idempotent: `66 66 89 c0` is still mov %ax,%ax. */
+    u8 d1[4] = {0x66, 0x66, 0x89, 0xc0};
+    u8[:] vd1 = {d1, 4};
+    Insn id1 = {0};
+    decode(vd1, 0, 0x401000, &id1) catch ex {
+        return err(1, "66 66 89 must decode as one 16-bit move");
+    };
+    if (id1.len != 4 || id1.mnem != (int)x64.decode.M_MOV || id1.dst.size != 2
+        || id1.dst.kind != (int)x64.decode.K_REG)
+        return err(2, "66 66 89 c0 is mov %ax,%ax");
+    /* Three 0x66 on a nop is the long-NOP spelling and stays a nop. */
+    u8 n1[4] = {0x66, 0x66, 0x66, 0x90};
+    u8[:] vn1 = {n1, 4};
+    Insn in1 = {0};
+    decode(vn1, 0, 0x401004, &in1) catch ex {
+        return err(3, "66 66 66 90 must decode");
+    };
+    if (in1.len != 4 || in1.mnem != (int)x64.decode.M_NOP)
+        return err(4, "66 66 66 90 is a nop");
+    /* 0x66 on a string form is legal and selects the element width, with or
+     * without a rep prefix. */
+    u8 s1[3] = {0x66, 0xf3, 0xa5};
+    u8[:] vs1 = {s1, 3};
+    Insn is1 = {0};
+    decode(vs1, 0, 0x401008, &is1) catch ex {
+        return err(5, "66 f3 a5 must decode");
+    };
+    if (is1.mnem != (int)x64.decode.M_MOVS || is1.dst.size != 2 || is1.rep != 1)
+        return err(6, "66 f3 a5 is rep movsw");
+    /* f3 on a non-string 16-bit form stays unsupported. */
+    u8 s2[4] = {0x66, 0xf3, 0x89, 0xc0};
+    u8[:] vs2 = {s2, 4};
+    if (expect_msg(vs2, 0x40100b, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(7, "66 f3 on a non-string form must stay refused");
+    /* LOCK still refuses a register destination, now at 16 bits too. */
+    u8 l1[4] = {0xf0, 0x66, 0x01, 0xc0};
+    u8[:] vl1 = {l1, 4};
+    if (expect_msg(vl1, 0x40100f, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(8, "lock addw %ax,%ax must stay refused");
+    /* A repeated LOCK is idempotent, and a locked 16-bit memory RMW is a real
+     * form. */
+    u8 l2[5] = {0xf0, 0xf0, 0x66, 0x01, 0x00};
+    u8[:] vl2 = {l2, 5};
+    Insn il2 = {0};
+    decode(vl2, 0, 0x401013, &il2) catch ex {
+        return err(9, "f0 f0 lock addw %ax,(%rax) must decode");
+    };
+    if (il2.locked != 1 || il2.dst.size != 2 || il2.mnem != (int)x64.decode.M_ADD)
+        return err(10, "a repeated LOCK keeps the one locked 16-bit RMW");
+}
+

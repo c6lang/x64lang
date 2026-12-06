@@ -1,0 +1,211 @@
+/* src/x64/decode/atomics.c6 -- part of x64.decode: M4 atomics and fences, was src/x64/decode.c6:3821-3984. */
+module x64.decode;
+
+/* ---- M4 atomics and fences ------------------------------------------------ */
+
+test "lock 前缀接受内存目的地的 group-1 ALU" {
+    /* Five `f0 REX.W 83 /d disp32(rip) imm8` instructions; the /digit picks
+     * add, or, and, sub and xor in turn. */
+    u8 code[45] = {
+        0xf0, 0x48, 0x83, 0x05, 0, 0, 0, 0, 0x11,   /* lock addq imm8, [rip] */
+        0xf0, 0x48, 0x83, 0x0d, 0, 0, 0, 0, 0x22,   /* lock orq */
+        0xf0, 0x48, 0x83, 0x25, 0, 0, 0, 0, 0x33,   /* lock andq */
+        0xf0, 0x48, 0x83, 0x2d, 0, 0, 0, 0, 0x44,   /* lock subq */
+        0xf0, 0x48, 0x83, 0x35, 0, 0, 0, 0, 0x55,   /* lock xorq */
+    };
+    u8[:] view = {code, 45};
+    int want[5] = {(int)x64.decode.M_ADD, (int)x64.decode.M_OR,
+                   (int)x64.decode.M_AND, (int)x64.decode.M_SUB,
+                   (int)x64.decode.M_XOR};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401000 + pos, &ins) catch ex {
+            return err(1, "a locked group-1 instruction must decode");
+        };
+        if (ins.locked != 1)
+            return err(2, "the lock prefix must be recorded on the instruction");
+        if (ins.mnem != want[i])
+            return err(3, "the /digit must select add/or/and/sub/xor");
+        if (ins.dst.kind != K_MEM || ins.dst.size != 8 || ins.len != 9)
+            return err(4, "a locked group-1 form writes a 64-bit memory slot");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 45)
+        return err(5, "every locked instruction must consume its whole encoding");
+}
+
+test "lock 前缀接受 inc/dec 与内存 xchg" {
+    u8 code[34] = {
+        0xf0, 0x48, 0xff, 0x05, 0, 0, 0, 0,      /* lock incq [rip+disp32] */
+        0xf0, 0x48, 0xff, 0x0d, 0, 0, 0, 0,      /* lock decq [rip+disp32] */
+        0xf0, 0xfe, 0x00,                        /* lock incb [rax] */
+        0xf0, 0x48, 0x87, 0x05, 0, 0, 0, 0,      /* lock xchgq [rip],rax */
+        0x48, 0x87, 0x0d, 0, 0, 0, 0,            /* xchgq [rip],rcx */
+    };
+    u8[:] view = {code, 34};
+    int want[5] = {(int)x64.decode.M_INC, (int)x64.decode.M_DEC,
+                   (int)x64.decode.M_INC, (int)x64.decode.M_XCHG,
+                   (int)x64.decode.M_XCHG};
+    u8 want_size[5] = {8, 8, 1, 8, 8};
+    u8 want_lock[5] = {1, 1, 1, 1, 0};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401100 + pos, &ins) catch ex {
+            return err(1, "a lockable inc/dec/xchg must decode");
+        };
+        if (ins.locked != want_lock[i])
+            return err(2, "only the explicit 0xf0 forms set the lock bit");
+        if (ins.mnem != want[i])
+            return err(3, "the mnemonics must read inc/dec/inc/xchg/xchg");
+        if (ins.dst.kind != K_MEM || ins.dst.size != want_size[i])
+            return err(4, "the destination must be the memory operand");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 34)
+        return err(5, "the implicit xchg lock must not change the length");
+}
+
+test "lock 前缀在非 RMW 形式上是带地址与字节的错误" {
+    u8 addreg[4] = {0xf0, 0x48, 0x01, 0xc8};       /* lock add %rcx,%rax */
+    u8[:] addreg_view = {addreg, 4};
+    if (expect_decode_error(addreg_view, 0x401200, (int)x64.decode.PREFIX,
+                            "0x0000000000401200", "f0 48 01 c8") != 0)
+        return err(1, "lock on a register destination must fail as PREFIX");
+    u8 testreg[4] = {0xf0, 0x48, 0x85, 0xc0};      /* lock test %rax,%rax */
+    u8[:] test_view = {testreg, 4};
+    if (expect_decode_error(test_view, 0x401204, (int)x64.decode.PREFIX,
+                            "0x0000000000401204", "f0 48 85 c0") != 0)
+        return err(2, "lock on test must fail as PREFIX");
+    u8 nop[2] = {0xf0, 0x90};                      /* lock nop */
+    u8[:] nop_view = {nop, 2};
+    if (expect_decode_error(nop_view, 0x401208, (int)x64.decode.PREFIX,
+                            "0x0000000000401208", "f0 90") != 0)
+        return err(3, "lock on nop must fail as PREFIX");
+    u8 fence[4] = {0xf0, 0x0f, 0xae, 0xf0};        /* lock mfence */
+    u8[:] fence_view = {fence, 4};
+    if (expect_decode_error(fence_view, 0x40120c, (int)x64.decode.PREFIX,
+                            "0x000000000040120c", "f0 0f ae f0") != 0)
+        return err(4, "lock on mfence must fail as PREFIX");
+    u8 twolock[3] = {0xf0, 0xf0, 0x90};            /* two lock prefixes */
+    u8[:] twolock_view = {twolock, 3};
+    if (expect_decode_error(twolock_view, 0x40120e, (int)x64.decode.PREFIX,
+                            "0x000000000040120e", "f0 f0") != 0)
+        return err(5, "two lock prefixes must fail as PREFIX");
+    /* The diagnostic itself names the prefix, the address and the bytes. */
+    u8 ret[2] = {0xf0, 0xc3};
+    u8[:] ret_view = {ret, 2};
+    Insn ins = {0};
+    decode(ret_view, 0, 0x401210, &ins) catch ex {
+        if (ex.msg == 0 || strstr(ex.msg, "lock prefix") == 0)
+            return err(6, "the diagnostic must name the lock prefix");
+        return 0;
+    };
+    return err(7, "lock ret must be rejected");
+}
+
+/* Decode one fence and require the mnemonic, the encoded length, no operands
+ * and no accepted lock/repeat prefix. Returns 0 when all of that holds. */
+static int fence_case(u8[:] code, int mnem, u8 len)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x401300, &ins) catch ex {
+        return 1;
+    };
+    if (ins.mnem != mnem || ins.len != len)
+        return 2;
+    if (ins.dst.kind != (u8)x64.decode.K_NONE
+        || ins.src.kind != (u8)x64.decode.K_NONE
+        || ins.aux.kind != (u8)x64.decode.K_NONE)
+        return 3;
+    if (ins.locked != 0 || ins.rep != 0)
+        return 4;
+    return 0;
+}
+
+test "0f ae 的 mod=3 /5,/6,/7 是 lfence/mfence/sfence，r/m 与 REX 被忽略" {
+    /* The canonical encodings. */
+    u8 lf[3] = {0x0f, 0xae, 0xe8};
+    u8[:] lfv = {lf, 3};
+    if (fence_case(lfv, (int)x64.decode.M_LFENCE, 3) != 0)
+        return err(1, "0f ae e8 must decode as lfence, not mfence");
+    u8 mf[3] = {0x0f, 0xae, 0xf0};
+    u8[:] mfv = {mf, 3};
+    if (fence_case(mfv, (int)x64.decode.M_MFENCE, 3) != 0)
+        return err(2, "0f ae f0 must still decode as mfence");
+    u8 sf[3] = {0x0f, 0xae, 0xf8};
+    u8[:] sfv = {sf, 3};
+    if (fence_case(sfv, (int)x64.decode.M_SFENCE, 3) != 0)
+        return err(3, "0f ae f8 must decode as sfence");
+    /* Hardware ignores ModRM.r/m on the fence row: probed, `0f ae e9`,
+     * `0f ae f1` and `0f ae f9` execute as lfence/mfence/sfence, not #UD. */
+    u8 lf1[3] = {0x0f, 0xae, 0xe9};
+    u8[:] lf1v = {lf1, 3};
+    if (fence_case(lf1v, (int)x64.decode.M_LFENCE, 3) != 0)
+        return err(4, "0f ae e9 must be lfence with r/m ignored");
+    u8 mf1[3] = {0x0f, 0xae, 0xf1};
+    u8[:] mf1v = {mf1, 3};
+    if (fence_case(mf1v, (int)x64.decode.M_MFENCE, 3) != 0)
+        return err(5, "0f ae f1 must be mfence with r/m ignored");
+    u8 sf1[3] = {0x0f, 0xae, 0xf9};
+    u8[:] sf1v = {sf1, 3};
+    if (fence_case(sf1v, (int)x64.decode.M_SFENCE, 3) != 0)
+        return err(6, "0f ae f9 must be sfence with r/m ignored");
+    /* Every REX field is ignored too (probed on the host). */
+    u8 rexw[4] = {0x48, 0x0f, 0xae, 0xe8};
+    u8[:] rexwv = {rexw, 4};
+    if (fence_case(rexwv, (int)x64.decode.M_LFENCE, 4) != 0)
+        return err(7, "REX.W is architecturally ignored on lfence");
+    u8 rexb[4] = {0x41, 0x0f, 0xae, 0xf0};
+    u8[:] rexbv = {rexb, 4};
+    if (fence_case(rexbv, (int)x64.decode.M_MFENCE, 4) != 0)
+        return err(8, "REX.B is architecturally ignored on mfence");
+    u8 rexr[4] = {0x44, 0x0f, 0xae, 0xf8};
+    u8[:] rexrv = {rexr, 4};
+    if (fence_case(rexrv, (int)x64.decode.M_SFENCE, 4) != 0)
+        return err(9, "REX.R is architecturally ignored on sfence");
+    /* 0x66 selects an SSE form of the group and is #UD on these fences, so it
+     * stays a typed prefix error instead of being dropped. */
+    u8 p66[4] = {0x66, 0x0f, 0xae, 0xf0};
+    u8[:] p66v = {p66, 4};
+    if (expect_decode_error(p66v, 0x40131d, (int)x64.decode.PREFIX,
+                            "0x000000000040131d", "66") != 0)
+        return err(10, "66 0f ae f0 must fail as a PREFIX error");
+    /* The other members stay unsupported: /4 is xsave and /7 clflush. */
+    u8 x4[4] = {0x0f, 0xae, 0x24, 0x24};
+    u8[:] x4v = {x4, 4};
+    if (expect_decode_error(x4v, 0x401321, (int)x64.decode.OPCODE,
+                            "0x0000000000401321", "0f ae 24") != 0)
+        return err(11, "0f ae /4 (xsave) must stay a hard OPCODE error");
+    u8 c7[4] = {0x0f, 0xae, 0x3c, 0x24};
+    u8[:] c7v = {c7, 4};
+    if (expect_decode_error(c7v, 0x401325, (int)x64.decode.OPCODE,
+                            "0x0000000000401325", "0f ae 3c") != 0)
+        return err(12, "0f ae /7 (clflush) must stay a hard OPCODE error");
+    u8 trunc[2] = {0x0f, 0xae};
+    u8[:] truncv = {trunc, 2};
+    if (expect_decode_error(truncv, 0x401329, (int)x64.decode.TRUNCATED,
+                            "0x0000000000401329", "[0f ae]") != 0)
+        return err(13, "0f ae without a ModRM byte must fail as TRUNCATED");
+}
+
+/* Test helper: `code` must fail with `want_id` and a diagnostic containing
+ * `want`. 0 when it does, 1 when nothing failed, 2 when the text is wrong. */
+static int expect_msg(u8[:] code, u64 addr, int want_id, const char *want)
+{
+    Insn ins = {0};
+    decode(code, 0, addr, &ins) catch ex {
+        if (ex.id != want_id)
+            return 2;
+        if (ex.msg == 0 || strstr(ex.msg, want) == 0)
+            return 2;
+        return 0;
+    };
+    return 1;
+}
+

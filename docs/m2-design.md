@@ -51,7 +51,7 @@
 | IR 里出现对另一个模块 `define` 的直接 `call` | PLT32/PC32 重定位在提升期解析成跨模块直接调用 | §11 L4 |
 | 重定位错误（指向不存在符号）是硬错误并给符号名与地址 | `x64.link` 的 `UNDEF`，消息含模块、符号、类型、偏移 | §11 L12 |
 | `dlopen` 后调用被加载库函数 | 预提升库 + 句柄/引用计数 + 局部作用域 | §11 L7 |
-| 函数指针间接调用 | GLOB_DAT/64 数据重定位 + `@__x64_call` switch | §11 L6 |
+| 函数指针间接调用 | GLOB_DAT/64 数据重定位 + `@__x64_call` 分派表 | §11 L6 |
 | 自修改代码 | 写可执行窗口 → 带地址诊断（§9 说明为什么不是“执行补丁”） | §11 L8–L9 |
 | 末行 `PASS: x64lang M2` | §11.5 | L1–L14 |
 
@@ -64,7 +64,7 @@
 - `PT_GNU_RELRO` 的页保护（GOT 仍是普通可写客户机内存）、`mprotect`。
 - 真实 libc：M2 的“程序”是自包含二进制 + 本文夹具；`libc.so.6` 出现在
   `DT_NEEDED` 时会在符号解析处报缺失符号，不假装能跑。
-- 段前缀/16 位操作数/SSE 等 M1 未覆盖的指令子集不因 M2 而扩大；只加
+- CS/SS/DS/ES 段前缀/16 位操作数/SSE 等 M1 未覆盖的指令子集不因 M2 而扩大；只加
   `ff /2`、`ff /4`（§6.3）。
 
 ### 0.5 与 `docs/design.md` §7 的差异（M2-9 负责同步原文）
@@ -327,7 +327,9 @@ x64lang: build/fixtures/m2/main_add: DT_NEEDED 'libadd.so' of 'main_add'
 
 ```text
 ; x64lang M2 -- program: <exe>; modules: <name>@0x<base> ...
-%x64.state = type { [16 x i64], i64, i64 }
+%x64.state = type { [16 x i64], i64, i64, i64, i64,
+                    [16 x i128], [8 x i128], i64, i64, i64 }
+                          ; + fs_base, gs_base, xmm[16], x87 (8 i128 + 3 words)
 @x64_mem / @x64_mod_<n> / @x64_stack / @x64_heap / @x64_mmap / @x64_rt
 @x64_<窗口>_base/_size（i64 全局）+ @x64_mod_count/@x64_mod_base[]/@x64_mod_size[]
 @x64_mod_names[]/@x64_mod_soname[]/@x64_mod_preload[]
@@ -353,9 +355,9 @@ LLVM 模块”在 M2 被本条替代，由 M2-9 在 `docs/design.md` 里标注�
 
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
-| image（模块 0） | 主程序 `image_base`（ET_EXEC `0x400000`；ET_DYN 见 §3.2） | ≤ 8 MiB | 主程序 `PT_LOAD` |
-| module（模块 1..n） | `MODULE_BASE + id * MODULE_SLOT`（id 从 1 起；主程序 ET_DYN 占第 0 槽） | `image_size` ≤ 8 MiB | 每个 DSO 一个独立全局 |
-| stack | `x64.machine.stack_base()`（`0x7fffff800000`） | 64 KiB | guest `rsp` |
+| image（模块 0） | 主程序 `image_base`（ET_EXEC `0x400000`；ET_DYN 见 §3.2） | ≤ 16 MiB | 主程序 `PT_LOAD` |
+| module（模块 1..n） | `MODULE_BASE + id * MODULE_SLOT`（id 从 1 起；主程序 ET_DYN 占第 0 槽） | `image_size` ≤ 16 MiB | 每个 DSO 一个独立全局 |
+| stack | `x64.machine.stack_base()`（`0x7fffff010000`） | 8 MiB | guest `rsp` |
 | heap | `0x04000000` | 4 MiB | `brk` |
 | mmap | `0x05000000` | 16 MiB | 匿名映射 bump |
 | **rt**（新） | `0x06000000` | 64 KiB | runtime 与客户机共享的小数据区（§3.6） |
@@ -364,7 +366,7 @@ LLVM 模块”在 M2 被本条替代，由 M2-9 在 `docs/design.md` 里标注�
 enum Layout {
     MODULE_MAX = 16,
     MODULE_BASE = 0x10000000,     /* 256 MiB */
-    MODULE_SLOT = 0x01000000,     /* 16 MiB，够放 IMAGE_MAX(8 MiB) */
+    MODULE_SLOT = 0x01000000,     /* 16 MiB，等于 IMAGE_MAX(16 MiB)，一槽一映像 */
     RT_BASE = 0x06000000,
     RT_SIZE = 65536,
     RT_TRAMP_OFF = 0x1000,        /* trampoline 区起点 */
@@ -829,7 +831,8 @@ M2 不发明自己的 GOT，槽位就是链接器给的：
 顺延并同步本节与解码单测。
 
 操作数形式：`mod=3`（寄存器）与 `mod=0/1/2`（内存，含 RIP 相对）。`ff /3`（far
-call）、`ff /5`（far jmp）、`ff /6`（push）继续硬错误（M1 的口径）。
+call）、`ff /5`（far jmp）继续硬错误（M1 的口径；`ff /6` 的 64 位默认后来按硬件
+修正，见 docs/semantics.md §2.3）。
 
 降级形状：
 
@@ -851,31 +854,70 @@ call）、`ff /5`（far jmp）、`ff /6`（push）继续硬错误（M1 的口径
 
 ### 6.4 dispatcher
 
+case 不写成 `switch`，而是三张并行的常量表 + 一个二分查找：全程序 lift 的
+case 数是 ~216k（函数入口 + 全部基本块 leader），一个 case 一个基本块会让
+`@__x64_call` 变成 21 万块的大函数，clang `-O0` 编不完。表是数据，查找是固定
+十几条指令，和 case 数无关：
+
 ```llvm
+@x64_dispatch_addr = private constant [N x i64] [   ; 间接目标地址，严格升序去重
+    i64 4198400, i64 4198411, i64 268435456, ...
+], align 8
+@x64_dispatch_fn = private constant [N x ptr] [     ; 拥有该地址的函数（leader 归外层函数）
+    ptr @x64_m0_0000000000401000__start, ...
+], align 8
+@x64_dispatch_kind = private constant [N x i8] [    ; 0 = 已提升函数, 1 = runtime trampoline
+    i8 0, i8 0, i8 0, ...
+], align 1
+
 define void @__x64_call(i64 %target, ptr %st) {
 entry:
-  switch i64 %target, label %unknown [
-    i64 4198400,  label %f0     ; 0x401000
-    i64 268435456, label %f1    ; 0x10000000
-    ...
-  ]
-f0:
-  call void @x64_m0_0000000000401000__start(ptr %st)
-  ret void
-f1:
-  call void @x64_m1_0000000000001000_add(ptr %st)
-  ret void
+  %rip = getelementptr %x64.state, ptr %st, i32 0, i32 1
+  br label %search
+search:                                             ; 区间 [lo, hi) 为空 = 未命中
+  %lo = phi i64 [ 0, %entry ], [ %lo.next, %cont ]
+  %hi = phi i64 [ N, %entry ], [ %hi.next, %cont ]
+  ...
+  %mid  = lshr i64 (lo + hi), 1                     ; 只 load 一行，不扫表
+  %addr = load i64, ptr @x64_dispatch_addr[mid]
+  br i1 (addr == %target), label %found, label %cont
+found:
+  ...                                               ; kind 0: store %target, %rip; call %fn(%st); ret
+                                                      ; kind 1: call %fn(%st); pop 客户机帧（reason 8 用该地址）; ret
 unknown:
   call void @__x64_trap(i64 %target, i64 4)
   unreachable
 }
 ```
 
-- case 集合 = 全部已提升函数 + 被引用到的 runtime trampoline，按客户机地址升序，
-  保证同一输入同字节；
-- 上限：每模块 `MAX_FUNCS = 128`，全程序 `MAX_FUNCS_TOTAL = 512`；超过就硬错误，
-  不允许 dispatcher 无界膨胀；
+- `@x64_dispatch_addr` 按地址**严格升序且去重**：`lf_build_dispatch` 合并时
+  排序去重，`lf_emit_dispatch_tables` 在发射前再断言一次（重复或乱序是内部
+  错误，不是猜测）；二分查找依赖这个不变量；
+
+- 行集合（旧称 case 集合）= 全部已提升函数入口 + 每个已提升函数的**全部基本块 leader**（提升前
+  的 `lf_mark_leaders` 已经算出，按地址去重后合并）+ 被引用到的 runtime
+  trampoline，按客户机地址升序，保证同一输入同字节；
+- 一个 leader 行调用**拥有该基本块的函数**，不是另起一个函数：函数合成的
+  `entry` 块从 `%st.rip` 读回地址，`switch i64 %pc, label %L<首指令> [...]`
+  跳到匹配的客户机标签（默认 = 首指令，兼容旧调用者）。case 因此不是
+  “一个函数一个 case”，而是“一个可恢复的块一个 case”；
+- 命中行把 `%target` 存进 `%st.rip`（命中即相等，和旧 case 里存常量等价），
+  runtime trampoline 行存的是 kind=1：它没有已提升的 `ret`，所以由 dispatcher
+  在这里补一次 pop（`@__x64_trap` 的 reason 8 用命中的地址）；
+- 客户机 `call` 语义把 callee 入口写进 `%st.rip`，所以**所有**发射到已提升
+  函数的 `call void @...(ptr %st)` 之前都先 `store` 该地址：直接 call、尾调
+  fixup、init/fini、IFUNC resolver 都一样。`ret` 仍不恢复 rip（M1 扁平返回
+  模型），但每个客户机基本块入口自己写 rip，所以返回后的下一条指令仍可被
+  间接目标命中；
+- 上限：每模块 `MAX_FUNCS = 65536`，全程序 `MAX_FUNCS_TOTAL = 65536`，另有
+  全程序基本块 leader 上限 `LF_MAX_BLOCK_ENTRIES = 1048576`；超过就硬错误，
+  不允许 dispatcher 无界膨胀。这些常量是**硬闸**而不是分配尺寸：每模块的
+  函数表按该模块实际携带的 `STT_FUNC` 符号数分配（`lf_func_cap()`），既让
+  ~10k 函数的静态 glibc 二进制可 lift，又把内存占用绑到输入大小而不是
+  `MODULE_MAX * MAX_FUNCS * sizeof(Func)`；
 - `reason 4` 复用 M1 的“未知控制流目标”，消息里带目标地址（`docs/wasm.md` §6）；
+  任何没有被提升的地址（函数中间的非指令边界、未知符号、地址 0）都仍然走这里，
+  **不猜**；
 - M2 **没有解释器回退**：未知目标一律 trap。解释器是 M3 的事，写在这里是为了
   防止实施者顺手写一个“猜目标 = 返回 0”的假实现。
 
@@ -913,8 +955,57 @@ M1 拒绝“跳转目标不在本函数内”。M2 分三种：
    （尾调）；这正是 M1 里 `jmp label` 在函数内的形状，只是目标换模块；
 2. 目标是另一模块的已提升函数入口（通常来自 PLT32 重定位）→ 同上，直接调用；
 3. 目标落在某个已提升函数**中间**（`jmp rel32` 到别人的基本块）→ M2 硬错误：
-   `tail jump target 0x... is not a lifted function entry`。这条留给 M3 的
-   “块级入口/dispatcher resume”能力，不在 M2 猜。
+   `tail jump target 0x... is not a lifted function entry`。直接分支的目标在
+   提升期就必须能定界，绝不改成运行期猜测；**运行期**才知道的间接目标另走
+   dispatcher，见 §6.4 的块级 leader case 与 §6.6b 之后的新增说明。
+
+   **后续修订（hot/cold split）**：会撞上这条的真实形状是编译器把冷块放在
+   有长度的本地 `.cold` 符号里、热路径直接 `jmp` 到该符号内部一条指令的起点
+   （uya-agent 的 `jmp uw_update_context_1.cold+0x5`）。现在这类目标按
+   `docs/semantics.md` §1 的“函数中段入口”规则**单独提升**：长度由
+   `st_value + st_size` 定界，从目标地址开始解码，绝不改写成符号入口，也不
+   执行被跳过的 prologue；不是指令边界或定界有歧义时仍是带地址与字节的硬
+   错误。`tail jump target ... is not a lifted function entry` 只剩给真正的
+   未知目标。
+
+### 6.6b 直接跨函数条件分支（jcc/jrcxz）
+
+uya-agent 的可达路径在 `0x8618b9` 撞上 `je __libc_message.cold`（`0f 84`
+rel32）：条件分支的目标是另一个有长度符号的入口。规则与 §6.6 的 tail `jmp`
+完全相同——目标按 `docs/semantics.md` §1 的符号入口/中段边界规则**单独提升**，
+长度由 `st_value + st_size` 定界，绝不改写成符号入口，不是指令边界或定界有
+歧义时是带精确地址与字节的硬错误。
+
+区别是条件分支**有两个后继**，两者都必须保留：taken 边进入一个合成块
+`call void @<目标>(ptr %st)` + `ret void`（跨函数 tail `jmp` 的同一形状），
+fall-through 边仍是本函数下一条指令的块。IR 里它始终是
+`br i1 <cond>, label <taken>, label <fall-through>`，**绝不**折叠成
+无条件 `br`。合成块按**分支指令自己的地址**命名（`x64x<16hex>`），因此同一
+函数里多条条件分支指向同一个外部入口时标签仍互不相同。`jrcxz` 用同一规则；
+`xbegin` 在本模型只有 fallback 一个后继（`x64.lower` 发射无条件 `br`），目标
+越界仍是硬错误。
+
+### 6.6c 间接目标的块级 resume
+
+`call *r/m`/`jmp *r/m` 的目标在提升期未知（编译器跳转表、函数指针），没法像
+§6.6/§6.6b 那样在提升期定界。dispatcher（§6.4）现在按**每个基本块 leader**
+建 case：case 体先把目标写入 `%st.rip`，再调用拥有该块的已提升函数；函数的
+合成 `entry` 块从 `%st.rip` 读回地址并 `switch` 到匹配的客户机标签，默认落回
+首指令（旧的“从函数第一条指令开始”行为）。于是运行期命中任意块边界都能继续
+执行，不需要解释器、不需要为每个块生成独立函数、也不需要把目标改写成符号
+入口。
+
+块 leader 由 `lf_mark_leaders` 在 prescan 阶段对每个已提升函数算出（首指令、
+终结指令的后继、函数内 `jmp`/`jcc` 目标、跨函数跳转的落点等），去重后按地址
+合并；一个地址同时是函数入口与某块 leader 时入口优先。`uya-agent` 的
+`__libc_start_main` 在 `0x85b54f` 用 `jmp *%rdx` 查一张本地标签表
+（`0x9f2500`，默认块 `+0xffa`），正是这个形状。不是指令边界的地址永远没有
+case，dispatcher 仍然 reason 4 trap——`tests/fixtures/midind_bad.c` 锁死这一点。
+
+客户机 `call` 的 rip 语义（callee 地址）由每个调用点的
+`x64.machine.emit_set_rip` 维护：直接 call、尾调 fixup、`init_array`/IFUNC
+resolver 调用都先写 `%st.rip`，dispatcher 的每个 case 也写。`ret` 仍不恢复
+rip（§6.7），但每个块入口自己写 rip，所以间接目标总能看到执行到哪。
 
 ### 6.7 返回语义：保持不变的部分与偏差
 
@@ -1229,7 +1320,7 @@ M2 只保证诊断信息足够支撑这条协议（`where`/`addr`/`width` 三个
 - 目标：`M_CALL_IND = 60`、`M_JMP_IND = 61`（追加到 `enum Mnem`，不改既有序号）；
   `mod=3` 与 `mod=0/1/2`（含 RIP 相对）两种操作数形式；`Insn` 追加
   `u32 fixup`（初值 `0xffffffff`，由 driver 填，解码器不碰）。
-- 边界：`ff /3`/`ff /5`/`ff /6`、段前缀、`0x67` 继续硬错误；`is_term` 由
+- 边界：`ff /3`/`ff /5`、CS/SS/DS/ES 段前缀、`0x67` 继续硬错误；`is_term` 由
   M2-5 加 `M_JMP_IND`。
 - 验收：每种形式一条长度 + 操作数单测；截断、非法 ModRM、越过函数末尾各一条；
   既有解码单测不变。
@@ -1387,7 +1478,7 @@ readelf -d "$M2FIX/libadd.so" | grep -q SONAME
 | L3 | 提升 `main_add --lib libadd.so` 两次 | 两个 `.ll` `cmp` 相同；`--stats` 的 `modules=2` |
 | L4 | 跨模块调用形状 | `grep -c 'call void @x64_m1_.*_add(ptr %st)'` ≥ 1 |
 | L5 | 三路运行 `main_add` | native / lifted-native / wasm 的 exit 码与 stdout 一致 |
-| L6 | `indirect` 三路 | 函数指针调用与 native 一致；`.ll` 含 `@__x64_call` 与至少 2 个 case |
+| L6 | `indirect` 三路 | 函数指针调用与 native 一致；`.ll` 含 `@__x64_call` 与至少 2 行分派表 |
 | L7 | `dlopen` 三路 | `dlopen("libadd.so")` → `dlsym` → 调用 → `dlclose`；三路一致 |
 | L8 | `smc_ok` 三路 | 改写函数指针表后结果与 native 一致 |
 | L9 | `smc_trap` | stderr 含 `self-modifying code at 0x`；退出 132；**不与 native 比较** |
@@ -1438,8 +1529,10 @@ PASS: x64lang M2
    写成 `x = x / 10`。
 6. **`catch` 块必须以 `return`/`err()`/`goto` 结束**：`x64.link` 的错误恢复分支
    照此写。
-7. **`struct Insn` 变大**：`MAX_INSNS = 4096` 的 `calloc` 仍在几十 KB 量级；
-   新增 `u32 fixup` 不改变这一点，但不要在这个结构里塞字符串。
+7. **`struct Insn` 变大**：解码三张表（`Insn`/leaders/fixups）按程序里最大的
+   `STT_FUNC st_size` 分配（`lf_insn_cap()`，硬闸 `MAX_INSNS = 65536`），所以
+   `calloc` 仍与输入的函数大小同阶；新增 `u32 fixup` 不改变这一点，但不要在
+   这个结构里塞字符串。
 8. **新模块名必须是路径**：`src/x64/link.c6` → `module x64.link;`，`import` 不
    成环（`lift` → `lower` → `machine`，`lift` → `link`，`link` → `elf`）。
 
@@ -1447,10 +1540,10 @@ PASS: x64lang M2
 
 - 客户机地址始终是 `i64` 算术，窗口判定与宿主指针宽度无关（M1 已建立）。
 - 新增的模块窗口是**独立全局**，只有实际大小进 wasm 线性内存：16 个模块 ×
-  8 MiB（`IMAGE_MAX`）= 128 MiB，加 stack/heap/mmap/rt ≈ 148 MiB，远低于 wasm32
+  16 MiB（`IMAGE_MAX`）= 256 MiB，加 stack/heap/mmap/rt ≈ 276 MiB，远低于 wasm32
   的 4 GiB 上限，也低于常见引擎的 2 GiB 默认上限。M2 不引入“整段客户机地址空间”。
 - `getelementptr [SIZE x i8], ptr @x64_mod_<n>, i64 0, i64 %off` 在 wasm32 上
-  用 i64 索引，`%off < SIZE ≤ 8 MiB`，不会截断成 32 位。
+  用 i64 索引，`%off < SIZE ≤ 16 MiB`，不会截断成 32 位。
 - runtime C 里所有尺寸/地址用 `unsigned long long`；`memcpy`/`memset` 的长度
   仍用 `unsigned long`（M1 的教训：wasm32 的 `size_t` 是 32 位）。
 - `@x64_rt` 是 64 KiB 的普通全局；trampoline 地址只是数值，不映射代码。
@@ -1469,8 +1562,11 @@ PASS: x64lang M2
 
 ### 12.4 性能与体积
 
-- dispatcher 的 case 数 = 提升函数数；`MAX_FUNCS_TOTAL = 512` 是 IR/二进制体积
-  的硬闸，超出直接报错而不是悄悄退化。
+- dispatcher 的 case 数 = 提升函数入口数 + 去重后的基本块 leader 数（§6.6c）；
+  `MAX_FUNCS_TOTAL = 65536` 与 `LF_MAX_BLOCK_ENTRIES = 1048576` 是 IR/二进制体积
+  的硬闸，超出直接报错而不是悄悄退化。表本身按实际数量分配，dispatcher 的
+  `calloc` 用 `total_funcs + nblocks + 4`（runtime trampoline 上限）而不是常量
+  上限。case 数变多换来的是间接目标可落在任意块边界，而不是只能落在函数入口。
 - 每个 store 多一次 `@x64_store_addr` 调用；LLVM 可能内联，但不要指望。M2 的
   目标是正确性，体积/冷启动预算在 M3 统一处理。
 - `@x64_apply_relocs` 是线性循环，`RELOC_MAX = 8192`；表常量会被 LLVM 放进数据段
@@ -1478,9 +1574,13 @@ PASS: x64lang M2
 
 ### 12.5 未决问题（实施中若改变结论，先改本文再改代码）
 
-1. **`jmp rel32` 到另一个函数中间**：M2 硬错误；真实程序（解释器主循环、computed
-   goto）会撞上。是否需要 M2 就做“块级入口 + dispatcher resume”？目前判定否
-   （成本高、验收夹具不需要），M3 再评估。
+1. **`jmp rel32` 到另一个函数中间**：M2 曾判硬错误；真实程序（解释器主循环、
+   computed goto）会撞上。**已解决**：落在有长度符号内部的**合法指令边界**仍按
+   `docs/semantics.md` §1 单独提升为入口（hot/cold split，uya-agent 的
+   `.cold+0x5`）；**运行期**才知道的间接目标（跳转表、函数指针）现在按 §6.6c
+   走块级 resume：dispatcher 认识每个基本块 leader，case 把目标写进 `%st.rip`
+   并调用拥有该块的函数，函数的 `entry` 用 `switch` 跳回该标签。仍然拒绝的是
+   非指令边界与定界歧义——它们没有 case，运行期 reason 4 trap，绝不猜测。
 2. **PLT stub 作为间接目标**：如果某个客户程序把 `foo@plt` 的地址当函数指针用，
    M2 的 dispatcher 不认识这个地址（因为它没被提升），会 trap。是否值得为 `.plt`
    合成“读 GOT → 派发”的小函数？留作 M3 的可选项，M2 先记录为限制。
@@ -1555,16 +1655,18 @@ main_add: COPY relocation for 'x' has st_size 0
 | `MODULE_MAX` | 16 | 模块总数（含主程序） |
 | `MODULE_BASE` | `0x10000000` | 第 0 槽 |
 | `MODULE_SLOT` | `0x01000000` | 16 MiB |
-| `IMAGE_MAX` | 8 MiB | 沿用 `x64.elf` |
+| `IMAGE_MAX` | 16 MiB | 等于 `MODULE_SLOT`，见 `x64.elf` |
 | `RT_BASE` | `0x06000000` | `@x64_rt` |
 | `RT_SIZE` | `0x00010000` | 64 KiB |
 | `RT_TRAMP_OFF` | `0x1000` | 第 i 个 trampoline = `RT_BASE + 0x1000 + 16*i` |
 | `RT_DLERROR_OFF` | `0x2000` | `dlerror` 缓冲 |
+| `RT_RANDOM_OFF` | `0x2100` | M3：`AT_RANDOM` 的 16 个字节（确定性，非密码学随机） |
 | `HEAP_BASE`/`HEAP_SIZE` | `0x04000000` / 4 MiB | 沿用 |
 | `MMAP_BASE`/`MMAP_SIZE` | `0x05000000` / 16 MiB | 沿用 |
-| `STACK_BASE`/`STACK_SIZE` | `0x7fffff800000` / 64 KiB | 沿用 `x64.machine.stack_base()` |
-| `MAX_FUNCS` | 128/模块 | 沿用 |
-| `MAX_FUNCS_TOTAL` | 512 | dispatcher 上限 |
+| `STACK_BASE`/`STACK_SIZE` | `0x7fffff010000` / 8 MiB | 沿用 `x64.machine.stack_base()` |
+| `MAX_FUNCS` | 65536/模块 | 硬闸；表按 `STT_FUNC` 符号数分配 |
+| `MAX_FUNCS_TOTAL` | 65536 | 硬闸 + dispatcher 上限 |
+| `MAX_BLOB` | 16 MiB | 每模块 `PT_LOAD` 文件字节和，与 `IMAGE_MAX` 一致 |
 | `RELOC_MAX` | 8192/模块 | 重定位表与 `apply_relocs` 上限 |
 | `DYN_MAX` | 512 | `PT_DYNAMIC` 条目 |
 | `NEEDED_MAX` | 16 | 每模块依赖数 |
@@ -1574,7 +1676,9 @@ main_add: COPY relocation for 'x' has st_size 0
 运行时符号（IR 侧 `declare`）：
 
 ```llvm
-declare i64 @__x64_syscall(i64, i64, i64, i64, i64, i64, i64)   ; M1
+declare i64 @__x64_syscall(ptr, i64, i64, i64, i64, i64, i64, i64) ; M1
+declare i64 @x64_state_seg_base(ptr, i64)                       ; FS/GS 读
+declare void @x64_state_set_seg_base(ptr, i64, i64)             ; FS/GS 写
 declare void @__x64_bad_addr(i64, i64)                          ; M1
 declare void @__x64_trap(i64, i64)                              ; M1，reason 1..4
 declare void @__x64_smc(i64, i64, i64)                          ; M2：where, addr, width

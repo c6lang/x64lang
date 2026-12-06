@@ -1,0 +1,124 @@
+/* src/x64/decode/group7.c6 -- part of x64.decode: group 7 (0f 01), was src/x64/decode.c6:7265-7385. */
+module x64.decode;
+
+/* ---- group 7 (0f 01) ----------------------------------------------------- */
+
+/* The binary contains exactly xgetbv, xend and xtest from 0f 01. All three are
+ * #UD for the modelled CPU (docs/semantics.md 2.10), but they decode to their
+ * own mnemonics so a dead function does not block a lift and the lifter can
+ * emit the deterministic trap. Anything else in the group -- the privileged
+ * system forms user mode cannot execute -- stays a hard error naming the
+ * group, never a guessed operand encoding. */
+test "0f 01 group 7：xgetbv/xend/xtest 解码，其余成员硬错误" {
+    u8 code[17] = {
+        0x0f, 0x01, 0xd0,                        /* xgetbv                  */
+        0x0f, 0x01, 0xd5,                        /* xend                    */
+        0x0f, 0x01, 0xd6,                        /* xtest                   */
+        0x66, 0x0f, 0x01, 0xd0,                  /* 66 xgetbv (ignored)     */
+        0x48, 0x0f, 0x01, 0xd5,                  /* REX.W xend (ignored)    */
+    };
+    u8[:] view = {code, 17};
+    int want_mnem[5] = {(int)x64.decode.M_XGETBV, (int)x64.decode.M_XEND,
+                        (int)x64.decode.M_XTEST, (int)x64.decode.M_XGETBV,
+                        (int)x64.decode.M_XEND};
+    u32 want_len[5] = {3, 3, 3, 4, 4};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0x401bc0 + pos, &ins) catch ex {
+            return err(1, "xgetbv/xend/xtest must decode");
+        };
+        if (ins.mnem != want_mnem[i])
+            return err(2, "0f 01 d0/d5/d6 must map to xgetbv/xend/xtest");
+        if (ins.len != want_len[i])
+            return err(3, "the consumed length must include the ignored prefix");
+        if (ins.dst.kind != (int)x64.decode.K_NONE
+            || ins.src.kind != (int)x64.decode.K_NONE)
+            return err(4, "these three forms have no encoded operands");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 17)
+        return err(5, "xgetbv/xend/xtest forms must consume their encodings");
+    /* sgdt is ring-3 legal but reads privileged state; this subset does not
+     * model it and must say so by group, not guess an operand encoding. */
+    u8 sgdt[3] = {0x0f, 0x01, 0x00};
+    u8[:] sgdtview = {sgdt, 3};
+    if (expect_msg(sgdtview, 0x401bd4, (int)x64.decode.OPCODE, "0f 01 group-7") != 0)
+        return err(6, "0f 01 /0 (sgdt) must be the group-7 hard error");
+    /* vmcall (0f 01 c1) is another absent member. */
+    u8 vmcall[3] = {0x0f, 0x01, 0xc1};
+    u8[:] vcbuf = {vmcall, 3};
+    if (expect_msg(vcbuf, 0x401bd8, (int)x64.decode.OPCODE, "0f 01 group-7") != 0)
+        return err(7, "0f 01 c1 must be the group-7 hard error");
+    /* LOCK in front of a no-operand form is still a non-lockable form. */
+    u8 lxgetbv[4] = {0xf0, 0x0f, 0x01, 0xd0};
+    u8[:] lview = {lxgetbv, 4};
+    if (expect_msg(lview, 0x401bdc, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(8, "lock xgetbv must be the non-lockable prefix error");
+}
+
+/* 8-bit register codes 4..7 are AH/CH/DH/BH when no REX prefix is present, and
+ * SPL/BPL/SIL/DIL when one is. The decoder resolves that in its dispatch
+ * epilogue: the operand keeps the legacy slot 0..3 and sets `high`. Getting
+ * this wrong is silent -- a `mov %bh, m8` becomes a store of the low byte of
+ * the wrong register, which is exactly what glibc's strtod does with a long
+ * double exponent -- so the encoding is pinned here rather than only in a
+ * differential. */
+static int hb_case(u8[:] code, int dst_reg, int dst_high, int src_reg, int src_high)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x403000, &ins) catch ex {
+        return 1;
+    };
+    if (ins.mnem != (int)x64.decode.M_MOV)
+        return 2;
+    if (ins.dst.kind != (u8)x64.decode.K_REG || ins.dst.size != 1)
+        return 3;
+    if (ins.src.kind != (u8)x64.decode.K_REG || ins.src.size != 1)
+        return 4;
+    if (ins.dst.reg != (u8)dst_reg || (int)ins.dst.high != dst_high)
+        return 5;
+    if (ins.src.reg != (u8)src_reg || (int)ins.src.high != src_high)
+        return 6;
+    return 0;
+}
+
+test "8 位寄存器 4..7：无 REX 是 AH/CH/DH/BH，有 REX 是 SPL..DIL" {
+    /* 88 e0: mov %ah, %al -- the high byte names slot 0 (RAX) plus `high`. */
+    u8 c1[] = {0x88, 0xe0};
+    u8[:] v1 = {c1, 2};
+    if (hb_case(v1, 0, 0, 0, 1) != 0)
+        return err(1, "88 e0 must be mov ah, al");
+    /* 88 e7: mov %ah, %bh -- both sides are high bytes, slots 3 and 0. */
+    u8 c2[] = {0x88, 0xe7};
+    u8[:] v2 = {c2, 2};
+    if (hb_case(v2, 3, 1, 0, 1) != 0)
+        return err(2, "88 e7 must be mov ah, bh");
+    /* 88 c7: mov %al, %bh -- a write to a high byte, which must merge. */
+    u8 c3[] = {0x88, 0xc7};
+    u8[:] v3 = {c3, 2};
+    if (hb_case(v3, 3, 1, 0, 0) != 0)
+        return err(3, "88 c7 must be mov al, bh");
+    /* 40 88 e7: the same ModRM under REX is mov %spl, %dil -- codes 4..7 are
+     * the low bytes of RSP..RDI and `high` must stay clear. */
+    u8 c4[] = {0x40, 0x88, 0xe7};
+    u8[:] v4 = {c4, 3};
+    if (hb_case(v4, 7, 0, 4, 0) != 0)
+        return err(4, "40 88 e7 must be mov spl, dil");
+    /* 88 38: mov %bh, (%rax) -- the memory-destination form glibc uses, where
+     * only the source is a register. */
+    u8 c5[] = {0x88, 0x38};
+    u8[:] v5 = {c5, 2};
+    Insn ins = {0};
+    decode(v5, 0, 0x403010, &ins) catch ex {
+        return err(5, "88 38 must decode");
+    };
+    if (ins.mnem != (int)x64.decode.M_MOV || ins.dst.kind != (u8)x64.decode.K_MEM)
+        return err(6, "88 38 must be a store to memory");
+    if (ins.src.kind != (u8)x64.decode.K_REG || ins.src.reg != 3 || ins.src.high != 1
+        || ins.src.size != 1)
+        return err(7, "88 38 must read bh, not dil or rdi");
+}

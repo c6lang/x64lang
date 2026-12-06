@@ -1,0 +1,388 @@
+/* src/x64/decode/x87.c6 -- part of x64.decode: x87 decoding, was src/x64/decode.c6:3985-4248. */
+module x64.decode;
+
+/* ---- x87 decoding --------------------------------------------------------
+ *
+ * One test per *form*, not per byte: the point of this block is that the
+ * decoder distinguishes the operations the escape group packs into one opcode
+ * byte (ModRM.reg is the operation for memory forms, and the whole ModRM byte
+ * is the operation for the register forms), that it reads the operand width
+ * from the opcode rather than from a prefix, and that everything outside the
+ * modelled list is refused by name. The semantics are pinned in lower.c6 and
+ * against a native x87 in tests/fixtures/x87.c; here only the decode contract
+ * is at stake.
+ */
+
+/* Decode one x87 form: `op` is the expected X87Op. `sti` is the expected ST(i)
+ * index for the register forms, or 255 for the memory forms, where `size` is
+ * the expected operand width instead. */
+static int x87_case(u8[:] code, int op, u8 sti, u8 size, int base)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x402000, &ins) catch ex {
+        return base;
+    };
+    if (ins.mnem != (int)x64.decode.M_X87)
+        return base + 1;
+    if (ins.x87_op != op)
+        return base + 2;
+    if (ins.len != (u32)code.len)
+        return base + 3;
+    if (ins.locked != 0)
+        return base + 4;
+    if (sti != 255) {
+        if (ins.aux.kind != (u8)x64.decode.K_IMM || ins.aux.imm != (u64)sti)
+            return base + 5;
+        if (ins.dst.kind != (u8)x64.decode.K_NONE)
+            return base + 6;
+        return 0;
+    }
+    if (size == 0) {
+        if (ins.dst.kind != (u8)x64.decode.K_NONE)
+            return base + 5;
+        return 0;
+    }
+    if (ins.dst.kind != (u8)x64.decode.K_MEM || ins.dst.size != size)
+        return base + 5;
+    return 0;
+}
+
+test "x87 的 ST(i) 寄存器形式按整个 ModRM 字节解码" {
+    /* The bytes are the ones the surveyed binary contains, then the rest of
+     * each range, so a decoder that accepted only the observed index (or that
+     * mistook the low three bits for a register operand) fails here. */
+    u8 fld0[2] = {0xd9, 0xc0};                      /* fld %st(0) */
+    u8[:] v1 = {fld0, 2};
+    if (x87_case(v1, (int)x64.decode.X87_FLD_ST, 0, 0, 10) != 0)
+        return err(10, "d9 c0 是 fld %st(0)");
+    u8 fld7[2] = {0xd9, 0xc7};                      /* fld %st(7) */
+    u8[:] v2 = {fld7, 2};
+    if (x87_case(v2, (int)x64.decode.X87_FLD_ST, 7, 0, 20) != 0)
+        return err(20, "d9 c7 是 fld %st(7)（低三位是栈下标）");
+    u8 fxch1[2] = {0xd9, 0xc9};                     /* fxch %st(1) */
+    u8[:] v3 = {fxch1, 2};
+    if (x87_case(v3, (int)x64.decode.X87_FXCH, 1, 0, 30) != 0)
+        return err(30, "d9 c9 是 fxch %st(1)，不是第二个 fld");
+    u8 fstp[2] = {0xdd, 0xd8};                      /* fstp %st(0) */
+    u8[:] v4 = {fstp, 2};
+    if (x87_case(v4, (int)x64.decode.X87_FSTP_ST, 0, 0, 40) != 0)
+        return err(40, "dd d8 是 fstp %st(0)");
+    u8 fstp3[2] = {0xdd, 0xdb};                     /* fstp %st(3) */
+    u8[:] v5 = {fstp3, 2};
+    if (x87_case(v5, (int)x64.decode.X87_FSTP_ST, 3, 0, 50) != 0)
+        return err(50, "dd db 是 fstp %st(3)");
+    u8 fcm[2] = {0xdb, 0xe8};                       /* fucomi %st(0),%st */
+    u8[:] v6 = {fcm, 2};
+    if (x87_case(v6, (int)x64.decode.X87_FUCOMI, 0, 0, 60) != 0)
+        return err(60, "db e8 是 fucomi %st(0)");
+    u8 fcp[2] = {0xdf, 0xe9};                       /* fucomip %st(1),%st */
+    u8[:] v7 = {fcp, 2};
+    if (x87_case(v7, (int)x64.decode.X87_FUCOMIP, 1, 0, 70) != 0)
+        return err(70, "df e9 是 fucomip %st(1)，且必须与 fucomi 分开");
+    u8 fabs[2] = {0xd9, 0xe1};                      /* fabs */
+    u8[:] v8 = {fabs, 2};
+    if (x87_case(v8, (int)x64.decode.X87_FABS, 255, 0, 80) != 0)
+        return err(80, "d9 e1 是 fabs");
+    u8 fxam[2] = {0xd9, 0xe5};                      /* fxam */
+    u8[:] v9 = {fxam, 2};
+    if (x87_case(v9, (int)x64.decode.X87_FXAM, 255, 0, 90) != 0)
+        return err(90, "d9 e5 是 fxam，且必须与 fabs 分开");
+    u8 sw[2] = {0xdf, 0xe0};                        /* fnstsw %ax */
+    u8[:] v10 = {sw, 2};
+    if (x87_case(v10, (int)x64.decode.X87_FNSTSW_AX, 255, 0, 100) != 0)
+        return err(100, "df e0 是 fnstsw %ax");
+    /* REX is ignored on the register forms: the stack has eight registers, so
+     * REX.B has nothing to extend and must not turn st(0) into st(8). */
+    u8 rexb[3] = {0x41, 0xd9, 0xc0};
+    u8[:] v11 = {rexb, 3};
+    if (x87_case(v11, (int)x64.decode.X87_FLD_ST, 0, 0, 110) != 0)
+        return err(110, "41 d9 c0 仍是 fld %st(0)：REX.B 不能扩展 x87 栈");
+}
+
+test "x87 的内存形式从操作码取宽度：m16、m28、m80" {
+    u8 cw[4] = {0xd9, 0x7c, 0x24, 0x26};            /* fnstcw 0x26(%rsp) */
+    u8[:] v1 = {cw, 4};
+    if (x87_case(v1, (int)x64.decode.X87_FNSTCW, 255, 2, 10) != 0)
+        return err(10, "d9 /7 是 fnstcw m16");
+    u8 cw2[6] = {0xd9, 0xbd, 0x40, 0xff, 0xff, 0xff}; /* fnstcw -0xc0(%rbp) */
+    u8[:] v2 = {cw2, 6};
+    if (x87_case(v2, (int)x64.decode.X87_FNSTCW, 255, 2, 20) != 0)
+        return err(20, "d9 /7 的 disp32 形式同样是 m16");
+    u8 ldcw[4] = {0xd9, 0x6c, 0x24, 0x10};          /* fldcw 0x10(%rsp) */
+    u8[:] v3 = {ldcw, 4};
+    if (x87_case(v3, (int)x64.decode.X87_FLDCW, 255, 2, 30) != 0)
+        return err(30, "d9 /5 是 fldcw m16，不能与 /7 混淆");
+    u8 env[4] = {0xd9, 0x74, 0x24, 0xd8};           /* fnstenv -0x28(%rsp) */
+    u8[:] v4 = {env, 4};
+    if (x87_case(v4, (int)x64.decode.X87_FNSTENV, 255, 28, 40) != 0)
+        return err(40, "d9 /6 是 fnstenv，28 字节环境");
+    u8 lenv[4] = {0xd9, 0x64, 0x24, 0xd8};          /* fldenv -0x28(%rsp) */
+    u8[:] v5 = {lenv, 4};
+    if (x87_case(v5, (int)x64.decode.X87_FLDENV, 255, 28, 50) != 0)
+        return err(50, "d9 /4 是 fldenv，与 fnstenv 只差 /6 与 /4");
+    u8 fldt[2] = {0xdb, 0x28};                      /* fldt (%rax) */
+    u8[:] v6 = {fldt, 2};
+    if (x87_case(v6, (int)x64.decode.X87_FLD_M80, 255, 10, 60) != 0)
+        return err(60, "db /5 是 fldt m80：10 字节，不是 8 或 16");
+    u8 fldt2[4] = {0xdb, 0x6c, 0x24, 0x10};         /* fldt 0x10(%rsp) */
+    u8[:] v7 = {fldt2, 4};
+    if (x87_case(v7, (int)x64.decode.X87_FLD_M80, 255, 10, 70) != 0)
+        return err(70, "db /5 的 SIB 形式同样是 m80");
+    u8 fstpt[3] = {0xdb, 0x3c, 0x24};               /* fstpt (%rsp) */
+    u8[:] v8 = {fstpt, 3};
+    if (x87_case(v8, (int)x64.decode.X87_FSTP_M80, 255, 10, 80) != 0)
+        return err(80, "db /7 是 fstpt m80");
+    /* REX.B/REX.X extend the base/index of a memory form like anywhere else. */
+    u8 rexb[3] = {0x41, 0xdb, 0x29};                /* fldt (%r9) */
+    u8[:] v9 = {rexb, 3};
+    if (x87_case(v9, (int)x64.decode.X87_FLD_M80, 255, 10, 90) != 0)
+        return err(90, "REX.B 必须扩展 x87 内存形式基址");
+    u8 rexb2[3] = {0x41, 0xdb, 0x3e};               /* fstpt (%r14) */
+    u8[:] v10 = {rexb2, 3};
+    if (x87_case(v10, (int)x64.decode.X87_FSTP_M80, 255, 10, 100) != 0)
+        return err(100, "REX.B 的 fstpt 形式");
+    u8 rexr[3] = {0x44, 0xdb, 0x28};                /* REX.R fldt (%rax) */
+    u8[:] v11 = {rexr, 3};
+    if (x87_case(v11, (int)x64.decode.X87_FLD_M80, 255, 10, 110) != 0)
+        return err(110, "REX.R 是 /digit 的一部分，不能改变 x87 操作");
+}
+
+test "fxsave/fxrstor 与 mfence 共用 0f ae，必须按 ModRM 分开" {
+    u8 sv[5] = {0x0f, 0xae, 0x44, 0x24, 0x40};      /* fxsave 0x40(%rsp) */
+    u8[:] v1 = {sv, 5};
+    if (x87_case(v1, (int)x64.decode.X87_FXSAVE, 255, 16, 10) != 0)
+        return err(10, "0f ae /0 是 fxsave");
+    u8 rs[5] = {0x0f, 0xae, 0x4c, 0x24, 0x40};      /* fxrstor 0x40(%rsp) */
+    u8[:] v2 = {rs, 5};
+    if (x87_case(v2, (int)x64.decode.X87_FXRSTOR, 255, 16, 20) != 0)
+        return err(20, "0f ae /1 是 fxrstor");
+    /* mfence is still mfence, and still operand-free. */
+    u8 mf[3] = {0x0f, 0xae, 0xf0};
+    u8[:] v3 = {mf, 3};
+    Insn ins = {0};
+    decode(v3, 0, 0x402100, &ins) catch ex {
+        return err(30, "0f ae f0 仍是 mfence");
+    };
+    if (ins.mnem != (int)x64.decode.M_MFENCE || ins.dst.kind != (u8)x64.decode.K_NONE)
+        return err(31, "fxsave/fxrstor 不能吃掉 mfence");
+    /* Register forms of /0 and /1 are not fxsave/fxrstor. */
+    u8 bad[3] = {0x0f, 0xae, 0xc0};
+    u8[:] v4 = {bad, 3};
+    if (expect_decode_error(v4, 0x402103, (int)x64.decode.OPCODE,
+                            "0x0000000000402103", "0f ae c0") != 0)
+        return err(40, "0f ae c0 必须被拒绝，不能当成 fxsave");
+    /* 66 selects the SSE form of the group: refuse it, do not drop it. */
+    u8 p66[6] = {0x66, 0x0f, 0xae, 0x44, 0x24, 0x40};
+    u8[:] v5 = {p66, 6};
+    if (expect_decode_error(v5, 0x402106, (int)x64.decode.PREFIX,
+                            "0x0000000000402106", "66") != 0)
+        return err(50, "66 前缀在 fxsave 上必须被拒绝而不是丢掉");
+}
+
+/* ldmxcsr/stmxcsr are the other two memory members of the same 0F AE group.
+ * Both take exactly one m32 operand -- the 32-bit MXCSR word -- and nothing
+ * else: the register forms (mod = 3) are #UD and a REX.W does not widen the
+ * operand. seg/addr32/base are checked here because the operand is a normal
+ * memory operand: 0x64/0x65 and 0x67 must reach it exactly as they do for any
+ * other load/store, and REX.R is part of the /digit rather than a register. */
+static int mxcsr_case(u8[:] code, int mnem, u8 seg, u8 addr32, u8 base_reg, int base)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x403000, &ins) catch ex {
+        return base;
+    };
+    if (ins.mnem != mnem)
+        return base + 1;
+    if (ins.dst.kind != (u8)x64.decode.K_MEM || ins.dst.size != 4)
+        return base + 2;
+    if (ins.len != (u32)code.len)
+        return base + 3;
+    if (ins.seg != seg || ins.addr32 != addr32)
+        return base + 4;
+    if (base_reg != 255 && ins.dst.reg != base_reg)
+        return base + 5;
+    if (ins.locked != 0 || ins.rep != 0)
+        return base + 6;
+    return 0;
+}
+
+test "0f ae /2 /3 是 ldmxcsr/stmxcsr，只收 32 位内存操作数" {
+    /* The exact encoding the uya-agent lift stopped on: `0f ae 5c 24 2c` is
+     * `stmxcsr 0x2c(%rsp)` (mod = 01, /3, SIB, disp8), the save half of the
+     * save/restore pair gcc emits in __unordtf2 around a call. */
+    u8 st[5] = {0x0f, 0xae, 0x5c, 0x24, 0x2c};
+    u8[:] v1 = {st, 5};
+    if (mxcsr_case(v1, (int)x64.decode.M_STMXCSR, 0, 0, (u8)RSP, 10) != 0)
+        return err(10, "0f ae /3 是 stmxcsr 0x2c(%rsp)：m32，不是 m64");
+    Insn i1 = {0};
+    decode(v1, 0, 0x403000, &i1) catch ex {
+        return err(11, "0f ae 5c 24 2c 必须解码");
+    };
+    if (i1.dst.disp != 0x2c || i1.dst.index != (u8)REG_NONE)
+        return err(12, "SIB 形式必须保留 disp8 且没有索引寄存器");
+    u8 ld[4] = {0x0f, 0xae, 0x14, 0x24};             /* ldmxcsr (%rsp) */
+    u8[:] v2 = {ld, 4};
+    if (mxcsr_case(v2, (int)x64.decode.M_LDMXCSR, 0, 0, (u8)RSP, 20) != 0)
+        return err(20, "0f ae /2 是 ldmxcsr m32，不能与 /3 混淆");
+    u8 ld2[5] = {0x0f, 0xae, 0x54, 0x24, 0x2c};      /* ldmxcsr 0x2c(%rsp) */
+    u8[:] v3 = {ld2, 5};
+    if (mxcsr_case(v3, (int)x64.decode.M_LDMXCSR, 0, 0, (u8)RSP, 30) != 0)
+        return err(30, "0f ae /2 的 disp8 形式同样是 m32");
+    /* RIP-relative: the displacement is relative to the next instruction. */
+    u8 rip[7] = {0x0f, 0xae, 0x15, 0x10, 0x00, 0x00, 0x00};
+    u8[:] v4 = {rip, 7};
+    if (mxcsr_case(v4, (int)x64.decode.M_LDMXCSR, 0, 0, 255, 40) != 0)
+        return err(40, "0f ae /2 的 RIP 相对形式");
+    Insn i4 = {0};
+    decode(v4, 0, 0x403100, &i4) catch ex {
+        return err(41, "RIP 相对 ldmxcsr 必须解码");
+    };
+    if (!i4.dst.rip || i4.dst.disp != 0x10)
+        return err(42, "RIP 相对形式必须置 rip 并保留 disp32");
+    /* FS/GS and 0x67 are ordinary prefixes on this memory operand. */
+    u8 fsv[5] = {0x64, 0x0f, 0xae, 0x1c, 0x24};
+    u8[:] v5 = {fsv, 5};
+    if (mxcsr_case(v5, (int)x64.decode.M_STMXCSR, 1, 0, (u8)RSP, 50) != 0)
+        return err(50, "64 0f ae /3 必须记下 FS 覆盖");
+    u8 gsv[5] = {0x65, 0x0f, 0xae, 0x14, 0x24};      /* ldmxcsr %gs:(%rsp) */
+    u8[:] v6 = {gsv, 5};
+    if (mxcsr_case(v6, (int)x64.decode.M_LDMXCSR, 2, 0, (u8)RSP, 60) != 0)
+        return err(60, "65 0f ae /2 必须记下 GS 覆盖");
+    u8 a32v[5] = {0x67, 0x0f, 0xae, 0x14, 0x24};
+    u8[:] v7 = {a32v, 5};
+    if (mxcsr_case(v7, (int)x64.decode.M_LDMXCSR, 0, 1, (u8)RSP, 70) != 0)
+        return err(70, "67 0f ae /2 必须记下 32 位有效地址");
+    /* REX.W does not widen the word, and REX.R is the /digit. */
+    u8 rexw[4] = {0x48, 0x0f, 0xae, 0x1c};
+    u8 rexwv[5] = {0x48, 0x0f, 0xae, 0x1c, 0x24};
+    u8[:] v8 = {rexwv, 5};
+    if (mxcsr_case(v8, (int)x64.decode.M_STMXCSR, 0, 0, (u8)RSP, 80) != 0)
+        return err(80, "REX.W 不能把 stmxcsr 变成 64 位操作数");
+    u8 rexr[5] = {0x44, 0x0f, 0xae, 0x1c, 0x24};     /* REX.R + /3 */
+    u8[:] v9 = {rexr, 5};
+    if (mxcsr_case(v9, (int)x64.decode.M_STMXCSR, 0, 0, (u8)RSP, 90) != 0)
+        return err(90, "REX.R 是 /digit 的一部分，44 0f ae /3 仍是 stmxcsr");
+    u8 rexb[4] = {0x41, 0x0f, 0xae, 0x18};           /* stmxcsr (%r8) */
+    u8[:] v10 = {rexb, 4};
+    if (mxcsr_case(v10, (int)x64.decode.M_STMXCSR, 0, 0, 8, 100) != 0)
+        return err(100, "REX.B 必须扩展基址寄存器");
+    /* The register forms are #UD, and they are the forms the group refused
+     * before ldmxcsr/stmxcsr existed -- they must keep refusing, not turn
+     * into a load from a garbage address. */
+    u8 bad2[3] = {0x0f, 0xae, 0xd1};                 /* 0f ae /2, mod = 3 */
+    u8[:] v11 = {bad2, 3};
+    if (expect_decode_error(v11, 0x403200, (int)x64.decode.OPCODE,
+                            "0x0000000000403200", "0f ae d1") != 0)
+        return err(110, "0f ae d1（寄存器形式）必须按 OPCODE 拒绝");
+    u8 bad3[3] = {0x0f, 0xae, 0xd8};                 /* 0f ae /3, mod = 3 */
+    u8[:] v12 = {bad3, 3};
+    if (expect_decode_error(v12, 0x403203, (int)x64.decode.OPCODE,
+                            "0x0000000000403203", "0f ae d8") != 0)
+        return err(120, "0f ae d8（寄存器形式）必须按 OPCODE 拒绝");
+    /* 66 is #UD on both forms on the host (probed), so it stays a prefix
+     * error instead of being dropped. */
+    u8 p66[5] = {0x66, 0x0f, 0xae, 0x14, 0x24};
+    u8[:] v13 = {p66, 5};
+    if (expect_decode_error(v13, 0x403206, (int)x64.decode.PREFIX,
+                            "0x0000000000403206", "66") != 0)
+        return err(130, "66 前缀在 ldmxcsr 上必须被拒绝");
+    /* The rest of the group stays out: /4 is xsave, /6 xsaveopt, /7 clflush
+     * (66 /6 would be clwb and 66 /5 xrstor). */
+    u8 g4[4] = {0x0f, 0xae, 0x24, 0x24};             /* 0f ae /4 (%rsp) */
+    u8[:] v14 = {g4, 4};
+    if (expect_decode_error(v14, 0x403209, (int)x64.decode.OPCODE,
+                            "0x0000000000403209", "0f ae 24") != 0)
+        return err(140, "0f ae /4（xsave）必须拒绝");
+    u8 g7[4] = {0x0f, 0xae, 0x3c, 0x24};             /* 0f ae /7 (%rsp) */
+    u8[:] v15 = {g7, 4};
+    if (expect_decode_error(v15, 0x40320d, (int)x64.decode.OPCODE,
+                            "0x000000000040320d", "0f ae 3c") != 0)
+        return err(150, "0f ae /7（clflush）必须拒绝");
+}
+
+test "fwait 是独立指令，于是 9b 前缀形式等于两条指令" {
+    u8 w[1] = {0x9b};
+    u8[:] v1 = {w, 1};
+    Insn ins = {0};
+    decode(v1, 0, 0x402200, &ins) catch ex {
+        return err(10, "9b 必须解码成 fwait");
+    };
+    if (ins.mnem != (int)x64.decode.M_FWAIT || ins.len != 1)
+        return err(11, "fwait 是单字节指令");
+    if (ins.x87_op != 0)
+        return err(12, "fwait 不携带 x87_op");
+    /* 9b d9 7c 24 26 is `fstcw 0x26(%rsp)`: fwait then fnstcw, which is what
+     * the linear decoder produces. */
+    u8 pair[5] = {0x9b, 0xd9, 0x7c, 0x24, 0x26};
+    u8[:] v2 = {pair, 5};
+    decode(v2, 0, 0x402201, &ins) catch ex {
+        return err(20, "9b d9 /7 必须解码");
+    };
+    if (ins.mnem != (int)x64.decode.M_FWAIT || ins.len != 1)
+        return err(21, "9b 前缀形式的第一条是 fwait");
+    decode(v2, 1, 0x402202, &ins) catch ex {
+        return err(22, "9b 之后的 d9 /7 必须解码");
+    };
+    if (ins.mnem != (int)x64.decode.M_X87
+            || ins.x87_op != (u8)x64.decode.X87_FNSTCW || ins.len != 4)
+        return err(23, "9b d9 /7 的第二条是 fnstcw");
+}
+
+test "x87 中未建模的形式按名字拒绝，不落到相邻指令" {
+    /* Every refusal must name the form: these are the instructions a real
+     * binary would contain if the survey had found arithmetic, and a message
+     * that says only "unsupported opcode" would not tell an operator which
+     * family is missing. */
+    u8 fadd[2] = {0xd8, 0xc1};                      /* fadd %st(1),%st */
+    u8[:] v1 = {fadd, 2};
+    if (expect_msg(v1, 0x402300, (int)x64.decode.OPCODE, "x87 arithmetic") != 0)
+        return err(10, "d8 c1 (fadd) 必须按名字拒绝");
+    u8 faddm[2] = {0xd8, 0x00};                     /* fadd (%rax) */
+    u8[:] v2 = {faddm, 2};
+    if (expect_msg(v2, 0x402302, (int)x64.decode.OPCODE, "x87 arithmetic") != 0)
+        return err(20, "d8 /0 (fadd m32) 必须按名字拒绝");
+    u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
+    u8[:] v3 = {faddp, 2};
+    if (expect_msg(v3, 0x402304, (int)x64.decode.OPCODE, "da/de group") != 0)
+        return err(30, "de c1 (faddp) 必须按名字拒绝");
+    u8 fchs[2] = {0xd9, 0xe0};
+    u8[:] v4 = {fchs, 2};
+    if (expect_msg(v4, 0x402306, (int)x64.decode.OPCODE, "fchs") != 0)
+        return err(40, "d9 e0 (fchs) 必须按名字拒绝");
+    u8 fld1[2] = {0xd9, 0xe8};
+    u8[:] v5 = {fld1, 2};
+    if (expect_msg(v5, 0x402308, (int)x64.decode.OPCODE, "fld constant") != 0)
+        return err(50, "d9 e8 (fld1) 必须按名字拒绝");
+    u8 fstpm[2] = {0xdd, 0x18};                     /* fstp m64 */
+    u8[:] v6 = {fstpm, 2};
+    if (expect_msg(v6, 0x40230a, (int)x64.decode.OPCODE, "m64") != 0)
+        return err(60, "dd /3 (fstp m64) 必须按名字拒绝");
+    u8 fldm32[2] = {0xd9, 0x00};                    /* fld m32 */
+    u8[:] v7 = {fldm32, 2};
+    if (expect_msg(v7, 0x40230c, (int)x64.decode.OPCODE, "m32") != 0)
+        return err(70, "d9 /0 (fld m32) 必须按名字拒绝");
+    u8 fild[2] = {0xdf, 0x00};                      /* fild m16int */
+    u8[:] v8 = {fild, 2};
+    if (expect_msg(v8, 0x40230e, (int)x64.decode.OPCODE, "m64int") != 0)
+        return err(80, "df /0 (fild) 必须按名字拒绝");
+    u8 stsw[2] = {0xdd, 0x38};                      /* fnstsw m16 */
+    u8[:] v9 = {stsw, 2};
+    if (expect_msg(v9, 0x402310, (int)x64.decode.OPCODE, "fnstsw m16") != 0)
+        return err(90, "dd /7 (fnstsw m16) 必须按名字拒绝");
+    u8 p66[3] = {0x66, 0xd9, 0xe5};                 /* 66 fxam */
+    u8[:] v10 = {p66, 3};
+    if (expect_msg(v10, 0x402312, (int)x64.decode.PREFIX, "66") != 0)
+        return err(100, "66 前缀在 x87 上必须被拒绝");
+    /* A lock prefix must fail through the same structured check as any other
+     * non-atomic form, not skip it because x87 is not a read-modify-write. */
+    u8 lock[5] = {0xf0, 0xd9, 0x7c, 0x24, 0x26};
+    u8[:] v11 = {lock, 5};
+    if (expect_msg(v11, 0x402316, (int)x64.decode.PREFIX, "lock prefix") != 0)
+        return err(110, "lock fnstcw 必须被 PREFIX 拒绝");
+    /* A truncated ModRM after an escape byte is a truncation. */
+    u8 trunc[1] = {0xdb};
+    u8[:] v12 = {trunc, 1};
+    if (expect_msg(v12, 0x402320, (int)x64.decode.TRUNCATED, "[db]") != 0)
+        return err(120, "只有 db 一个字节时必须报截断");
+}
+

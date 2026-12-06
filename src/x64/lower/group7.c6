@@ -1,0 +1,117 @@
+/* src/x64/lower/group7.c6 -- part of x64.lower: group 7, was src/x64/lower.c6:7095-7208. */
+module x64.lower;
+
+/* ---- group 7 ------------------------------------------------------------- */
+
+/* xgetbv/xend/xtest are #UD for the CPUID model this lifter reports. The
+ * lowering must be the deterministic reason-3 trap: no XCR read, no host
+ * state, no fabricated "not in transaction" result, and no guest register or
+ * flag writes. */
+test "xgetbv/xend/xtest 对模型 CPU 是 #UD：确定性 trap，不读宿主状态" {
+    u8 code[9] = {
+        0x0f, 0x01, 0xd0,                        /* xgetbv */
+        0x0f, 0x01, 0xd5,                        /* xend   */
+        0x0f, 0x01, 0xd6,                        /* xtest  */
+    };
+    u8[:] view = {code, 9};
+    u32 sizes[3] = {3, 3, 3};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 3) {
+        u8[:] one = {code + pos, sizes[i]};
+        Insn ins = {0};
+        Lifter l = {0};
+        ir.Buf b = {0};
+        if (lower_setup_cap(one, &ins, &l, &b, 8192) != 0)
+            return err(1, "0f 01 d0/d5/d6 must decode");
+        x64.lower.emit_insn(&l, &ins) catch ex {
+            x64.ir.release(&b);
+            return err(2, "the group-7 form must lower to a trap");
+        };
+        u32 traps = count_of(b.p, "@__x64_trap");
+        u32 reason3 = count_of(b.p, "i64 3)");
+        u32 unreach = count_of(b.p, "unreachable");
+        u32 loads = count_of(b.p, "load ");
+        u32 stores = count_of(b.p, "store ");
+        x64.ir.release(&b);
+        if (traps != 1 || reason3 != 1 || unreach != 1)
+            return err(3, "the only lowering is one reason-3 trap and unreachable");
+        if (loads != 0 || stores != 0)
+            return err(4, "no host or guest state may be read or written");
+        pos += (u64)sizes[i];
+        i++;
+    }
+    if (pos != 9)
+        return err(5, "every group-7 form must be consumed");
+}
+
+/* AH/CH/DH/BH are bits 8..15 of the legacy slots RAX..RBX, so the lowering
+ * reads them with a 16-bit load and a shift and writes them by merging the
+ * byte back. Without a REX prefix they are the only meaning of codes 4..7;
+ * with one those codes are SPL/BPL/SIL/DIL and the access is an ordinary
+ * 8-bit one. The two shapes must not be confused, because the wrong one is a
+ * silently wrong value rather than a diagnostic. */
+test "8 位高字节寄存器：读取 bits 8..15，写合并回槽，REX 形式不变" {
+    /* 88 38: mov %bh, (%rax) -- a high-byte source, so the read is an extract. */
+    u8 c1[] = {0x88, 0x38};
+    u8[:] v1 = {c1, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(v1, &ins, &l, &b, 8192) != 0)
+        return err(1, "88 38 (mov %bh, (%rax)) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "mov %bh, m8 must lower");
+    };
+    u32 hi_load = count_of(b.p, "load i16, ptr ");
+    u32 lo_load = count_of(b.p, "load i8, ptr ");
+    u32 hi_shift = count_of(b.p, "= lshr i16 ");
+    u32 hi_zext = count_of(b.p, "zext i16 ");
+    u32 stores = count_of(b.p, "store volatile i8 ");
+    x64.ir.release(&b);
+    if (hi_load != 1 || hi_shift != 1 || hi_zext != 1)
+        return err(3, "reading bh must load 16 bits and shift out the low byte");
+    if (lo_load != 0)
+        return err(4, "reading bh must not be an 8-bit load of the slot");
+    if (stores != 1)
+        return err(5, "the memory destination must still be one 8-bit store");
+
+    /* 40 88 38: the same bytes under REX are mov %dil, (%rax) -- an ordinary
+     * low-byte register, so the extract must not appear. */
+    u8 c2[] = {0x40, 0x88, 0x38};
+    u8[:] v2 = {c2, 3};
+    Insn ins2 = {0};
+    Lifter l2 = {0};
+    ir.Buf b2 = {0};
+    if (lower_setup_cap(v2, &ins2, &l2, &b2, 8192) != 0)
+        return err(6, "40 88 38 (mov %dil, (%rax)) must decode");
+    x64.lower.emit_insn(&l2, &ins2) catch ex {
+        x64.ir.release(&b2);
+        return err(7, "mov %dil, m8 must lower");
+    };
+    u32 hi_load2 = count_of(b2.p, "load i16, ptr ");
+    u32 lo_load2 = count_of(b2.p, "load i8, ptr ");
+    x64.ir.release(&b2);
+    if (hi_load2 != 0 || lo_load2 != 1)
+        return err(8, "dil is a plain 8-bit register: one i8 load, no extract");
+
+    /* 88 c7: mov %al, %bh -- a high-byte destination must read-modify-write
+     * the slot with the 0xff00 mask, not store a byte over the register. */
+    u8 c3[] = {0x88, 0xc7};
+    u8[:] v3 = {c3, 2};
+    Insn ins3 = {0};
+    Lifter l3 = {0};
+    ir.Buf b3 = {0};
+    if (lower_setup_cap(v3, &ins3, &l3, &b3, 8192) != 0)
+        return err(9, "88 c7 (mov %al, %bh) must decode");
+    x64.lower.emit_insn(&l3, &ins3) catch ex {
+        x64.ir.release(&b3);
+        return err(10, "mov %al, %bh must lower");
+    };
+    u32 keep_hi = count_of(b3.p, ", -65281");
+    u32 put_hi = count_of(b3.p, "= shl i64 ");
+    x64.ir.release(&b3);
+    if (keep_hi != 1 || put_hi != 1)
+        return err(11, "writing bh must clear 0xff00, shift the byte in and store i64");
+}

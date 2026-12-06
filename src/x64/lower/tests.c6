@@ -1,0 +1,1195 @@
+/* src/x64/lower/tests.c6 -- part of x64.lower: tests, was src/x64/lower.c6:4105-4810. */
+module x64.lower;
+
+/* ---- tests ---------------------------------------------------------------- */
+
+test "is_term 只把 jmp/jcc/ret 当终结指令" {
+    if (!x64.lower.is_term(M_JMP))
+        return err(1, "jmp must end a basic block");
+    if (!x64.lower.is_term(M_JCC))
+        return err(2, "jcc must end a basic block");
+    if (!x64.lower.is_term(M_RET))
+        return err(3, "ret must end a basic block");
+    if (x64.lower.is_term(M_ADD))
+        return err(4, "add falls through and must not end a block");
+    if (!x64.lower.is_term(M_JMP_IND))
+        return err(5, "an indirect jmp must end a basic block");
+    return 0;
+}
+
+/* The lowering pass is pure IR emission, so its unit test decodes one
+ * instruction and checks the text. The end-to-end fixture test lives in
+ * x64.lift, which owns the driver. */
+test "emit_insn 把 mov eax, 42 降成 32 位掩码加 store" {
+    u8 code[5] = {0xb8, 0x2a, 0x00, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    x64.decode.decode(view, 0, 0x401000, &ins) catch ex {
+        return err(1, "mov eax, 42 must decode");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 256) catch ex {
+        return err(2, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(3, "emit_insn must lower mov eax, 42");
+    };
+    bool has_mask = strstr(b.p, "= and i64 %t1, 4294967295") != 0;
+    bool has_store = strstr(b.p, "store i64 %t3, ptr %t2") != 0;
+    x64.ir.release(&b);
+    if (!has_mask)
+        return err(4, "a 32-bit write must mask with 0xffffffff, not truncate");
+    if (!has_store)
+        return err(5, "the value must be stored into the GPR slot");
+    return 0;
+}
+
+/* CPUID has no guest-visible "right" answer to compare against the host: the
+ * lifter *is* the virtual CPU. This test therefore pins the documented model
+ * (docs/semantics.md 2.10) explicitly -- leaf by leaf through the same
+ * cpuid_value table the lowering reads -- and then checks that emit_insn
+ * writes all four result registers. Native equality is deliberately not
+ * asserted anywhere: a host with AVX2 would disagree. */
+test "cpuid 按固定模型写入四个寄存器，而不是读宿主 CPU" {
+    /* Leaf 0: max basic leaf 1 and the three "GenuineIntel" words. */
+    if (cpuid_value(0, RAX) != 1)
+        return err(1, "leaf 0 EAX must be the max basic leaf 1");
+    if (cpuid_value(0, RBX) != 0x756e6547 || cpuid_value(0, RCX) != 0x6c65746e
+        || cpuid_value(0, RDX) != 0x49656e69)
+        return err(2, "leaf 0 must spell GenuineIntel");
+    /* Leaf 1: family 6, model 0xf, stepping 0. */
+    if (cpuid_value(1, RAX) != 0x000006f0)
+        return err(3, "leaf 1 EAX must be family 6/model 0xf/stepping 0");
+    if (cpuid_value(1, RBX) != 0 || cpuid_value(1, RCX) != 0)
+        return err(4, "leaf 1 EBX/ECX must advertise no extra features");
+    /* The single feature word: SSE2 (bit 26) and SSE (bit 25) are set, and
+     * *nothing* outside the documented FPU|DE|CMOV|FXSR|SSE|SSE2 allow-list
+     * is. AVX (ECX bit 28), XSAVE (ECX bit 26) and TSC (EDX bit 4) are the
+     * ones a wrong model would claim first. */
+    u64 edx = cpuid_value(1, RDX);
+    if ((edx & ((u64)1 << 25)) == 0 || (edx & ((u64)1 << 26)) == 0)
+        return err(5, "leaf 1 EDX must report SSE and SSE2");
+    if ((edx & ~(u64)0x07008005) != 0)
+        return err(6, "leaf 1 EDX must stay inside the SSE2 allow-list");
+    if ((edx & ((u64)1 << 4)) != 0)
+        return err(7, "the model must not claim a hardware TSC (its rdtsc is the 1 GHz counter of 2.14)");
+    /* Leaf 7: structured extended features all zero, so AVX2 (EBX bit 5) and
+     * every AVX-512 bit are absent for every subleaf. */
+    if (cpuid_value(7, RAX) != 0 || cpuid_value(7, RBX) != 0
+        || cpuid_value(7, RCX) != 0 || cpuid_value(7, RDX) != 0)
+        return err(8, "leaf 7 must report no structured extended features");
+    /* Extended leaves: max 0x80000001, SYSCALL (bit 11) and LM (bit 29). */
+    if (cpuid_value(0x80000000, RAX) != 0x80000001)
+        return err(9, "0x80000000 EAX must be the max extended leaf");
+    if (cpuid_value(0x80000001, RDX) != 0x20000800)
+        return err(10, "0x80000001 EDX must be SYSCALL|LM and nothing else");
+    if (cpuid_value(0x80000001, RCX) != 0)
+        return err(11, "0x80000001 ECX must not claim LAHF/SSE4A/SVM");
+    /* Unknown leaves -- including the cache/topology leaves a max leaf of 1
+     * keeps a conforming guest from asking -- answer zero. */
+    if (cpuid_value(2, RAX) != 0 || cpuid_value(4, RAX) != 0
+        || cpuid_value(0x12345678, RDX) != 0)
+        return err(12, "unknown leaves must answer zero");
+
+    u8 code[2] = {0x0f, 0xa2};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    x64.decode.decode(view, 0, 0x8578fa, &ins) catch ex {
+        return err(13, "cpuid must decode");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 32768) catch ex {
+        return err(14, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(15, "emit_insn must lower cpuid");
+    };
+    /* The emitted chain carries the model's literals... */
+    bool emitted = strstr(b.p, ", 1970169159") != 0      /* 0x756e6547 */
+                && strstr(b.p, ", 1818588270") != 0      /* 0x6c65746e */
+                && strstr(b.p, ", 1231384169") != 0      /* 0x49656e69 */
+                && strstr(b.p, ", 1776\n") != 0           /* 0x6f0 */
+                && strstr(b.p, ", 117473285") != 0       /* 0x07008005 */
+                && strstr(b.p, ", 2147483649") != 0      /* 0x80000001 */
+                && strstr(b.p, ", 536872960") != 0;      /* 0x20000800 */
+    /* ... and writes all four GPR slots (RAX=0, RCX=1, RDX=2, RBX=3). */
+    bool four = strstr(b.p, "i32 0, i32 0, i64 0") != 0
+             && strstr(b.p, "i32 0, i32 0, i64 1") != 0
+             && strstr(b.p, "i32 0, i32 0, i64 2") != 0
+             && strstr(b.p, "i32 0, i32 0, i64 3") != 0;
+    x64.ir.release(&b);
+    if (!emitted)
+        return err(16, "the lowering must emit the documented model literals");
+    if (!four)
+        return err(17, "cpuid must write rax, rbx, rcx and rdx");
+    return 0;
+}
+
+/* Test helper: decode `code` at 0x401000 with the "no fixup" sentinel and
+ * point `l` at a fresh IR buffer of `cap` bytes. Returns 0 on success, 1 when
+ * the bytes do not decode and 2 when the buffer cannot be allocated. Tests that
+ * want a fixup set `ins.fixup` after this call. The capacity matters because
+ * the buffer never grows and one SSE instruction is not one IR instruction
+ * (pshufb alone expands to about a hundred lines). */
+static int lower_setup_cap(u8[:] code, Insn *ins, Lifter *l, ir.Buf *b, u32 cap)
+{
+    ins->fixup = x64.machine.fixup_none();
+    x64.decode.decode(code, 0, 0x401000, ins) catch ex {
+        return 1;
+    };
+    x64.ir.init(b, cap) catch ex {
+        return 2;
+    };
+    l->out = b;
+    return 0;
+}
+
+static int lower_setup(u8[:] code, Insn *ins, Lifter *l, ir.Buf *b)
+{
+    return lower_setup_cap(code, ins, l, b, 256);
+}
+
+/* Test helper: lift one instruction into a private, NUL-terminated string.
+ * Returns 0 on success, 1 when the bytes do not decode, 2 when lowering fails
+ * and 3 when the IR does not fit the caller's buffer. Comparing whole
+ * instructions this way is what makes "these two encodings mean the same
+ * thing" a byte-for-byte statement rather than a set of guessed substrings. */
+static int lift_text(u8[:] code, char *dst, u32 cap)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(code, &ins, &l, &b) != 0)
+        return 1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    u32 n = 0;
+    while (n + 1 < cap && b.p[n] != 0) {
+        dst[n] = b.p[n];
+        n++;
+    }
+    dst[n] = 0;
+    x64.ir.release(&b);
+    if (n + 1 >= cap)
+        return 3;
+    return 0;
+}
+
+/* rdtsc: the exact EDX:EAX split and the absence of any flag write. A single
+ * i64 value comes from the runtime's monotonic counter; EAX receives its low
+ * 32 bits through the 32-bit register-write mask and EDX its high 32 bits
+ * through an i64 lshr. The temp numbers are deterministic for a fresh Lifter
+ * (tnew starts at 0), so the whole eight-statement sequence is asserted
+ * byte-for-byte instead of by substring: a swapped or sign-extended split
+ * cannot pass it. */
+test "rdtsc 下降为运行时计数器，按 EDX:EAX 精确拆分且不写 flags" {
+    u8 code[2] = {0x0f, 0x31};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 8192) != 0)
+        return err(1, "0f 31 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "rdtsc must lower");
+    };
+    const char *want =
+        "  %t1 = call i64 @__x64_rdtsc()\n"
+        "  %t2 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 0\n"
+        "  %t3 = and i64 %t1, 4294967295\n"
+        "  store i64 %t3, ptr %t2\n"
+        "  %t4 = lshr i64 %t1, 32\n"
+        "  %t5 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 2\n"
+        "  %t6 = and i64 %t4, 4294967295\n"
+        "  store i64 %t6, ptr %t5\n";
+    bool exact = strcmp(b.p, want) == 0;
+    bool flags = strstr(b.p, "i32 0, i32 1") != 0;
+    x64.ir.release(&b);
+    if (!exact)
+        return err(3, "rdtsc must write EAX = low 32 and EDX = high 32, both as 32-bit writes");
+    if (flags)
+        return err(4, "rdtsc must not touch the rflags word");
+    return 0;
+}
+
+/* Test helper: true when `lit` starts at `s`. */
+static int lit_at(const char *s, const char *lit)
+{
+    u32 i = 0;
+    while (lit[i] != 0) {
+        if (s[i] != lit[i])
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Test helper: copy `src` into `dst` with the single occurrence of `lit`
+ * replaced by `rep`. Returns 1 only when `lit` occurred exactly once and the
+ * copy fit, so a test can normalize one legitimate difference between two
+ * lowerings (the call-site return address) without silently erasing the
+ * instruction that carries it. */
+static int replace_once(const char *src, const char *lit, const char *rep,
+                        char *dst, u32 cap)
+{
+    u32 n = 0;
+    u32 hits = 0;
+    while (*src != 0) {
+        if (lit_at(src, lit)) {
+            hits++;
+            u32 k = 0;
+            while (rep[k] != 0) {
+                if (n + 1 >= cap)
+                    return 0;
+                dst[n] = rep[k];
+                n++;
+                k++;
+            }
+            u32 j = 0;
+            while (lit[j] != 0) {
+                src++;
+                j++;
+            }
+        } else {
+            if (n + 1 >= cap)
+                return 0;
+            dst[n] = *src;
+            n++;
+            src++;
+        }
+    }
+    dst[n] = 0;
+    return hits == 1;
+}
+
+/* The legacy CS/DS/ES/SS prefixes must lower to *exactly* the IR of the
+ * unprefixed instruction: their segment bases are 0 in 64-bit mode, so a
+ * lifter that recorded one would add a %x64.state base to a guest address and
+ * silently read the wrong bytes. FS/GS are the control group: they still add
+ * their base, a CS/DS/ES/SS byte next to them changes nothing, and when both
+ * FS and GS appear the last one wins -- the rule probed on the CPU and
+ * re-checked end to end by tests/segpfx.c. */
+test "段前缀降水：CS/DS/ES/SS 与无前缀同一份 IR，FS/GS 照旧加基址" {
+    static char ref[2048];
+    static char got[2048];
+
+    /* 8b 00 = mov (%rax),%eax: the reference lowering. It calls @x64_addr and
+     * never reads a segment base -- every register access goes through
+     * %x64.state, so the marker for "a base was added" is the member-3/4 GEP,
+     * not the type name. */
+    u8 base[2] = {0x8b, 0x00};
+    u8[:] base_view = {base, 2};
+    if (lift_text(base_view, ref, 2048) != 0)
+        return err(1, "8b 00 must decode and lower");
+    if (strstr(ref, "i32 0, i32 3") != 0 || strstr(ref, "i32 0, i32 4") != 0)
+        return err(2, "the unprefixed load must not read a segment base");
+    if (strstr(ref, "@x64_addr") == 0)
+        return err(3, "the unprefixed load must still validate its address");
+
+    /* Every single prefix, a repeat, and a mixed run: identical IR. */
+    u8 cs[3] = {0x2e, 0x8b, 0x00};
+    u8 ss[3] = {0x36, 0x8b, 0x00};
+    u8 ds[3] = {0x3e, 0x8b, 0x00};
+    u8 es[3] = {0x26, 0x8b, 0x00};
+    u8 cs_cs[4] = {0x2e, 0x2e, 0x8b, 0x00};
+    u8 cs_ds[4] = {0x2e, 0x3e, 0x8b, 0x00};
+    u8[:] cs_view = {cs, 3};
+    u8[:] ss_view = {ss, 3};
+    u8[:] ds_view = {ds, 3};
+    u8[:] es_view = {es, 3};
+    u8[:] cs_cs_view = {cs_cs, 4};
+    u8[:] cs_ds_view = {cs_ds, 4};
+    if (lift_text(cs_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(4, "2e 8b 00 must lower exactly like 8b 00");
+    if (lift_text(ss_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(5, "36 8b 00 must lower exactly like 8b 00");
+    if (lift_text(ds_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(6, "3e 8b 00 must lower exactly like 8b 00");
+    if (lift_text(es_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(7, "26 8b 00 must lower exactly like 8b 00");
+    if (lift_text(cs_cs_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(8, "2e 2e 8b 00 must lower exactly like 8b 00");
+    if (lift_text(cs_ds_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(9, "2e 3e 8b 00 must lower exactly like 8b 00");
+
+    /* FS is the control: same instruction, but the load path reads state
+     * member 3 and adds it. */
+    u8 fs[4] = {0x64, 0x8b, 0x00};
+    u8[:] fs_view = {fs, 4};
+    if (lift_text(fs_view, ref, 2048) != 0)
+        return err(10, "64 8b 00 must decode and lower");
+    if (strstr(ref, "getelementptr %x64.state, ptr %st, i32 0, i32 3") == 0
+        || strstr(ref, "= add i64") == 0)
+        return err(11, "the FS form must read member 3 and add it");
+
+    /* A CS byte on either side of FS is invisible: both orders lower to the
+     * very same IR as `64 8b 00`. */
+    u8 cs_fs[5] = {0x2e, 0x64, 0x8b, 0x00};
+    u8[:] cs_fs_view = {cs_fs, 5};
+    if (lift_text(cs_fs_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(12, "2e 64 8b 00 must lower exactly like 64 8b 00");
+    u8 fs_cs[5] = {0x64, 0x2e, 0x8b, 0x00};
+    u8[:] fs_cs_view = {fs_cs, 5};
+    if (lift_text(fs_cs_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+        return err(13, "64 2e 8b 00 must lower exactly like 64 8b 00");
+
+    /* Both FS and GS: the last one decides, so `64 65` is the GS lowering and
+     * `65 64` the FS one. */
+    u8 gs[4] = {0x65, 0x8b, 0x00};
+    u8[:] gs_view = {gs, 4};
+    if (lift_text(gs_view, got, 2048) != 0)
+        return err(14, "65 8b 00 must decode and lower");
+    u8 fs_gs[5] = {0x64, 0x65, 0x8b, 0x00};
+    u8[:] fs_gs_view = {fs_gs, 5};
+    {
+        static char gsref[2048];
+        u32 k = 0;
+        while (k < 2048 && got[k] != 0) {
+            gsref[k] = got[k];
+            k++;
+        }
+        gsref[k] = 0;
+        /* GS reads member 4 and never member 3, so the two lowerings really
+         * are distinguishable and the comparison above is not vacuous. */
+        if (strstr(gsref, "i32 0, i32 4") == 0 || strstr(gsref, "i32 0, i32 3") != 0)
+            return err(15, "65 8b 00 must read state member 4 only");
+        if (lift_text(fs_gs_view, got, 2048) != 0 || strcmp(got, gsref) != 0)
+            return err(16, "64 65 8b 00 must lower exactly like 65 8b 00");
+        u8 gs_fs[5] = {0x65, 0x64, 0x8b, 0x00};
+        u8[:] gs_fs_view = {gs_fs, 5};
+        if (lift_text(gs_fs_view, got, 2048) != 0 || strcmp(got, ref) != 0)
+            return err(17, "65 64 8b 00 must lower exactly like 64 8b 00");
+    }
+    /* The FS lowering is not the GS one: member 3, never member 4. */
+    if (strstr(ref, "i32 0, i32 4") != 0)
+        return err(18, "the FS lowering must not read the GS member");
+
+    /* A NOTRACK/DS-prefixed indirect call is the plain indirect call: the
+     * prefix has no architectural effect. The pushed return address is
+     * ins->addr + ins->len, so the two encodings legitimately differ in that
+     * one literal -- 0x401002 for ff d0 and 0x401003 for the one-byte-longer
+     * 3e ff d0. The push itself must stay in both lowerings and everything
+     * else must match byte for byte once only that literal is normalized. */
+    u8 call[2] = {0xff, 0xd0};
+    u8[:] call_view = {call, 2};
+    if (lift_text(call_view, ref, 2048) != 0)
+        return err(19, "ff d0 must decode and lower");
+    if (strstr(ref, "add i64 0, 4198402") == 0)
+        return err(20, "ff d0 must push the return address 0x401002");
+    u8 ntcall[3] = {0x3e, 0xff, 0xd0};
+    u8[:] ntcall_view = {ntcall, 3};
+    if (lift_text(ntcall_view, got, 2048) != 0)
+        return err(21, "3e ff d0 must decode and lower");
+    if (strstr(got, "add i64 0, 4198403") == 0)
+        return err(22, "3e ff d0 must push the return address 0x401003");
+    {
+        static char refn[2048];
+        static char gotn[2048];
+        if (!replace_once(ref, "add i64 0, 4198402", "add i64 0, RETADDR", refn, 2048))
+            return err(23, "ff d0 must carry exactly one return-address literal");
+        if (!replace_once(got, "add i64 0, 4198403", "add i64 0, RETADDR", gotn, 2048))
+            return err(24, "3e ff d0 must carry exactly one return-address literal");
+        if (strcmp(refn, gotn) != 0)
+            return err(25, "3e ff d0 must lower exactly like ff d0 apart from the return address");
+    }
+    return 0;
+}
+
+test "间接 jmp 以 dispatcher 调用和 ret void 结束" {
+    u8 code[2] = {0xff, 0xe0};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "ff e0 (jmp rax) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower jmp rax");
+    };
+    bool target_ok = strstr(b.p, "= load i64, ptr %t1") != 0;
+    bool call_ok = strstr(b.p, "call void @__x64_call(i64 %t2, ptr %st)") != 0;
+    bool ret_ok = b.len >= 11 && strcmp(b.p + b.len - 11, "  ret void\n") == 0;
+    bool label_gone = strstr(b.p, "br label") == 0;
+    x64.ir.release(&b);
+    if (!target_ok)
+        return err(3, "the target must be the value loaded from the register slot");
+    if (!call_ok)
+        return err(4, "an indirect jmp must call @__x64_call with the target");
+    if (!ret_ok)
+        return err(5, "an indirect jmp must end in ret void");
+    if (!label_gone)
+        return err(6, "an indirect jmp must not become a guest branch");
+    return 0;
+}
+
+test "寄存器间接 call 走 dispatcher 而不是分支" {
+    u8 code[2] = {0xff, 0xd0};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "ff d0 (call rax) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower call rax");
+    };
+    bool load_ok = strstr(b.p, "= load i64, ptr %t1") != 0;
+    bool call_ok = strstr(b.p, "call void @__x64_call(i64 %t2, ptr %st)") != 0;
+    bool no_ret = strstr(b.p, "ret void") == 0;
+    bool no_label = strstr(b.p, "label") == 0;
+    x64.ir.release(&b);
+    if (!load_ok)
+        return err(3, "the target must be the value loaded from the register slot");
+    if (!call_ok)
+        return err(4, "an indirect call must call @__x64_call with the target");
+    if (!no_ret)
+        return err(5, "an indirect call must keep executing after the dispatcher");
+    if (!no_label)
+        return err(6, "an indirect call must not become a guest branch");
+    return 0;
+}
+
+test "call 消费 FX_FUNC 的跨模块与单模块名字" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    Fixup fx[1] = {0};
+    fx[0].kind = x64.machine.FX_FUNC;
+    fx[0].mod = 1;
+    fx[0].value = 0x1000;
+    x64.machine.sanitize(fx[0].name, "add", MAX_NAME);
+    l.fixups = &fx[0];
+    l.nfixup = 1;
+    l.nmod = 2;
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a cross-module FX_FUNC call must lower");
+    };
+    bool cross_ok = strstr(b.p, "call void @x64_m1_0000000000001000_add(ptr %st)") != 0;
+    b.len = 0;
+    b.p[0] = 0;
+    l.nmod = 1;
+    fx[0].mod = 0;
+    fx[0].value = 0x401000;
+    x64.machine.sanitize(fx[0].name, "f", MAX_NAME);
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(3, "a single-module FX_FUNC call must lower");
+    };
+    bool local_ok = strstr(b.p, "call void @x64_0000000000401000_f(ptr %st)") != 0;
+    x64.ir.release(&b);
+    if (!cross_ok)
+        return err(4, "a multi-module call must name the target module and address");
+    if (!local_ok)
+        return err(5, "a single-module call must keep the M1 name shape");
+    return 0;
+}
+
+test "无 fixup 的 call 保持 M1 直接调用" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    Func f[1] = {0};
+    f[0].addr = 0x402005;
+    x64.machine.sanitize(f[0].name, "add", MAX_NAME);
+    l.funcs = &f[0];
+    l.nfunc = 1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a call to a lifted entry must lower");
+    };
+    bool m1_ok = strstr(b.p, "call void @x64_0000000000402005_add(ptr %st)") != 0;
+    x64.ir.release(&b);
+    if (!m1_ok)
+        return err(3, "a fixup-free call must keep the M1 single-module spelling");
+    return 0;
+}
+
+test "越界的 fixup 索引是 FIXUP 错误" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    /* Index 0 against a NULL table: the driver contract is to reset the field
+     * to fixup_none() before every decode, so an index it cannot resolve is a
+     * FIXUP error and not "no fixup". */
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        bool id_ok = ex.id == (int)x64.machine.FIXUP;
+        x64.ir.release(&b);
+        if (!id_ok)
+            return err(2, "an unresolvable fixup index must fail with FIXUP");
+        return 0;
+    };
+    x64.ir.release(&b);
+    return err(3, "an unresolvable fixup index must be rejected");
+}
+
+test "跨模块 jmp 以 call 加 ret void 尾调" {
+    u8 code[5] = {0xe9, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e9 rel32 must decode into a fresh buffer");
+    Fixup fx[1] = {0};
+    fx[0].kind = x64.machine.FX_FUNC;
+    fx[0].mod = 1;
+    fx[0].value = 0x1000;
+    x64.machine.sanitize(fx[0].name, "add", MAX_NAME);
+    l.fixups = &fx[0];
+    l.nfixup = 1;
+    l.nmod = 2;
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a cross-module jmp must lower");
+    };
+    bool tail_ok = strstr(b.p, "call void @x64_m1_0000000000001000_add(ptr %st)\n  ret void\n")
+                   != 0;
+    x64.ir.release(&b);
+    if (!tail_ok)
+        return err(3, "a cross-module jmp must call the target and return");
+    return 0;
+}
+
+test "call 消费 FX_RT 的 runtime trampoline" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    Fixup fx[1] = {0};
+    fx[0].kind = x64.machine.FX_RT;
+    fx[0].value = 0;
+    x64.machine.sanitize(fx[0].name, "dlopen", MAX_NAME);
+    l.fixups = &fx[0];
+    l.nfixup = 1;
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a FX_RT call must lower");
+    };
+    bool rt_ok = strstr(b.p, "call void @__x64_rt_dlopen(ptr %st)") != 0;
+    x64.ir.release(&b);
+    if (!rt_ok)
+        return err(3, "a runtime fixup must call its __x64_rt_ trampoline");
+    return 0;
+}
+
+test "call 消费 FX_SLOT 的 IFUNC GOT 槽" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    Fixup fx[1] = {0};
+    fx[0].kind = x64.machine.FX_SLOT;
+    fx[0].value = 0xa5f050;
+    l.fixups = &fx[0];
+    l.nfixup = 1;
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a FX_SLOT call must lower");
+    };
+    bool slot_ok = strstr(b.p, "call ptr @x64_addr(i64 10874960, i64 8)") != 0
+                   && strstr(b.p, "load volatile i64, ptr") != 0
+                   && strstr(b.p, "call void @__x64_call(i64 ") != 0;
+    x64.ir.release(&b);
+    if (!slot_ok)
+        return err(3, "an IFUNC call must load the GOT slot and dispatch its value");
+    return 0;
+}
+
+test "未定义弱符号的 call 走 dispatcher 的地址 0" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    Fixup fx[1] = {0};
+    fx[0].kind = x64.machine.FX_FUNC;
+    fx[0].mod = 1;
+    fx[0].value = 0;
+    /* The name stays empty: for an unresolved weak undefined reference the
+     * linker clears the symbol view and the computed value is 0. */
+    l.fixups = &fx[0];
+    l.nfixup = 1;
+    l.nmod = 2;
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "an undefined weak call must lower");
+    };
+    bool zero_ok = strstr(b.p, "call void @__x64_call(i64 0, ptr %st)") != 0;
+    x64.ir.release(&b);
+    if (!zero_ok)
+        return err(3, "an undefined weak call must dispatch address 0 and trap");
+    return 0;
+}
+
+test "is_null_direct_branch 只认无 fixup 的地址 0" {
+    /* e8 fb ef bf ff at 0x401000: 0x401005 + (-0x401005) == 0. */
+    u8 zero[5] = {0xe8, 0xfb, 0xef, 0xbf, 0xff};
+    u8[:] zero_view = {zero, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(zero_view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    x64.ir.release(&b);
+    if (!x64.lower.is_null_direct_branch(&ins))
+        return err(2, "a reloc-free direct call to 0 is the null branch");
+    /* A fixup means the driver already resolved the target (an undefined weak
+     * call keeps the M2 fall-through shape), so it is not the reloc-free
+     * spelling and must not be treated as a block terminator. */
+    ins.fixup = 0;
+    bool fx_is_null = x64.lower.is_null_direct_branch(&ins);
+    ins.fixup = x64.machine.fixup_none();
+    if (fx_is_null)
+        return err(3, "a fixup-carrying branch is not the reloc-free null branch");
+    /* A non-zero target is a missing lifted function, never a null branch. */
+    u8 other[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] other_view = {other, 5};
+    Insn oins = {0};
+    Lifter ol = {0};
+    ir.Buf ob = {0};
+    if (lower_setup(other_view, &oins, &ol, &ob) != 0)
+        return err(4, "e8 rel32 must decode into a fresh buffer");
+    x64.ir.release(&ob);
+    if (x64.lower.is_null_direct_branch(&oins))
+        return err(5, "only exactly 0 is the null branch");
+    return 0;
+}
+
+test "无 fixup 的 call 0 降成 dispatcher 陷阱和 unreachable" {
+    u8 code[5] = {0xe8, 0xfb, 0xef, 0xbf, 0xff};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a direct call to address 0 must lower, not fail the lift");
+    };
+    bool disp_ok = strstr(b.p, "call void @__x64_call(i64 0, ptr %st)") != 0;
+    bool unreach_ok = strstr(b.p, "call void @__x64_call(i64 0, ptr %st)\n  unreachable\n")
+                      != 0;
+    x64.ir.release(&b);
+    if (!disp_ok)
+        return err(3, "a null direct call must dispatch the literal 0");
+    if (!unreach_ok)
+        return err(4, "the dispatcher never returns for target 0: unreachable must follow");
+    return 0;
+}
+
+test "无 fixup 的 jmp 0 走 dispatcher 的尾调" {
+    u8 code[5] = {0xe9, 0xfb, 0xef, 0xbf, 0xff};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e9 rel32 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a direct jmp to address 0 must lower, not fail the lift");
+    };
+    bool tail_ok = strstr(b.p, "call void @__x64_call(i64 0, ptr %st)\n  ret void\n") != 0;
+    bool no_br = strstr(b.p, "br label") == 0;
+    x64.ir.release(&b);
+    if (!tail_ok)
+        return err(3, "a null tail branch must dispatch 0 and return");
+    if (!no_br)
+        return err(4, "a null tail branch must not branch to a guest block label");
+    return 0;
+}
+
+test "无 fixup 的非零未知 call 目标仍是 CALL 错误" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        bool id_ok = ex.id == (int)x64.machine.CALL;
+        bool msg_ok = ex.msg != 0
+                      && strstr(ex.msg, "call target is not a lifted function entry") != 0;
+        x64.ir.release(&b);
+        if (!id_ok)
+            return err(2, "an unknown non-zero direct call must fail with CALL");
+        if (!msg_ok)
+            return err(3, "the diagnostic must name the missing function entry");
+        return 0;
+    };
+    x64.ir.release(&b);
+    return err(4, "an unknown non-zero direct call target must stay a hard error");
+}
+
+test "FX_ABS 的直接 call 是 CALL 错误" {
+    u8 code[5] = {0xe8, 0x00, 0x10, 0x00, 0x00};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "e8 rel32 must decode into a fresh buffer");
+    Fixup fx[1] = {0};
+    fx[0].kind = x64.machine.FX_ABS;
+    fx[0].value = 0x401000;
+    l.fixups = &fx[0];
+    l.nfixup = 1;
+    ins.fixup = 0;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        bool id_ok = ex.id == (int)x64.machine.CALL;
+        bool msg_ok = ex.msg != 0 && strstr(ex.msg, "data address") != 0;
+        x64.ir.release(&b);
+        if (!id_ok)
+            return err(2, "a call to a data address must fail with CALL");
+        if (!msg_ok)
+            return err(3, "the diagnostic must say the target is a data address");
+        return 0;
+    };
+    x64.ir.release(&b);
+    return err(4, "a call to a data address must be rejected");
+}
+
+test "push 的客户机 store 走 x64_store_addr" {
+    /* The mov [mem], reg path goes through machine.store_mem, which M2-4 routes
+     * through @x64_store_addr; push/push imm are the guest stores x64.lower
+     * emits itself, so that is the path asserted here. */
+    u8 code[1] = {0x50};
+    u8[:] view = {code, 1};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "50 (push rax) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower push rax");
+    };
+    bool smc_ok = strstr(b.p, "call ptr @x64_store_addr(ptr %st,") != 0;
+    bool store_ok = strstr(b.p, "store volatile i64") != 0;
+    x64.ir.release(&b);
+    if (!smc_ok)
+        return err(3, "a guest store must ask @x64_store_addr for the host pointer");
+    if (!store_ok)
+        return err(4, "the pushed value must still be stored");
+    return 0;
+}
+
+/* E3 reads the architectural count register selected by the address size: RCX
+ * for the 64-bit default, ECX (zero-extended) under 0x67. The lowering is one
+ * load, one compare and one conditional branch, and it must not touch the
+ * flags word. The temp numbers are deterministic for a fresh Lifter, so both
+ * forms are compared byte-for-byte. 0x401007/0x401002 are the target and the
+ * fall-through of `e3 05` at 0x401000; 0x401008/0x401003 are the same for
+ * `67 e3 05` (three bytes, still a 64-bit target). */
+test "jrcxz 下降为 RCX/ECX 与 0 比较，不写 flags" {
+    u8 bare[2] = {0xe3, 0x05};
+    u8[:] barev = {bare, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(barev, &ins, &l, &b, 4096) != 0)
+        return err(1, "e3 05 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "jrcxz must lower");
+    };
+    const char *want64 =
+        "  %t1 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 1\n"
+        "  %t2 = load i64, ptr %t1\n"
+        "  %t3 = icmp eq i64 %t2, 0\n"
+        "  br i1 %t3, label %L4198407, label %L4198402\n";
+    if (strcmp(b.p, want64) != 0) {
+        x64.ir.release(&b);
+        return err(3, "bare e3 must test RCX with no flag write");
+    }
+    x64.ir.release(&b);
+
+    u8 a32[3] = {0x67, 0xe3, 0x05};
+    u8[:] a32v = {a32, 3};
+    Insn ains = {0};
+    Lifter al = {0};
+    ir.Buf ab = {0};
+    if (lower_setup_cap(a32v, &ains, &al, &ab, 4096) != 0)
+        return err(4, "67 e3 05 must decode");
+    x64.lower.emit_insn(&al, &ains) catch ex {
+        x64.ir.release(&ab);
+        return err(5, "jecxz must lower");
+    };
+    const char *want32 =
+        "  %t1 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 1\n"
+        "  %t2 = load i32, ptr %t1\n"
+        "  %t3 = zext i32 %t2 to i64\n"
+        "  %t4 = icmp eq i64 %t3, 0\n"
+        "  br i1 %t4, label %L4198408, label %L4198403\n";
+    bool exact = strcmp(ab.p, want32) == 0;
+    bool flags = strstr(ab.p, "i32 0, i32 1") != 0;
+    x64.ir.release(&ab);
+    if (!exact)
+        return err(6, "67 e3 must test ECX as a zero-extended 32-bit value");
+    if (flags)
+        return err(7, "jrcxz must not touch the rflags word");
+    return 0;
+}
+
+/* XBEGIN is a deterministic immediate abort: EAX receives _XABORT_CONFLICT (4,
+ * a documented non-zero RTM abort status) and the only branch is to the encoded
+ * fallback target. No trap, no xend, and no fall-through into the transactional
+ * body. c7 f8 0a000000 at 0x401000 targets 0x401006+10 = 0x401010. */
+test "xbegin 立即 abort：EAX=4，只跳 fallback，不落进事务体" {
+    u8 code[6] = {0xc7, 0xf8, 0x0a, 0x00, 0x00, 0x00};
+    u8[:] view = {code, 6};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 8192) != 0)
+        return err(1, "c7 f8 rel32 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "xbegin must lower");
+    };
+    const char *want =
+        "  %t1 = add i64 0, 4\n"
+        "  %t2 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 0\n"
+        "  %t3 = and i64 %t1, 4294967295\n"
+        "  store i64 %t3, ptr %t2\n"
+        "  br label %L4198416\n";
+    if (strcmp(b.p, want) != 0) {
+        x64.ir.release(&b);
+        return err(3, "xbegin must write EAX=4 and branch to the fallback");
+    }
+    bool trap = strstr(b.p, "@__x64_trap") != 0;
+    bool xend = strstr(b.p, "xend") != 0;
+    x64.ir.release(&b);
+    if (trap)
+        return err(4, "xbegin must not trap: the fallback is a real guest path");
+    if (xend)
+        return err(5, "xbegin must not reach xend");
+    return 0;
+}
+
+/* C6 F8 ib outside a transaction is architecturally a no-op, which is exactly
+ * this model's state (it never enters a transaction), so the lowering emits
+ * nothing -- and in particular not a trap. */
+test "xabort 在事务外是 no-op：不发射 IR" {
+    u8 code[3] = {0xc6, 0xf8, 0xff};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 4096) != 0)
+        return err(1, "c6 f8 ff must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "xabort must lower");
+    };
+    bool empty = b.p[0] == 0;
+    bool trap = strstr(b.p, "@__x64_trap") != 0;
+    x64.ir.release(&b);
+    if (!empty)
+        return err(3, "xabort outside a transaction must emit nothing");
+    if (trap)
+        return err(4, "xabort outside a transaction is a no-op, not a trap");
+    return 0;
+}
+
+/* cc=15 (g/nle) is !ZF && (SF == OF). The bug this pins emitted
+ * !(ZF & (SF == OF)) = !ZF || (SF != OF), which is true for every ZF=0
+ * compare. The exhaustive native differential lives in
+ * tests/fixtures/jcc.c; this is the shape check on the shared flag reader. */
+test "cc=15（g）是 !ZF && (SF==OF)，不是 !(ZF && (SF==OF))" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 8192) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    x64.lower.jcc_cond(&l, 15) catch ex {
+        x64.ir.release(&b);
+        return err(2, "cc=15 must lower");
+    };
+    bool and_shape = strstr(b.p, "= and i1") != 0;
+    bool or_shape = strstr(b.p, "= or i1") != 0;
+    bool true_neg = strstr(b.p, "true") != 0;
+    x64.ir.release(&b);
+    if (!and_shape)
+        return err(3, "cc=15 must AND the two halves");
+    if (or_shape)
+        return err(4, "cc=15 must not OR ZF with the sign comparison");
+    if (!true_neg)
+        return err(5, "cc=15 must negate SF==OF and ZF separately");
+    return 0;
+}
+
+
+/* ---- tests ---------------------------------------------------------------- */
+
+/* How many times `needle` occurs in `hay`: the lowered text uses fresh %t
+ * numbers, so a count is the stable way to pin "this shape appears twice". */
+static int mxcsr_hits(const char *hay, const char *needle)
+{
+    int n = 0;
+    const char *p = hay;
+    while (p != 0) {
+        p = strstr(p, needle);
+        if (p == 0)
+            break;
+        n++;
+        p++;
+    }
+    return n;
+}
+
+/* ldmxcsr/stmxcsr are a *state* move, not a computation: the only things the
+ * lowering may do are (a) resolve the guest address of the m32 operand through
+ * the checked accessors at width 4, and (b) read or write %x64.state member
+ * 10. Anything else -- a constant 0x1f80, a host register, a wider access --
+ * would break the save/restore pair the guest emits around a call, so this
+ * test pins both the member index and the access width. */
+test "ldmxcsr/stmxcsr 只搬 %x64.state 成员 10 的 32 位字" {
+    /* stmxcsr 0x2c(%rsp): the exact bytes the uya-agent lift stopped on. */
+    u8 st[5] = {0x0f, 0xae, 0x5c, 0x24, 0x2c};
+    u8[:] sv = {st, 5};
+    Insn sins = {0};
+    Lifter sl = {0};
+    ir.Buf sb = {0};
+    if (lower_setup(sv, &sins, &sl, &sb) != 0)
+        return err(1, "0f ae 5c 24 2c 必须解码进一个空缓冲区");
+    x64.lower.emit_insn(&sl, &sins) catch ex {
+        x64.ir.release(&sb);
+        return err(2, "stmxcsr 必须能下降");
+    };
+    bool s_member = strstr(sb.p, " i32 10\n") != 0;
+    bool s_width = strstr(sb.p, "= add i64 0, 4\n") != 0;
+    bool s_store = strstr(sb.p, "call ptr @x64_store_addr(ptr %st,") != 0;
+    bool s_word = strstr(sb.p, "store volatile i32 ") != 0
+                  && strstr(sb.p, ", align 1\n") != 0;
+    bool s_noread = strstr(sb.p, "@x64_addr(") == 0;
+    x64.ir.release(&sb);
+    if (!s_member)
+        return err(3, "stmxcsr 必须读 %x64.state 的成员 10");
+    if (!s_width)
+        return err(4, "MXCSR 是 32 位字：写入宽度必须是 4");
+    if (!s_store)
+        return err(5, "guest 写必须走 @x64_store_addr（SMC 检查）");
+    if (!s_word)
+        return err(6, "store 必须是 volatile i32、align 1");
+    if (!s_noread)
+        return err(7, "stmxcsr 不做 guest 读，不该调用 @x64_addr");
+
+    /* ldmxcsr (%rsp): the load half, through @x64_addr at width 4 and then
+     * into the same member. No guest store may appear. */
+    u8 ld[4] = {0x0f, 0xae, 0x14, 0x24};
+    u8[:] lv = {ld, 4};
+    Insn lins = {0};
+    Lifter ll = {0};
+    ir.Buf lb = {0};
+    if (lower_setup(lv, &lins, &ll, &lb) != 0)
+        return err(10, "0f ae /2 必须解码进一个空缓冲区");
+    x64.lower.emit_insn(&ll, &lins) catch ex {
+        x64.ir.release(&lb);
+        return err(11, "ldmxcsr 必须能下降");
+    };
+    bool l_read = strstr(lb.p, "call ptr @x64_addr(i64 ") != 0
+                  && strstr(lb.p, ", i64 4)") != 0;
+    bool l_word = strstr(lb.p, "load volatile i32, ptr ") != 0;
+    bool l_ext = strstr(lb.p, "= zext i32 ") != 0 && strstr(lb.p, " to i64\n") != 0;
+    bool l_member = strstr(lb.p, " i32 10\n") != 0;
+    bool l_nowrite = strstr(lb.p, "@x64_store_addr(") == 0;
+    x64.ir.release(&lb);
+    if (!l_read)
+        return err(12, "ldmxcsr 必须经 @x64_addr 以宽度 4 读客机内存");
+    if (!l_word)
+        return err(13, "读的是一条 volatile i32 load");
+    if (!l_ext)
+        return err(14, "载入的字必须零扩展进 i64 槽");
+    if (!l_member)
+        return err(15, "ldmxcsr 必须写 %x64.state 的成员 10");
+    if (!l_nowrite)
+        return err(16, "ldmxcsr 不做 guest 写");
+
+    /* FS/GS and 0x67 reach the operand: FS adds member 3's base, and 0x67
+     * masks the effective address to 32 bits (the same 0xffffffff mask the
+     * MXCSR word uses, hence the count). */
+    u8 fs[5] = {0x64, 0x0f, 0xae, 0x1c, 0x24};       /* stmxcsr %fs:(%rsp) */
+    u8[:] fv = {fs, 5};
+    Insn fins = {0};
+    Lifter fl = {0};
+    ir.Buf fb = {0};
+    if (lower_setup(fv, &fins, &fl, &fb) != 0)
+        return err(20, "64 0f ae /3 必须解码");
+    x64.lower.emit_insn(&fl, &fins) catch ex {
+        x64.ir.release(&fb);
+        return err(21, "FS 覆盖的 stmxcsr 必须能下降");
+    };
+    bool f_base = strstr(fb.p, " i32 3\n") != 0
+                  && strstr(fb.p, "= add i64 ") != 0;
+    x64.ir.release(&fb);
+    if (!f_base)
+        return err(22, "FS 覆盖必须把成员 3 的段基址加到有效地址上");
+
+    u8 a32[5] = {0x67, 0x0f, 0xae, 0x1c, 0x24};      /* stmxcsr (%esp) */
+    u8[:] av = {a32, 5};
+    Insn ains = {0};
+    Lifter al = {0};
+    ir.Buf ab = {0};
+    if (lower_setup(av, &ains, &al, &ab) != 0)
+        return err(30, "67 0f ae /3 必须解码");
+    x64.lower.emit_insn(&al, &ains) catch ex {
+        x64.ir.release(&ab);
+        return err(31, "0x67 的 stmxcsr 必须能下降");
+    };
+    int masks = mxcsr_hits(ab.p, ", 4294967295\n");
+    x64.ir.release(&ab);
+    if (masks < 2)
+        return err(32, "0x67 必须把有效地址截断到 32 位（与 MXCSR 的 32 位掩码各一次）");
+
+    /* REX.W does not widen the word: `48 0f ae /3` writes 4 bytes, not 8. */
+    u8 rexw[5] = {0x48, 0x0f, 0xae, 0x1c, 0x24};
+    u8[:] rv = {rexw, 5};
+    Insn rins = {0};
+    Lifter rl = {0};
+    ir.Buf rb = {0};
+    if (lower_setup(rv, &rins, &rl, &rb) != 0)
+        return err(40, "48 0f ae /3 必须解码");
+    x64.lower.emit_insn(&rl, &rins) catch ex {
+        x64.ir.release(&rb);
+        return err(41, "REX.W 的 stmxcsr 必须能下降");
+    };
+    bool r_width = strstr(rb.p, "= add i64 0, 4\n") != 0
+                   && strstr(rb.p, "store volatile i32 ") != 0;
+    x64.ir.release(&rb);
+    if (!r_width)
+        return err(42, "REX.W 不能把 MXCSR 变成 64 位");
+    return 0;
+}
+
+/* uya-agent's `je __libc_message.cold` at 0x8618b9 is a conditional branch
+ * whose taken target is another lifted function. LLVM cannot branch across
+ * functions, so the taken edge must become a synthetic call+ret block and the
+ * fall-through edge must stay the ordinary intra-function branch: the result
+ * is always a two-target `br i1`, never an unconditional jump. This is the
+ * lowering half of the rule; tests/fixtures/midjcc.c is the end-to-end half. */
+test "跨函数 jcc：taken 边 call+ret，fall-through 边保留" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 512) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Func target = {0};
+    target.addr = 0x40129c;
+    target.size = 5;
+    target.mod = 0;
+    strcpy(target.name, "cold");
+    Lifter l = {0};
+    l.out = &b;
+    l.funcs = &target;
+    l.nfunc = 1;
+    l.nmod = 1;
+    Insn ins = {0};
+    ins.addr = 0x8618b9;     /* 0f 84 dd f9 b9 ff, je 0x40129c */
+    ins.len = 6;
+    emit_cond_edges(&l, &ins, target.addr, 34, 0x8618bf, 1, 0) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a seeded cross-function target must lower");
+    };
+    bool both = strstr(b.p, "br i1 %t34, label %x64x00000000008618b9, label %L8788159")
+                != 0;
+    bool call = strstr(b.p,
+                       "  call void @x64_000000000040129c_cold(ptr %st)\n  ret void\n")
+                != 0;
+    bool no_uncond = strstr(b.p, "br label %x64x") == 0;
+    x64.ir.release(&b);
+    if (!both)
+        return err(3, "the conditional branch must keep its fall-through successor");
+    if (!call)
+        return err(4, "the taken edge must call the seeded entry and return");
+    if (!no_uncond)
+        return err(5, "the cross-function jcc must not become an unconditional jump");
+    return 0;
+}
+
+/* run-and-copy-the-error probe: a catch body has to end in return, so the
+ * fallible call lives in its own helper instead of inside the test block. */
+static bool lower_cond_external_fails(Lifter *l, Insn *ins, u64 target, u32 cond,
+                                      u64 fall, char *out, usize cap)
+{
+    emit_cond_edges(l, ins, target, cond, fall, 1, 0) catch ex {
+        snprintf(out, cap, "%s", ex.msg == 0 ? "failed" : ex.msg);
+        return 1;
+    };
+    return 0;
+}
+
+/* The same lowering must refuse a target that discovery did not seed as a
+ * lifted entry, naming the branch address and its exact bytes -- an
+ * unsupported conditional branch may never silently fall back to a trap or to
+ * the fall-through-only path. */
+test "跨函数 jcc：未提升的目标是带地址与字节的硬错误" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 256) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    l.nmod = 1;
+    u8 raw[6] = {0x0f, 0x84, 0xdd, 0xf9, 0xb9, 0xff};
+    u8[:] view = {raw, 6};
+    Insn ins = {0};
+    ins.addr = 0x8618b9;
+    ins.len = 6;
+    ins.raw = view;
+    char msg[320] = {0};
+    bool failed = lower_cond_external_fails(&l, &ins, 0x40129c, 34, 0x8618bf,
+                                            msg, sizeof(msg));
+    x64.ir.release(&b);
+    if (!failed)
+        return err(2, "a target with no lifted entry must be refused");
+    if (strstr(msg, "conditional branch target is not a lifted function entry") == 0)
+        return err(3, "the error must say the target is not a lifted entry");
+    if (strstr(msg, "0x00000000008618b9") == 0)
+        return err(4, "the error must name the branch address");
+    if (strstr(msg, "[0f 84 dd f9 b9 ff]") == 0)
+        return err(5, "the error must carry the exact instruction bytes");
+    return 0;
+}
+
+

@@ -1,0 +1,816 @@
+/* src/x64/lower/int.c6 -- part of x64.lower: ALU, was src/x64/lower.c6:19-617. */
+module x64.lower;
+
+/* ---- ALU ---------------------------------------------------------------- */
+
+/* Flags of `a - b` on W-bit operands, with the subtract's borrow handed in:
+ * OF is the sign change of a-b and ZF/SF/PF come from the difference. `rw`
+ * must already hold the W-bit result. The CF is a parameter because `sub`,
+ * `cmp` and CMPXCHG take it from `a <u b`, while `sbb` adds a second borrow
+ * from the carry-in -- sharing the rest keeps the two apart in one place
+ * instead of two flag blocks that could drift.
+ *
+ * `cmp`/`sub` and the implicit comparison of CMPXCHG share this code, so a
+ * CMOVcc/jcc after either one sees the same flags. `sbb` passes the OR of its
+ * two borrows in the same parameter, and its OF is the same sign-change test
+ * on the *original* `b` -- again what Intel defines for the three-operand
+ * subtraction (`sbb al` on 0x80 with b = 0x7f and CF = 1 gives r = 0 and
+ * OF = 1, pinned by tests/fixtures/accimm.c). AF is not modelled anywhere in
+ * this lifter (see docs/semantics.md 3.1); it is inherited from the entry
+ * rflags like every other unmodelled bit. */
+static void!error commit_sub_flags_cf(Lifter *l, u8 size, u32 aw, u32 bw, u32 rw,
+                                      u32 cf)
+{
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+    u32 x1 = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "xor", size, x1, aw, bw);
+    u32 x2 = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "xor", size, x2, aw, rw);
+    u32 x3 = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "and", size, x3, x1, x2);
+    u32 of = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, of, x3);
+    u32 pf = try x64.machine.parity_of(l, rw, size);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+}
+
+/* Flags of `a - b` with the architectural borrow: CF is `a <u b`. */
+static void!error commit_sub_flags(Lifter *l, u8 size, u32 aw, u32 bw, u32 rw)
+{
+    u32 cf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp(l, "ult", size, cf, aw, bw);
+    try commit_sub_flags_cf(l, size, aw, bw, rw, cf);
+}
+
+/* Flags of `a + b` (or `a + b + CF` for ADC) on W-bit operands: `rw` already
+ * holds the W-bit sum and `cf` the carry out. OF is evaluated with the
+ * *original* `b`, not `b + CF`, and that is exactly Intel's definition for
+ * `adc`: OF says the signed value of `a + b + CF` does not fit, which is the
+ * sign-change test on (a, b, r). It also holds at the corner the fixture pins:
+ * `adc al` on 0x7f with b = 0 and CF = 1 gives r = 0x80 and OF = 1, the bit
+ * hardware sets. Plain `add`, `adc` and the CF-only `cmpxchg` neighbour above
+ * all end in the same commit. */
+static void!error commit_add_flags(Lifter *l, u8 size, u32 aw, u32 bw, u32 rw,
+                                   u32 cf)
+{
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+    u32 x1 = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "xor", size, x1, aw, rw);
+    u32 x2 = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "xor", size, x2, bw, rw);
+    u32 x3 = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "and", size, x3, x1, x2);
+    u32 of = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, of, x3);
+    u32 pf = try x64.machine.parity_of(l, rw, size);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+}
+
+/* Carry out of `a + b`, of which `rw` holds the W-bit sum: the sum wrapped
+ * below `a`. Both ADC halves use it, so the two carry bits cannot disagree. */
+static u32!error add_carry(Lifter *l, u8 size, u32 aw, u32 rw)
+{
+    u32 cf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp(l, "ult", size, cf, rw, aw);
+    return cf;
+}
+
+/* i1 | i1, the one boolean operator the carry chains need. */
+static u32!error or_bool(Lifter *l, u32 a, u32 b)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(a)}, {ir.ref_tmp(b)}");
+    return t;
+}
+
+/* The ALU core: add/adc, sub/sbb/cmp, and/or/xor and test.
+ *
+ * `a op b` is computed at the operand width, the architectural flags are
+ * committed, and the result is written back unless the mnemonic only updates
+ * flags (`cmp`, `test`). ADC and SBB take CF as an input as well as an output,
+ * so the live flag word is read *before* the commit; both are built out of the
+ * plain W-bit operations instead of a W+1-bit sum, which keeps every width
+ * (including i64, where a W+1 sum would need i128) on one code path:
+ *
+ *   adc: t = a + b;  cf = (t <u a) | (r <u t)   with r = t + CF
+ *   sbb: d = a - b;  cf = (a <u b) | (d <u CF)  with r = d - CF
+ *
+ * Both carries are the ordinary borrow/carry tests, and the OF formula of each
+ * family is the plain one evaluated against the final result, which hardware
+ * agrees with (the fixtures check CF/OF/SF/ZF/PF with setcc for every width
+ * and both carry-in values). */
+void!error emit_alu(Lifter *l, Insn *ins, int mnem, bool locked)
+{
+    u8 size = ins->dst.size;
+    u32 a64 = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 b64 = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 aw = try x64.machine.to_w(l, a64, size);
+    u32 bw = try x64.machine.to_w(l, b64, size);
+    u32 rw = x64.machine.tnew(l);
+    bool is_cmp = mnem == M_CMP;
+    bool is_logic = mnem == M_AND || mnem == M_OR || mnem == M_XOR || mnem == M_TEST;
+    bool is_adc = mnem == M_ADC;
+    bool is_sbb = mnem == M_SBB;
+    /* Selected once so the LOCK path can reuse it for the atomicrmw. */
+    const char *op = "add";
+    u32 cf = 0;
+    if (mnem == M_ADD) {
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+        cf = try add_carry(l, size, aw, rw);
+    } else if (is_adc) {
+        /* Two adds: the first cannot see its own carry-out, so both carries
+         * are ORed. */
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.emit_bin(l, op, size, t, aw, bw);
+        u32 c1 = try add_carry(l, size, aw, t);
+        u32 cin = try x64.machine.bool_to_w(l, try x64.machine.flag_bit(l, 1), size);
+        try x64.machine.emit_bin(l, op, size, rw, t, cin);
+        cf = try or_bool(l, c1, try add_carry(l, size, t, rw));
+    } else if (mnem == M_SUB || is_cmp) {
+        op = "sub";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+        cf = x64.machine.tnew(l);
+        try x64.machine.emit_icmp(l, "ult", size, cf, aw, bw);
+    } else if (is_sbb) {
+        /* Two subs: the first borrow is `a <u b`, the second is the carry-in
+         * only when the intermediate difference is 0. */
+        op = "sub";
+        u32 d = x64.machine.tnew(l);
+        try x64.machine.emit_bin(l, op, size, d, aw, bw);
+        u32 b1 = x64.machine.tnew(l);
+        try x64.machine.emit_icmp(l, "ult", size, b1, aw, bw);
+        u32 cin = try x64.machine.bool_to_w(l, try x64.machine.flag_bit(l, 1), size);
+        try x64.machine.emit_bin(l, op, size, rw, d, cin);
+        u32 b2 = x64.machine.tnew(l);
+        try x64.machine.emit_icmp(l, "ult", size, b2, d, cin);
+        cf = try or_bool(l, b1, b2);
+    } else if (mnem == M_AND || mnem == M_TEST) {
+        op = "and";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else if (mnem == M_OR) {
+        op = "or";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else if (mnem == M_XOR) {
+        op = "xor";
+        try x64.machine.emit_bin(l, op, size, rw, aw, bw);
+    } else {
+        return err(x64.machine.CFG,
+                   diag.at_insn("internal: not an ALU opcode", ins->addr, ins->raw));
+    }
+
+    if (is_logic) {
+        /* logic: CF and OF are cleared, ZF/SF/PF come from the result. */
+        u32 zf = x64.machine.tnew(l);
+        try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
+        u32 sf = x64.machine.tnew(l);
+        try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+        u32 zcf = try x64.machine.flag_false(l);
+        u32 zof = try x64.machine.flag_false(l);
+        u32 pf = try x64.machine.parity_of(l, rw, size);
+        try x64.machine.flags_commit(l, zf, sf, zcf, zof, pf, 0);
+    } else if (mnem == M_SUB || is_cmp || is_sbb) {
+        /* sub / cmp / sbb: the shared subtraction-flag code (CMPXCHG's
+         * implicit comparison uses the same helper, so the two cannot
+         * drift). */
+        try commit_sub_flags_cf(l, size, aw, bw, rw, cf);
+    } else {
+        /* add / adc: CF is the carry out computed above, OF the signed
+         * overflow. */
+        try commit_add_flags(l, size, aw, bw, rw, cf);
+    }
+    if (is_cmp || mnem == M_TEST)
+        return 0;
+    if (locked) {
+        /* LOCK: the atomicrmw is the only write to memory, so the plain store
+         * is skipped; `bw` is the W-bit source operand it applies, and the
+         * flags committed above already describe the new value. */
+        u32 p = try x64.machine.store_ptr(l, ins, &ins->dst);
+        u32 old = x64.machine.tnew(l);
+        try x64.machine.emit_atomic_rmw(l, op, size, old, p, bw);
+        return 0;
+    }
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_operand(l, ins, &ins->dst, r64);
+}
+
+void!error emit_incdec(Lifter *l, Insn *ins, bool inc)
+{
+    u8 size = ins->dst.size;
+    u32 a64 = try x64.machine.operand_val(l, ins, &ins->dst);
+    u32 aw = try x64.machine.to_w(l, a64, size);
+    u32 rw = x64.machine.tnew(l);
+    if (inc)
+        try x64.machine.line(l, f"  {ir.ref_tmp(rw)} = add {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 1");
+    else
+        try x64.machine.line(l, f"  {ir.ref_tmp(rw)} = sub {ir.ref_ty(size)} {ir.ref_tmp(aw)}, 1");
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+    /* Intel: INC sets OF when the W-bit result wraps to the signed minimum
+     * (the operand was INT_MAX); DEC sets OF when the W-bit source is the
+     * signed minimum (INT_MIN wraps to INT_MAX). */
+    u32 min = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(min)} = add i64 0,");
+    try x64.machine.line(l, f" {ir.ref_u64(x64.types.size_sign(size))}");
+    u32 minw = try x64.machine.to_w(l, min, size);
+    u32 of = x64.machine.tnew(l);
+    if (inc)
+        try x64.machine.emit_icmp(l, "eq", size, of, rw, minw);
+    else
+        try x64.machine.emit_icmp(l, "eq", size, of, aw, minw);
+    u32 cf = try x64.machine.flag_false(l);
+    u32 pf = try x64.machine.parity_of(l, rw, size);
+    /* inc/dec leave CF alone. */
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 1);
+    if (ins->locked) {
+        /* LOCK inc/dec is one atomic add/sub of 1; the flags above already
+         * describe the new value and CF is still inherited. */
+        u32 p = try x64.machine.store_ptr(l, ins, &ins->dst);
+        u32 one = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(one)} = add {ir.ref_ty(size)} 0, 1");
+        u32 old = x64.machine.tnew(l);
+        try x64.machine.emit_atomic_rmw(l, inc ? "add" : "sub", size, old, p, one);
+        return 0;
+    }
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_operand(l, ins, &ins->dst, r64);
+}
+
+/* ---- bit scan ------------------------------------------------------------ */
+
+/* bsf/bsr r, r/m. Only ZF is architecturally defined: ZF=1 when the source is
+ * zero, ZF=0 otherwise, and the result is the 0-based index of the least
+ * (bsf) or most (bsr) significant set bit. Intel leaves the destination
+ * *undefined* for a zero source and the other four arithmetic flags undefined
+ * for every source, so this lifter makes two deterministic choices and
+ * documents them (docs/semantics.md 2.2):
+ *
+ *   - a zero source leaves the destination unchanged (the value the guest
+ *     already had, including the upper half of a 32-bit destination), which is
+ *     what the CPU in this test rig does -- but the architecture does not
+ *     promise it, so it is a documented choice, never claimed as ISA-exact;
+ *   - SF/CF/OF/PF are not written at all, so they keep their previous values
+ *     instead of being zeroed by the generic flag commit.
+ *
+ * The index is computed at i64 on the zero-extended operand: cttz for bsf and
+ * 63 - ctlz for bsr (a 16- or 32-bit operand has its upper bits zero, so the
+ * leading-zero count of the i64 value already counts from bit 63 and the
+ * subtraction lands on the operand's own top bit). Both intrinsics are called
+ * with is_zero_undef=false, so a zero source yields 64 -- a defined value, not
+ * poison -- which the select then discards. */
+static void!error emit_bitscan(Lifter *l, Insn *ins, bool msb)
+{
+    u8 size = ins->src.size;
+    u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 w = try x64.machine.to_w(l, v, size);
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, w);
+    u32 idx = x64.machine.tnew(l);
+    if (msb) {
+        u32 lz = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(lz)} = call i64 @llvm.ctlz.i64(i64 ");
+        try x64.machine.line(l, f"{ir.ref_tmp(v)}, i1 false)");
+        try x64.machine.line(l, f"  {ir.ref_tmp(idx)} = sub i64 63, {ir.ref_tmp(lz)}");
+    } else {
+        try ir.put(l->out, f"  {ir.ref_tmp(idx)} = call i64 @llvm.cttz.i64(i64 ");
+        try x64.machine.line(l, f"{ir.ref_tmp(v)}, i1 false)");
+    }
+    /* The destination is left *untouched* for a zero source, so the old value
+     * must be the whole 64-bit slot: reconstructing it with a 32-bit write
+     * would clear the upper half, which is a write the ISA does not perform
+     * here. reg_write_value builds the value a real write of this width
+     * leaves, the select picks between that and the untouched slot, and one
+     * full-width store emits the result. */
+    u32 old = try x64.machine.load_reg(l, ins->dst.reg, 8);
+    u32 wv = try x64.machine.reg_write_value(l, ins->dst.size, idx, old);
+    u32 val = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(val)} = select i1 {ir.ref_tmp(zf)}, i64 ");
+    try x64.machine.line(l, f"{ir.ref_tmp(old)}, i64 {ir.ref_tmp(wv)}");
+    try x64.machine.flags_set_zf(l, zf);
+    try x64.machine.store_reg(l, ins->dst.reg, 8, val);
+}
+
+/* tzcnt/lzcnt r, r/m (f3 0f bc / f3 0f bd). These are the *defined* cousins of
+ * bsf/bsr: F3 is a mandatory prefix and the count is defined for every
+ * source, so unlike emit_bitscan there is no zero-source select and the
+ * destination is written unconditionally -- including the upper half of a
+ * 16-bit merge and the zeroed upper half of a 32-bit write, which is what
+ * store_reg's usual width policy already does.
+ *
+ * The intrinsic is called at the *operand* width with is_zero_undef=false,
+ * which is exactly the architecture's rule: a zero source counts every one of
+ * the 16/32/64 bits, so the result is the operand size instead of the
+ * undefined destination bsf/bsr leave behind (and instead of the 64 the i64
+ * cttz/ctlz of emit_bitscan returns, which is why the width matters here).
+ *
+ * Flags: CF = 1 iff the source is zero and ZF = 1 iff the result is zero (the
+ * bit scanned from is set), both architectural. SF and OF are architecturally
+ * cleared. AF and PF are undefined: AF is not modelled anywhere in this
+ * lifter (it is inherited from the entry rflags, docs/semantics.md 3.1) and PF
+ * is committed as 0, which is what the CPU in this test rig does -- a
+ * documented deterministic choice pinned by tests/fixtures/tzcnt.c against
+ * native execution, not an architectural promise. */
+static void!error emit_countscan(Lifter *l, Insn *ins, bool msb)
+{
+    u8 size = ins->src.size;
+    u8 bits = (u8)(8 * size);
+    u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 w = try x64.machine.to_w(l, v, size);
+    u32 idx = x64.machine.tnew(l);
+    if (msb)
+        try ir.put(l->out, f"  {ir.ref_tmp(idx)} = call {ir.ref_ty(size)} @llvm.ctlz.i");
+    else
+        try ir.put(l->out, f"  {ir.ref_tmp(idx)} = call {ir.ref_ty(size)} @llvm.cttz.i");
+    try x64.machine.line(l, f"{(int)bits}({ir.ref_ty(size)} {ir.ref_tmp(w)}, i1 false)");
+    /* ZF comes from the count, CF from the source: the two are different
+     * predicates (a source of 1 makes the count zero but the source nonzero). */
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, idx);
+    u32 cf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, cf, w);
+    u32 no = try x64.machine.flag_false(l);
+    try x64.machine.flags_commit(l, zf, no, cf, no, no, 0);
+    u32 r64 = try x64.machine.from_w(l, idx, size);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r64);
+}
+
+/* ---- control flow ------------------------------------------------------- */
+
+u32!error jcc_cond(Lifter *l, u8 cc)
+{
+    u32 zf = 0;
+    u32 sf = 0;
+    u32 of = 0;
+    u32 cf = 0;
+    if (cc == 4 || cc == 5 || cc == 6 || cc == 7 || cc == 14 || cc == 15)
+        zf = try x64.machine.flag_bit(l, 64);
+    if (cc == 8 || cc == 9 || cc >= 12)
+        sf = try x64.machine.flag_bit(l, 128);
+    if (cc == 0 || cc == 1 || cc == 12 || cc == 13 || cc == 14 || cc == 15)
+        of = try x64.machine.flag_bit(l, 2048);
+    if (cc == 2 || cc == 3 || cc == 6 || cc == 7)
+        cf = try x64.machine.flag_bit(l, 1);
+    /* 10 = p/pe and 11 = np/po are the two parity conditions: 11 is the
+     * negation of PF, not PF itself. The old early return gave `np` the same
+     * value as `p`, which made setnp/jnp/cmovnp disagree with hardware on
+     * every odd-parity result (caught by tests/fixtures/jcc.c). */
+    if (cc == 10)
+        return x64.machine.flag_bit(l, 4);
+    if (cc == 11) {
+        u32 pf = try x64.machine.flag_bit(l, 4);
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(pf)}, true");
+        return t;
+    }
+    if (cc == 0)
+        return of;
+    if (cc == 1) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(of)}, true");
+        return t;
+    }
+    if (cc == 2)
+        return cf;
+    if (cc == 3) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(cf)}, true");
+        return t;
+    }
+    if (cc == 4)
+        return zf;
+    if (cc == 5) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(zf)}, true");
+        return t;
+    }
+    if (cc == 6) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(cf)}, {ir.ref_tmp(zf)}");
+        return t;
+    }
+    if (cc == 7) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(cf)}, {ir.ref_tmp(zf)}");
+        u32 u = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(u)} = xor i1 {ir.ref_tmp(t)}, true");
+        return u;
+    }
+    if (cc == 8)
+        return sf;
+    if (cc == 9) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(sf)}, true");
+        return t;
+    }
+    /* 12..15: signed comparisons combine SF and OF. */
+    u32 ne = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ne)} = xor i1 {ir.ref_tmp(sf)}, {ir.ref_tmp(of)}");
+    if (cc == 12)
+        return ne;
+    if (cc == 13) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = xor i1 {ir.ref_tmp(ne)}, true");
+        return t;
+    }
+    if (cc == 14) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = or i1 {ir.ref_tmp(zf)}, {ir.ref_tmp(ne)}");
+        return t;
+    }
+    /* 15 = g/nle: !ZF && (SF == OF). `ne` is (SF != OF), so `!ne` is the
+     * equal-sign half and `!ZF` is the other half; both must hold. The shape
+     * this replaces -- !(ZF & (SF == OF)) -- is `!ZF || (SF != OF)`, which is
+     * true for every ZF=0 compare and made jg/setg/cmovg fire on a negative
+     * difference. docs/semantics.md 4 is the authoritative table. */
+    u32 eqsign = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(eqsign)} = xor i1 {ir.ref_tmp(ne)}, true");
+    u32 nz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(nz)} = xor i1 {ir.ref_tmp(zf)}, true");
+    u32 g = x64.machine.tnew(l);
+    try x64.machine.line(l,
+        f"  {ir.ref_tmp(g)} = and i1 {ir.ref_tmp(eqsign)}, {ir.ref_tmp(nz)}");
+    return g;
+}
+
+/* ---- fixups and indirect control flow ------------------------------------ */
+
+/* Resolve the fixup slot an instruction carries. `fixup_none()` means the
+ * instruction has no relocation and yields *out = 0; every other index must be
+ * inside the driver's table, and only a branch may consume a function or
+ * runtime target (an FX_FUNC attached to an ALU instruction is a driver bug,
+ * not something a guest program can express). */
+static void!error fixup_of(Lifter *l, Insn *ins, Fixup **out)
+{
+    *out = 0;
+    if (ins->fixup == x64.machine.fixup_none())
+        return 0;
+    Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
+    if (fx == 0)
+        return err(x64.machine.FIXUP,
+                   diag.at_insn("fixup index is out of range", ins->addr, ins->raw));
+    bool branch = ins->mnem == M_CALL || ins->mnem == M_JMP || ins->mnem == M_CALL_IND
+                  || ins->mnem == M_JMP_IND;
+    if (!branch && (fx->kind == x64.machine.FX_FUNC || fx->kind == x64.machine.FX_RT
+                    || fx->kind == x64.machine.FX_SLOT
+                    || fx->kind == x64.machine.FX_SKIP))
+        return err(x64.machine.FIXUP,
+                   diag.at_insn("fixup kind cannot apply to this instruction", ins->addr,
+                                ins->raw));
+    *out = fx;
+    return 0;
+}
+
+/* Emit the direct call a call/jmp fixup names (m2-design.md 5.3 and 6.6):
+ * FX_FUNC calls the target module's lifted function through func_ir_name,
+ * FX_RT calls the trampoline M2-4 emits for that runtime symbol, and FX_SLOT
+ * (an R_X86_64_IRELATIVE PLT slot) loads the resolved implementation pointer
+ * and dispatches it, because the guest's own resolver decides that value at
+ * startup and no lifted entry addresses it statically. FX_SKIP names a target
+ * --lift-all left out of the module (a CPU-feature encoding this front end
+ * does not implement), so it dispatches the address instead: the dispatcher
+ * has no case for it and raises the honest reason-4 trap rather than calling
+ * a function that was never emitted. A call pushes the guest return address
+ * first (docs/semantics.md 5); a tail jmp does not -- it is a jump, so the
+ * callee's own `ret` consumes the outer caller's frame -- and appends
+ * `ret void`, which keeps the wasm-level return model. An undefined weak
+ * function is value 0 with no name: ELF resolves it to address 0, so the call
+ * goes through the dispatcher with the literal 0 and the runtime reports it as
+ * an unknown target (reason 4) instead of inventing a callee. */
+static void!error emit_fixup_call(Lifter *l, Insn *ins, Fixup *fx, bool tail)
+{
+    if (fx->kind != x64.machine.FX_FUNC && fx->kind != x64.machine.FX_RT
+        && fx->kind != x64.machine.FX_SLOT && fx->kind != x64.machine.FX_SKIP)
+        return err(x64.machine.CALL,
+                   diag.at_insn("call to a data address is not supported", ins->addr, ins->raw));
+    u64 retaddr = (u64)ins->addr + (u64)ins->len;
+    u32 saved = 0;
+    if (!tail) {
+        saved = try x64.machine.load_expected(l);
+        try x64.machine.emit_call_push(l, retaddr);
+    }
+    if (fx->kind == x64.machine.FX_SKIP) {
+        /* The target function was recorded as skipped and has no lifted body.
+         * Dispatch the guest address: the unknown arm of @__x64_call is the
+         * existing reason-4 trap, so the branch is neither guessed nor
+         * silently dropped. The trap never returns, so the block ends in
+         * `unreachable` -- a tail `ret void` here would claim a return that
+         * cannot happen. */
+        char stmt[MAX_NAME] = {0};
+        snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                 ir.ref_u64(fx->value));
+        try x64.machine.line(l, stmt);
+        try x64.machine.line(l, "  unreachable");
+        return 0;
+    }
+    if (fx->kind == x64.machine.FX_SLOT) {
+        /* @x64_apply_ifuncs() has already stored the resolver's return value in
+         * the slot, so the load sees the implementation the guest chose. */
+        u32 p = x64.machine.tnew(l);
+        char stmt[MAX_NAME] = {0};
+        snprintf(stmt, sizeof(stmt), "  %s = call ptr @x64_addr(i64 %s, i64 8)",
+                 ir.ref_tmp(p), ir.ref_u64(fx->value));
+        try x64.machine.line(l, stmt);
+        u32 v = x64.machine.tnew(l);
+        snprintf(stmt, sizeof(stmt), "  %s = load volatile i64, ptr %s, align 1",
+                 ir.ref_tmp(v), ir.ref_tmp(p));
+        try x64.machine.line(l, stmt);
+        snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                 ir.ref_tmp(v));
+        try x64.machine.line(l, stmt);
+    } else if (fx->kind == x64.machine.FX_FUNC && fx->value == 0 && fx->name[0] == 0) {
+        try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
+    } else if (fx->kind == x64.machine.FX_RT) {
+        char sym[MAX_NAME] = {0};
+        x64.machine.sanitize(sym, fx->name, MAX_NAME);
+        try x64.machine.line(l, f"  call void @__x64_rt_{sym}(ptr %st)");
+        /* The trampoline is a wasm function with no guest `ret` instruction,
+         * so the call site performs the architectural return: pop [rsp], add
+         * 8 and publish the address in %st.rip. Without this the caller's
+         * frame would stay 8 bytes low. */
+        try x64.machine.emit_call_pop(l, ins->addr);
+    } else {
+        char name[MAX_NAME] = {0};
+        x64.machine.func_ir_name(name, MAX_NAME, fx->mod, l->nmod, fx->value, fx->name);
+        /* A guest call leaves the callee entry in rip; the lifted entry reads
+         * it to resume at the symbol's own block (x64.machine.emit_set_rip). */
+        try x64.machine.emit_set_rip(l, fx->value);
+        try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+    }
+    if (tail) {
+        try x64.machine.line(l, "  ret void");
+    } else {
+        /* The callee's `ret` consumed the frame; put the caller's own expected
+         * return address back for its eventual return. */
+        try x64.machine.store_expected(l, saved);
+    }
+    return 0;
+}
+
+/* ---- cross-function conditional edges -----------------------------------
+ *
+ * A jcc/JRCXZ has two successors and LLVM cannot branch across functions, so
+ * every successor that leaves this function gets a synthetic block. Discovery
+ * seeded those addresses as lifted entries of their own (lf_follow_cond_branch
+ * -> lf_seed_at: a sized symbol or a vetted mid-function boundary), and
+ * lf_mark_leaders refuses any leaving edge that is not one, so the block always
+ * has a lifted entry to reach:
+ *
+ *   - a taken edge into another entry keeps the M2 call+return tail shape
+ *     (emit_set_rip + call + ret), like a cross-function `jmp`;
+ *   - a *fall-through* edge into another entry takes the same shape. glibc's
+ *     checked string wrappers are exactly this shape:
+ *
+ *         __mempcpy_chk_avx512_no_vzeroupper:  cmp %rdx,%rcx ; jb __chk_fail
+ *         __memcpy_avx512_no_vzeroupper:       <the implementation>
+ *
+ *     The symbol ends after the `jb`, so the next instruction belongs to the
+ *     next entry, and on the machine the untaken edge simply continues there.
+ *     A tail call preserves that: the merged function's `ret` returns to our
+ *     caller, because the guest return address on the frame is the one our
+ *     caller pushed.
+ *   - an edge into a --lift-all *skipped* entry has no emitted body to call, so
+ *     its block dispatches the address into @__x64_call, whose unknown arm is
+ *     the honest reason-4 guest trap, instead of naming a function that does
+ *     not exist.
+ *
+ * Both successors survive in every case: this is a real `br i1` with two
+ * labels, never an unconditional jump, and the flags/temporaries the condition
+ * reads are left untouched. Blocks are named after the branch instruction, not
+ * the successor, so several conditional branches to one external entry in the
+ * same function stay distinct. `taken_out`/`fall_out` say which edges leave;
+ * the intra-function successors keep the ordinary `L<addr>` labels. */
+
+/* Emit one leaving edge's block: `x64x<addr>` for the taken edge (the name the
+ * M2 cross-function jcc has always used) and `x64f<addr>` for the fall-through
+ * edge. */
+static void!error emit_cond_block(Lifter *l, Insn *ins, u64 addr, bool taken)
+{
+    Func *f = x64.machine.find_func_at(l, addr);
+    if (f == 0)
+        return err(x64.machine.TARGET,
+                   diag.at_insn(taken ? "conditional branch target is not a "
+                                        "lifted function entry"
+                                      : "conditional branch fall-through is not "
+                                        "a lifted function entry",
+                                ins->addr, ins->raw));
+    char stmt[MAX_NAME * 2] = {0};
+    snprintf(stmt, sizeof(stmt), "%s%016llx:", taken ? "x64x" : "x64f",
+             ins->addr);
+    try x64.machine.line(l, stmt);
+    if (f->skip) {
+        snprintf(stmt, sizeof(stmt), "  call void @__x64_call(i64 %s, ptr %%st)",
+                 ir.ref_u64(addr));
+        try x64.machine.line(l, stmt);
+        try x64.machine.line(l, "  unreachable");
+        return 0;
+    }
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, f->mod, l->nmod, f->addr, f->name);
+    try x64.machine.emit_set_rip(l, addr);
+    try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+    try x64.machine.line(l, "  ret void");
+    return 0;
+}
+
+static void!error emit_cond_edges(Lifter *l, Insn *ins, u64 target, u32 cond,
+                                  u64 fall, bool taken_out, bool fall_out)
+{
+    char tlab[32] = {0};
+    char flab[32] = {0};
+    char stmt[MAX_NAME * 2] = {0};
+    if (taken_out)
+        snprintf(tlab, sizeof(tlab), "x64x%016llx", ins->addr);
+    else
+        snprintf(tlab, sizeof(tlab), "%s", ir.ref_label(target));
+    if (fall_out)
+        snprintf(flab, sizeof(flab), "x64f%016llx", ins->addr);
+    else
+        snprintf(flab, sizeof(flab), "%s", ir.ref_label(fall));
+    snprintf(stmt, sizeof(stmt), "  br i1 %s, label %%%s, label %%%s",
+             ir.ref_tmp(cond), tlab, flab);
+    try x64.machine.line(l, stmt);
+    if (taken_out)
+        try emit_cond_block(l, ins, target, 1);
+    if (fall_out)
+        try emit_cond_block(l, ins, fall, 0);
+    return 0;
+}
+
+/* A reloc-free direct branch to the all-zero address. The linker resolves an
+ * undefined weak function to 0, and a static link (or a stripped image) drops
+ * the PLT32/PC32 relocation that named it, leaving a bare `call 0`/`jmp 0` in
+ * .text. No lifted entry can be at address 0, so the branch has a null target:
+ * the lowering sends the literal 0 to @__x64_call, whose unknown arm raises
+ * the reason-4 guest trap. Failing the lift here would reject dead code -- gcc
+ * emits exactly this shape for a guarded weak call -- and turning the
+ * instruction into a nop would change what an executed null branch does.
+ *
+ * Only exactly 0 takes this path. Any other unknown direct target means the
+ * reachable set is missing a function entry (a size-0 or stripped symbol, or a
+ * branch into another function's middle), and that must stay a hard error so a
+ * real coverage gap is never hidden behind a runtime trap. A relocated null
+ * branch is already handled by emit_fixup_call; this predicate is only for the
+ * reloc-free spelling, which is why `fixup_none()` is part of the test. */
+bool is_null_direct_branch(Insn *ins)
+{
+    if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+        return 0;
+    if (ins->fixup != x64.machine.fixup_none())
+        return 0;
+    return ins->dst.kind == K_REL && ins->dst.disp == 0;
+}
+
+/* Emit the null branch's runtime path: dispatch the literal 0 to the frozen
+ * @__x64_call(i64, ptr) dispatcher, which traps with reason 4 when it runs.
+ * A direct call pushes the guest return address exactly like a call to a real
+ * entry -- the hardware push happens before the null target faults -- and
+ * closes its block with `unreachable` (the unknown arm never returns to the
+ * caller); a tail jump keeps the M2 call+return tail shape and pushes
+ * nothing, because a jmp has no call effect. */
+static void!error emit_null_branch(Lifter *l, u64 retaddr, bool tail)
+{
+    if (!tail)
+        try x64.machine.emit_call_push(l, retaddr);
+    try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
+    if (tail)
+        try x64.machine.line(l, "  ret void");
+    else
+        try x64.machine.line(l, "  unreachable");
+    return 0;
+}
+
+/* Guest target of an indirect call/jmp (m2-design.md 6.3). A K_MEM operand
+ * loads the 64-bit pointer from memory; the address of the slot itself is
+ * never the target. */
+static u32!error indirect_target(Lifter *l, Insn *ins)
+{
+    if (ins->dst.kind == K_REG)
+        return x64.machine.load_reg(l, ins->dst.reg, 8);
+    if (ins->dst.kind == K_MEM)
+        return x64.machine.operand_val(l, ins, &ins->dst);
+    return err(x64.machine.CFG,
+               diag.at_insn("internal: indirect branch has no operand", ins->addr, ins->raw));
+}
+
+/* ---- instruction emission ------------------------------------------------ */
+
+void!error emit_syscall(Lifter *l, Insn *ins)
+{
+    u32 nr = try x64.machine.load_reg(l, RAX, 8);
+    u32 a1 = try x64.machine.load_reg(l, RDI, 8);
+    u32 a2 = try x64.machine.load_reg(l, RSI, 8);
+    u32 a3 = try x64.machine.load_reg(l, RDX, 8);
+    u32 a4 = try x64.machine.load_reg(l, R10, 8);
+    u32 a5 = try x64.machine.load_reg(l, R8, 8);
+    u32 a6 = try x64.machine.load_reg(l, R9, 8);
+    u32 r = x64.machine.tnew(l);
+    /* One IR statement, so it is built with put() and closed by a bare
+     * x64.machine.line(l, "") call: line() always appends a newline, so
+     * splitting the statement would emit seven separate lines. %st goes first
+     * because arch_prctl is defined on the per-context FS/GS base and that
+     * base lives in the state, not in a runtime global. */
+    try ir.put(l->out, f"  {ir.ref_tmp(r)} = call i64 @__x64_syscall(ptr %st");
+    try ir.put(l->out, f", i64 {ir.ref_tmp(nr)}");
+    try ir.put(l->out, f", i64 {ir.ref_tmp(a1)}, i64 {ir.ref_tmp(a2)}, i64 {ir.ref_tmp(a3)}");
+    try ir.put(l->out, f", i64 {ir.ref_tmp(a4)}, i64 {ir.ref_tmp(a5)}, i64 {ir.ref_tmp(a6)})");
+    try x64.machine.line(l, "");
+    try x64.machine.store_reg(l, RAX, 8, r);
+}
+
+/* rdtsc: EDX:EAX = the 64-bit monotonic counter of docs/semantics.md 2.14.
+ *
+ * The runtime owns the counter (@__x64_rdtsc), so the value never comes from
+ * the host CPU: RDTSC on the *host* would leak the host's TSC and would not be
+ * comparable across hosts. Both destination registers are written with a
+ * 32-bit register write, which is exactly the architectural EDX:EAX split and
+ * clears the upper half of each GPR; no flag is touched. store_reg applies the
+ * 32-bit width policy (mask with 0xffffffff), so `t` stays i64 and the shift
+ * is an ordinary i64 lshr.
+ */
+void!error emit_rdtsc(Lifter *l)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(t)} = call i64 @__x64_rdtsc()");
+    try x64.machine.store_reg(l, RAX, 4, t);
+    u32 hi = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(hi)} = lshr i64 {ir.ref_tmp(t)}, 32");
+    try x64.machine.store_reg(l, RDX, 4, hi);
+}
+
+/* Materialise the @x64_store_addr width argument as an i64 SSA value. The
+ * frozen helper signature takes a temp rather than a literal, so every store
+ * path passes its real access width (8 for a 64-bit push, the operand size for
+ * narrower stores). */
+static u32!error store_width(Lifter *l, u64 width)
+{
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(t)} = add i64 0, {ir.ref_u64(width)}");
+    return t;
+}
+
+void!error emit_push(Lifter *l, Insn *ins)
+{
+    /* The pushed width is the operand size: 8 by default, 2 under 0x66 (rsp
+     * moves by 2 and only the low 16 bits of the register reach memory). */
+    u8 size = ins->dst.size;
+    u32 v = try x64.machine.load_reg(l, ins->dst.reg, size);
+    u32 sp = try x64.machine.load_reg(l, RSP, 8);
+    u32 ns = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ns)} = sub i64 {ir.ref_tmp(sp)}, {(int)size}");
+    try x64.machine.store_reg(l, RSP, 8, ns);
+    /* Every guest store goes through @x64_store_addr so the runtime can run the
+     * self-modifying-code check (m2-design.md 3.5 and 9.3). */
+    u32 w = try store_width(l, (u64)size);
+    u32 p = try x64.machine.emit_store_addr_call(l, ns, w);
+    u32 t = v;
+    if (size < 8) {
+        t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(t)} = trunc i64 {ir.ref_tmp(v)} to {ir.ref_ty(size)}");
+    }
+    try x64.machine.line(l, f"  store volatile {ir.ref_ty(size)} {ir.ref_tmp(t)},");
+    try x64.machine.line(l, f" ptr {ir.ref_tmp(p)}, align 1");
+}
+
+void!error emit_pop(Lifter *l, Insn *ins)
+{
+    /* The popped width is the operand size: 8 by default, 2 under 0x66. A
+     * 16-bit pop merges into the low 16 bits of the destination (store_reg's
+     * 8/16-bit write rule), so the upper 48 bits survive.
+     *
+     * `pop r/m` with a memory destination is the one form where the order of
+     * the two RSP effects matters: hardware loads the slot at the *old* RSP,
+     * increments RSP, and only then computes the destination's effective
+     * address. So `popq 8(%rsp)` writes old_rsp + 16, not old_rsp + 8 (pinned
+     * against the CPU by tests/fixtures/poprm.c). The emission below is that
+     * order literally: the load uses the pre-increment RSP, the state is
+     * updated, and the store re-derives the operand address from the guest
+     * state, i.e. from the post-increment RSP. */
+    u8 size = ins->dst.size;
+    u32 sp = try x64.machine.load_reg(l, RSP, 8);
+    u32 p = try x64.machine.checked_ptr(l, sp, (u64)size);
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(v)} = load volatile {ir.ref_ty(size)},");
+    try x64.machine.line(l, f" ptr {ir.ref_tmp(p)}, align 1");
+    u32 z = v;
+    if (size < 8) {
+        z = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(z)} = zext {ir.ref_ty(size)} {ir.ref_tmp(v)} to i64");
+    }
+    u32 ns = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, {(int)size}");
+    try x64.machine.store_reg(l, RSP, 8, ns);
+    if (ins->dst.kind == K_MEM) {
+        /* Committed above, so mem_addr reads the incremented RSP. */
+        try x64.machine.store_operand(l, ins, &ins->dst, z);
+        return 0;
+    }
+    try x64.machine.store_reg(l, ins->dst.reg, size, z);
+}
+

@@ -104,6 +104,8 @@ build_fixture() {
 build_fixture args.c args
 build_fixture rsp.c rsp
 build_fixture launch.c launch
+build_fixture auxv.c auxv
+build_fixture startup.c startup
 if [ "$FAILED" -ne 0 ]; then
     finish
 fi
@@ -117,6 +119,16 @@ if lock ./build/x64lang "$WORK/rsp" -o "$WORK/rsp.ll"; then
     ok "lifted the rsp fixture"
 else
     bad "x64lang failed on the rsp fixture"
+fi
+if lock ./build/x64lang "$WORK/auxv" -o "$WORK/auxv.ll"; then
+    ok "lifted the auxv fixture"
+else
+    bad "x64lang failed on the auxv fixture"
+fi
+if lock ./build/x64lang "$WORK/startup" -o "$WORK/startup.ll"; then
+    ok "lifted the startup fixture"
+else
+    bad "x64lang failed on the startup fixture"
 fi
 
 # ---------------------------------------------------------------------------
@@ -174,6 +186,10 @@ build_lifted args --native native
 build_lifted args "" wasm
 build_lifted rsp --native native
 build_lifted rsp "" wasm
+build_lifted auxv --native native
+build_lifted auxv "" wasm
+build_lifted startup --native native
+build_lifted startup "" wasm
 if [ "$FAILED" -ne 0 ]; then
     finish
 fi
@@ -381,21 +397,21 @@ else
     bad "the process-mode rsp probe failed"
 fi
 # argv=[prog alpha beta] + env=[FOO=bar] is docs/m3-design.md §2.4's worked
-# example, so the process rsp is pinned to its 0x7fffff80ff70.
-if [ "$(cat "$WORK/rsp-process.out" 2>/dev/null)" = "00007fffff80ff70" ]; then
-    ok "process rsp is 0x7fffff80ff70 (the §2.4 worked example)"
+# example, so the process rsp is pinned to its 0x7fffff80ff00.
+if [ "$(cat "$WORK/rsp-process.out" 2>/dev/null)" = "00007fffff80ff00" ]; then
+    ok "process rsp is 0x7fffff80ff00 (the §2.4 worked example)"
 else
-    bad "process rsp is $(cat "$WORK/rsp-process.out" 2>/dev/null), want 00007fffff80ff70"
+    bad "process rsp is $(cat "$WORK/rsp-process.out" 2>/dev/null), want 00007fffff80ff00"
 fi
 if build/m3-args/rsp.native >"$WORK/rsp-native.out" 2>"$WORK/rsp-native.err"; then
     ok "the lifted native rsp probe ran"
 else
     bad "the lifted native rsp probe failed"
 fi
-if [ "$(cat "$WORK/rsp-native.out" 2>/dev/null)" = "00007fffff80ff90" ]; then
-    ok "native fallback rsp is 0x7fffff80ff90 (argc=1, argv[0]=x64lang, no env)"
+if [ "$(cat "$WORK/rsp-native.out" 2>/dev/null)" = "00007fffff80ff20" ]; then
+    ok "native fallback rsp is 0x7fffff80ff20 (argc=1, argv[0]=x64lang, no env)"
 else
-    bad "native fallback rsp is $(cat "$WORK/rsp-native.out" 2>/dev/null), want 00007fffff80ff90"
+    bad "native fallback rsp is $(cat "$WORK/rsp-native.out" 2>/dev/null), want 00007fffff80ff20"
 fi
 if [ -s "$WORK/rsp-process.out" ]; then
     proc_rsp=$((0x$(cat "$WORK/rsp-process.out")))
@@ -406,6 +422,159 @@ if [ -s "$WORK/rsp-process.out" ]; then
     fi
 else
     bad "the process-mode rsp probe printed nothing"
+fi
+
+# ---------------------------------------------------------------------------
+# Leg auxv: AT_RANDOM (x86-64 auxv type 25). The vector must carry a non-null
+# pointer to 16 readable bytes that stay stable inside one process and overlap
+# neither argv/env nor the auxv vector. tests/fixtures/m3/auxv.c prints four
+# fixed lines, so the gcc reference, the lifted native build and the lifted
+# wasm build must all produce the same bytes.
+# ---------------------------------------------------------------------------
+say "leg auxv: AT_RANDOM is present, readable and stable"
+cat >"$WORK/auxv.expected" <<'AUXV_EXPECTED_EOF'
+at_random=present
+at_random_readable=16
+at_random_stable=yes
+at_random_disjoint=yes
+AUXV_EXPECTED_EOF
+if build/m3-args/launch empty build/m3-args/auxv x64lang \
+        >"$WORK/gcc-auxv.out" 2>"$WORK/gcc-auxv.err"; then
+    ok "gcc reference ran the auxv probe with argv=[x64lang] and an empty environment"
+else
+    bad "the gcc auxv reference failed"
+fi
+if cmp -s "$WORK/auxv.expected" "$WORK/gcc-auxv.out"; then
+    ok "gcc AT_RANDOM: present, 16 readable bytes, stable and disjoint"
+else
+    bad "gcc AT_RANDOM output is not the documented four lines"
+    cat "$WORK/gcc-auxv.out"
+fi
+if build/m3-args/auxv.native >"$WORK/auxv-native.out" 2>"$WORK/auxv-native.err"; then
+    ok "the lifted native auxv probe ran"
+else
+    bad "the lifted native auxv probe failed"
+fi
+if cmp -s "$WORK/auxv.expected" "$WORK/auxv-native.out"; then
+    ok "lifted native AT_RANDOM: present, 16 readable bytes, stable and disjoint"
+else
+    bad "lifted native AT_RANDOM output is not the documented four lines"
+    cat "$WORK/auxv-native.out"
+fi
+if run_case "$WORK/auxv.wasm" process "$WORK/stdin-empty.txt" auxv-process; then
+    ok "createRuntime({ wasm, argv, env }) ran auxv.wasm"
+else
+    cat "$WORK/auxv-process.log"
+    bad "the process-mode wasm auxv run failed"
+fi
+if [ "$(cat "$WORK/auxv-process.exit" 2>/dev/null)" = "exit=0" ]; then
+    ok "the process-mode wasm auxv run exited 0"
+else
+    bad "the process-mode wasm auxv run reported $(cat "$WORK/auxv-process.exit" 2>/dev/null)"
+fi
+if cmp -s "$WORK/auxv.expected" "$WORK/auxv-process.out"; then
+    ok "lifted wasm AT_RANDOM: present, 16 readable bytes, stable and disjoint"
+else
+    bad "lifted wasm AT_RANDOM output is not the documented four lines"
+    cat "$WORK/auxv-process.out"
+fi
+if [ -s "$WORK/auxv-process.err" ]; then
+    bad "the process-mode wasm auxv run wrote to stderr: $(cat "$WORK/auxv-process.err")"
+else
+    ok "the process-mode wasm auxv run wrote nothing to stderr"
+fi
+
+# ---------------------------------------------------------------------------
+# Leg startup: the complete Linux initial stack and the image auxv entries.
+# The fixture validates the whole layout from inside the guest and compares
+# AT_PHDR/AT_PHENT/AT_PHNUM/AT_ENTRY with the ELF header; the shell repeats
+# the address cross-check against readelf so a wrong constant in the fixture
+# cannot validate itself.
+# ---------------------------------------------------------------------------
+say "leg startup: AT_PHDR/AT_PHNUM/AT_ENTRY match the ELF and the stack layout is complete"
+readelf_field() {
+    LC_ALL=C readelf -h "$WORK/startup" | sed -n "s/.*$1: *//p"
+}
+elf_entry=$(readelf_field "Entry point address")
+elf_phnum=$(readelf_field "Number of program headers")
+elf_phent=$(readelf_field "Size of program headers" | awk '{print $1}')
+elf_phoff=$(readelf_field "Start of program headers" | awk '{print $1}')
+elf_load=$(LC_ALL=C readelf -l "$WORK/startup" | awk '$1 == "LOAD" { print $3; exit }')
+elf_phdr=$(printf '0x%016x' $((elf_load + elf_phoff)))
+elf_entry=$(printf '0x%016x' "$((elf_entry))")
+
+startup_expected() { # $1 = argc, $2 = argv[0]
+    cat <<EOF
+argc=$1
+argv0=$2
+at_phdr=$elf_phdr
+at_phnum=$elf_phnum
+at_phent=$elf_phent
+at_base=0
+at_entry=$elf_entry
+layout=ok
+EOF
+}
+
+startup_expected 1 x64lang >"$WORK/startup-native.expected"
+startup_expected 3 prog >"$WORK/startup-process.expected"
+
+if build/m3-args/launch empty build/m3-args/startup x64lang \
+        >"$WORK/gcc-startup-native.out" 2>"$WORK/gcc-startup-native.err"; then
+    ok "gcc reference ran the startup probe with argv=[x64lang] and an empty environment"
+else
+    bad "the gcc startup reference failed"
+fi
+if cmp -s "$WORK/startup-native.expected" "$WORK/gcc-startup-native.out"; then
+    ok "gcc startup values match readelf and the full layout"
+else
+    bad "gcc startup output does not match readelf"
+    cat "$WORK/gcc-startup-native.out"
+fi
+if build/m3-args/startup.native >"$WORK/startup-native.out" 2>"$WORK/startup-native.err"; then
+    ok "the lifted native startup probe ran"
+else
+    bad "the lifted native startup probe failed"
+fi
+if cmp -s "$WORK/startup-native.expected" "$WORK/startup-native.out"; then
+    ok "lifted native startup values match readelf and the full layout"
+else
+    bad "lifted native startup output does not match readelf"
+    cat "$WORK/startup-native.out"
+fi
+
+if build/m3-args/launch foo build/m3-args/startup prog alpha beta \
+        >"$WORK/gcc-startup-process.out" 2>"$WORK/gcc-startup-process.err"; then
+    ok "gcc reference ran the startup probe with argv=[prog alpha beta] and env=[FOO=bar]"
+else
+    bad "the gcc process startup reference failed"
+fi
+if run_case "$WORK/startup.wasm" process "$WORK/stdin-empty.txt" startup-process; then
+    ok "createRuntime({ wasm, argv, env }) ran startup.wasm"
+else
+    cat "$WORK/startup-process.log"
+    bad "the process-mode startup wasm run failed"
+fi
+if [ "$(cat "$WORK/startup-process.exit" 2>/dev/null)" = "exit=0" ]; then
+    ok "the process-mode startup wasm run exited 0"
+else
+    bad "the process-mode startup wasm run reported $(cat "$WORK/startup-process.exit" 2>/dev/null)"
+fi
+if cmp -s "$WORK/startup-process.expected" "$WORK/startup-process.out"; then
+    ok "lifted wasm startup values match readelf and the full layout"
+else
+    bad "lifted wasm startup output does not match readelf"
+    cat "$WORK/startup-process.out"
+fi
+if cmp -s "$WORK/gcc-startup-process.out" "$WORK/startup-process.out"; then
+    ok "lifted wasm startup output is byte-for-byte the gcc process output"
+else
+    bad "lifted wasm startup output differs from the gcc process output"
+fi
+if [ -s "$WORK/startup-process.err" ]; then
+    bad "the process-mode startup wasm run wrote to stderr: $(cat "$WORK/startup-process.err")"
+else
+    ok "the process-mode startup wasm run wrote nothing to stderr"
 fi
 
 # ---------------------------------------------------------------------------

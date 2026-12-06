@@ -1,0 +1,258 @@
+/* src/x64/lift/export.c6 -- part of x64.lift: export table (m2-design.md 4.5), was src/x64/lift.c6:1539-1685. */
+module x64.lift;
+
+/* ---- export table (m2-design.md 4.5) ------------------------------------- */
+
+static int cmp_export(const void *pa, const void *pb)
+{
+    const ExportSym *a = (const ExportSym *)pa;
+    const ExportSym *b = (const ExportSym *)pb;
+    int c = strcmp(a->name, b->name);
+    if (c != 0)
+        return c;
+    if (a->mod < b->mod)
+        return -1;
+    if (a->mod > b->mod)
+        return 1;
+    return 0;
+}
+
+static u32!error lf_count_exports(Prog *p)
+{
+    u32 total = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->ndynsym) {
+            Symbol *s = &e->dynsyms[i];
+            bool kind = s->type == (u8)LF_STT_FUNC || s->type == (u8)LF_STT_OBJECT;
+            if (s->name != 0 && kind && s->shndx != (u16)LF_SHN_UNDEF
+                && (s->bind == (u8)LF_STB_GLOBAL || s->bind == (u8)LF_STB_WEAK)
+                && lf_vis(e, i) == (u8)LF_STV_DEFAULT)
+                total++;
+            i++;
+        }
+        mid++;
+    }
+    if (total > (u32)EXPORT_MAX)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more exported symbols than EXPORT_MAX"));
+    return total;
+}
+
+static void!error lf_collect_exports(Prog *p)
+{
+    u32 total = try lf_count_exports(p);
+    p->nexports = total;
+    if (total == 0)
+        return 0;
+    p->exports = calloc(total, sizeof(ExportSym));
+    if (p->exports == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the export table"));
+    u32 n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        Elf *e = m->elf;
+        u32 i = 0;
+        while (i < e->ndynsym) {
+            Symbol *s = &e->dynsyms[i];
+            bool kind = s->type == (u8)LF_STT_FUNC || s->type == (u8)LF_STT_OBJECT;
+            if (s->name != 0 && kind && s->shndx != (u16)LF_SHN_UNDEF
+                && (s->bind == (u8)LF_STB_GLOBAL || s->bind == (u8)LF_STB_WEAK)
+                && lf_vis(e, i) == (u8)LF_STV_DEFAULT) {
+                ExportSym *x = &p->exports[n];
+                x->name = s->name;
+                if (s->shndx == (u16)LF_SHN_ABS)
+                    x->addr = s->value;
+                else
+                    x->addr = lf_abs(m, s->value);
+                x->mod = m->id;
+                x->kind = s->type == (u8)LF_STT_FUNC ? (u8)LF_KIND_FUNC
+                                                     : (u8)LF_KIND_OBJECT;
+                n++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    if (n > 1)
+        qsort(p->exports, n, sizeof(ExportSym), cmp_export);
+    return 0;
+}
+
+/* ---- dispatcher cases ---------------------------------------------------- */
+
+static int cmp_disp(const void *pa, const void *pb)
+{
+    const DispCase *a = (const DispCase *)pa;
+    const DispCase *b = (const DispCase *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    return 0;
+}
+
+/* Raw leader records sort by address, then by owning function: the record list
+ * is built module by module and function by function, and the owning function
+ * tables are sorted by address (lf_finish_funcs), so the first row of an equal
+ * address is the outermost function -- the containing symbol, not one of its
+ * mid-function fragments. That is the copy whose block graph is the whole
+ * symbol, and it is the one the dispatcher should call. */
+static int cmp_block(const void *pa, const void *pb)
+{
+    const BlockCase *a = (const BlockCase *)pa;
+    const BlockCase *b = (const BlockCase *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    if (a->fn_addr < b->fn_addr)
+        return -1;
+    if (a->fn_addr > b->fn_addr)
+        return 1;
+    if (a->mod < b->mod)
+        return -1;
+    if (a->mod > b->mod)
+        return 1;
+    return 0;
+}
+
+static void!error lf_build_dispatch(Prog *p)
+{
+    /* One case per lifted function, one per recorded block-level entry (an
+     * indirect target may be any basic block of any lifted function), one per
+     * IFUNC PLT stub address (a function pointer can hold it), plus the at
+     * most four runtime trampolines. lf_add_func bounded total_funcs by
+     * LF_MAX_FUNCS_TOTAL and lf_record_block_case bounded p->nblocks by
+     * LF_MAX_BLOCK_ENTRIES, so the sum is the exact upper bound. */
+    u32 cap = p->total_funcs + 4 + p->nblocks + p->nplt;
+    p->disp = calloc(cap, sizeof(DispCase));
+    if (p->disp == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the dispatcher"));
+    u32 n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            Func *f = &m->funcs[fi];
+            /* A --lift-all skip has no lifted body and no block records; the
+             * dispatcher must not claim it, exactly like a pointer to an
+             * implementation the reachable set never lifted. */
+            if (f->skip) {
+                fi++;
+                continue;
+            }
+            DispCase *c = &p->disp[n];
+            c->addr = f->addr;
+            c->rt = 0;
+            c->block = 0;
+            c->ord = 0;
+            c->fn_addr = 0;
+            x64.machine.func_ir_name(c->name, MAX_NAME, m->id, p->nmod,
+                                     f->addr, f->name);
+            n++;
+            fi++;
+        }
+        mid++;
+    }
+    u32 rt = 0;
+    while (rt < 4) {
+        if (p->rt_used[rt]) {
+            DispCase *c = &p->disp[n];
+            c->addr = lf_rt_addr(rt);
+            c->rt = 1;
+            c->block = 0;
+            c->ord = rt;
+            c->fn_addr = 0;
+            snprintf(c->name, MAX_NAME, "__x64_rt_%s", LF_RT_NAMES[rt]);
+            n++;
+        }
+        rt++;
+    }
+    u32 ai = 0;
+    while (ai < p->nplt) {
+        /* A symbol (or a deliberately lifted entry) can already own the stub
+         * address in unusual images; never create a duplicate dispatcher row. */
+        bool taken = 0;
+        u32 k = 0;
+        while (k < n) {
+            if (p->disp[k].addr == p->plt_aliases[ai].stub) {
+                taken = 1;
+                break;
+            }
+            k++;
+        }
+        if (taken) {
+            ai++;
+            continue;
+        }
+        DispCase *c = &p->disp[n];
+        c->addr = p->plt_aliases[ai].stub;
+        c->rt = 0;
+        c->block = 0;
+        c->ord = 0;
+        c->fn_addr = 0;
+        lf_plt_alias_name(c->name, MAX_NAME, c->addr);
+        n++;
+        ai++;
+    }
+    if (p->nblocks != 0)
+        qsort(p->blocks, p->nblocks, sizeof(BlockCase), cmp_block);
+    u32 bi = 0;
+    while (bi < p->nblocks) {
+        u64 addr = p->blocks[bi].addr;
+        u32 mod = p->blocks[bi].mod;
+        u64 fn_addr = p->blocks[bi].fn_addr;
+        /* Equal addresses from nested fragments collapse to the outermost
+         * owner, the first row of the sorted run. */
+        bi++;
+        while (bi < p->nblocks && p->blocks[bi].addr == addr)
+            bi++;
+        /* A lifted function entry (or a runtime trampoline) already owns its
+         * exact address; a block case there would be a duplicate. */
+        bool taken = 0;
+        u32 k = 0;
+        while (k < n) {
+            if (p->disp[k].addr == addr) {
+                taken = 1;
+                break;
+            }
+            k++;
+        }
+        if (taken)
+            continue;
+        Func *f = lf_func_in(p, mod, fn_addr);
+        if (f == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "internal: block entry 0x%016llx has no lifted function "
+                     "0x%016llx", addr, fn_addr);
+            return err(x64.machine.DISPATCH, lf_msg);
+        }
+        DispCase *c = &p->disp[n];
+        c->addr = addr;
+        c->rt = 0;
+        c->block = 1;
+        c->ord = 0;
+        c->fn_addr = fn_addr;
+        x64.machine.func_ir_name(c->name, MAX_NAME, mod, p->nmod, fn_addr, f->name);
+        n++;
+    }
+    p->ndisp = n;
+    if (n > 1)
+        qsort(p->disp, n, sizeof(DispCase), cmp_disp);
+    u32 i = 1;
+    while (i < n) {
+        if (p->disp[i - 1].addr == p->disp[i].addr) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "two dispatcher cases claim 0x%016llx", p->disp[i].addr);
+            return err(x64.machine.DISPATCH, lf_msg);
+        }
+        i++;
+    }
+    return 0;
+}
+

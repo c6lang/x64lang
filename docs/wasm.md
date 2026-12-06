@@ -74,9 +74,9 @@ const char *x64_diag_fn_name[];
 
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
-| image（模块 0） | `ET_EXEC` 基址或 `0x10000000` | `image_size` ≤ 8 MiB | 主程序 |
-| module（id 1..n） | `0x10000000 + id * 0x01000000` | `image_size` ≤ 8 MiB | DSO |
-| stack | `0x7fffff800000` | 64 KiB | guest `rsp` |
+| image（模块 0） | `ET_EXEC` 基址或 `0x10000000` | `image_size` ≤ 16 MiB | 主程序 |
+| module（id 1..n） | `0x10000000 + id * 0x01000000` | `image_size` ≤ 16 MiB | DSO |
+| stack | `0x7fffff010000` | 8 MiB | guest `rsp` |
 | heap | `0x4000000` | 4 MiB | `brk` |
 | mmap | `0x5000000` | 16 MiB | 匿名映射 bump 分配 |
 | rt | `0x6000000` | 64 KiB | `dlerror` 缓冲、trampoline 地址 |
@@ -165,6 +165,7 @@ rsp -> argc (8)
        AT_PAGESZ=4096 (8,8)
        AT_CLKTCK=100  (8,8)
        AT_SECURE=0    (8,8)
+       AT_RANDOM=0x06002100 (8,8)   ; rt 窗口里 16 个可读字节
        AT_NULL=0      (8,8)
        字符串区（argv/env 的 UTF-8 字节 + NUL）
 ```
@@ -223,7 +224,7 @@ struct X64TrapRecord {
 
 | kind | `where` | `addr` | `value` | `bytes` |
 | --- | --- | --- | --- | --- |
-| 1 trap | trap 地址 | 0 | reason 1..4 | 从 `where` 读 ≤16 |
+| 1 trap | trap 地址 | 0 | reason 1..5 | 从 `where` 读 ≤16 |
 | 2 bad_addr | fault 地址 | fault 地址 | width | 空（地址可能无效） |
 | 3 smc | 发起写的指令 | 被写地址 | width | 从 `where` 读 ≤16 |
 
@@ -247,13 +248,16 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
 
 查找：二分最大的 `addr[i] <= where`；若 `where < addr[i] + size[i]` 命中，
 `where == addr[i] + size[i]` 也命中（“掉出函数末尾”的 trap）。表上限
-`MAX_FUNCS_TOTAL = 512`，四条表总大小 < 32 KiB。旧 IR 没有表时 weak 地址为
+`MAX_FUNCS_TOTAL = 65536`（表按实际提升函数数分配：`addr`/`size` 各 8 字节、
+`name` 4 字节 wasm32 指针，再加每条名字字符串；上限时总量在几 MiB 量级，
+仍小于 `IMAGE_MAX`）。旧 IR 没有表时 weak 地址为
 0，查找返回空，不崩溃。
 
 ## 3. 系统调用
 
-`long long __x64_syscall(nr, a1..a6)` 按 Linux x86-64 ABI 返回：成功是结果，
-失败是 `-errno`。M3 不新增 syscall。已实现：
+`long long __x64_syscall(void *st, long long nr, long long a1..a6)` 的第一个
+参数是本次执行的 `%x64.state`（FS/GS 基址就在里面，运行时没有全局状态），
+其余按 Linux x86-64 ABI 返回：成功是结果，失败是 `-errno`。已实现：
 
 | nr | 名称 | 参数 | 行为 |
 | --- | --- | --- | --- |
@@ -261,11 +265,13 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
 | 1 | `write` | `fd, buf, count` | 同上 |
 | 3 | `close` | `fd` | fd 交给宿主；Node/Worker 只维护 0/1/2 的开关状态，重复 close 为 `-EBADF` |
 | 9 | `mmap` | `addr, len, prot, flags, fd, off` | 仅 `MAP_PRIVATE|MAP_ANONYMOUS`，见 §4 |
+| 10 | `mprotect` | `addr, len, prot` | 只校验参数；合法调用是文档化的 no-op（没有 MMU），见下 |
 | 11 | `munmap` | `addr, len` | 仅整段释放，见 §4 |
 | 12 | `brk` | `addr` | 当前 break 从 `x64_heap_base` 起；`brk(0)` 返回当前值；区间外返回旧值 |
 | 20 | `writev` | `fd, iov, count` | 每项 16 字节 `{ u64 base, u64 len }`，`count <= 1024`；零长度项跳过 |
 | 39 | `getpid` | — | wasm 恒为 1；native 为真实 pid |
 | 60 | `exit` | `status` | 调宿主 exit，绝不返回；状态取低 8 位 |
+| 158 | `arch_prctl` | `code, addr` | 只支持 `ARCH_SET_FS`/`ARCH_SET_GS`/`ARCH_GET_FS`/`ARCH_GET_GS`；基址存在本 state 里，越界基址 `-EPERM`，GET 指针越界 `-EFAULT`，其它 code `-EINVAL` |
 | 228 | `clock_gettime` | `clk, ts` | guest `timespec` 为 16 字节 `{ i64 sec, i64 nsec }`；仅时钟 0/1 |
 | 231 | `exit_group` | `status` | 同 `exit` |
 
@@ -280,6 +286,13 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
   写出（与真实 `writev` 的部分写一致）；短写返回已接受的字节数。
 - **brk**：只允许 `[heap_base, heap_base + heap_size]`（含尾地址）；越界不是错误，
   按 Linux 返回旧 break。break 由运行时自己记，初始值来自 `x64_heap_base`。
+- **mprotect**：`addr` 非 4 KiB 对齐、`len < 0`、`addr + len` 回绕 64 位、
+  `prot` 含 `0x03000007`（`PROT_READ|PROT_WRITE|PROT_EXEC|PROT_GROWSDOWN|
+  PROT_GROWSUP`）之外的位（含高 32 位非零）→ `-EINVAL`；`len == 0` 返回 0。
+  合法调用返回 0，但**不实施保护**：guest 窗口只是宿主缓冲区，运行时没有
+  MMU，也不调用宿主 `mprotect(2)`；`PROT_SEM`(0x8) 不接受。Linux 6.12 对
+  `addr + len` 回绕的区间可能返回 `-ENOMEM`，本模型按契约返回 `-EINVAL`
+  （native 夹具对该条记录使用文档值，测试保留原始内核结果作对照）。
 - **clock_gettime**：只支持 `CLOCK_REALTIME`(0) 与 `CLOCK_MONOTONIC`(1)，其它时钟
   返回 `-EINVAL`（两个宿主实现一致，避免 native/wasm 差分漂移）。
 - **退出码**：运行时就做 `status & 0xff`，与 POSIX `wait(2)` 保留的 8 位一致。
@@ -495,17 +508,19 @@ x64lang: self-modifying code at 0x<16hex>: write to 0x<16hex> width <n>
 - `__x64_bad_addr(addr, width)`：地址固定 16 位小写十六进制（`0x` + 16 位），
   再带访问宽度；写 fd 2 后以 134 退出。
 - `__x64_trap(where, reason)`：reason 1 = 走出已提升函数末尾，2 = 除零/商溢出，
-  3 = 未定义指令，4 = 未知控制流目标；消息里同时有数字和文字，退出码 132。
-  M1 只发 1/2/3；M2 的 `@__x64_call` dispatcher 会发 reason 4（没有解释器
-  回退，未知间接目标一律 trap）。
+  3 = 未定义指令，4 = 未知控制流目标，5 = 特权指令；消息里同时有数字和文字，
+  退出码 132。M1 只发 1/2/3；M2 的 `@__x64_call` dispatcher 会发 reason 4（没有
+  解释器回退，未知间接目标一律 trap）；M5 起 `hlt` 发 reason 5——ring 3 的
+  `hlt` 是 `#GP`（Linux 投递 SIGSEGV），所以不复用 reason 3 的 `#UD`，也不是
+  `nop`。
 - `__x64_smc(where, addr, width)`：客户机写已提升的可执行字节时打印
   `x64lang: self-modifying code at 0x<insn>: write to 0x<addr> width N` 后退出
   132。它**不会**重提升代码或打补丁；数据驱动的派发（改函数指针/GOT）
   仍然生效。上面第三条实际是一行，这里折行只为排版。
 - 三条诊断都只写 fd 2；fd 2 也写不出去时仍然以对应状态退出。M3 **不**在
   stderr 追加字节/符号行：结构化字段只走 `x64_last_trap` 记录与 JS 对象，
-  否则 M1/M2 的逐字节 `cmp` 腿会红。提升期错误（badop、TLS/IFUNC/
-  `DT_RELR`、未定义符号等）由 CLI 打印 `x64lang: ...` 并退出 1，不写 `.ll`。
+  否则 M1/M2 的逐字节 `cmp` 腿会红。提升期错误（badop、TLS/`DT_RELR`、
+  未定义符号等）由 CLI 打印 `x64lang: ...` 并退出 1，不写 `.ll`。
 
 ### 6.2 JS 错误面板
 
@@ -531,7 +546,7 @@ badcall（reason 4）没有字节/符号时显示 `(unavailable)`/`(none)`；smc
 | --- | --- | --- |
 | guest `exit`/`exit_group(n)` | `n & 0xff` | 运行时已做低 8 位 |
 | `_start` 正常返回 | `rax & 0xff` | 与 M1/M2 一致 |
-| `@__x64_trap` reason 1..4 | 132 | 128 + SIGILL(4) 的约定值 |
+| `@__x64_trap` reason 1..5 | 132 | 128 + SIGILL(4) 的约定值 |
 | `@__x64_smc` | 132 | 与 trap 同族 |
 | `@__x64_bad_addr` | 134 | 128 + SIGABRT(6) 的约定值 |
 | wasm `RuntimeError` | 134 | 引擎 trap，非 guest 语义 |
@@ -587,6 +602,18 @@ sha256sum <output.wasm> > <output.wasm>.sha256
 - `memcpy`/`memset` 的 size 类型用 `unsigned long`（native 为 64 位，等价于
   `unsigned long long`；wasm32 的 size_t 是 32 位，LLVM 把 i64 memcpy 内在函数
   降成 libcall 时按 32 位传长度，写死 64 位反而会签名不匹配）。
+- `__multi3`：客户机的 `mulq` 在 IR 里是 LLVM `i128` 乘法，wasm32 没有 128 位
+  乘法，clang 会把它降成 compiler-rt 的 `__multi3`。链接是 `-nostdlib`，而本机
+  clang 只带 x86-64/i386 的 `libclang_rt.builtins`，没有
+  `libclang_rt.builtins-wasm32.a` 可供 `-rtlib=compiler-rt` 使用；若放任不管，
+  `-Wl,--allow-undefined` 会把它变成 `env` import，实例化直接失败：
+  `Import #0 "env" "__multi3": function import requires a callable`。因此
+  runtime 自带 compiler-rt `lib/builtins/multi3.c` 的真实算法
+  （`wasm/x64_runtime.c`：纯 64 位无符号运算，不伪造、不截断，`__int128` 只出现
+  在函数签名里）。这是提升模型唯一会请求的 128 位 libcall：guest 的 128 位除法
+  由 `src/x64/lower/m1.c6` 的 i64 循环降级（不发 `udiv i128`），shld/shrd 也由
+  i64 移位拼成；`tests/run.sh` 的 i128 夹具在 wasm `-O0` 下验证乘法结果并断言
+  import 只有十个宿主服务。
 
 **兼容性**：本 runtime 对应 M1/M2/M3 的两参数地址模型（`x64_addr(i64,i64)`、
 `x64_check_range`、8 个布局常量）；M2 追加模块元数据/导出表（weak 声明）、
@@ -662,7 +689,7 @@ done
 - `tests/wasm_runtime.sh`：覆盖 write / read（注入 stdin 回显）/ writev（含零长度
   项）/ close（含二次 close 的 `-EBADF`）/ brk / mmap+munmap / clock_gettime /
   getpid / exit / exit_group / `exit(300)` 的低 8 位；`__x64_bad_addr` 与 trap
-  reason 1..4；六个 M1 import 名字与类型、双构建 sha256、Node `Writable` 与
+  reason 1..5；六个 M1 import 名字与类型、双构建 sha256、Node `Writable` 与
   字节 sink 两种宿主；native 与 wasm32 的 stdout/stderr 逐字节一致。
 - `tests/m2_runtime.sh`：用带 M2 模块元数据的 mock 模块覆盖 `dlopen`（SONAME/
   basename、重复句柄、`dlopen(NULL)`）、引用计数与 0→1 构造器、未知库/非法
@@ -685,13 +712,15 @@ done
 
 ## 11. M1/M2/M3 已知限制
 
-- guest 能拿到 argv/env（M3），但**只有** Linux 初始栈和四个固定 auxv 项
-  （`AT_PAGESZ`/`AT_CLKTCK`/`AT_SECURE`/`AT_NULL`）；没有 `execve`/
-  `getauxval`/`/proc/self/cmdline`。
+- guest 能拿到 argv/env（M3）和 Linux 初始栈；auxv 有
+  `AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_PAGESZ`/`AT_BASE`/`AT_ENTRY`/
+  `AT_CLKTCK`/`AT_SECURE`/`AT_RANDOM`/`AT_EXECFN`/`AT_NULL`；
+  `AT_RANDOM` 指向 rt 窗口里的 16 个确定性字节（不是密码学随机数）；
+  没有 `execve`/`getauxval`/`/proc/self/cmdline`。
 - 只有 fd 0/1/2；没有 open/stat/socket 等文件与网络系统调用，未实现编号返回
   `-ENOSYS`。
-- 没有线程、信号、`fork`/`exec`，也没有 TLS/IFUNC/`DT_RELR`（后三者是提升期
-  硬错误）。Node 的 SIGINT/SIGTERM 不会变成 guest 退出码。
+- 没有线程、信号、`fork`/`exec`，也没有 TLS/`DT_RELR`（两者是提升期硬错误）；
+  `R_X86_64_IRELATIVE` 槽在入口前由客户机 resolver 填好，不依赖宿主。Node 的 SIGINT/SIGTERM 不会变成 guest 退出码。
 - **自修改代码只诊断，不重提升**：客户机 store 走 `@x64_store_addr`，写
   已提升的可执行字节时调 `@__x64_smc` 并退出 132；没有 JIT、checkpoint/resume
   或解释器回退。未知间接目标是 reason 4 + 132。
@@ -699,10 +728,11 @@ done
   不支持；绑定是立即绑定，没有惰性绑定/PLT 提升；`dlclose` 不卸载、不跑 fini、
   不重置数据（NODELETE）。
 - 输出是**一个 LLVM 模块**，不是每个 DSO 一个 `.ll`；wasm32 无通用 64 位地址
-  空间，窗口总量约 148 MiB（16 × 8 MiB 模块 + stack/heap/mmap/rt）。
+  空间，窗口总量约 276 MiB（16 × 16 MiB 模块 + stack/heap/mmap/rt）。
 - Node 侧 stdin 用同步 `readSync`，输出不处理背压（写入即视为接受）；
   `maxOutputBytes` 是唯一硬闸。Worker 侧 stdin 必须预注入，不能在运行中追加。
-- mmap 是纯 bump 分配器，`prot` 只校验不执行，`munmap` 只释放整段且空间不复用。
+- mmap 是纯 bump 分配器，`prot` 只校验不执行，`munmap` 只释放整段且空间不复用；
+  `mprotect` 同样只校验参数并返回 0（文档化的 no-op，保护不生效）。
 - 时区/单调时钟精度取决于宿主（`Date.now` 毫秒、`performance.now` 微秒级）。
 - **浏览器 Cache API 未实现**：Node 的 `cacheDir` 是显式、Node-only 的 wasm
   产物缓存；浏览器只有进程内 `Map`，字节/`Module` 输入永远 `cache='off'`。

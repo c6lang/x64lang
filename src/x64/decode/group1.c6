@@ -1,0 +1,116 @@
+/* src/x64/decode/group1.c6 -- part of x64.decode: the complete group-1 r/m, r / r, r/m byte map, was src/x64/decode.c6:6984-7096. */
+module x64.decode;
+
+/* ---- the complete group-1 r/m, r / r, r/m byte map ----------------------- */
+
+/* Eight families times two directions times four width classes is the whole
+ * 32-byte block 0x00..0x3b. Every member must decode with the r/m operand in
+ * memory when mod!=3, the size bit choosing byte vs operand size, and bit 1
+ * choosing the direction: 0x19 is `sbb r/m, r`, the encoding the uya-agent
+ * lift stopped at, and 0x1b is its register-destination mirror. */
+test "group-1 的 32 个单字节 ALU 编码：8 个操作、两个方向、4 种宽度" {
+    int want_mnem[8] = {(int)x64.decode.M_ADD, (int)x64.decode.M_OR,
+                        (int)x64.decode.M_ADC, (int)x64.decode.M_SBB,
+                        (int)x64.decode.M_AND, (int)x64.decode.M_SUB,
+                        (int)x64.decode.M_XOR, (int)x64.decode.M_CMP};
+    u8 pfx[4] = {0x00, 0x66, 0x00, 0x48};
+    u8 wide[4] = {0, 1, 1, 1};
+    u8 want_size[4] = {1, 2, 4, 8};
+    u32 f = 0;
+    while (f < 8) {
+        u32 d = 0;
+        while (d < 2) {
+            u32 wc = 0;
+            while (wc < 4) {
+                u8 code[4] = {pfx[wc], 0, 0, 0};
+                u32 len = 0;
+                if (pfx[wc] != 0) {
+                    code[0] = pfx[wc];
+                    code[1] = (u8)(f * 8 + (wide[wc] ? 1 : 0) + (d ? 2 : 0));
+                    code[2] = 0xc8;              /* mod=3 reg=1 rcx, rm=0 rax */
+                    len = 3;
+                } else {
+                    code[0] = (u8)(f * 8 + (wide[wc] ? 1 : 0) + (d ? 2 : 0));
+                    code[1] = 0xc8;
+                    len = 2;
+                }
+                u8[:] view = {code, len};
+                Insn ins = {0};
+                decode(view, 0, 0x401940 + (f * 16 + d * 4 + wc) * 4, &ins) catch ex {
+                    return err(1, "every group-1 byte-map member must decode");
+                };
+                if (ins.mnem != want_mnem[f])
+                    return err(2, "the family (op & 0xfc) must select add/or/adc/sbb/and/sub/xor/cmp");
+                if (ins.dst.size != want_size[wc] || ins.src.size != want_size[wc])
+                    return err(4, "the operand size must follow 0x66/REX.W, byte forms stay 1");
+                if (ins.len != len)
+                    return err(5, "the instruction must consume exactly its bytes");
+                if (d == 0) {
+                    /* base+0/base+1 write the r/m operand. */
+                    if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != RAX)
+                        return err(6, "base+0/base+1 put the destination in r/m");
+                    if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RCX)
+                        return err(7, "base+0/base+1 take the source from ModRM.reg");
+                } else {
+                    /* base+2/base+3 are the register-destination mirror. */
+                    if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != RCX)
+                        return err(8, "base+2/base+3 put the destination in ModRM.reg");
+                    if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RAX)
+                        return err(9, "base+2/base+3 take the source from r/m");
+                }
+                if (ins.locked != 0)
+                    return err(10, "no unprefixed form carries lock");
+                wc++;
+            }
+            d++;
+        }
+        f++;
+    }
+    /* The exact bytes the --lift-all walk stopped at: 4d 19 = sbb %r9,%r8.
+     * REX.W sets the width, REX.R extends the source and REX.B the r/m
+     * destination. */
+    u8 sbb[3] = {0x4d, 0x19, 0xc8};
+    u8[:] sview = {sbb, 3};
+    Insn sins = {0};
+    decode(sview, 0, 0x401a00, &sins) catch ex {
+        return err(11, "4d 19 c8 (sbb %r9,%r8) must decode");
+    };
+    if (sins.mnem != (int)x64.decode.M_SBB || sins.dst.size != 8)
+        return err(12, "4d 19 c8 is a 64-bit sbb");
+    if (sins.dst.kind != (int)x64.decode.K_REG || sins.dst.reg != R8)
+        return err(13, "REX.B must extend the r/m destination to r8");
+    if (sins.src.kind != (int)x64.decode.K_REG || sins.src.reg != R9)
+        return err(14, "REX.R must extend the ModRM.reg source to r9");
+    /* The memory-destination form of the same opcode with FS: the segment
+     * override lands on the r/m operand, REX.B extends its base register and
+     * REX.R the ModRM.reg source. */
+    u8 smem[5] = {0x64, 0x4d, 0x19, 0x48, 0x20};
+    u8[:] smview = {smem, 5};
+    Insn mins = {0};
+    decode(smview, 0, 0x401a04, &mins) catch ex {
+        return err(15, "64 4d 19 48 20 (sbb %fs:0x20(%r8),%r9) must decode");
+    };
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.size != 8
+        || mins.dst.disp != 0x20 || mins.dst.reg != R8 || mins.seg != 1)
+        return err(16, "the r/m memory destination must carry the FS base, r8 and disp");
+    if (mins.src.kind != (int)x64.decode.K_REG || mins.src.reg != R9)
+        return err(17, "REX.R must extend the ModRM.reg source to r9");
+    /* LOCK on the memory form of adc/sbb is architecturally legal but has no
+     * atomicrmw shape here (CF is an input), so it is refused with the
+     * atomicity gap rather than misreported as non-lockable. */
+    u8 ladc[4] = {0xf0, 0x48, 0x11, 0x08};
+    u8[:] lview = {ladc, 4};
+    if (expect_msg(lview, 0x401a10, (int)x64.decode.PREFIX, "cannot lower atomically") != 0)
+        return err(18, "lock adc %rcx,(%rax) must name the atomicity gap");
+    u8 lsbb[4] = {0xf0, 0x48, 0x19, 0x08};
+    u8[:] lsv = {lsbb, 4};
+    if (expect_msg(lsv, 0x401a14, (int)x64.decode.PREFIX, "cannot lower atomically") != 0)
+        return err(19, "lock sbb %rcx,(%rax) must name the atomicity gap");
+    /* A register destination with LOCK stays #UD in hardware and here. */
+    u8 lreg[4] = {0xf0, 0x48, 0x19, 0xc8};
+    u8[:] lrview = {lreg, 4};
+    if (expect_msg(lrview, 0x401a18, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(20, "lock sbb %r9,%r8 must be the plain non-lockable error");
+}
+

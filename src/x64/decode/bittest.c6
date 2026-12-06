@@ -1,0 +1,171 @@
+/* src/x64/decode/bittest.c6 -- part of x64.decode: bit test (0f a3/ab/b3/bb and 0f ba /4../7), was src/x64/decode.c6:7097-7264. */
+module x64.decode;
+
+/* ---- bit test (0f a3/ab/b3/bb and 0f ba /4../7) ------------------------- */
+
+/* The four bit-test mnemonics behind the 0f byte plus their immediate-index
+ * half. Every row checks the mnemonic, the consumed length, the operand size,
+ * and which ModRM field is which: 0f a3/ab/b3/bb carry the *offset register*
+ * in ModRM.reg and the tested r/m in ModRM.rm, while 0f ba carries /4../7 in
+ * ModRM.reg and a raw imm8 after the ModRM. Getting those fields backwards
+ * would still decode, so each is asserted separately. */
+test "0f a3/ab/b3/bb 的 BT 家族：四个助记符、宽度与操作数字段" {
+    u8 code[34] = {
+        0x0f, 0xa3, 0xc1,                        /* bt %eax,%ecx            */
+        0x66, 0x0f, 0xab, 0xc1,                  /* bts %ax,%cx             */
+        0x48, 0x0f, 0xb3, 0xc1,                  /* btr %rcx,%rcx           */
+        0x0f, 0xbb, 0xc1,                        /* btc %eax,%ecx           */
+        0x0f, 0xbb, 0x08,                        /* btc (%rax),%ecx         */
+        0x64, 0x0f, 0xa3, 0x08,                  /* bt %fs:(%rax),%ecx      */
+        0x67, 0x48, 0x0f, 0xab, 0x0b,            /* bts (%ebx),%rcx         */
+        0x41, 0x0f, 0xa3, 0xc1,                  /* bt %eax,%r9d            */
+        0x44, 0x0f, 0xa3, 0xc1,                  /* bt %r8d,%ecx            */
+    };
+    u8[:] view = {code, 34};
+    int want_mnem[9] = {(int)x64.decode.M_BT, (int)x64.decode.M_BTS,
+                        (int)x64.decode.M_BTR, (int)x64.decode.M_BTC,
+                        (int)x64.decode.M_BTC, (int)x64.decode.M_BT,
+                        (int)x64.decode.M_BTS, (int)x64.decode.M_BT,
+                        (int)x64.decode.M_BT};
+    u8 want_size[9] = {4, 2, 8, 4, 4, 4, 8, 4, 4};
+    u32 want_len[9] = {3, 4, 4, 3, 3, 4, 5, 4, 4};
+    u8 want_mem[9] = {0, 0, 0, 0, 1, 1, 1, 0, 0};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 9) {
+        Insn ins = {0};
+        decode(view, pos, 0x401b00 + pos, &ins) catch ex {
+            return err(1, "every bit-test r/m, r form must decode");
+        };
+        if (ins.mnem != want_mnem[i])
+            return err(2, "0f a3/ab/b3/bb must map to bt/bts/btr/btc");
+        if (ins.len != want_len[i])
+            return err(3, "the prefix bytes must be counted in the length");
+        if (ins.dst.size != want_size[i] || ins.src.size != want_size[i])
+            return err(4, "both operands share the operand size");
+        if (ins.src.kind != (int)x64.decode.K_REG)
+            return err(5, "the bit offset of a 0f a3/ab/b3/bb form is ModRM.reg");
+        if (want_mem[i]) {
+            if (ins.dst.kind != (int)x64.decode.K_MEM)
+                return err(6, "mod!=3 must leave the tested operand in memory");
+        } else if (ins.dst.kind != (int)x64.decode.K_REG
+                   || ins.dst.reg != (i == 7 ? R9 : (i == 8 ? RCX : RCX))) {
+            return err(7, "mod=3 is the register destination rcx");
+        }
+        if (i == 5 && ins.seg != 1)
+            return err(8, "0x64 must record the FS override");
+        if (i == 6 && (ins.addr32 != 1 || ins.dst.reg != RBX))
+            return err(9, "67 48 0f ab 0b must address (%ebx)");
+        if (i == 7 && ins.dst.reg != R9)
+            return err(10, "REX.B must extend the tested register to r9");
+        if (i == 8 && ins.src.reg != R8)
+            return err(11, "REX.R must extend the bit offset register to r8");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 34)
+        return err(12, "every bit-test form must consume its whole encoding");
+}
+
+/* 0f ba /4../7: the immediate bit-index forms. The immediate is a raw imm8
+ * (the lifter masks it to the operand width), /4../7 select the operation,
+ * and /0../3 are not bit-test encodings at all. */
+test "0f ba /4../7 的 BT 立即数家族：立即数原样保存、/0../3 拒绝" {
+    u8 code[19] = {
+        0x0f, 0xba, 0xe3, 0x00,                  /* bt $0x00,%ebx           */
+        0x66, 0x0f, 0xba, 0xf0, 0x3f,            /* btr $0x3f,%ax           */
+        0x0f, 0xba, 0xf8, 0x01,                  /* btc $0x01,%eax          */
+        0x48, 0x0f, 0xba, 0x6d, 0x00, 0x34,      /* btsq $0x34,0x0(%rbp)    */
+    };
+    u8[:] view = {code, 19};
+    int want_mnem[4] = {(int)x64.decode.M_BT, (int)x64.decode.M_BTR,
+                        (int)x64.decode.M_BTC, (int)x64.decode.M_BTS};
+    u8 want_size[4] = {4, 2, 4, 8};
+    u32 want_len[4] = {4, 5, 4, 6};
+    u64 want_imm[4] = {0x00, 0x3f, 0x01, 0x34};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 4) {
+        Insn ins = {0};
+        decode(view, pos, 0x401b40 + pos, &ins) catch ex {
+            return err(1, "every 0f ba /4../7 form must decode");
+        };
+        if (ins.mnem != want_mnem[i])
+            return err(2, "0f ba /4../7 must map to bt/bts/btr/btc");
+        if (ins.len != want_len[i])
+            return err(3, "the imm8 must be counted in the length");
+        if (ins.dst.size != want_size[i]
+            || (ins.dst.kind != (int)x64.decode.K_REG
+                && ins.dst.kind != (int)x64.decode.K_MEM))
+            return err(4, "the tested operand is the r/m at the operand size");
+        if (i == 3 && (ins.dst.kind != (int)x64.decode.K_MEM
+                       || ins.dst.reg != RBP || ins.dst.disp != 0))
+            return err(5, "48 0f ba 6d 00 34 must address 0x0(%rbp)");
+        if (ins.src.kind != (int)x64.decode.K_IMM || ins.src.size != 1
+            || ins.src.imm != want_imm[i])
+            return err(6, "the bit index must stay the raw imm8");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 19)
+        return err(7, "every 0f ba form must consume its whole encoding");
+    /* /0../3 are not bit-test encodings; the error must name the digit block
+     * instead of falling through to a generic unsupported opcode. */
+    u8 bad[4] = {0x0f, 0xba, 0xc0, 0x01};        /* /0 */
+    u8[:] badview = {bad, 4};
+    if (expect_msg(badview, 0x401b60, (int)x64.decode.MODRM, "0f ba /0../3") != 0)
+        return err(8, "0f ba /0 must be refused as a non-bit-test encoding");
+    bad[2] = 0x18;                               /* /3, register destination */
+    if (expect_msg(badview, 0x401b64, (int)x64.decode.MODRM, "0f ba /0../3") != 0)
+        return err(9, "0f ba /3 must be refused as well");
+}
+
+/* LOCK on the bit-test family: bts/btr/btc with a memory destination are
+ * lockable and must decode with `locked` set; bt (which writes nothing) and
+ * every register destination are #UD in hardware and stay the plain
+ * non-lockable prefix error. */
+test "BT 家族的 LOCK：BTS/BTR/BTC 访存可锁，BT 与寄存器目的地拒绝" {
+    u8 code[18] = {
+        0xf0, 0x0f, 0xab, 0x08,                  /* lock bts %ecx,(%rax)    */
+        0xf0, 0x0f, 0xb3, 0x08,                  /* lock btr %ecx,(%rax)    */
+        0xf0, 0x0f, 0xbb, 0x08,                  /* lock btc %ecx,(%rax)    */
+        0xf0, 0x48, 0x0f, 0xba, 0x28, 0x01,      /* lock btsq $1,(%rax)     */
+    };
+    u32 want_len[4] = {4, 4, 4, 6};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 4) {
+        u8[:] one = {code + pos, want_len[i]};
+        Insn ins = {0};
+        decode(one, 0, 0x401b80 + pos, &ins) catch ex {
+            return err(1, "a locked bts/btr/btc memory form must decode");
+        };
+        if (ins.locked != 1)
+            return err(2, "the decoded instruction must remember LOCK");
+        if (ins.dst.kind != (int)x64.decode.K_MEM)
+            return err(3, "LOCK is only legal with a memory destination");
+        pos += (u64)want_len[i];
+        i++;
+    }
+    if (pos != 18)
+        return err(4, "the locked forms must consume their whole encodings");
+    /* BT writes no memory, so hardware #UDs on every LOCK bt; this decoder
+     * says so by name rather than lowering a fake atomic read. */
+    u8 lbt[4] = {0xf0, 0x0f, 0xa3, 0x08};
+    u8[:] lbtview = {lbt, 4};
+    if (expect_msg(lbtview, 0x401b90, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(5, "lock bt must be the plain non-lockable error");
+    /* A register destination can never carry LOCK, for any of the four. */
+    u8 lreg[4] = {0xf0, 0x0f, 0xab, 0xc8};
+    u8[:] lregview = {lreg, 4};
+    if (expect_msg(lregview, 0x401b94, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(6, "lock bts %eax,%eax must be the plain non-lockable error");
+    u8 lbai[5] = {0xf0, 0x0f, 0xba, 0xe8, 0x01};
+    u8[:] lbaiview = {lbai, 5};
+    if (expect_msg(lbaiview, 0x401b98, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(7, "lock bts $1,%eax must be the plain non-lockable error");
+}
+

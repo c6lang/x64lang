@@ -184,7 +184,7 @@
    `qemu-aarch64`/`qemu-riscv64` 已覆盖小端 aarch64/riscv64；本环境没有大端
    交叉后端，大端字节序与未对齐访存的差异只能记录为未验证，不伪造结果。
 5. **明确不承诺**：任意新 `.so` 的运行时 `dlopen`、重提升/JIT/解释器、
-   TLS/IFUNC/`DT_RELR`/线程/信号/`fork`/`exec`/guest 信号、真实 libc
+   TLS/`STT_GNU_IFUNC` 符号查找/`DT_RELR`/线程/信号/`fork`/`exec`/guest 信号、真实 libc
    userland、`musttail`、浏览器端编译；`timeoutMs`/AbortSignal 在主线程是
    协作式的。
 
@@ -207,6 +207,15 @@
   （M1/M2 172、M3 53、M4 2），688 个 C6 单元测试 0 失败。
 - [ ] 大端后端字节序与未对齐访存语义：本环境无大端交叉后端，未验证；
   原子子集依赖自然对齐，属于已记录限制。
+- [ ] 解码器仍不实现 VEX/EVEX/AVX 前缀、SSE `0f ae` 的扩展状态/缓存形式
+  （fence 行 `0f ae /5../7` 已实现，见轮次 10）、`0f 38`/`0f 3a` 映射与
+  `0f c7` 组；`--lift-all` 只能把它们**记成 skipped**
+  （IR 头 `; skipped ...`、stderr、`--stats skipped=N`）并排除出模块，调用
+  它们仍是 reason 4 trap。uya-agent 的 `--lift-all` 因此跳过 101 个函数
+  （IR 558,420,247 B、9,649 个函数、215,738 个 dispatcher case）。这个 IR
+  的 wasm32 `-O0` 链接在本机不可行（clang 到 60 GB RSS + 58 GB swap 仍在
+  增长，被终止）；同一 IR 的本机 x86-64 `-O0` 链接 5.2 GB 峰值、4 分钟完成，
+  运行结果见下一条。
 
 ## 当前轮次
 
@@ -220,7 +229,64 @@
   225 ok / 1 个有说明的 skip）。
 - 轮次 7（M4）：M4-1 `1c0d21d`、M4-2 `5f9af23`、M4-3 `feaea5d` —— 已完成
   （末行 `PASS: x64lang M4`，227 ok / 1 个有说明的 skip）。
-- 下一步：S-1 结构拆分（行为不变的独立提交）；M3/M4 剩余限制见上。
+- 轮次 8（M4 后，块级 resume）：`@__x64_call` 的 case 从“函数入口”扩展到每个
+  已提升函数的全部基本块 leader；case 先写 `%st.rip` 再调用拥有该块的函数，
+  函数合成的 `entry` 用 `switch` 恢复；直接 call、尾调 fixup、init/fini、
+  IFUNC resolver 调用点统一写 `%st.rip`。新增 `midind`/`midind_bad` 夹具覆盖
+  跳转表与间接调用（native vs lifted 42）以及指令中间目标的 reason-4 trap；
+  `backedge` 的 entry 断言改为 switch 形状。uya-agent 的
+  `__libc_start_main` 跳转表（`jmp *%rdx`）不再 reason 4。
+- 轮次 9（`--lift-all` 的 CPU 特性跳过）：种子函数只因**未实现的 CPU 特性
+  编码**解不出来时，记录 (模块, 符号, 地址, 首个未支持字节) 并继续，其它
+  错误仍是全程序硬错误；被跳过的函数不进 dispatcher、不计数，调用它是
+  reason 4。报告确定（按模块、地址排序，IR 头 + stderr + `--stats
+  skipped=N`，cache=hit 同样重现）。顺带修掉 checked 包装的终止
+  `jcc`：fall-through 落到下一个已提升入口（中间可执行字节只允许 `nop`）
+  时发射 untaken 边的 `@__x64_call` + `ret void`，不再报
+  “no fall-through inside this function”。新增 `funcptr`/`funcptr_skip`
+  夹具（一个 `lea` 的 SSE2 实现 + 一个 VEX 实现，经函数指针选择）与 §8c2
+  测试腿；`badop` 证明非 CPU-feature 的坏字节在 `--lift-all` 下仍硬错误。
+  总门禁 402 ok / 1 skip / 0 FAIL，末行 `PASS: x64lang M4`。
+- 轮次 10（`0f ae` fence 行）：`0f ae e8/f0/f8`（`lfence`/`mfence`/`sfence`）
+  以及整个 mod=3 `/5../7` 行按 `/digit` 解码成三个助记符，r/m 与 REX.B/W/R/X
+  被忽略（实测），`0x66` 仍是前缀硬错误；三条都只下降成一条
+  `fence seq_cst`，不碰寄存器/flags/内存。`--lift-all` 的 CPU-feature 分类
+  按 ModRM 行与 `/digit` 收窄：只有 `/4../7` 访存形式与 `/0../4` 的 mod=3
+  形式仍算未实现，fence 行失败是硬错误。新增 `tests/fixtures/fences.c`：
+  已知寄存器/flags、fence 前 store、fence 后 reload，9 条记录在 native、
+  提升 native 与 wasm32 上逐字节一致（`tests/run.sh` §8m；总门禁 427 ok /
+  1 skip，末行 `PASS: x64lang M4`）。uya-agent 的
+  `__memmove_sse2_unaligned_erms` 不再被跳过：重提升 `skipped=86`（原 93）。
+  该符号在 20:21 的上游重建后地址从 `0x867c80`/`0x867ca0` 移到
+  `0x86ab00`/`0x86ab20`；当前 IR 的 5 个入口（`0x86ab00`、`0x86ab03`、
+  `0x86ab20`、`0x86ab61`、`0x86ab8d`）都在 dispatcher 里；wasm32 `-O2` 构建成功，
+  `--help` 在提升 native 与 wasm32 上同样以 127 退出——`mprotect`（x86-64
+  号 10）未实现返回 `-ENOSYS`，glibc `_dl_protect_relro` 打印
+  `cannot apply additional memory protection after relocation: Function not implemented`。
+  这是下一个阻塞点，本轮不修。
+- 轮次 11（`mprotect`）：`wasm/x64_runtime.c` 新增 `X64_NR_MPROTECT`(10) 与
+  `sys_mprotect`。只做参数校验，**不调用宿主 `mprotect(2)`**：`addr` 必须 4 KiB
+  对齐，`len == 0` 返回 0，`len < 0`/`addr + len` 回绕 64 位/`prot` 含
+  `0x03000007`（READ|WRITE|EXEC|GROWSDOWN|GROWSUP）之外的位（含高 32 位非零）
+  返回 `-EINVAL`；合法调用返回 0，是文档化的 **no-op**——本模型没有 MMU，保护
+  不生效，文档与代码注释都不声称它生效。新增 `tests/fixtures/mprotect.c`：
+  mmap RW → store → mprotect(PROT_READ) → load、恢复 RW、`len=0`、非对齐 addr、
+  未知 prot 位（0x10 与 0x100000000）、`addr+len` 回绕共 12 条记录；
+  `MPROTECT_NATIVE_ORACLE` 只用于 native 参考构建（Linux 6.12 对回绕区间先报
+  `-ENOMEM`，模型契约是 `-EINVAL`），原始内核结果也在测试里单独记录，未隐藏
+  差异。总门禁 437 ok / 1 skip / 0 FAIL，末行 `PASS: x64lang M4`。
+  uya-agent 用新 runtime 重链（`/tmp/uya-agent-mprotect.native`、`-O2` wasm）：
+  `mprotect` 阻塞点已通过，两者 `--help` 都退出 132，下一条 trap 是
+  `reason 4 at 0x4015c0`（`frame_dummy`，`uya-agent+0x15c0`）。gdb 回溯显示它由
+  已提升的 `__libc_start_main` 调用（guest `0x860e08` 的 init_array 循环
+  `call *0x0(%r13,%r15,8)`）。根因：uya-agent 是**无 PT_DYNAMIC 的静态
+  ET_EXEC**，`lf_resolve_init` 在 `!e->has_dyn` 时直接返回，`.init_array`
+  （`__init_array_start`=0xa67470，唯一项 0x4015c0）没有被 seed；
+  `frame_dummy` 与它要调的 `__register_frame_info`(0x8cfc40) 都不在 dispatcher。
+  这是下一个阻塞点：静态可执行文件的 init/fini array 发现（从节或
+  `__init_array_start/__init_array_end` 符号），本轮不修。
+- 下一步：静态 ET_EXEC 的 `.init_array`/`.fini_array` 发现与 seed（`frame_dummy`
+  /`__register_frame_info`）；S-1 结构拆分；M3/M4 剩余限制见上。
 
 ## 已知风险（摘要，详见 `docs/m1-design.md` §10）
 

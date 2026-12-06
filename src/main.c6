@@ -933,8 +933,15 @@ static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
 }
 
 /* The M2 stats line, with cache=/build_id= appended only when the cache was
- * enabled (7.2/11.2). Without --cache-dir the line is byte-for-byte M2. */
-static void print_stats(u64 *v, int state, struct Cache *cc)
+ * enabled (7.2/11.2). Without --cache-dir the line is byte-for-byte M2.
+ *
+ * `skipped=<n>` is appended (before cache=) only when the lift actually
+ * skipped something: x64.lift records every function --lift-all left out for a
+ * not-yet-implemented CPU-feature encoding (VEX/EVEX/AVX), and a program with
+ * no such function keeps the historical line byte for byte. The count is
+ * recovered from the IR by report_skips(), so a cache=hit reports the same
+ * number as the run that produced the entry. */
+static void print_stats(u64 *v, int state, struct Cache *cc, u64 skipped)
 {
     fprintf(stderr,
             "x64lang: stats functions=%llu instructions=%llu syscalls=%llu "
@@ -943,6 +950,8 @@ static void print_stats(u64 *v, int state, struct Cache *cc)
             (unsigned long long)v[2], (unsigned long long)v[3],
             (unsigned long long)v[4], (unsigned long long)v[5],
             (unsigned long long)v[6], (unsigned long long)v[7]);
+    if (skipped != 0)
+        fprintf(stderr, " skipped=%llu", (unsigned long long)skipped);
     if (state != CACHE_OFF) {
         const char *name = "miss";
         if (state == CACHE_HIT)
@@ -957,6 +966,35 @@ static void print_stats(u64 *v, int state, struct Cache *cc)
         fprintf(stderr, " cache=%s build_id=%s", name, id);
     }
     fprintf(stderr, "\n");
+}
+
+/* The lift reports every function it could not lift for a not yet implemented
+ * CPU-feature encoding (VEX/EVEX/AVX): all of them under --lift-all, and in
+ * reachable mode the IFUNC candidates a resolver names. x64.lift does not
+ * print: it records one deterministic `; skipped ...` line per function in the
+ * IR header, which is also what makes a cache=hit carry the report. Print
+ * those lines to stderr once (in the order the IR has them: module id, then
+ * address) and return how many there were, so --stats can say skipped=<n>. */
+static u64 report_skips(const char *ir, u64 len)
+{
+    u64 n = 0;
+    u64 at = 0;
+    if (ir == 0)
+        return 0;
+    while (at < len) {
+        u64 end = at;
+        while (end < len && ir[end] != '\n')
+            end++;
+        usize line = (usize)(end - at);
+        if (line > 10 && memcmp(ir + at, "; skipped ", 10) == 0) {
+            fprintf(stderr, "x64lang: ");
+            fwrite(ir + at + 2, 1, line - 2, stderr);
+            fputc('\n', stderr);
+            n++;
+        }
+        at = end + 1;
+    }
+    return n;
 }
 
 /* -o for both the lifted and the cached path: same messages either way. */
@@ -1062,6 +1100,9 @@ static int run(Cli *c)
         ir_text = buf.p;
         ir_len = buf.len;
     }
+    /* The skip report comes first: it says what the lifted module does NOT
+     * contain before the run reports the artifact it did produce. */
+    u64 nskipped = report_skips(ir_text, ir_len);
     if (c->dump_ir) {
         usize n = (usize)ir_len;
         if (n != 0 && fwrite(ir_text, 1, n, stdout) != n) {
@@ -1099,7 +1140,7 @@ static int run(Cli *c)
             stats[6] = st.exports;
             stats[7] = st.dispatcher;
         }
-        print_stats(stats, state, &cc);
+        print_stats(stats, state, &cc, nskipped);
     }
     return 0;
 }

@@ -1,0 +1,88 @@
+/* src/x64/lower/incssp.c6 -- part of x64.lower: the CET shadow-stack
+ * increment is an honest no-op because this model has no shadow stack. */
+module x64.lower;
+
+/* ---- CET shadow-stack increment (f3 [REX.W] 0f ae /5) -------------------- */
+
+/* incsspd/incsspq add their count to the CET shadow stack pointer. There is no
+ * shadow stack here, so the only honest lowering is no lowering: the buffer
+ * must stay byte-for-byte empty. That absence is exactly what is asserted --
+ * not a "+N update" to a fabricated SSP, not a trap, and not a write to the
+ * count register (which the instruction only reads). A store to the register
+ * file, a flags commit or an @x64_addr call cannot hide in an empty buffer.
+ *
+ * The three forms are the blocker's `f3 48 0f ae e9` (incsspq %rcx) plus the
+ * 32-bit and REX.B spellings, so a lowering that handled only one width or
+ * only the low register bank would still be caught. */
+test "incsspd/incsspq 下降为空：不写计数寄存器、不碰 flags、不访存" {
+    u8 q[5] = {0xf3, 0x48, 0x0f, 0xae, 0xe9};    /* incsspq %rcx */
+    u8 d[4] = {0xf3, 0x0f, 0xae, 0xe8};           /* incsspd %eax */
+    u8 r[5] = {0xf3, 0x49, 0x0f, 0xae, 0xe9};     /* incsspq %r9  */
+    u8[:] qv = {q, 5};
+    u8[:] dv = {d, 4};
+    u8[:] rv = {r, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(qv, &ins, &l, &b, 4096) != 0)
+        return err(1, "f3 48 0f ae e9 (incsspq %rcx) must decode");
+    if (ins.mnem != (int)x64.decode.M_INCSSP)
+        return err(2, "the decoded mnemonic must be M_INCSSP");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(3, "incsspq must lower (the no-op must not be an error)");
+    };
+    bool q_empty = b.len == 0 && (b.p == 0 || b.p[0] == 0);
+    bool q_flags = b.p != 0 && strstr(b.p, "i32 0, i32 1") != 0;
+    bool q_load = b.p != 0 && strstr(b.p, "load ") != 0;
+    bool q_store = b.p != 0 && strstr(b.p, "store ") != 0;
+    bool q_addr = b.p != 0
+                  && (strstr(b.p, "@x64_addr") != 0
+                      || strstr(b.p, "@x64_store_addr") != 0);
+    x64.ir.release(&b);
+    if (!q_empty)
+        return err(4, "incsspq must emit no IR at all");
+    if (q_flags)
+        return err(5, "incsspq must not touch the rflags word");
+    if (q_load || q_store)
+        return err(6, "incsspq must not read or write a guest register or memory");
+    if (q_addr)
+        return err(7, "incsspq must not access memory");
+
+    /* The 32-bit form must be empty too: a lowering that wrote the count
+     * register back would clear its upper half on the 32-bit width, which is
+     * precisely what the fixture checks at run time. */
+    Insn dins = {0};
+    Lifter dl = {0};
+    ir.Buf db = {0};
+    if (lower_setup_cap(dv, &dins, &dl, &db, 4096) != 0)
+        return err(8, "f3 0f ae e8 (incsspd %eax) must decode");
+    if (dins.mnem != (int)x64.decode.M_INCSSP)
+        return err(9, "the 32-bit form must also be M_INCSSP");
+    x64.lower.emit_insn(&dl, &dins) catch ex {
+        x64.ir.release(&db);
+        return err(10, "incsspd must lower");
+    };
+    bool d_empty = db.len == 0 && (db.p == 0 || db.p[0] == 0);
+    x64.ir.release(&db);
+    if (!d_empty)
+        return err(11, "incsspd must emit no IR at all");
+
+    /* And the REX.B spelling, so the no-op cannot depend on the register
+     * bank the count lives in. */
+    Insn rins = {0};
+    Lifter rl = {0};
+    ir.Buf rb = {0};
+    if (lower_setup_cap(rv, &rins, &rl, &rb, 4096) != 0)
+        return err(12, "f3 49 0f ae e9 (incsspq %r9) must decode");
+    if (rins.src.kind != (int)x64.decode.K_REG || rins.src.reg != R9)
+        return err(13, "the count must be r9, not the /5 digit");
+    x64.lower.emit_insn(&rl, &rins) catch ex {
+        x64.ir.release(&rb);
+        return err(14, "incsspq %r9 must lower");
+    };
+    bool r_empty = rb.len == 0 && (rb.p == 0 || rb.p[0] == 0);
+    x64.ir.release(&rb);
+    if (!r_empty)
+        return err(15, "incsspq %r9 must emit no IR at all");
+}

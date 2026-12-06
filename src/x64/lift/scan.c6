@@ -1,0 +1,316 @@
+/* src/x64/lift/scan.c6 -- part of x64.lift: function discovery plumbing, was src/x64/lift.c6:1686-1870. */
+module x64.lift;
+
+/* ---- function discovery plumbing ----------------------------------------- */
+
+static int cmp_func(const void *pa, const void *pb)
+{
+    const Func *a = (const Func *)pa;
+    const Func *b = (const Func *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    return 0;
+}
+
+static void!error lf_finish_funcs(Prog *p)
+{
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        if (m->nfunc > 1)
+            qsort(m->funcs, m->nfunc, sizeof(Func), cmp_func);
+        /* Ranges are sorted by address. A function fully inside an earlier
+         * one is legal now: a mid-function entry is decoded from a suffix of
+         * its containing symbol (and `--lift-all` lifts the containing symbol
+         * too), so duplicate code is expected. What stays a hard error is a
+         * partial overlap -- two ranges where neither contains the other --
+         * because then neither bound is authoritative.
+         *
+         * The envelope is the current top-level interval. Nested intervals are
+         * contained by construction, so one envelope is enough: an interval
+         * that starts inside the envelope and ends after it is a partial
+         * overlap, and one that starts after the envelope opens a new one. */
+        u64 env_start = 0;
+        u64 env_end = 0;
+        bool have_env = 0;
+        u32 i = 0;
+        while (i < m->nfunc) {
+            Func *cur = &m->funcs[i];
+            if (!have_env || cur->addr >= env_end) {
+                env_start = cur->addr;
+                env_end = cur->addr + cur->size;
+                have_env = 1;
+                i++;
+                continue;
+            }
+            if (cur->addr + cur->size > env_end) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: function 0x%016llx..0x%016llx partially overlaps "
+                         "0x%016llx..0x%016llx", m->mod->name, cur->addr,
+                         cur->addr + cur->size, env_start, env_end);
+                return err(x64.machine.OVERLAP, lf_msg);
+            }
+            i++;
+        }
+        mid++;
+    }
+    p->l->entry_func = lf_func_in(p, 0, p->l->entry);
+    if (p->l->entry_func == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: entry point is not a lifted function", p->mods[0].mod->name);
+        return err(x64.machine.ENTRY, lf_msg);
+    }
+    return 0;
+}
+
+static void!error lf_collect_entry(Prog *p)
+{
+    LiftMod *m = &p->mods[0];
+    if (!m->has_text)
+        return err(x64.machine.NO_TEXT,
+                   diag.plain("ELF has no executable section to lift"));
+    u64 abs = lf_abs(m, m->elf->entry);
+    Symbol *s = lf_sized_func(m, abs);
+    if (s == 0)
+        return err(x64.machine.ENTRY,
+                   diag.at_addr("entry point is not the start of a sized function",
+                                m->elf->entry));
+    p->l->entry = abs;
+    try lf_add_func(p, m, s, abs);
+    return 0;
+}
+
+/* ---- decoding ------------------------------------------------------------ */
+
+/* docs/m3-design.md §6.3: the name one lifted function contributes to the
+ * diagnostic table. Func.name is already sanitized when the function is
+ * seeded, but re-run the sanitizer so a hand-built Func keeps the safe
+ * [A-Za-z0-9_.$-] charset; an anonymous function gets sub_<16hex>. */
+static void lf_diag_name(char *out, u32 cap, const Func *f)
+{
+    if (f->name[0] != 0) {
+        x64.machine.sanitize(out, f->name, cap);
+        return;
+    }
+    snprintf(out, (usize)cap, "sub_%016llx", (unsigned long long)f->addr);
+}
+
+static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    Elf *e = m->elf;
+    if (x64.elf.text_section(e) == 0)
+        return err(x64.machine.NO_TEXT,
+                   diag.plain("ELF has no executable section to lift"));
+    if (!lf_has_abs(m, f->addr))
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function starts outside its module image", f->addr));
+    u64 vaddr = e->image_base + (f->addr - m->mod->base);
+    /* The function's own executable section, not always `.text`: a zero-sized
+     * _init/_fini is seeded from `.init`/`.fini` (lf_bound_zero_entry), and a
+     * sized entry could equally live in a compiler-specific exec section. */
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0)
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function starts outside its executable section", f->addr));
+    u8[:] code = x64.elf.bytes_of(e, sec);
+    u64 off = vaddr - sec->addr;
+    if (f->size == 0 || f->size > sec->size - off)
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function extends past its executable section", f->addr));
+    u64 pos = 0;
+    l->ninsn = 0;
+    while (pos < f->size) {
+        if (l->ninsn >= l->insn_cap)
+            return err(x64.machine.TOO_MANY,
+                       diag.at_addr("function needs more instructions than its byte size",
+                                    f->addr));
+        Insn *ins = &l->insns[l->ninsn];
+        /* decode() deliberately never writes this driver-owned field. "No
+         * fixup" is 0xffffffff; the calloc zero would be read by x64.lower as
+         * fixup table index 0 (m2-design.md 5.3). */
+        ins->fixup = x64.machine.fixup_none();
+        decode(code, off + pos, f->addr + pos, ins) catch ex {
+            /* docs/m3-design.md §6.5: the decoder's prefix and byte list stay
+             * byte-identical; only " in <symbol>" is appended, the same symbol
+             * the runtime's diagnostic table would report for this address. */
+            char sym[MAX_NAME] = {0};
+            lf_diag_name(sym, MAX_NAME, f);
+            snprintf(lf_msg, sizeof(lf_msg), "%s in %s",
+                     ex.msg == 0 ? "decode failed" : ex.msg, sym);
+            return err(ex.id, lf_msg);
+        };
+        if ((u64)ins->len > f->size - pos)
+            return err(x64.machine.FUNC_RANGE,
+                       diag.at_insn("instruction crosses the end of its function",
+                                    ins->addr, ins->raw));
+        l->leaders[l->ninsn] = 0;
+        l->ninsn++;
+        pos += (u64)ins->len;
+    }
+    return 0;
+}
+
+/* The address a run of alignment nops starting at `addr` leads to, or 0 when
+ * the bytes there are not padding. glibc's checked string wrappers are a
+ * two-instruction symbol (`cmp; jb __chk_fail`) whose fall-through continues
+ * through the linker's alignment fill into the next entry:
+ *
+ *     8663a0 <__mempcpy_chk_avx512_no_vzeroupper>:
+ *       48 39 d1        cmp %rdx,%rcx
+ *       0f 82 b7 37 01 00  jb  __chk_fail
+ *       0f 1f 80 00 00 00 00   nopl 0x0(%rax)      <- alignment, no symbol
+ *     8663b0 <__mempcpy_avx512_no_vzeroupper>:
+ *
+ * Nops have no effect, so a lifted function may step over them and continue at
+ * the entry they lead to (x64.lower tail-calls it). Only nops are skipped: any
+ * other byte is code this model cannot name, and the caller keeps its hard
+ * error. The walk is bounded by one alignment slot (16 bytes), which is the
+ * largest fill a coherent linker emits here. */
+static u64 lf_padding_entry(LiftMod *m, u64 addr)
+{
+    if (!lf_has_abs(m, addr))
+        return 0;
+    u64 vaddr = m->elf->image_base + (addr - m->mod->base);
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0)
+        return 0;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 off = vaddr - sec->addr;
+    u64 pos = off;
+    u64 limit = off + 16;
+    while (pos < limit && pos < code.len) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, pos, addr + (pos - off), &ins) catch ex {
+            /* The first byte that is not a nop may well be an encoding this
+             * decoder does not implement (an AVX body does): it is still the
+             * end of the padding, and the caller decides whether a lifted
+             * entry starts there. */
+            return addr + (pos - off);
+        };
+        if (ins.mnem != M_NOP || ins.len == 0)
+            return addr + (pos - off);
+        pos += (u64)ins.len;
+    }
+    return 0;
+}
+
+static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    if (l->ninsn == 0)
+        return err(x64.machine.FUNC_RANGE,
+                   diag.at_addr("function symbol has a size but no instructions",
+                                f->addr));
+    l->leaders[0] = 1;
+    u32 i = 0;
+    while (i < l->ninsn) {
+        Insn *ins = &l->insns[i];
+        /* A jcc/jrcxz has two successors, and the fall-through is the next
+         * decoded instruction. When it is the function's last instruction
+         * there is no such block: `br i1` would name a label that is never
+         * emitted. The one shape this model does lift is the glibc checked
+         * string wrapper -- `cmp; jb __chk_fail` as the whole symbol, falling
+         * into the implementation that the next symbol names. x64.lower
+         * (emit_cond_fall_external) turns that untaken edge into a tail call to
+         * the entry at the fall-through address, which is exactly what the
+         * machine does. It is only legal when the taken edge stays inside this
+         * function (the cross-function conditional branch of
+         * emit_cond_external already owns the other direction) and discovery
+         * lifted the fall-through address as an entry of its own; anything else
+         * keeps the hard error instead of IR that cannot verify. */
+        if ((ins->mnem == M_JCC || ins->mnem == M_JRCXZ) && i + 1 >= l->ninsn) {
+            u64 fall = ins->addr + (u64)ins->len;
+            u64 taken = (u64)ins->dst.disp;
+            /* The taken edge already has its own rule (lf_follow_cond_branch
+             * seeds it, lf_mark_leaders names it), so both leaving edges are
+             * legal as long as each names a lifted entry: glibc's checked
+             * string wrappers are `cmp; jb __chk_fail` as the whole symbol,
+             * with the implementation as the next symbol. The fall-through may
+             * also cross alignment nops first -- the linker pads between the
+             * two -- which lf_padding_entry steps over and records in
+             * Insn.fall_entry for the lowering. */
+            if ((x64.machine.find_insn(l, taken) < 0
+                 && x64.machine.find_func_at(l, taken) == 0))
+                return err(x64.machine.TARGET,
+                           diag.at_insn("conditional branch has no fall-through "
+                                        "inside this function", ins->addr,
+                                        ins->raw));
+            u64 next = fall;
+            if (x64.machine.find_func_at(l, next) == 0)
+                next = lf_padding_entry(m, fall);
+            if (next == 0 || x64.machine.find_func_at(l, next) == 0)
+                return err(x64.machine.TARGET,
+                           diag.at_insn("conditional branch has no fall-through "
+                                        "inside this function", ins->addr,
+                                        ins->raw));
+            ins->fall_entry = next;
+        }
+        /* A reloc-free direct branch to address 0 has no lifted block to fall
+         * into: the lowering ends it in `unreachable` (call) or `ret void`
+         * (jmp), so it closes the block exactly like a terminator even though
+         * `call` normally falls through. The next instruction therefore needs
+         * its own label. */
+        if ((x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
+            && i + 1 < l->ninsn)
+            l->leaders[i + 1] = 1;
+        /* Every relative branch that stays inside the lifted function marks
+         * its target as a block leader. JRCXZ and XBEGIN are conditional
+         * branches here: JRCXZ is the usual jcc shape, and XBEGIN's only
+         * successor in this model is its fallback target (the transactional
+         * fall-through is never taken, docs/semantics.md 2.4). A tail `jmp`
+         * may leave for another lifted function. A jcc/JRCXZ may leave too:
+         * discovery seeded the target as its own entry (lf_follow_cond_branch)
+         * and x64.lower keeps the fall-through while the taken edge calls that
+         * entry, so a lifted function at the target is legal. XBEGIN has no
+         * such second-successor lowering, and any target that is not a lifted
+         * entry stays a hard error. */
+        bool cond_target = ins->mnem == M_JCC || ins->mnem == M_JRCXZ
+                           || ins->mnem == M_XBEGIN;
+        if (ins->mnem == M_JMP || cond_target) {
+            u64 target = (u64)ins->dst.disp;
+            isize idx = x64.machine.find_insn(l, target);
+            if (idx >= 0) {
+                l->leaders[(u32)idx] = 1;
+            } else if (cond_target) {
+                /* A jcc/JRCXZ taken edge may call the lifted entry at
+                 * `target` (x64.lower keeps the fall-through as its other
+                 * successor); XBEGIN has no such lowering, and any target
+                 * that is not a lifted entry is still the hard error below. */
+                if (ins->mnem == M_XBEGIN
+                    || x64.machine.find_func_at(l, target) == 0)
+                    return err(x64.machine.TARGET,
+                               diag.at_insn("branch target is outside this function",
+                                            ins->addr, ins->raw));
+            } else {
+                /* A tail jump may also leave through an IFUNC's GOT slot. The
+                 * .plt stub it names is never lifted, so the pre-scan records
+                 * FX_SLOT for the slot @x64_apply_ifuncs fills: the value is
+                 * only known after the guest resolver runs, and x64.lower
+                 * already lowers that kind to "load the slot + @__x64_call"
+                 * with the same `ret void` tail shape a call+ret has. FX_FUNC
+                 * and FX_RT keep their direct/trampoline targets, and FX_SKIP
+                 * is the --lift-all "the target was skipped" edge, lowered to
+                 * the dispatcher's reason-4 trap. No other kind is accepted: an
+                 * FX_ABS or an unknown kind is a fixup bug or a target this
+                 * model cannot name, so it stays the hard error instead of
+                 * becoming a guessed call. */
+                Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
+                if (!x64.lower.is_null_direct_branch(ins)
+                    && (fx == 0 || (fx->kind != x64.machine.FX_FUNC
+                                    && fx->kind != x64.machine.FX_RT
+                                    && fx->kind != x64.machine.FX_SLOT
+                                    && fx->kind != x64.machine.FX_SKIP)))
+                    return err(x64.machine.TARGET,
+                               diag.at_insn("tail jump target is not a lifted "
+                                            "function entry", ins->addr, ins->raw));
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+

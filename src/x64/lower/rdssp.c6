@@ -1,0 +1,110 @@
+/* src/x64/lower/rdssp.c6 -- part of x64.lower: CET shadow-stack read. */
+module x64.lower;
+
+/* ---- CET shadow-stack read (f3 [REX.W] 0f 1e /1) ------------------------- */
+
+/* rdsspd/rdsspq: read the current shadow stack pointer into the destination
+ * register. This model has no CET shadow stack, so the honest answer is the
+ * architecture's "shadow stack disabled" value, 0: when CET is off the
+ * instruction leaves 0 in the destination, which is exactly how the real
+ * `_Unwind_Resume` decides whether a shadow stack is active (`rdsspq; test
+ * %rdx,%rdx; je ...`). A fabricated non-zero SSP would claim a shadow stack
+ * that does not exist, and dropping the instruction would leave the
+ * destination undefined.
+ *
+ * The write goes through store_reg, so the width policy is the architectural
+ * one: RDSSPQ (REX.W, size 8) replaces the 64-bit register, while RDSSPD
+ * (size 4) writes 32 bits and clears the upper half. Neither touches the flags
+ * word, and there is no memory operand to access: the decoder only accepts
+ * mod = 3.
+ */
+void!error emit_rdssp(Lifter *l, Insn *ins)
+{
+    u32 z = try const_i64(l, 0);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, z);
+}
+
+/* f3 48 0f 1e ca = rdsspq %rdx: the exact five-byte shape that blocks
+ * _Unwind_Resume in a real binary. The whole lowering is asserted byte for
+ * byte -- one zero constant, one GPR slot pointer, one store -- because the
+ * three properties that matter are all absences: no flag word, no load, no
+ * @x64_addr call. A fabricated SSP or a flag commit cannot pass this test. */
+test "rdsspq 下降为写 0 的 64 位寄存器写，不碰 flags 也不访存" {
+    u8 code[5] = {0xf3, 0x48, 0x0f, 0x1e, 0xca};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 4096) != 0)
+        return err(1, "f3 48 0f 1e ca (rdsspq %rdx) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "rdsspq must lower");
+    };
+    const char *want =
+        "  %t1 = add i64 0, 0\n"
+        "  %t2 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 2\n"
+        "  store i64 %t1, ptr %t2\n";
+    bool exact = strcmp(b.p, want) == 0;
+    bool flags = strstr(b.p, "i32 0, i32 1") != 0;
+    bool load = strstr(b.p, "load ") != 0;
+    bool addr = strstr(b.p, "@x64_addr") != 0 || strstr(b.p, "@x64_store_addr") != 0;
+    x64.ir.release(&b);
+    if (!exact)
+        return err(3, "rdsspq must store the zero constant into the rd slot");
+    if (flags)
+        return err(4, "rdssp must not touch the rflags word");
+    if (load)
+        return err(5, "rdssp must not load anything");
+    if (addr)
+        return err(6, "rdssp must not access memory");
+
+    /* f3 0f 1e cf = rdsspd %edi: the 32-bit form writes through the 32-bit
+     * mask (which is what clears the upper half of rdi), never a full 64-bit
+     * store. */
+    u8 d[4] = {0xf3, 0x0f, 0x1e, 0xcf};
+    u8[:] dv = {d, 4};
+    Insn dins = {0};
+    Lifter dl = {0};
+    if (lower_setup_cap(dv, &dins, &dl, &b, 4096) != 0)
+        return err(7, "f3 0f 1e cf (rdsspd %edi) must decode");
+    x64.lower.emit_insn(&dl, &dins) catch ex {
+        x64.ir.release(&b);
+        return err(8, "rdsspd must lower");
+    };
+    const char *want32 =
+        "  %t1 = add i64 0, 0\n"
+        "  %t2 = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 7\n"
+        "  %t3 = and i64 %t1, 4294967295\n"
+        "  store i64 %t3, ptr %t2\n";
+    bool exact32 = strcmp(b.p, want32) == 0;
+    x64.ir.release(&b);
+    if (!exact32)
+        return err(9, "rdsspd must be a 32-bit write that clears the upper half");
+    return 0;
+}
+
+/* f3 49 0f 1e cc = rdsspq %r12: REX.B extends the ModRM.r/m destination, and
+ * the destination is the *r/m* field, not ModRM.reg (that one is the /1
+ * digit). A decoder that read the digit as the operand would write rcx. */
+test "rdssp 的 REX.B 扩展目的地寄存器（rdsspq %r12）" {
+    u8 code[5] = {0xf3, 0x49, 0x0f, 0x1e, 0xcc};
+    u8[:] view = {code, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(view, &ins, &l, &b, 4096) != 0)
+        return err(1, "f3 49 0f 1e cc (rdsspq %r12) must decode");
+    if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != R12
+        || ins.dst.size != 8)
+        return err(2, "the destination must be r12 at 64 bits");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(3, "rdsspq %r12 must lower");
+    };
+    bool slot = strstr(b.p, "i32 0, i32 0, i64 12") != 0;
+    x64.ir.release(&b);
+    if (!slot)
+        return err(4, "REX.B must select the r12 slot, not rcx");
+    return 0;
+}

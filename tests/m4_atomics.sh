@@ -4,17 +4,18 @@
 #
 # M4-1 proved the native reference cross-builds; M4-2 adds the atomic subset
 # (lock add/sub/inc/xor on memory, implicitly locked xchg with a memory
-# operand, mfence) and lowers it to LLVM atomicrmw/fence. This check stays
-# narrow: one fixture, four backends, one comparison each.
+# operand, mfence) and lowers it to LLVM atomicrmw/fence. M6 adds lock cmpxchg,
+# which lowers to LLVM's cmpxchg instruction. This check stays narrow: one
+# fixture, four backends, one comparison each.
 #
 #   fixture   tests/fixtures/atomics.c is built as a static non-PIE x86-64 ELF
-#             with gcc. Its memory operands are 8-byte aligned globals, which is
-#             the natural alignment LLVM atomicrmw requires; unaligned guest
+#             with gcc. Its memory operands are naturally aligned globals, which
+#             is the alignment LLVM atomicrmw/cmpxchg require; unaligned guest
 #             atomics are a documented limitation and are not tested here.
 #   lift      build/x64lang lifts that one ELF once, so every backend links
 #             byte-identical IR. The IR itself is checked for the atomicrmw
-#             add/sub/xor/xchg and the fence seq_cst lines: a fixture that
-#             stopped exercising the subset cannot pass silently.
+#             add/sub/xor/xchg, the cmpxchg and the fence seq_cst lines: a
+#             fixture that stopped exercising the subset cannot pass silently.
 #   backends  build-wasm.sh --native (x86-64), --native --target
 #             aarch64-linux-gnu, --native --target riscv64-linux-gnu with
 #             -march=rv64gc (the generic RISC-V triple has no A extension, so
@@ -132,10 +133,10 @@ run_exe() {
     fi
 }
 
-# The fixture document the exit status (42) and ten printed lines, so a broken
-# fixture fails before any lifted comparison can hide it.
+# The fixture document the exit status (42) and twenty-nine printed lines, so a
+# broken fixture fails before any lifted comparison can hide it.
 FIXTURE_CODE=42
-FIXTURE_LINES=10
+FIXTURE_LINES=29
 FIXTURE_FLAGS="-nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
 -fno-stack-protector -fcf-protection=none -fno-pic"
 
@@ -180,6 +181,18 @@ if grep -Fq "fence seq_cst" "$WORK/atomics.ll"; then
     ok "the lifted IR contains fence seq_cst"
 else
     bad "the lifted IR is missing fence seq_cst"
+fi
+# cmpxchg is not an atomicrmw: it is LLVM's own compare-exchange instruction,
+# and a lock cmpxchg must be exactly that (no load/store pair).
+if grep -Fq "= cmpxchg ptr" "$WORK/atomics.ll"; then
+    ok "the lifted IR contains the cmpxchg instruction"
+else
+    bad "the lifted IR is missing the cmpxchg instruction"
+fi
+if grep -F '= cmpxchg ptr' "$WORK/atomics.ll" | grep -Fqv 'seq_cst seq_cst'; then
+    bad "a cmpxchg was emitted without seq_cst on both orderings"
+else
+    ok "every cmpxchg carries seq_cst seq_cst"
 fi
 if grep -F 'atomicrmw' "$WORK/atomics.ll" | grep -Fqv 'seq_cst'; then
     bad "an atomicrmw was emitted without seq_cst"

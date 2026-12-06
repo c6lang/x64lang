@@ -1,0 +1,452 @@
+/* src/x64/link/deps.c6 -- part of x64.link: dependency search (2.3), was src/x64/link.c6:569-1017. */
+module x64.link;
+
+/* ---- dependency search (2.3) --------------------------------------------- */
+
+/* An already-loaded module whose path, SONAME or basename matches `want`, in
+ * that priority and module-id order. This is also what keeps two DT_NEEDED
+ * strings pointing at one module a single module. */
+static bool lk_find_loaded(Linker *lk, const char *want, u32 *out)
+{
+    u32 i = 0;
+    while (i < lk->nmod) {
+        if (strcmp(lk->mods[i].path, want) == 0) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        if (lk->mods[i].soname[0] != 0 && strcmp(lk->mods[i].soname, want) == 0) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        if (strcmp(lk_base(lk->mods[i].path), want) == 0) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Try to load `cand` as a dependency. A missing file is not an error (the
+ * search goes on); a file that exists but does not parse is. */
+static u32!error lk_try_load(Linker *lk, const char *cand, bool *found)
+{
+    Elf *e = malloc(sizeof(Elf));
+    if (e == 0)
+        return err(OOM, "out of memory for a loaded module");
+    memset(e, 0, sizeof(Elf));
+    x64.elf.load(e, cand) catch ex {
+        free(e);
+        if (ex.id == (int)x64.elf.IO) {
+            *found = 0;
+            return 0;
+        }
+        return err(ex.id, ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
+    };
+    *found = 1;
+    u32 id = link_add_input(lk, e, cand, 0) catch ex {
+        x64.elf.release(e);
+        free(e);
+        return err(ex.id, ex.msg == 0 ? "cannot add a DT_NEEDED module" : ex.msg);
+    };
+    if (lk->mods[id].elf != e) {
+        /* Duplicate path: the first loader keeps the module. */
+        x64.elf.release(e);
+        free(e);
+    } else {
+        lk->mods[id].owned = 1;
+    }
+    return id;
+}
+
+/* Join dir/name and try it. */
+static u32!error lk_try_dir(Linker *lk, const char *dir, const char *name, bool *found)
+{
+    char cand[LINK_PATH_MAX] = {0};
+    if (!lk_join(cand, LINK_PATH_MAX, dir, name)) {
+        snprintf(g_msg, sizeof(g_msg), "library search path is longer than %u",
+                 (unsigned)LINK_PATH_MAX);
+        return err(TOO_MANY, g_msg);
+    }
+    u32 id = lk_try_load(lk, cand, found) catch ex {
+        return err(ex.id, ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
+    };
+    return id;
+}
+
+/* Search one colon-separated RPATH/RUNPATH list for entries that start with a
+ * literal "$ORIGIN" (2.3). Other entries are ignored: M2 does not guess $LIB
+ * or $PLATFORM. */
+static u32!error lk_try_origin(Linker *lk, const char *dir, const char *list,
+                               const char *want, bool *found)
+{
+    u32 start = 0;
+    *found = 0;
+    if (list == 0 || list[0] == 0)
+        return 0;
+    while (1) {
+        u32 end = start;
+        while (list[end] != 0 && list[end] != ':')
+            end++;
+        if (end - start >= 7 && strncmp(list + start, "$ORIGIN", 7) == 0) {
+            char cand[LINK_PATH_MAX] = {0};
+            u32 at = 0;
+            u32 i = 0;
+            while (dir[i] != 0 && at + 1 < LINK_PATH_MAX) {
+                cand[at] = dir[i];
+                at++;
+                i++;
+            }
+            i = start + 7;
+            if (at > 0 && cand[at - 1] == '/' && list[i] == '/')
+                i++;
+            while (i < end && at + 1 < LINK_PATH_MAX) {
+                cand[at] = list[i];
+                at++;
+                i++;
+            }
+            if (i < end) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "library search path is longer than %u", (unsigned)LINK_PATH_MAX);
+                return err(TOO_MANY, g_msg);
+            }
+            cand[at] = 0;
+            bool hit = 0;
+            u32 id = lk_try_dir(lk, cand, want, &hit) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
+            };
+            if (hit) {
+                *found = 1;
+                return id;
+            }
+        }
+        if (list[end] == 0)
+            break;
+        start = end + 1;
+    }
+    return 0;
+}
+
+/* Resolve one DT_NEEDED name of module `from` to a module id (2.3). */
+static u32!error lk_resolve_one(Linker *lk, u32 from, u32 k)
+{
+    Module *m = &lk->mods[from];
+    const char *want = m->needed_names[k];
+    u32 id = 0;
+    bool found = 0;
+
+    if (lk_find_loaded(lk, want, &id))
+        return id;
+    u32 i = 0;
+    while (i < lk->nlib_paths) {
+        id = lk_try_dir(lk, lk->lib_paths[i], want, &found) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot search --lib-path" : ex.msg);
+        };
+        if (found)
+            return id;
+        i++;
+    }
+    char dir[LINK_PATH_MAX] = {0};
+    lk_dir(dir, LINK_PATH_MAX, m->path);
+    id = lk_try_dir(lk, dir, want, &found) catch ex {
+        return err(ex.id, ex.msg == 0 ? "cannot search the module directory" : ex.msg);
+    };
+    if (found)
+        return id;
+    if (m->elf->has_dyn) {
+        if (m->elf->dyn.rpath != 0) {
+            char *list = x64.elf.dynstr_at(m->elf, m->elf->dyn.rpath) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot read DT_RPATH" : ex.msg);
+            };
+            id = lk_try_origin(lk, dir, list, want, &found) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot search DT_RPATH" : ex.msg);
+            };
+            if (found)
+                return id;
+        }
+        if (m->elf->dyn.runpath != 0) {
+            char *list = x64.elf.dynstr_at(m->elf, m->elf->dyn.runpath) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot read DT_RUNPATH" : ex.msg);
+            };
+            id = lk_try_origin(lk, dir, list, want, &found) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot search DT_RUNPATH" : ex.msg);
+            };
+            if (found)
+                return id;
+        }
+    }
+    snprintf(g_msg, sizeof(g_msg),
+             "DT_NEEDED '%s' of '%s' not found (searched: --lib, --lib-path, $ORIGIN)",
+             want, m->name);
+    return err(MISSING, g_msg);
+}
+
+/* Resolve every module's DT_NEEDED closure, including modules that were only
+ * preloaded with --lib (2.2). New modules append to the array, so the loop is
+ * the BFS itself; cycles are fine because a module is resolved once. */
+void!error link_resolve_needed(Linker *lk)
+{
+    u32 i = 0;
+    while (i < lk->nmod) {
+        Module *m = &lk->mods[i];
+        if (!m->resolved) {
+            u32 k = 0;
+            m->resolved = 1;
+            while (k < m->nneeded_names) {
+                u32 id = lk_resolve_one(lk, i, k) catch ex {
+                    return err(ex.id, ex.msg == 0 ? "cannot resolve DT_NEEDED" : ex.msg);
+                };
+                m->needed[m->nneeded] = id;
+                m->nneeded++;
+                k++;
+            }
+        }
+        i++;
+    }
+    /* Startup activation: reachable from the main program through DT_NEEDED
+     * edges. A --lib module that was never reached stays a dlopen candidate. */
+    {
+        bool live[MODULE_MAX] = {0};
+        u32 queue[MODULE_MAX] = {0};
+        u32 head = 0;
+        u32 nq = 0;
+        if (lk->nmod != 0) {
+            live[0] = 1;
+            queue[0] = 0;
+            nq = 1;
+        }
+        while (head < nq) {
+            Module *m = &lk->mods[queue[head]];
+            u32 k = 0;
+            while (k < m->nneeded) {
+                u32 d = m->needed[k];
+                if (d < lk->nmod && !live[d]) {
+                    live[d] = 1;
+                    queue[nq] = d;
+                    nq++;
+                }
+                k++;
+            }
+            head++;
+        }
+        i = 0;
+        while (i < lk->nmod) {
+            Module *m = &lk->mods[i];
+            m->active = live[i] ? 1 : 0;
+            m->preload = (m->preload && !m->active) ? 1 : 0;
+            i++;
+        }
+    }
+}
+
+/* ---- base assignment (3.2) ----------------------------------------------- */
+
+void!error link_assign_bases(Linker *lk)
+{
+    static const char *const WIN_NAME[4] = {"heap", "mmap", "rt", "stack"};
+    static const u64 WIN_BASE[4] = {
+        (u64)HEAP_BASE, (u64)MMAP_BASE, (u64)RT_BASE, 140737471643648ull
+    };
+    static const u64 WIN_SIZE[4] = {
+        (u64)HEAP_SIZE, (u64)MMAP_SIZE, (u64)RT_SIZE, (u64)STACK_SIZE
+    };
+    u32 i = 0;
+    while (i < lk->nmod) {
+        Module *m = &lk->mods[i];
+        u64 base = 0;
+        u64 size = m->elf->image_size;
+        /* Every ET_DYN image is placed in its own MODULE_SLOT-wide window.
+         * IMAGE_MAX == MODULE_SLOT today, but keep the invariant explicit:
+         * a larger image would silently occupy the next module's slot when
+         * no second module happens to be present to trigger the overlap
+         * check below. ET_EXEC keeps its link-time base and is checked
+         * against the other modules/windows instead. */
+        if (m->elf->type != (u16)ET_EXEC && size > (u64)MODULE_SLOT) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: image span 0x%llx exceeds MODULE_SLOT 0x%llx",
+                     m->name, (unsigned long long)size, (unsigned long long)MODULE_SLOT);
+            return err(OVERLAP, g_msg);
+        }
+        if (m->elf->type == (u16)ET_EXEC) {
+            base = m->elf->image_base;
+            if ((base & (u64)((u32)PAGE_SIZE - 1)) != 0) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: image_base 0x%016llx is not page aligned",
+                         m->name, base);
+                return err(RELOC, g_msg);
+            }
+        } else {
+            base = (u64)MODULE_BASE + (u64)m->id * (u64)MODULE_SLOT;
+        }
+        u32 j = 0;
+        while (j < i) {
+            Module *o = &lk->mods[j];
+            if (lk_overlap(base, size, o->base, o->image_size)) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "module '%s' at 0x%016llx overlaps module '%s' at 0x%016llx",
+                         m->name, base, o->name, o->base);
+                return err(OVERLAP, g_msg);
+            }
+            j++;
+        }
+        u32 w = 0;
+        while (w < 4) {
+            if (lk_overlap(base, size, WIN_BASE[w], WIN_SIZE[w])) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "module '%s' at 0x%016llx overlaps the %s window at 0x%016llx",
+                         m->name, base, WIN_NAME[w], WIN_BASE[w]);
+                return err(OVERLAP, g_msg);
+            }
+            w++;
+        }
+        m->base = base;
+        m->image_size = size;
+        i++;
+    }
+}
+
+/* ---- global scope (4.1/4.3) ---------------------------------------------- */
+
+/* Global scope order: module 0, then the DT_NEEDED BFS. --lib modules that are
+ * not reachable from the main program are deliberately absent (their own
+ * relocations search [self] + this scope). */
+void!error link_build_scope(Linker *lk)
+{
+    bool seen[MODULE_MAX] = {0};
+    lk->nscope = 0;
+    lk->notype = 0;
+    if (lk->nmod == 0)
+        return;
+    lk->scope[0] = 0;
+    lk->nscope = 1;
+    seen[0] = 1;
+    u32 head = 0;
+    while (head < lk->nscope) {
+        Module *m = &lk->mods[lk->scope[head]];
+        u32 k = 0;
+        while (k < m->nneeded) {
+            u32 d = m->needed[k];
+            if (d < lk->nmod && !seen[d]) {
+                seen[d] = 1;
+                lk->scope[lk->nscope] = d;
+                lk->nscope++;
+            }
+            k++;
+        }
+        head++;
+    }
+    /* `notype` is a stable --stats counter: one per exported STT_NOTYPE
+     * definition in scope, independent of how often it is referenced. */
+    u32 q = 0;
+    while (q < lk->nscope) {
+        Module *sm = &lk->mods[lk->scope[q]];
+        u32 k = 0;
+        while (k < sm->elf->ndynsym) {
+            Symbol *s = &sm->elf->dynsyms[k];
+            if (s->name != 0 && s->shndx != (u16)SHN_UNDEF &&
+                s->bind != (u8)STB_LOCAL && s->type == (u8)STT_NOTYPE &&
+                lk_vis(sm->elf, k) == (u8)STV_DEFAULT)
+                lk->notype++;
+            k++;
+        }
+        q++;
+    }
+}
+
+/* First strong STB_GLOBAL default-visibility definition in scope order, weak as
+ * a fallback (4.3). Returns 1 and fills `out` when found. IFUNC definitions are
+ * a hard error, which is why this is `bool!error`. `skip_set` excludes one
+ * module from the search; COPY relocations need the definition *outside* the
+ * referencing module, whose own .bss placeholder is a defined symbol too. */
+static bool!error lk_find_global(Linker *lk, const char *name, u32 skip,
+                                 bool skip_set, SymbolView *out)
+{
+    Symbol *wsym = 0;
+    u32 wmod = 0;
+    u32 i = 0;
+    if (name == 0) {
+        out->mod = 0;
+        out->sym = 0;
+        out->addr = 0;
+        return 0;
+    }
+    while (i < lk->nscope) {
+        u32 mid = lk->scope[i];
+        if (mid >= lk->nmod) {
+            i++;
+            continue;
+        }
+        Module *m = &lk->mods[mid];
+        if (skip_set && mid == skip) {
+            i++;
+            continue;
+        }
+        u32 k = 0;
+        while (k < m->elf->ndynsym) {
+            u32 idx = k;
+            Symbol *s = &m->elf->dynsyms[k];
+            k++;
+            if (s->name == 0 || strcmp(s->name, name) != 0)
+                continue;
+            if (s->shndx == (u16)SHN_UNDEF)
+                continue;
+            if (s->bind == (u8)STB_LOCAL)
+                continue;
+            if (lk_vis(m->elf, idx) != (u8)STV_DEFAULT)
+                continue;
+            if (s->type == (u8)STT_GNU_IFUNC) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: symbol '%s' is STT_GNU_IFUNC; IFUNC is not supported in M2",
+                         m->name, name);
+                return err(IFUNC, g_msg);
+            }
+            if (s->bind == (u8)STB_WEAK) {
+                if (wsym == 0) {
+                    wsym = s;
+                    wmod = mid;
+                }
+                continue;
+            }
+            out->mod = mid;
+            out->sym = s;
+            out->addr = 0;
+            lk_abs(m, s, &out->addr) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot compute a symbol address" : ex.msg);
+            };
+            return 1;
+        }
+        i++;
+    }
+    if (wsym != 0) {
+        Module *m = &lk->mods[wmod];
+        out->mod = wmod;
+        out->sym = wsym;
+        out->addr = 0;
+        lk_abs(m, wsym, &out->addr) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot compute a symbol address" : ex.msg);
+        };
+        return 1;
+    }
+    out->mod = 0;
+    out->sym = 0;
+    out->addr = 0;
+    return 0;
+}
+
+bool!error find_global(Linker *lk, const char *name, SymbolView *out)
+{
+    bool found = 0;
+    found = lk_find_global(lk, name, 0, 0, out) catch ex {
+        return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
+    };
+    return found;
+}
+

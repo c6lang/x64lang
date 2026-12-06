@@ -23,11 +23,32 @@ import x64.decode;
 import x64.ir;
 
 enum Const {
-    STACK_SIZE = 65536,
-    MAX_FUNCS = 128,
-    MAX_INSNS = 4096,
+    /* M3 process mode needs the native 8 MiB stack: the uya-agent reference
+     * is built at -O0, so its main frame alone is about 726 KiB and glibc
+     * startup and nested calls must fit above it. stack_base() keeps the top
+     * at 0x7fffff810000, so the M2 legacy rsp constant does not move. */
+    STACK_SIZE = 8388608,
+    /* Documented upper bound on the lifted functions of one module. It is not
+     * the allocation size any more: x64.lift sizes each module's table from
+     * the STT_FUNC symbols the module actually carries (see lf_func_cap), and
+     * MAX_FUNCS is the hard limit that keeps a hostile symbol table from
+     * asking for unbounded memory. 65536 covers a static glibc binary with
+     * ~10k function symbols. */
+    MAX_FUNCS = 65536,
+    /* Documented upper bound on the decoded instructions of one function.
+     * Like MAX_FUNCS it is a hard limit, not the allocation size: x64.lift
+     * sizes the three decode arrays (Insn/leaders/Fixup) from the largest
+     * STT_FUNC st_size in the program. Decoding is linear over
+     * [addr, addr+size) and every x86-64 instruction is at least one byte, so
+     * the size bounds the instruction count; a 34 KiB function (the largest
+     * in a 7.6 MiB static binary) decodes without a fixed 4096-instruction
+     * wall. */
+    MAX_INSNS = 65536,
     MAX_NAME = 96,
-    MAX_BLOB = 4 * 1024 * 1024,
+    /* The IR embeds each module's PT_LOAD bytes verbatim, so the per-module
+     * blob bound is the same as IMAGE_MAX (x64.elf): one image's loadable
+     * file extents are a subset of its 16 MiB module-slot span. */
+    MAX_BLOB = 16 * 1024 * 1024,
     /* Guest address windows appended by M1-2. Existing values never move:
      * tests/run.sh pins the error-code segment, and these limits are part of
      * the emitted layout constants. c6c enums are 32-bit, so the stack base
@@ -43,7 +64,9 @@ enum Const {
  * reads that constant instead of repeating the number. */
 u64 stack_base(void)
 {
-    return 140737479966720;
+    /* 0x7fffff010000 = 0x7fffff810000 - 8 MiB. Keeping the top fixed makes
+     * the M2 legacy rsp (base + size = 140737480032256) unchanged. */
+    return 140737471643648;
 }
 
 enum Error {
@@ -82,12 +105,22 @@ enum FixupKind {
     FX_ABS = 1,     /* value = absolute guest address (data/address constant) */
     FX_FUNC = 2,    /* value = target function address, mod = defining module */
     FX_RT = 3,      /* runtime symbol: value = trampoline ordinal */
+    /* IFUNC: value = guest address of the GOT slot an R_X86_64_IRELATIVE fills.
+     * The call becomes an indirect branch through that slot once
+     * @x64_apply_ifuncs has run the guest resolver; `mod` is unused. */
+    FX_SLOT = 4,
+    /* --lift-all skipped the target function: its code uses an encoding this
+     * front end does not implement yet (VEX/EVEX/AVX), so there is no lifted
+     * entry to call and none is invented. value = the guest address the guest
+     * named; the branch goes to @__x64_call(value), whose unknown arm is the
+     * honest reason-4 trap. `mod` is unused. */
+    FX_SKIP = 5,
 };
 
 struct Fixup {
     u8 kind;        /* one of enum FixupKind */
     u32 mod;        /* target module id for FX_FUNC; 0 for every other kind */
-    u64 value;      /* guest address (FX_ABS/FX_FUNC) or ordinal (FX_RT) */
+    u64 value;      /* guest address (FX_ABS/FX_FUNC/FX_SLOT) or ordinal (FX_RT) */
     /* Target symbol for FX_FUNC/FX_RT, copied by the driver's fixup pre-scan:
      * sanitized, NUL-terminated and truncated to MAX_NAME - 1 bytes. Empty for
      * FX_NONE/FX_ABS. x64.lower has no Linker and must not import x64.link, so
@@ -103,6 +136,23 @@ struct Func {
     /* Defining module id; 0 is the main program. Appended after the M1 fields
      * so existing zero and positional initialisers keep their meaning. */
     u32 mod;
+    /* Non-zero when --lift-all skipped this function because lifting it
+     * failed on a CPU-feature encoding the decoder does not implement yet
+     * (VEX/EVEX/AVX/XSAVE). A skipped function is never decoded, emitted or
+     * made a dispatcher case: the record in the IR header says why, and a call
+     * to it traps with reason 4 instead of guessing. Zero for every lifted
+     * function, so the flag's presence never changes the normal path. */
+    u8 skip;
+    /* Non-zero when this function is an optional implementation the normal
+     * reachability walk must not treat as a direct-call obligation. Two seed
+     * paths set it: an IFUNC resolver's own direct address reference (see
+     * lf_collect_ifuncs), and an address materialisation in reachable code
+     * (see lf_seed_code_ref). Both are function-pointer values, not calls, so
+     * a candidate whose body uses an encoding the decoder does not implement
+     * is recorded and left out; the dispatcher's reason-4 trap is the honest
+     * answer if the guest selects it. Appended after `skip` so every zero
+     * initialiser keeps its meaning. */
+    u8 cand;
 };
 
 /* Per-function emission state. SSA names are numbered per function, which
@@ -129,6 +179,8 @@ struct Stats {
     u64 exports;
     u64 dispatcher;
     u64 init_null;
+    /* IFUNC slots resolved at startup by running the guest resolvers. */
+    u64 ifuncs;
 };
 
 struct Lifter {
@@ -139,6 +191,11 @@ struct Lifter {
     Insn *insns;
     bool *leaders;
     u32 ninsn;
+    /* Capacity of insns/leaders/fixups for the program being lifted: the
+     * largest STT_FUNC st_size (x64.lift's lf_insn_cap), hard-bounded by
+     * MAX_INSNS. One function is decoded at a time, so this is the only size
+     * the arrays need. */
+    u32 insn_cap;
     u64 fn_addr;
     u64 fn_end;
     u64 entry;
@@ -340,51 +397,725 @@ u32!error load_reg(Lifter *l, u8 reg, u8 size)
     return t;
 }
 
-/* Register write from an i64-typed SSA value. 32-bit writes zero the upper
- * half (x86-64 semantics); 8/16-bit writes merge into the existing value. */
-void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
+/* AH/CH/DH/BH: bits 8..15 of a legacy GPR slot, which is why the operand
+ * names the slot (0..3) rather than a register of its own. Reading is an
+ * extract of the slot's 16-bit low half, writing merges the byte back so the
+ * rest of the register -- and its upper 32 bits -- are untouched. */
+u32!error load_reg_high(Lifter *l, u8 reg)
 {
     u32 p = try gpr_ptr(l, reg);
-    if (size >= 8) {
-        try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
-        return;
-    }
+    u32 raw = tnew(l);
+    try line(l, f"  {ir.ref_tmp(raw)} = load i16, ptr {ir.ref_tmp(p)}");
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = lshr i16 {ir.ref_tmp(raw)}, 8");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = zext i16 {ir.ref_tmp(sh)} to i64");
+    return t;
+}
+
+void!error store_reg_high(Lifter *l, u8 reg, u32 val)
+{
+    u32 p = try gpr_ptr(l, reg);
+    u32 old = tnew(l);
+    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(p)}");
+    u32 lo = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lo)} = and i64 {ir.ref_tmp(val)}, 255");
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = shl i64 {ir.ref_tmp(lo)}, 8");
+    u32 keep = tnew(l);
+    try line(l, f"  {ir.ref_tmp(keep)} = and i64 {ir.ref_tmp(old)}, -65281");
+    u32 v = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v)} = or i64 {ir.ref_tmp(keep)}, {ir.ref_tmp(sh)}");
+    try line(l, f"  store i64 {ir.ref_tmp(v)}, ptr {ir.ref_tmp(p)}");
+}
+
+/* The 64-bit value a size-wide write of val leaves in the GPR slot, computed
+ * without storing it: 32-bit writes clear the upper half (x86-64 semantics),
+ * 8/16-bit writes merge into old (the current 64-bit slot value), 64-bit
+ * writes replace it. This is the whole write-width policy, split out of
+ * store_reg because a caller may need to choose between writing and leaving
+ * the destination alone -- a zero-source bsf/bsr changes nothing at all, and
+ * storing the old low 32 bits back through a 32-bit write would still clear
+ * the upper half. */
+u32!error reg_write_value(Lifter *l, u8 size, u32 val, u32 old)
+{
+    if (size >= 8)
+        return val;
     if (size == 4) {
         u32 t = tnew(l);
         try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(val)}, 4294967295");
-        try line(l, f"  store i64 {ir.ref_tmp(t)}, ptr {ir.ref_tmp(p)}");
-        return;
+        return t;
     }
     u64 mask = size == 2 ? 65535 : 255;
     u64 keep = ~mask;
     ir.ref_u64(mask);
     ir.ref_u64(keep);
-    u32 old = tnew(l);
-    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(p)}");
     u32 lo = tnew(l);
     try line(l, f"  {ir.ref_tmp(lo)} = and i64 {ir.ref_tmp(val)}, {ir.ref_u64(mask)}");
     u32 hi = tnew(l);
     try line(l, f"  {ir.ref_tmp(hi)} = and i64 {ir.ref_tmp(old)}, {ir.ref_u64(keep)}");
     u32 comb = tnew(l);
     try line(l, f"  {ir.ref_tmp(comb)} = or i64 {ir.ref_tmp(lo)}, {ir.ref_tmp(hi)}");
-    try line(l, f"  store i64 {ir.ref_tmp(comb)}, ptr {ir.ref_tmp(p)}");
+    return comb;
+}
+
+/* Register write from an i64-typed SSA value, with the width policy above. */
+void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
+{
+    u32 p = try gpr_ptr(l, reg);
+    u32 old = 0;
+    if (size < 4) {
+        old = tnew(l);
+        try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(p)}");
+    }
+    u32 v = try reg_write_value(l, size, val, old);
+    try line(l, f"  store i64 {ir.ref_tmp(v)}, ptr {ir.ref_tmp(p)}");
+}
+
+/* ---- XMM registers -------------------------------------------------------
+ *
+ * The 16 XMM registers are member 5 of %x64.state: one [16 x i128] array,
+ * zero-initialised with the rest of the state by `store %x64.state
+ * zeroinitializer, ptr %st`. A guest that reads an XMM before writing it
+ * therefore sees zeros -- hardware leaves the register undefined, and zeros
+ * are the one deterministic answer. They live in the per-run state, never in a
+ * module global, so a second @_start (a future thread or fork) gets its own
+ * sixteen registers.
+ *
+ * One i128 per register, not two i64: every SSE lowering here works on a
+ * single 128-bit value (a bitwise op, a lane shuffle, a whole-block move) and
+ * LLVM has both i128 and the <4 x i32>/<2 x i64>/<16 x i8> shapes it is
+ * bitcast to. The access is always emitted with `align 8`, the alignment of
+ * the `%st` alloca, which is legal for i128 and lets every backend legalise
+ * the access to an i64 pair; nothing here assumes more alignment than the
+ * state actually has.
+ *
+ * The array member index (5) lives here, next to the other state-member
+ * indices, and x64.lower never repeats it.
+ */
+enum XmmState {
+    XMM_MEMBER = 5,
+};
+
+u32!error xmm_ptr(Lifter *l, u8 reg)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr %x64.state, ptr %st,");
+    try line(l, f" i32 0, i32 {(int)XMM_MEMBER}, i64 {(int)reg}");
+    return t;
+}
+
+/* Load one XMM register as an i128 SSA value. */
+u32!error load_xmm(Lifter *l, u8 reg)
+{
+    u32 p = try xmm_ptr(l, reg);
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = load i128, ptr {ir.ref_tmp(p)}, align 8");
+    return t;
+}
+
+/* Store one XMM register from an i128 SSA value. */
+void!error store_xmm(Lifter *l, u8 reg, u32 val)
+{
+    u32 p = try xmm_ptr(l, reg);
+    try line(l, f"  store i128 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 8");
+}
+
+/* i1: `addr` is not 16-byte aligned. The packed SSE forms that require
+ * alignment (movaps/movapd/movdqa/movntdq) raise #GP(0) on such an address,
+ * which Linux delivers as SIGSEGV; x64.lower turns it into the same fatal trap
+ * every other guest fault uses. The unaligned forms (movups/movdqu) never call
+ * this. */
+u32!error misaligned16(Lifter *l, u32 addr)
+{
+    u32 m = tnew(l);
+    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(addr)}, 15");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = icmp ne i64 {ir.ref_tmp(m)}, 0");
+    return t;
+}
+
+/* One 128-bit guest load/store through a pointer @x64_addr/@x64_store_addr
+ * already resolved. align 1 on purpose: the host pointer's alignment depends
+ * on the window base, not on the guest address, so claiming 16 here would
+ * promise something this side of the translation does not know. The aligned
+ * guest forms still get their #GP from misaligned16 before they ever reach
+ * the pointer. Both are volatile, like every other guest access. */
+u32!error load_i128(Lifter *l, u32 ptr)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = load volatile i128, ptr {ir.ref_tmp(ptr)}, align 1");
+    return t;
+}
+
+void!error store_i128(Lifter *l, u32 ptr, u32 val)
+{
+    try line(l, f"  store volatile i128 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(ptr)}, align 1");
+}
+
+/* ---- x87 floating point --------------------------------------------------
+ *
+ * The model carries the four pieces of x87 state that the instructions in this
+ * subset read and write, all of them in %x64.state after the XMM array so every
+ * existing member index stays valid:
+ *
+ *   member 6  [8 x i128]  the eight data registers, *exact* 80-bit encodings
+ *   member 7  i64         the status word  (low 16 bits, TOP included)
+ *   member 8  i64         the control word (low 16 bits)
+ *   member 9  i64         the tag word    (low 16 bits)
+ *
+ * The data registers hold the 80-bit extended-precision encoding bit for bit,
+ * not a host `double` and not a host `long double`: bits 0..63 are the
+ * mantissa with the explicit integer bit at 63, bits 64..78 the 15-bit biased
+ * exponent, bit 79 the sign, and bits 80..127 are required to be zero. So
+ * `fldt`/`fstpt` are a 10-byte copy, `fabs` clears one bit, and nothing in the
+ * subset ever rounds -- there is no place where the model could silently drop
+ * the 11 extra mantissa bits an SSE approximation would lose. (LLVM has no
+ * i80, hence an i128 slot: the payload is exact and self-describing, and
+ * x87_join masks the sign/exponent to 16 bits so the padding stays zero.)
+ *
+ * The status word is a *stored* 16-bit value, not a value derived from the
+ * registers on demand: TOP lives in bits 11..13, so a push just writes the
+ * new TOP, and fnstsw/fnstenv simply hand the word out. That is what makes
+ * `fldenv` able to restore a whole status word -- including exception bits
+ * the model did not itself raise, which is exactly how glibc's
+ * __sfp_handle_exceptions raises a denormal/overflow/underflow flag (it ORs
+ * the bit into the saved status word and reloads the environment). Bit 15
+ * (B) reads as zero on the surveyed host even after `fldenv` loads a 1 there,
+ * so the model keeps the low 15 bits.
+ *
+ * The control word keeps the bits the host actually implements: the six
+ * exception masks, the hardwired bit 6, and precision/rounding control in bits
+ * 8..12. A load therefore stores `(loaded & 0x1f3f) | 0x0040`, which is the
+ * probed hardware rule (`fldcw 0x0000` reads back 0x0040, `fldcw 0xffff` reads
+ * back 0x1f7f), and FNINIT's 0x037f is the reset value the driver stores.
+ *
+ * The tag word is maintained by push/pop/fxch because fnstenv and fxsave
+ * report it and two instructions read it back: `fxam` must answer "empty" for
+ * an empty register, and `fucomi/fucomip` must take their unordered path on
+ * one. Its 2-bit codes are the architectural ones: 00 valid, 01 zero,
+ * 10 special (NaN, infinity, denormal, unnormal), 11 empty -- which is the
+ * probed classification, not a guess (x87_class implements it).
+ */
+enum X87State {
+    X87_DATA_MEMBER = 6,
+    X87_SW_MEMBER = 7,
+    X87_CW_MEMBER = 8,
+    X87_TW_MEMBER = 9,
+};
+
+/* ---- MXCSR ---------------------------------------------------------------
+ *
+ * MXCSR is the SSE control/status word: bits 0..5 the sticky exception flags,
+ * bit 6 DAZ, bits 7..12 the exception masks, bits 13..14 the rounding control
+ * and bit 15 FZ. It is a *stored* 32-bit value -- member 10 of %x64.state,
+ * after the x87 words so every existing member index stays valid -- and it is
+ * per-context for the same reason the segment bases are: a second @_start (a
+ * future thread or fork) allocates its own state and must not share one word.
+ *
+ * The model keeps the register, not the arithmetic it controls. No SSE
+ * lowering here reads MXCSR, no host FP environment is touched, and no
+ * exception is raised or faked; ldmxcsr/stmxcsr, fxsave and fxrstor all just
+ * move the word. That is exactly what the surveyed guest uses it for:
+ * `stmxcsr` before a call and `ldmxcsr` after it, to protect the caller's
+ * control word from a callee that changes the rounding mode.
+ *
+ * The reset value is the architectural one, 0x1f80: every exception masked,
+ * round to nearest, FTZ and DAZ off. It cannot come from the module's
+ * `zeroinitializer` store (zero would unmask all six exceptions and round to
+ * nearest even is 0 anyway), so the driver stores it explicitly, next to the
+ * x87 words (lf_emit_fp_reset).
+ *
+ * ldmxcsr loads the word verbatim: no bit is masked off and no bit is
+ * invented. The upper sixteen bits are reserved in the architecture and a
+ * hardware ldmxcsr raises #GP when one is set (probed on the host: SIGSEGV for
+ * every bit 16..31); this model has no #GP reason for a reserved MXCSR and
+ * does not pretend to, so a guest that sets one keeps it in the state instead
+ * of being silently masked or told it faulted (docs/semantics.md 2.12.1).
+ */
+enum MxcsrState {
+    MXCSR_MEMBER = 10,
+    MXCSR_RESET = 8064,        /* 0x1f80: masks on, round to nearest, FZ/DAZ off */
+};
+
+/* 0xffffffff, the width of the MXCSR register. It is a function for the same
+ * reason stack_base() is: c6c enums are 32-bit, so a member holding 4294967295
+ * comes back as -1 and `(u64)` of it masks nothing (`18446744073709551615` in
+ * the emitted IR -- a lower test caught exactly that). */
+u64 mxcsr_word_mask(void)
+{
+    return 4294967295;
+}
+
+enum X87Word {
+    X87_WORD_MASK = 65535,     /* the 16 bits the model keeps of each word */
+    X87_SW_KEEP = 32639,       /* 0x7f7f: B (15) and ES (7) do not load. The
+                                * probe: fldenv with fsw = 0xffff reads back
+                                * 0x7f7f, so ES is not merely recomputed from
+                                * the exception bits -- it is left clear. */
+    X87_CW_KEEP = 7999,        /* 0x1f3f: the control-word bits this host keeps */
+    X87_CW_FORCE = 64,         /* 0x0040: bit 6 is hardwired to 1 */
+    X87_CW_RESET = 895,        /* 0x037f: what FNINIT leaves behind */
+    X87_TW_RESET = 65535,      /* 0xffff: every register empty */
+    X87_CW_MASKS = 63,         /* 0x003f: fnstenv masks all exceptions */
+    X87_TOP_SHIFT = 11,
+    X87_TOP_MASK = 7,
+    X87_CC_MASK = 18176,       /* 0x4700: C0 (0x100), C1 (0x200), C2 (0x400),
+                                * C3 (0x4000) */
+};
+
+/* The class of one 80-bit encoding, as x87_class reports it and as the tag
+ * word and FXAM consume it. X87C_EMPTY is never produced by x87_class: only
+ * the tag word knows a register is empty, so the callers substitute it. */
+enum X87Class {
+    X87C_UNDEF = 0,     /* unnormal / pseudo-denormal / pseudo-NaN encodings */
+    X87C_NAN = 1,
+    X87C_NORMAL = 2,
+    X87C_INF = 3,
+    X87C_ZERO = 4,
+    X87C_EMPTY = 5,
+    X87C_DENORM = 6,
+};
+
+/* The tag word's two-bit codes, physical order: 00 valid (a normal finite
+ * value), 01 zero, 10 special (NaN, infinity, denormal, unnormal,
+ * pseudo-denormal) and 11 empty. A slot's code is derived from the value's
+ * class on every push and copy, which is why the model can spend 64 bits on
+ * the tag word without keeping a second copy of the classification. */
+enum X87Tag {
+    X87T_VALID = 0,
+    X87T_ZERO = 1,
+    X87T_SPECIAL = 2,
+    X87T_EMPTY = 3,
+};
+
+/* Pointer to one data register. The index is an i64 SSA value, not a constant:
+ * ST(i) is addressed through the *dynamic* TOP (`(top + i) & 7`), so every x87
+ * access is a dynamic GEP. */
+u32!error x87_ptr_of(Lifter *l, u32 idx)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr %x64.state, ptr %st,");
+    try line(l, f" i32 0, i32 {(int)X87_DATA_MEMBER}, i64 {ir.ref_tmp(idx)}");
+    return t;
+}
+
+u32!error load_x87(Lifter *l, u32 idx)
+{
+    u32 p = try x87_ptr_of(l, idx);
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = load i128, ptr {ir.ref_tmp(p)}, align 8");
+    return t;
+}
+
+void!error store_x87(Lifter *l, u32 idx, u32 val)
+{
+    u32 p = try x87_ptr_of(l, idx);
+    try line(l, f"  store i128 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 8");
+}
+
+/* The two halves of an 80-bit value: the mantissa (bits 0..63, integer bit at
+ * 63) and the sign/exponent word (bits 64..79 = 16 bits, sign at bit 15).
+ * Splitting the payload into i64 halves is what lets the lifter work on the
+ * fields with ordinary integer ops instead of inventing an i128 mask. */
+u32!error x87_mant(Lifter *l, u32 val)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = trunc i128 {ir.ref_tmp(val)} to i64");
+    return t;
+}
+
+u32!error x87_se(Lifter *l, u32 val)
+{
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = lshr i128 {ir.ref_tmp(val)}, 64");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = trunc i128 {ir.ref_tmp(sh)} to i64");
+    u32 m = tnew(l);
+    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(t)}, {ir.ref_u64((u64)X87_WORD_MASK)}");
+    return m;
+}
+
+/* Rebuild the i128 payload from the two halves. Masking the sign/exponent to
+ * 16 bits is what keeps bits 80..127 zero, which is the representation
+ * invariant every x87 reader relies on. */
+u32!error x87_join(Lifter *l, u32 mant, u32 se)
+{
+    u32 m = tnew(l);
+    try line(l, f"  {ir.ref_tmp(m)} = zext i64 {ir.ref_tmp(mant)} to i128");
+    u32 w = tnew(l);
+    try line(l, f"  {ir.ref_tmp(w)} = and i64 {ir.ref_tmp(se)}, {ir.ref_u64((u64)X87_WORD_MASK)}");
+    u32 z = tnew(l);
+    try line(l, f"  {ir.ref_tmp(z)} = zext i64 {ir.ref_tmp(w)} to i128");
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = shl i128 {ir.ref_tmp(z)}, 64");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = or i128 {ir.ref_tmp(m)}, {ir.ref_tmp(sh)}");
+    return t;
+}
+
+/* One 16-bit state word (status/control/tag) as an i64 SSA value holding the
+ * low 16 bits. The slot itself is an i64 so the state type stays uniform. */
+u32!error load_x87_word(Lifter *l, int member)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try line(l, f" i32 {(int)member}");
+    u32 raw = tnew(l);
+    try line(l, f"  {ir.ref_tmp(raw)} = load i64, ptr {ir.ref_tmp(p)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(raw)}, {ir.ref_u64((u64)X87_WORD_MASK)}");
+    return t;
+}
+
+void!error store_x87_word(Lifter *l, int member, u32 val)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try line(l, f" i32 {(int)member}");
+    u32 m = tnew(l);
+    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(val)}, {ir.ref_u64((u64)X87_WORD_MASK)}");
+    try line(l, f"  store i64 {ir.ref_tmp(m)}, ptr {ir.ref_tmp(p)}");
+}
+
+u32!error x87_sw(Lifter *l)
+{
+    return load_x87_word(l, (int)X87_SW_MEMBER);
+}
+
+void!error x87_set_sw(Lifter *l, u32 v)
+{
+    try store_x87_word(l, (int)X87_SW_MEMBER, v);
+}
+
+u32!error x87_cw(Lifter *l)
+{
+    return load_x87_word(l, (int)X87_CW_MEMBER);
+}
+
+void!error x87_set_cw(Lifter *l, u32 v)
+{
+    try store_x87_word(l, (int)X87_CW_MEMBER, v);
+}
+
+u32!error x87_tw(Lifter *l)
+{
+    return load_x87_word(l, (int)X87_TW_MEMBER);
+}
+
+void!error x87_set_tw(Lifter *l, u32 v)
+{
+    try store_x87_word(l, (int)X87_TW_MEMBER, v);
+}
+
+/* The MXCSR word, member 10. The slot is an i64 for the same reason each x87
+ * word is, so both accessors mask to the register's real width: a 32-bit value
+ * passes through unchanged (nothing is dropped, nothing is invented), and a
+ * wider one cannot leak into the neighbouring state. */
+u32!error mxcsr_get(Lifter *l)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try line(l, f" i32 {(int)MXCSR_MEMBER}");
+    u32 raw = tnew(l);
+    try line(l, f"  {ir.ref_tmp(raw)} = load i64, ptr {ir.ref_tmp(p)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(raw)}, {ir.ref_u64(mxcsr_word_mask())}");
+    return t;
+}
+
+void!error mxcsr_set(Lifter *l, u32 val)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try line(l, f" i32 {(int)MXCSR_MEMBER}");
+    u32 m = tnew(l);
+    try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(val)}, {ir.ref_u64(mxcsr_word_mask())}");
+    try line(l, f"  store i64 {ir.ref_tmp(m)}, ptr {ir.ref_tmp(p)}");
+}
+
+/* TOP as an i64 0..7, from a loaded status word. */
+u32!error x87_top(Lifter *l, u32 sw)
+{
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = lshr i64 {ir.ref_tmp(sw)}, {ir.ref_u64((u64)X87_TOP_SHIFT)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(sh)}, {ir.ref_u64((u64)X87_TOP_MASK)}");
+    return t;
+}
+
+/* `sw` with TOP replaced by `top` (0..7) and every other bit kept: a push is
+ * `top - 1` and a pop is `top + 1`, both mod 8. */
+u32!error x87_with_top(Lifter *l, u32 sw, u32 top)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(top)}, {ir.ref_u64((u64)X87_TOP_MASK)}");
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = shl i64 {ir.ref_tmp(t)}, {ir.ref_u64((u64)X87_TOP_SHIFT)}");
+    u32 kept = tnew(l);
+    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(sw)}, -14337");
+    u32 r = tnew(l);
+    try line(l, f"  {ir.ref_tmp(r)} = or i64 {ir.ref_tmp(kept)}, {ir.ref_tmp(sh)}");
+    return r;
+}
+
+/* A constant register number as an i64 SSA value, for the loops that walk all
+ * eight physical registers (the tag-word scans in fxsave/fxrstor). */
+u32!error x87_index(Lifter *l, u64 i)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = add i64 0, {ir.ref_u64(i)}");
+    return t;
+}
+
+/* Physical register number of ST(i) for a given TOP: (top + i) & 7. */
+u32!error x87_phys(Lifter *l, u32 top, u64 i)
+{
+    u32 a = tnew(l);
+    try line(l, f"  {ir.ref_tmp(a)} = add i64 {ir.ref_tmp(top)}, {ir.ref_u64(i)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(a)}, {ir.ref_u64((u64)X87_TOP_MASK)}");
+    return t;
+}
+
+/* The 2-bit tag of one physical register. */
+u32!error x87_tag(Lifter *l, u32 tw, u32 phys)
+{
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = shl i64 {ir.ref_tmp(phys)}, 1");
+    u32 v = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v)} = lshr i64 {ir.ref_tmp(tw)}, {ir.ref_tmp(sh)}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(v)}, 3");
+    return t;
+}
+
+/* `tw` with the tag of `phys` replaced by `tag` (0..3). */
+u32!error x87_with_tag(Lifter *l, u32 tw, u32 phys, u32 tag)
+{
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = shl i64 {ir.ref_tmp(phys)}, 1");
+    u32 tm = tnew(l);
+    try line(l, f"  {ir.ref_tmp(tm)} = and i64 {ir.ref_tmp(tag)}, 3");
+    u32 tv = tnew(l);
+    try line(l, f"  {ir.ref_tmp(tv)} = shl i64 {ir.ref_tmp(tm)}, {ir.ref_tmp(sh)}");
+    u32 one = tnew(l);
+    try line(l, f"  {ir.ref_tmp(one)} = shl i64 3, {ir.ref_tmp(sh)}");
+    u32 inv = tnew(l);
+    try line(l, f"  {ir.ref_tmp(inv)} = xor i64 {ir.ref_tmp(one)}, -1");
+    u32 kept = tnew(l);
+    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(tw)}, {ir.ref_tmp(inv)}");
+    u32 r = tnew(l);
+    try line(l, f"  {ir.ref_tmp(r)} = or i64 {ir.ref_tmp(kept)}, {ir.ref_tmp(tv)}");
+    return r;
+}
+
+/* Classify one 80-bit payload. The rules are the surveyed hardware's:
+ *   exponent 0, integer bit 0, mantissa 0        -> zero
+ *   exponent 0, anything else                    -> denormal
+ *   exponent all ones, integer bit 1, rest 0     -> infinity
+ *   exponent all ones, integer bit 1, rest != 0  -> NaN
+ *   exponent all ones, integer bit 0             -> unsupported (pseudo-NaN)
+ *   0 < exponent < all ones, integer bit 1       -> normal
+ *   0 < exponent < all ones, integer bit 0       -> unsupported (unnormal)
+ * The unsupported encodings are the ones FXAM calls "unsupported" and the tag
+ * word calls "special"; they are real encodings a guest can load with fldt,
+ * never a decoding failure. */
+u32!error x87_class(Lifter *l, u32 val)
+{
+    u32 mant = try x87_mant(l, val);
+    u32 se = try x87_se(l, val);
+    u32 exp = tnew(l);
+    try line(l, f"  {ir.ref_tmp(exp)} = and i64 {ir.ref_tmp(se)}, 32767");
+    u32 ibit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ibit)} = and i64 {ir.ref_tmp(mant)}, 9223372036854775808");
+    u32 bint = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bint)} = icmp ne i64 {ir.ref_tmp(ibit)}, 0");
+    u32 rest = tnew(l);
+    try line(l, f"  {ir.ref_tmp(rest)} = and i64 {ir.ref_tmp(mant)}, 9223372036854775807");
+    u32 brest = tnew(l);
+    try line(l, f"  {ir.ref_tmp(brest)} = icmp ne i64 {ir.ref_tmp(rest)}, 0");
+    u32 bmax = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bmax)} = icmp eq i64 {ir.ref_tmp(exp)}, 32767");
+    u32 bze = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bze)} = icmp eq i64 {ir.ref_tmp(exp)}, 0");
+    /* 0 < exponent < all ones: the integer bit decides normal vs unnormal. */
+    u32 n_nonmax = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(n_nonmax)} = select i1 {ir.ref_tmp(bint)}, ");
+    try line(l, f"i64 {(int)X87C_NORMAL}, i64 {(int)X87C_UNDEF}");
+    /* Exponent all ones: infinity needs an otherwise-zero mantissa, NaN any
+     * non-zero remainder, and a cleared integer bit is not a number at all. */
+    u32 n_inf = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(n_inf)} = select i1 {ir.ref_tmp(bint)}, ");
+    try line(l, f"i64 {(int)X87C_INF}, i64 {(int)X87C_UNDEF}");
+    u32 n_max = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(n_max)} = select i1 {ir.ref_tmp(brest)}, ");
+    try line(l, f"i64 {(int)X87C_NAN}, i64 {ir.ref_tmp(n_inf)}");
+    /* Exponent zero: all-zero mantissa is a zero, anything else is denormal
+     * (including the pseudo-denormal with the integer bit set). */
+    u32 bany = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bany)} = or i1 {ir.ref_tmp(bint)}, {ir.ref_tmp(brest)}");
+    u32 n_zero = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(n_zero)} = select i1 {ir.ref_tmp(bany)}, ");
+    try line(l, f"i64 {(int)X87C_DENORM}, i64 {(int)X87C_ZERO}");
+    u32 hi = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(hi)} = select i1 {ir.ref_tmp(bmax)}, ");
+    try line(l, f"i64 {ir.ref_tmp(n_max)}, i64 {ir.ref_tmp(n_nonmax)}");
+    u32 cls = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(cls)} = select i1 {ir.ref_tmp(bze)}, ");
+    try line(l, f"i64 {ir.ref_tmp(n_zero)}, i64 {ir.ref_tmp(hi)}");
+    return cls;
+}
+
+/* The 2-bit tag word code of one value: 00 valid, 01 zero, 10 special. */
+u32!error x87_tag_of_class(Lifter *l, u32 cls)
+{
+    u32 bz = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bz)} = icmp eq i64 {ir.ref_tmp(cls)}, {(int)X87C_ZERO}");
+    u32 bn = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bn)} = icmp eq i64 {ir.ref_tmp(cls)}, {(int)X87C_NORMAL}");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = select i1 {ir.ref_tmp(bz)}, i64 1, i64 2");
+    u32 r = tnew(l);
+    try line(l, f"  {ir.ref_tmp(r)} = select i1 {ir.ref_tmp(bn)}, i64 0, i64 {ir.ref_tmp(t)}");
+    return r;
+}
+
+/* Push one value: TOP moves down one slot (mod 8), the payload lands in the new
+ * ST(0), and that register's tag becomes the value's class. */
+void!error x87_push(Lifter *l, u32 val)
+{
+    u32 sw = try x87_sw(l);
+    u32 tw = try x87_tw(l);
+    u32 top = try x87_top(l, sw);
+    u32 ntop = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ntop)} = add i64 {ir.ref_tmp(top)}, 7");
+    u32 ntop2 = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ntop2)} = and i64 {ir.ref_tmp(ntop)}, ");
+    try line(l, f"{ir.ref_u64((u64)X87_TOP_MASK)}");
+    u32 cls = try x87_class(l, val);
+    u32 tag = try x87_tag_of_class(l, cls);
+    u32 ntw = try x87_with_tag(l, tw, ntop2, tag);
+    u32 nsw = try x87_with_top(l, sw, ntop2);
+    try store_x87(l, ntop2, val);
+    try x87_set_tw(l, ntw);
+    try x87_set_sw(l, nsw);
+}
+
+/* Pop one register: its tag becomes empty and TOP moves up one slot. The
+ * payload stays in the slot, exactly like the hardware leaves it. */
+void!error x87_pop(Lifter *l)
+{
+    u32 sw = try x87_sw(l);
+    u32 tw = try x87_tw(l);
+    u32 top = try x87_top(l, sw);
+    u32 ntop = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ntop)} = add i64 {ir.ref_tmp(top)}, 1");
+    u32 ntop2 = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ntop2)} = and i64 {ir.ref_tmp(ntop)}, ");
+    try line(l, f"{ir.ref_u64((u64)X87_TOP_MASK)}");
+    u32 empty = tnew(l);
+    try line(l, f"  {ir.ref_tmp(empty)} = add i64 0, {(int)X87T_EMPTY}");
+    u32 ntw = try x87_with_tag(l, tw, top, empty);
+    u32 nsw = try x87_with_top(l, sw, ntop2);
+    try x87_set_tw(l, ntw);
+    try x87_set_sw(l, nsw);
+}
+
+/* `sw` with the four condition codes replaced and every other bit (TOP, the
+ * exception flags) kept. The pre-cleared mask is X87_CC_MASK. */
+u32!error x87_with_cc(Lifter *l, u32 sw, u32 c0, u32 c1, u32 c2, u32 c3)
+{
+    u32 kept = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(sw)}, ");
+    try line(l, f"{ir.ref_i64(-((i64)X87_CC_MASK + 1))}");
+    u32 v0 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v0)} = select i1 {ir.ref_tmp(c0)}, i64 256, i64 0");
+    u32 v1 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v1)} = select i1 {ir.ref_tmp(c1)}, i64 512, i64 0");
+    u32 v2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v2)} = select i1 {ir.ref_tmp(c2)}, i64 1024, i64 0");
+    u32 v3 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v3)} = select i1 {ir.ref_tmp(c3)}, i64 16384, i64 0");
+    u32 a = tnew(l);
+    try line(l, f"  {ir.ref_tmp(a)} = or i64 {ir.ref_tmp(kept)}, {ir.ref_tmp(v0)}");
+    u32 b = tnew(l);
+    try line(l, f"  {ir.ref_tmp(b)} = or i64 {ir.ref_tmp(a)}, {ir.ref_tmp(v1)}");
+    u32 c = tnew(l);
+    try line(l, f"  {ir.ref_tmp(c)} = or i64 {ir.ref_tmp(b)}, {ir.ref_tmp(v2)}");
+    u32 d = tnew(l);
+    try line(l, f"  {ir.ref_tmp(d)} = or i64 {ir.ref_tmp(c)}, {ir.ref_tmp(v3)}");
+    return d;
+}
+
+/* `sw` with extra bits set (the exception flags a compare raises: IE|SF for an
+ * invalid operation on an empty register or a signaling NaN, DE for a denormal
+ * operand). */
+u32!error x87_or_bits(Lifter *l, u32 sw, u64 bits)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = or i64 {ir.ref_tmp(sw)}, {ir.ref_u64(bits)}");
+    return t;
+}
+
+/* The magnitude of one 80-bit value as an i128 the integer compare can order:
+ * (exponent << 64) | mantissa. Two non-NaN values with the same sign order
+ * exactly as their magnitudes do, which is why FUCOMI needs no floating-point
+ * comparison and therefore no rounding, no precision loss and no host FPU. */
+u32!error x87_magnitude(Lifter *l, u32 val)
+{
+    u32 mant = try x87_mant(l, val);
+    u32 se = try x87_se(l, val);
+    u32 exp = tnew(l);
+    try line(l, f"  {ir.ref_tmp(exp)} = and i64 {ir.ref_tmp(se)}, 32767");
+    u32 me = tnew(l);
+    try line(l, f"  {ir.ref_tmp(me)} = zext i64 {ir.ref_tmp(mant)} to i128");
+    u32 xe = tnew(l);
+    try line(l, f"  {ir.ref_tmp(xe)} = zext i64 {ir.ref_tmp(exp)} to i128");
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = shl i128 {ir.ref_tmp(xe)}, 64");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = or i128 {ir.ref_tmp(me)}, {ir.ref_tmp(sh)}");
+    return t;
+}
+
+/* The sign bit of one 80-bit value, as an i1. */
+u32!error x87_sign(Lifter *l, u32 val)
+{
+    u32 se = try x87_se(l, val);
+    u32 sh = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sh)} = lshr i64 {ir.ref_tmp(se)}, 15");
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = and i64 {ir.ref_tmp(sh)}, 1");
+    u32 r = tnew(l);
+    try line(l, f"  {ir.ref_tmp(r)} = icmp ne i64 {ir.ref_tmp(t)}, 0");
+    return r;
 }
 
 /* Guest effective address of a memory operand, as an i64 SSA value. LEA uses
- * this directly (no load, no x64_addr call). */
+ * this directly (no load, no x64_addr call).
+ *
+ * `ins->addr32` is the 0x67 prefix: base and index are read as their 32-bit
+ * halves and zero-extended, and the finished sum is truncated to 32 bits.
+ * Hardware computes a 32-bit effective address mod 2^32 and zero-extends it,
+ * so `0x0ffffff8(%eax)` with eax = 8 addresses 0, not 0x100000000. An
+ * EIP-relative operand (mod=0,rm=5 under 0x67) goes through the same mask:
+ * next instruction + disp32, truncated to 32 bits. */
 u32!error mem_addr(Lifter *l, Insn *ins, Operand *op)
 {
+    bool a32 = ins->addr32 != 0;
+    u8 gw = a32 ? 4 : 8;         /* width the base/index registers are read at */
     i64 disp = op->disp;
     if (op->rip)
         disp += (i64)(ins->addr + (u64)ins->len);
     bool have = 0;
     u32 acc = 0;
     if (op->reg != REG_NONE) {
-        acc = try load_reg(l, op->reg, 8);
+        acc = try load_reg(l, op->reg, gw);
         have = 1;
     }
     if (op->index != REG_NONE) {
-        u32 idx = try load_reg(l, op->index, 8);
+        u32 idx = try load_reg(l, op->index, gw);
         if (op->scale != 1) {
             u32 s = tnew(l);
             try line(l, f"  {ir.ref_tmp(s)} = mul i64 {ir.ref_tmp(idx)}, {(int)op->scale}");
@@ -402,14 +1133,53 @@ u32!error mem_addr(Lifter *l, Insn *ins, Operand *op)
     if (!have) {
         u32 s = tnew(l);
         try line(l, f"  {ir.ref_tmp(s)} = add i64 0, {ir.ref_i64(disp)}");
-        return s;
-    }
-    if (disp != 0) {
+        acc = s;
+    } else if (disp != 0) {
         u32 s = tnew(l);
         try line(l, f"  {ir.ref_tmp(s)} = add i64 {ir.ref_tmp(acc)}, {ir.ref_i64(disp)}");
         acc = s;
     }
+    if (a32) {
+        u32 m = tnew(l);
+        try line(l, f"  {ir.ref_tmp(m)} = and i64 {ir.ref_tmp(acc)}, 4294967295");
+        return m;
+    }
     return acc;
+}
+
+/* Load one per-context segment base from %x64.state. `seg` is Insn.seg:
+ * 1 = FS, 2 = GS (the two segment prefixes that still carry a base in 64-bit
+ * mode). The fields sit after gpr[16], rip and rflags, so FS is member 3 and
+ * GS member 4 of the `%x64.state` type. Reading them from the state pointer,
+ * not from a global, is what makes the base per-context: a second @_start (a
+ * future thread or fork) gets its own alloca and its own pair. */
+u32!error seg_base(Lifter *l, u8 seg)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try line(l, f" i32 {(int)(seg == 1 ? 3 : 4)}");
+    u32 v = tnew(l);
+    try line(l, f"  {ir.ref_tmp(v)} = load i64, ptr {ir.ref_tmp(p)}");
+    return v;
+}
+
+/* Effective address of a real memory access: the computed offset plus the
+ * FS/GS base when the instruction carries a segment override.
+ *
+ * The base is added *after* mem_addr's 0x67 mask, which is the order the
+ * architecture defines: the 32-bit form wraps the offset mod 2^32 and
+ * zero-extends it, then hardware adds the 64-bit segment base. `lea` calls
+ * mem_addr directly and never comes through here -- LEA computes an address
+ * without accessing memory and hardware ignores a segment override on it. */
+u32!error mem_addr_seg(Lifter *l, Insn *ins, Operand *op)
+{
+    u32 addr = try mem_addr(l, ins, op);
+    if (ins->seg == 0)
+        return addr;
+    u32 base = try seg_base(l, ins->seg);
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = add i64 {ir.ref_tmp(addr)}, {ir.ref_tmp(base)}");
+    return t;
 }
 
 /* Guest address -> host pointer through @x64_addr at a real access width.
@@ -425,7 +1195,7 @@ u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
 
 u32!error mem_ptr(Lifter *l, Insn *ins, Operand *op)
 {
-    u32 addr = try mem_addr(l, ins, op);
+    u32 addr = try mem_addr_seg(l, ins, op);
     return checked_ptr(l, addr, (u64)op->size);
 }
 
@@ -450,6 +1220,18 @@ u32!error load_mem(Lifter *l, Insn *ins, Operand *op)
  * store through it, so it needs a declaration before its definition. */
 u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp);
 
+/* Host pointer for one guest write of `width` bytes at an effective address
+ * the caller already computed. The SSE stores need this form: their alignment
+ * check reads the address before the store pointer exists, and recomputing it
+ * would duplicate the base/index/disp walk (and could let the two copies
+ * drift). Every write still goes through @x64_store_addr, never @x64_addr. */
+u32!error store_ptr_addr(Lifter *l, u32 addr, u64 width)
+{
+    u32 w = tnew(l);
+    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, {ir.ref_u64(width)}");
+    return emit_store_addr_call(l, addr, w);
+}
+
 /* Host pointer for one guest write of `op->size` bytes. @x64_store_addr
  * validates the guest window and runs the self-modifying-code check, so both
  * the plain stores below and the M4 atomic RMWs in x64.lower resolve their
@@ -457,10 +1239,8 @@ u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp);
  * only one a guest write may use. */
 u32!error store_ptr(Lifter *l, Insn *ins, Operand *op)
 {
-    u32 addr = try mem_addr(l, ins, op);
-    u32 w = tnew(l);
-    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, {(int)op->size}");
-    return emit_store_addr_call(l, addr, w);
+    u32 addr = try mem_addr_seg(l, ins, op);
+    return store_ptr_addr(l, addr, (u64)op->size);
 }
 
 /* A guest store resolves its destination through @x64_store_addr, which runs
@@ -485,6 +1265,8 @@ void!error store_mem(Lifter *l, Insn *ins, Operand *op, u32 val)
  * materialised so every consumer can treat operands uniformly. */
 u32!error operand_val(Lifter *l, Insn *ins, Operand *op)
 {
+    if (op->kind == K_REG && op->high)
+        return load_reg_high(l, op->reg);
     if (op->kind == K_REG)
         return load_reg(l, op->reg, op->size);
     if (op->kind == K_MEM)
@@ -497,6 +1279,10 @@ u32!error operand_val(Lifter *l, Insn *ins, Operand *op)
 void!error store_operand(Lifter *l, Insn *ins, Operand *op, u32 val)
 {
     if (op->kind == K_REG) {
+        if (op->high) {
+            try store_reg_high(l, op->reg, val);
+            return;
+        }
         try store_reg(l, op->reg, op->size, val);
         return;
     }
@@ -522,6 +1308,16 @@ u32!error from_w(Lifter *l, u32 v, u8 size)
     return t;
 }
 
+/* An i1 flag as a W-bit 0/1 value. ADC/SBB feed CF into the arithmetic as a
+ * *number*, so the live flag word is read as a predicate and widened to the
+ * operand width instead of being turned into a select over two sums. */
+u32!error bool_to_w(Lifter *l, u32 b, u8 size)
+{
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = zext i1 {ir.ref_tmp(b)} to {ir.ref_ty(size)}");
+    return t;
+}
+
 /* ---- flags --------------------------------------------------------------- */
 
 /* i1 constant false, materialised so flag consumers can share one shape. */
@@ -541,6 +1337,41 @@ u32!error flag_bit(Lifter *l, u64 mask)
     u32 t = tnew(l);
     try line(l, f"  {ir.ref_tmp(t)} = icmp ne i64 {ir.ref_tmp(m)}, 0");
     return t;
+}
+
+/* Set ZF and leave every other flag bit alone. bsf/bsr define only ZF (Intel
+ * calls SF/OF/AF/PF/CF undefined for them), so their commit must not clear the
+ * bits flags_commit would: the guest keeps whatever the previous instruction
+ * left there, and a jcc that reads only ZF after a bit scan still works. The
+ * mask is ~64, the one bit this helper owns. */
+void!error flags_set_zf(Lifter *l, u32 zf)
+{
+    u32 old = tnew(l);
+    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
+    u32 kept = tnew(l);
+    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(old)}, -65");
+    u32 zs = tnew(l);
+    try line(l, f"  {ir.ref_tmp(zs)} = select i1 {ir.ref_tmp(zf)}, i64 64, i64 0");
+    u32 fin = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fin)} = or i64 {ir.ref_tmp(kept)}, {ir.ref_tmp(zs)}");
+    try line(l, f"  store i64 {ir.ref_tmp(fin)}, ptr {ir.ref_tmp(l->fr.flg_p)}");
+}
+
+/* Set CF and leave every other flag bit alone. The bit-test family defines CF
+ * as the selected bit and calls the other five arithmetic flags undefined, so
+ * -- like flags_set_zf -- this must not clear ZF/SF/OF/PF. The mask is ~1, the
+ * one bit this helper owns. */
+void!error flags_set_cf(Lifter *l, u32 cf)
+{
+    u32 old = tnew(l);
+    try line(l, f"  {ir.ref_tmp(old)} = load i64, ptr {ir.ref_tmp(l->fr.flg_p)}");
+    u32 kept = tnew(l);
+    try line(l, f"  {ir.ref_tmp(kept)} = and i64 {ir.ref_tmp(old)}, -2");
+    u32 cs = tnew(l);
+    try line(l, f"  {ir.ref_tmp(cs)} = select i1 {ir.ref_tmp(cf)}, i64 1, i64 0");
+    u32 fin = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fin)} = or i64 {ir.ref_tmp(kept)}, {ir.ref_tmp(cs)}");
+    try line(l, f"  store i64 {ir.ref_tmp(fin)}, ptr {ir.ref_tmp(l->fr.flg_p)}");
 }
 
 /* Replace CF/PF/ZF/SF/OF in %rflags with the given i1 values. Other bits
@@ -660,6 +1491,22 @@ void!error emit_trap(Lifter *l, u64 where)
 
 /* ---- dispatcher and SMC -------------------------------------------------- */
 
+/* A guest `call` writes the callee's entry address into rip before the callee
+ * runs, and a lifted function reads rip back in its synthetic entry block to
+ * resume at the matching guest label (lf_emit_function). Every emitted call to
+ * a lifted function therefore stores the callee address here first; indirect
+ * branches store their target inside @__x64_call. The pointer is materialised
+ * per call site instead of reusing Frame.rip_p because the init/fini and
+ * start-up emit functions have their own scratch `%st` and no Frame. */
+void!error emit_set_rip(Lifter *l, u64 addr)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st,");
+    try line(l, " i32 0, i32 1");
+    try line(l, f"  store i64 {ir.ref_u64(addr)}, ptr {ir.ref_tmp(p)}");
+    return 0;
+}
+
 /* Indirect call/jmp: the runtime dispatcher switches on the guest target and
  * calls the matching lifted function with the same %st (m2-design.md 6.4).
  * The frozen signature is @__x64_call(i64 %target, ptr %st): the target comes
@@ -683,6 +1530,218 @@ u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp)
     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_store_addr(ptr %st,");
     try line(l, f" i64 {ir.ref_tmp(addr_tmp)}, i64 {ir.ref_tmp(width_tmp)})");
     return t;
+}
+
+/* ---- guest call stack ----------------------------------------------------
+ *
+ * docs/semantics.md 5: the guest x86-64 call frame is real in this model now.
+ * A guest `call` decrements %rsp by 8 and writes the return address at [%rsp];
+ * the callee's `ret` reads it back, adds 8 and resumes the caller. In the
+ * lifted IR the wasm `call`/`ret` still carries control, but the guest stack
+ * effect has to be reproduced exactly: any guest code may read [%rsp] (a
+ * backtrace, a thunk, or __builtin_return_address), and a callee that needs
+ * 16-byte alignment reads the entry parity its caller left. The entry check
+ * therefore insists on 8-byte alignment and the recorded return address, not
+ * one exact 16-byte parity: GCC lowers the preferred stack boundary for
+ * static callees, so real binaries enter at both 8 and 0 mod 16.
+ *
+ * `RET_EXPECTED_MEMBER` records, per %x64.state, the return address the
+ * current frame was entered with. A call site saves the current value, pushes
+ * the new return address and writes it to the member; the callee's symbol
+ * entry checks %rsp and [%rsp] against it, and its `ret` consumes it. A
+ * mid-function resume does not re-run the entry check: `jmp *` within a
+ * function lands on a block leader without pushing a return address. The
+ * caller restores the saved value after the wasm call returns, so the member
+ * is always the top guest call frame's return address -- including a
+ * tail-called frame, where no new return address is pushed and the member
+ * correctly keeps the outer caller's value.
+ *
+ * Zero means "no guest call frame": @_start enters the process entry exactly
+ * like the kernel does (rsp points at argc, 16-byte aligned, no return
+ * address), and the runtime's constructor/IFUNC scratch states have no guest
+ * caller either. A zero member makes the entry check and the `ret` effect
+ * stand down for that outermost frame only; every guest-to-guest call sets a
+ * non-zero member and runs the full invariant.
+ */
+enum RetState {
+    RET_EXPECTED_MEMBER = 11,
+    /* Reasons appended to docs/semantics.md 12.12. They are deterministic
+     * traps, never an alignment fudge: a broken call frame is a guest bug and
+     * must not be papered over by masking %rsp. */
+    TRAP_BAD_ENTRY_RSP = 7,
+    TRAP_BAD_RETADDR = 8,
+};
+
+/* Mirrors x64.link's RT_BASE + LF_RT_TRAMP_OFF (0x06001000), the first
+ * dlopen-family trampoline. A constructor or IFUNC resolver is entered by the
+ * runtime, not by guest code, but the ABI still requires the call-shaped
+ * 8-mod-16 stack. The synthetic return address is a real dispatcher case in
+ * the rt window, so an unwind inspects mapped, meaningful bytes instead of
+ * address 0. */
+u64 runtime_return_addr(void)
+{
+    return 100663296ULL + 4096ULL;
+}
+
+u32!error expected_ptr(Lifter *l)
+{
+    u32 p = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(p)} = getelementptr %x64.state, ptr %st,");
+    try line(l, f" i32 0, i32 {(int)RET_EXPECTED_MEMBER}");
+    return p;
+}
+
+u32!error load_expected(Lifter *l)
+{
+    u32 p = try expected_ptr(l);
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = load i64, ptr {ir.ref_tmp(p)}");
+    return t;
+}
+
+void!error store_expected(Lifter *l, u32 val)
+{
+    u32 p = try expected_ptr(l);
+    try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
+}
+
+/* The trap address reported by a conditional trap is either a compile-time
+ * guest address -- the common case: the lowering knows which instruction broke
+ * -- or an i64 value already in the block. The dispatcher's table lookup
+ * (src/x64/lift/dispatch.c6) is the one place that only learns the address at
+ * run time, and its pop path must still report the exact matched target. */
+static void!error cond_trap_impl(Lifter *l, u32 cond, bool dyn, u64 where,
+                                 u32 where_val, u32 reason)
+{
+    u32 id = tnew(l);
+    try line(l, f"  br i1 {ir.ref_tmp(cond)}, label %x64ok{id}, label %x64bad{id}");
+    try line(l, f"x64bad{id}:");
+    try ir.put(l->out, "  call void @__x64_trap(i64 ");
+    if (dyn) {
+        try ir.put(l->out, ir.ref_tmp(where_val));
+    } else {
+        try ir.put(l->out, ir.ref_u64(where));
+    }
+    try line(l, f", i64 {reason})");
+    try line(l, "  unreachable");
+    try line(l, f"x64ok{id}:");
+}
+
+/* Close the current block with a hard trap unless `cond` holds, and continue
+ * in the fall-through block. The trap address is a guest instruction or
+ * function entry, so the diagnostic points at the code whose invariant broke. */
+void!error emit_cond_trap(Lifter *l, u32 cond, u64 where, u32 reason)
+{
+    return cond_trap_impl(l, cond, 0, where, 0, reason);
+}
+
+/* emit_cond_trap with the address in `where`, an i64 value already defined in
+ * the block (the dispatcher's matched target). The emitted text is otherwise
+ * identical, so a run-time address never changes the shape of the trap. */
+void!error emit_cond_trap_at(Lifter *l, u32 cond, u32 where, u32 reason)
+{
+    return cond_trap_impl(l, cond, 1, 0, where, reason);
+}
+
+/* The push half of a guest call: %rsp -= 8, store `retaddr` through
+ * @x64_store_addr (so a guest stack pointer aimed at lifted code still trips
+ * the SMC check), and make `retaddr` the callee frame's expected return
+ * address. The caller must have saved the previous member with load_expected
+ * and restore it after the wasm call returns. */
+void!error emit_call_push(Lifter *l, u64 retaddr)
+{
+    u32 sp = try load_reg(l, RSP, 8);
+    u32 ns = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ns)} = sub i64 {ir.ref_tmp(sp)}, 8");
+    try store_reg(l, RSP, 8, ns);
+    u32 w = tnew(l);
+    try line(l, f"  {ir.ref_tmp(w)} = add i64 0, 8");
+    u32 p = try emit_store_addr_call(l, ns, w);
+    u32 rv = tnew(l);
+    try line(l, f"  {ir.ref_tmp(rv)} = add i64 0, {ir.ref_u64(retaddr)}");
+    try line(l, f"  store volatile i64 {ir.ref_tmp(rv)}, ptr {ir.ref_tmp(p)}, align 1");
+    try store_expected(l, rv);
+}
+
+/* The pop half of a guest return for a call that does not execute a lifted
+ * `ret` itself (a runtime trampoline, or the dispatcher's runtime case). Load
+ * [%rsp], verify it is the frame's expected return address, advance %rsp by 8
+ * and publish the address in %st.rip. A mismatch is a hard reason-8 trap: the
+ * return address is never merely discarded. */
+static void!error call_pop_impl(Lifter *l, bool dyn, u64 where, u32 where_val)
+{
+    u32 sp = try load_reg(l, RSP, 8);
+    u32 p = try checked_ptr(l, sp, 8);
+    u32 ra = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ra)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
+    u32 exp = try load_expected(l);
+    u32 ok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ok)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    if (dyn) {
+        try emit_cond_trap_at(l, ok, where_val, (u32)TRAP_BAD_RETADDR);
+    } else {
+        try emit_cond_trap(l, ok, where, (u32)TRAP_BAD_RETADDR);
+    }
+    u32 ns = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, 8");
+    try store_reg(l, RSP, 8, ns);
+    u32 rp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state, ptr %st,");
+    try line(l, " i32 0, i32 1");
+    try line(l, f"  store i64 {ir.ref_tmp(ra)}, ptr {ir.ref_tmp(rp)}");
+}
+
+void!error emit_call_pop(Lifter *l, u64 where)
+{
+    return call_pop_impl(l, 0, where, 0);
+}
+
+/* emit_call_pop with the trap address in `where`, an i64 value already defined
+ * in the block. The dispatcher only knows the trampoline address it matched at
+ * run time, and the reason-8 diagnostic must still name it. */
+void!error emit_call_pop_at(Lifter *l, u32 where)
+{
+    return call_pop_impl(l, 1, 0, where);
+}
+
+/* Lower a guest `ret`/`ret imm16`. docs/semantics.md 5: the normal frame
+ * loads [%rsp], checks it against the expected return address, adds 8 (plus
+ * the imm16 for `ret imm16`), writes the address back to %st.rip and returns
+ * through the wasm frame. An expected value of 0 is the host-entry frame
+ * (@_start's guest entry), which has no guest return address on the stack:
+ * that outermost frame keeps the old flat return, including the imm16 stack
+ * adjustment. */
+void!error emit_guest_ret(Lifter *l, u64 where, u16 imm)
+{
+    u32 exp = try load_expected(l);
+    u32 host = tnew(l);
+    try line(l, f"  {ir.ref_tmp(host)} = icmp eq i64 {ir.ref_tmp(exp)}, 0");
+    u32 id = tnew(l);
+    try line(l, f"  br i1 {ir.ref_tmp(host)}, label %x64flat{id}, label %x64frame{id}");
+    try line(l, f"x64flat{id}:");
+    if (imm != 0) {
+        u32 sp = try load_reg(l, RSP, 8);
+        u32 ns = tnew(l);
+        try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, {(int)imm}");
+        try store_reg(l, RSP, 8, ns);
+    }
+    try line(l, "  ret void");
+    try line(l, f"x64frame{id}:");
+    u32 sp = try load_reg(l, RSP, 8);
+    u32 p = try checked_ptr(l, sp, 8);
+    u32 ra = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ra)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
+    u32 ok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ok)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    try emit_cond_trap(l, ok, where, (u32)TRAP_BAD_RETADDR);
+    u32 ns = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, {(int)(8 + (u32)imm)}");
+    try store_reg(l, RSP, 8, ns);
+    u32 rp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state, ptr %st,");
+    try line(l, " i32 0, i32 1");
+    try line(l, f"  store i64 {ir.ref_tmp(ra)}, ptr {ir.ref_tmp(rp)}");
+    try line(l, "  ret void");
 }
 
 /* ---- tests ---------------------------------------------------------------- */
@@ -852,5 +1911,149 @@ test "错误码段与 dispatcher/SMC 辅助契约" {
         return err(11, "the helper must return the fresh tmp number");
     if (!store_ok)
         return err(12, "the store helper must emit the frozen @x64_store_addr line");
+    return 0;
+}
+
+test "0x67 的 32 位有效地址：32 位读寄存器并在末尾截断" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 2048) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    Insn ins = {0};
+    ins.addr = 0x401000;
+    ins.len = 3;
+    Operand op = {0};
+    op.kind = K_MEM;
+    op.size = 4;
+    op.reg = RAX;
+    op.index = REG_NONE;
+    op.scale = 1;
+    op.disp = 8;
+    /* Under 0x67 the base is read as i32 and zero-extended, and the finished
+     * address is masked to the low 32 bits. */
+    ins.addr32 = 1;
+    x64.machine.mem_addr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(2, "mem_addr must not fail on a live buffer");
+    };
+    bool load32 = strstr(b.p, "load i32, ptr") != 0;
+    bool zext = strstr(b.p, "zext i32") != 0;
+    bool trunc = strstr(b.p, "and i64") != 0 && strstr(b.p, "4294967295") != 0;
+    /* The unprefixed form keeps using the full 64-bit register and must not
+     * mask: 0x67 is an address-size change, not a data-size change. */
+    b.len = 0;
+    b.p[0] = 0;
+    ins.addr32 = 0;
+    x64.machine.mem_addr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(3, "mem_addr must not fail for the 64-bit form");
+    };
+    bool load64 = strstr(b.p, "load i64, ptr") != 0;
+    bool nomask = strstr(b.p, "4294967295") == 0;
+    bool nozext = strstr(b.p, "zext i32") == 0;
+    x64.ir.release(&b);
+    if (!load32 || !zext || !trunc)
+        return err(4, "0x67 must zero-extend the base and mask the address to 32 bits");
+    if (!load64 || !nomask || !nozext)
+        return err(5, "the unprefixed form must read the full 64-bit base and never mask");
+    return 0;
+}
+
+/* FS/GS are the only segment overrides with a base in 64-bit mode. The base
+ * lives in %x64.state (member 3 = FS, 4 = GS) and is added to the effective
+ * address of a real memory access. LEA must not get it: it goes through
+ * mem_addr, while every load and store goes through mem_addr_seg via mem_ptr /
+ * store_ptr. The two shapes below are the whole rule. */
+test "FS/GS 段基址只加在访存上，lea 不加" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 4096) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    Insn ins = {0};
+    ins.addr = 0x401000;
+    ins.len = 9;
+    Operand op = {0};
+    op.kind = K_MEM;
+    op.size = 8;
+    op.reg = REG_NONE;
+    op.index = REG_NONE;
+    op.scale = 1;
+    op.disp = 0x28;
+
+    /* No override: the address is exactly the ModRM/SIB offset, and nothing
+     * reads the state. */
+    x64.machine.mem_ptr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(2, "mem_ptr must not fail on a live buffer");
+    };
+    bool plain_addr = strstr(b.p, "call ptr @x64_addr(i64 %t1, i64 8)") != 0;
+    bool plain_noseg = strstr(b.p, "x64.state") == 0;
+    bool plain_noadd = strstr(b.p, "add i64") != 0;   /* disp32 materialisation */
+
+    /* lea %fs:0x28,%rax: Insn.seg is set, but mem_addr (the LEA path) must not
+     * add a base -- LEA does not access memory. */
+    b.len = 0;
+    b.p[0] = 0;
+    ins.seg = 1;
+    x64.machine.mem_addr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(3, "mem_addr must not fail for the lea path");
+    };
+    bool lea_noseg = strstr(b.p, "x64.state") == 0;
+    bool lea_noaddr = strstr(b.p, "@x64_addr") == 0;
+
+    /* mov %fs:0x28,%rax: the load path reads member 3 and adds it. */
+    b.len = 0;
+    b.p[0] = 0;
+    x64.machine.mem_ptr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(4, "mem_ptr must not fail for the FS form");
+    };
+    bool fs_gep = strstr(b.p, "getelementptr %x64.state, ptr %st, i32 0, i32 3") != 0;
+    bool fs_load = strstr(b.p, "load i64, ptr") != 0;
+    bool fs_add = strstr(b.p, "= add i64") != 0;
+    bool fs_addr = strstr(b.p, "call ptr @x64_addr(i64 ") != 0;
+
+    /* mov %gs:0x28,%rax: member 4, and the store path uses the same add. */
+    b.len = 0;
+    b.p[0] = 0;
+    ins.seg = 2;
+    x64.machine.store_ptr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(5, "store_ptr must not fail for the GS form");
+    };
+    bool gs_gep = strstr(b.p, "getelementptr %x64.state, ptr %st, i32 0, i32 4") != 0;
+    bool gs_store_addr = strstr(b.p, "call ptr @x64_store_addr(ptr %st, i64 ") != 0;
+
+    /* FS under 0x67: the 32-bit wrap happens before the base is added, so the
+     * `and i64 ..., 4294967295` must precede the state load in the emitted
+     * text. */
+    b.len = 0;
+    b.p[0] = 0;
+    ins.seg = 1;
+    ins.addr32 = 1;
+    x64.machine.mem_ptr(&l, &ins, &op) catch ex {
+        x64.ir.release(&b);
+        return err(6, "mem_ptr must not fail for 0x67 + FS");
+    };
+    const char *mask = strstr(b.p, "4294967295");
+    const char *state = strstr(b.p, "getelementptr %x64.state");
+    bool wrap_first = mask != 0 && state != 0 && mask < state;
+    x64.ir.release(&b);
+
+    if (!plain_addr || !plain_noseg || !plain_noadd)
+        return err(7, "an unprefixed access is the bare operand address");
+    if (!lea_noseg || !lea_noaddr)
+        return err(8, "lea must not add a segment base or call @x64_addr");
+    if (!fs_gep || !fs_load || !fs_add || !fs_addr)
+        return err(9, "the FS load must read state member 3 and add it to the address");
+    if (!gs_gep || !gs_store_addr)
+        return err(10, "the GS store must read state member 4 and go through @x64_store_addr");
+    if (!wrap_first)
+        return err(11, "0x67 wraps the offset before the segment base is added");
     return 0;
 }

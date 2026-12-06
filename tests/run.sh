@@ -65,6 +65,42 @@ bad() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
 skips=0
 skip() { printf 'skip: %s\n' "$*"; skips=$((skips + 1)); }
 
+# The dispatcher is a table, not a switch (see src/x64/lift/dispatch.c6), so an
+# address is a row of @x64_dispatch_addr: "    i64 <addr>" with an optional
+# trailing comma. The rows are read out of the array's own bracket range, so a
+# stray "    i64 0" elsewhere in the module cannot satisfy these helpers.
+dispatch_rows() {
+    awk -v want="$2" '
+        /^@x64_dispatch_addr = private constant \[/ { tab = "addr"; next }
+        /^@x64_dispatch_fn = private constant \[/   { tab = "fn"; next }
+        /^@x64_dispatch_kind = private constant \[/ { tab = "kind"; next }
+        tab != "" && /^\]/ { tab = ""; next }
+        tab == "addr" && /^    i64 [0-9]+,?$/ {
+            v = $2; sub(/,$/, "", v)
+            if (na > 0 && v <= prev) unsorted = 1
+            prev = v; na++; next
+        }
+        tab == "fn" && /^    ptr @x64_/   { nf++; next }
+        tab == "kind" && /^    i8 [01],?$/ { nk++; next }
+        END {
+            if (na > 0 && na == want && nf == na && nk == na && !unsorted)
+                print "ok"
+            else
+                printf "rows=%d fn=%d kind=%d unsorted=%d want=%d\n",
+                       na, nf, nk, unsorted, want
+        }' "$1"
+}
+# dispatch_has <ir> <decimal address>: the address is one of the table's rows.
+dispatch_has() {
+    awk -v want="$2" '
+        /^@x64_dispatch_addr = private constant \[/ { tab = 1; next }
+        tab && /^\]/ { exit }
+        tab && /^    i64 [0-9]+,?$/ {
+            v = $2; sub(/,$/, "", v); if (v == want) { found = 1; exit }
+        }
+        END { exit found ? 0 : 1 }' "$1"
+}
+
 # Every compiler, lifter, verifier, linker and test-execution is serialised
 # with flock $LOCK: the other M1 workers build and test in this repository at
 # the same time. The documented invocation is `flock $LOCK ./tests/run.sh`,
@@ -144,9 +180,178 @@ build_fixture badop.c badop
 # 8/32/64-bit ALU forms, which -O2 would fold into constants, and multi must
 # keep every write as a distinct syscall instruction for the --stats check.
 build_fixture aluops.c aluops -O0
+# wide16 at -O0 keeps gcc's plain 0x66 register forms instead of folding the
+# `unsigned short` arithmetic into constants.
+build_fixture wide16.c wide16 -O0
+# cdqo at -O0 keeps every probe call a separate function with its .byte
+# encoding intact; the fixture is about the 0x98/0x99 write widths, not about
+# what the optimiser folds.
+build_fixture cdqo.c cdqo -O0
 build_fixture multi.c multi -O0
+build_fixture fsgs.c fsgs
+# segpfx: the legacy CS/DS/ES/SS prefixes and the FS/GS combinations. It is
+# built like every other fixture (no special flags): the prefix bytes are in
+# inline asm, so what gcc does around them does not matter.
+build_fixture segpfx.c segpfx
+# callstack: the guest call/ret stack ABI in hand-written call sites. Built
+# like every other fixture; the probes are inline asm, so gcc's own prologues
+# cannot paper over a missing push or pop.
+build_fixture callstack.c callstack
 build_fixture badaddr.c badaddr
 build_fixture reachable.c reachable
+# nullcall_dead / nullcall_live: the linker resolves the undefined weak
+# null_target to 0 and drops the relocation, so both fixtures contain a bare
+# `call 0` in .text (dead and live respectively). See section 8b.
+build_fixture nullcall_dead.c nullcall_dead
+build_fixture nullcall_live.c nullcall_live
+# ifunc: a static non-PIE image with one R_X86_64_IRELATIVE in .rela.plt and
+# no libc, so the slot is filled by nothing unless a startup step runs the
+# resolver. The *_oracle builds add that step in C (the crt1.o job), which makes
+# the native binaries the reference for the lifted ones. See section 8c.
+build_fixture ifunc.c ifunc -DIFUNC_MODE=1
+build_fixture ifunc.c ifunc2 -DIFUNC_MODE=2
+build_fixture ifunc.c ifunc_oracle -DIFUNC_MODE=1 -DIFUNC_APPLY_SELF=1
+build_fixture ifunc.c ifunc2_oracle -DIFUNC_MODE=2 -DIFUNC_APPLY_SELF=1
+# ifunc_tail: the same IFUNC, but reached by a tail `jmp pick_add@plt` from a
+# non-inlined bridge instead of a direct call. This is uya-agent's
+# __memcpy_chk+0x9 shape (`jmp .plt` IFUNC stub), which used to be rejected by
+# the tail-jump whitelist even though the lowering already handled the slot.
+build_fixture ifunc.c ifunc_tail -DIFUNC_MODE=1 -DIFUNC_TAIL
+build_fixture ifunc.c ifunc_tail_oracle -DIFUNC_MODE=1 -DIFUNC_TAIL -DIFUNC_APPLY_SELF=1
+# ifunc_skip: the same IFUNC, but pick() also names a VEX implementation and
+# mode 3 selects it. The reachable lift must discover it from the resolver's
+# own code, record it skipped instead of aborting on the VEX bytes, and leave
+# it out of the dispatcher: selecting it traps reason 4. See section 8c3.
+build_fixture ifunc.c ifunc_skip -DIFUNC_MODE=3 -DIFUNC_HAVE_AVX=1
+# ifunc_ptr: a static non-PIE program that uses one IFUNC two ways: a direct
+# `call pick_add@plt` and a `call *fnptr` where fnptr holds the IFUNC's .plt
+# stub address. The stub address is exactly what glibc's __add_to_environ puts
+# in the comparator it passes to __tfind; the dispatcher must recognise it and
+# follow the same IRELATIVE slot. The oracle build applies the table itself.
+build_fixture ifunc_ptr.c ifunc_ptr -DIFUNC_MODE=2
+build_fixture ifunc_ptr.c ifunc_ptr_oracle -DIFUNC_MODE=2 -DIFUNC_APPLY_SELF=1
+# ifunc_ptr_skip: the pointer-only variant selects the VEX candidate. The
+# unreachable force_plt call exists only so the linker emits the .plt stub the
+# pointer names; the trap must land on impl_avx, not on the stub.
+build_fixture ifunc_ptr.c ifunc_ptr_skip -DIFUNC_MODE=3 -DIFUNC_HAVE_AVX=1 \
+    -DIFUNC_PTR_ONLY=1
+# funcptr / funcptr_skip: one supported implementation (op_sse2, a plain `lea`)
+# and one VEX-encoded one (op_avx, explicit .byte so the bytes are fixed),
+# selected through a function pointer so neither is statically reachable. The
+# default build calls op_sse2 and must run like the native binary; funcptr_skip
+# calls op_avx and must trap reason 4 at it because --lift-all skipped it. See
+# section 8c2.
+build_fixture funcptr.c funcptr
+build_fixture funcptr.c funcptr_skip -DFUNCPTR_CALL_AVX=1
+# startref: _start loads a helper function address into a register and calls
+# it indirectly -- the shape a static crt uses for `mov $main,%rdi` before
+# __libc_start_main calls it. The helper has no direct reference, so only the
+# entry-reference discovery pass can seed it. startref_data is the negative
+# variant: the same `_start` loads a data address, which must not be seeded.
+# See section 8c4.
+build_fixture startref.c startref
+build_fixture startref.c startref_data -DSTARTREF_DATA=1
+# addrfunc: an ordinary reachable function takes a callback's address with a
+# RIP-relative LEA and passes it to a pthread_once-like helper. The callback is
+# never called directly, so only the general address-taken pass can seed it.
+# addrfunc_data additionally names a data object placed in .text: an exact
+# STT_OBJECT start inside an executable section must stay out of the lifted
+# set. -fPIE makes gcc spell the address as `lea sym(%rip)`, not `mov $sym`.
+# See section 8c5.
+build_fixture addrfunc.c addrfunc -fPIE
+build_fixture addrfunc.c addrfunc_data -DADDRFUNC_DATA=1 -fPIE
+# addrfunc_avx: the same materialised callback, but the callback begins with a
+# VEX encoding. The address-materialised seed is a candidate, so the reachable
+# lift records it skipped; calling it must still trap reason 4 at its address.
+build_fixture addrfunc.c addrfunc_avx -DADDRFUNC_AVX=1 -fPIE
+# The same bytes with a direct call: a direct target must stay a hard error,
+# so the candidate mark from the materialised address must not win.
+build_fixture addrfunc.c addrfunc_avx_direct -DADDRFUNC_AVX=1 -DADDRFUNC_AVX_DIRECT=1 -fPIE
+# vtable: the only reference to vtable_cb is an aligned pointer word in a
+# .data.rel.ro table; no instruction names it. The same table also holds a
+# pointer to a data object, which must not be seeded as a function. See 8c6.
+build_fixture vtable.c vtable -fPIE
+# fini_zero / fini_bad: the crt-shaped zero-sized .fini entry (_fini in its own
+# executable section with st_size 0). fini_zero ends in a ret and must lift, its
+# end decoded from the bytes; fini_bad has no terminator and must stay a hard
+# error instead of a guessed size (docs/semantics.md 1 and 12.3).
+build_fixture fini_zero.c fini_zero
+build_fixture fini_bad.c fini_bad
+# init_array: a static ET_EXEC whose .init_array/.fini_array entries name
+# zero-sized `.text` stubs (the frame_dummy shape), with _start walking both
+# arrays so native and lifted runs have the same observable output.
+# init_bad / init_many / init_oob: malformed static tables that must be refused
+# deterministically (size not a multiple of 8, over LF_INITFN_MAX, and a slot
+# outside every module image).
+build_fixture init_array.c init_array
+build_fixture init_bad.c init_bad
+build_fixture init_many.c init_many
+build_fixture init_oob.c init_oob
+# midjump / midjump_bad: hot/cold splitting points a direct jump at a block
+# inside a sized function (uya-agent's `jmp uw_update_context_1.cold+0x5`).
+# The target is not a symbol entry but is a real instruction boundary, so it
+# must lift as its own entry bounded by the containing st_size; a target two
+# bytes into an instruction is not a boundary and must stay a hard error.
+build_fixture midjump.c midjump
+build_fixture midjump_bad.c midjump_bad
+# midjcc / midjcc_bad: the conditional form of the same rule (uya-agent's
+# `je __libc_message.cold` at 0x8618b9). A jcc into another sized function's
+# middle block must seed that boundary as its own entry while keeping both
+# successors (fall-through and taken), in the rel8 and rel32 spellings; a jcc
+# two bytes into an instruction is not a boundary and must stay a hard error.
+build_fixture midjcc.c midjcc
+build_fixture midjcc_bad.c midjcc_bad
+# midind / midind_bad: an indirect jump/call whose target is a basic-block
+# leader inside the containing function's own body (uya-agent's compiled switch
+# at 0x85b54f dispatches through a table of local labels). The dispatcher must
+# carry the block address, not only symbol entries, and the containing
+# function's synthetic entry must switch on %st.rip; a target two bytes into an
+# instruction is never a leader and must stay a reason-4 trap.
+build_fixture midind.c midind
+build_fixture midind_bad.c midind_bad
+# lockskip / lockskip_bad: a jcc that lands just past a LOCK prefix (uya-agent's
+# `74 01` at 0x8b6602, inside _dl_mcount). The target is not an instruction
+# boundary of the containing symbol's own decode, but it is the first byte after
+# a run of legacy prefixes, so it is a real instruction start: the taken edge
+# gets its own entry while the fall-through keeps the locked RMW. A jcc into the
+# locked instruction's displacement has no prefix run before it and must stay a
+# hard error with the exact bytes.
+build_fixture lockskip.c lockskip
+build_fixture lockskip_bad.c lockskip_bad
+# backedge: a lifted function whose first instruction is also a branch target.
+# The whole function can be a loop (`backedge_entry`) and _dl_mcount's hot/cold
+# fragments both start at a loop latch (`backedge_fragA`/`backedge_fragB`
+# inside `backedge_container`). Emitting the guest `L<addr>` label as the LLVM
+# entry block gives that block a predecessor, which every LLVM consumer
+# rejects; the emitter must put a synthetic, predecessor-free block in front.
+build_fixture backedge.c backedge
+# cpuid: the fixed guest CPUID model (docs/semantics.md 2.10). The native run
+# prints the host's leaves on purpose; only the lifted run is compared, and it
+# is compared against the model in tests/expected/cpuid.out, never against
+# native output.
+build_fixture cpuid.c cpuid
+# i128: the 64x64->128 product whose wasm32 lowering is the compiler-rt
+# __multi3 helper. -O1 keeps gcc's mulq/imulq for the volatile-table cases;
+# section 8m links the lifted IR at -O0 on purpose, which is where the helper
+# is requested.
+build_fixture i128.c i128
+# fences: 0f ae /5, /6 and /7 (lfence, mfence, sfence) in a single inline-asm
+# block with known registers, known flags, a store before the fence and a
+# reload after it. Section 8m requires the native, lifted-native and wasm32
+# runs to agree byte-for-byte and to keep the fixed exit status.
+build_fixture fences.c fences
+# mprotect: x86-64 syscall 10. The runtime validates the arguments and, when
+# they are valid, returns 0 as a documented no-op: this user-mode model has no
+# MMU, so protection is never enforced (docs/semantics.md §7). The fixture
+# stores through an mmap'd page, switches it to PROT_READ and reloads it,
+# restores PROT_READ|PROT_WRITE, and pins len==0, misaligned addr, an unknown
+# prot bit and a 64-bit addr+len overflow. Section 8n compares the native,
+# lifted-native and wasm32 bytes. mprotect_oracle is the native reference:
+# Linux 6.12 answers the overflowing range with -ENOMEM before the wrap check,
+# while the model's documented contract is -EINVAL, so only that reference
+# substitutes the documented value. The lifted fixture never sees the macro.
+build_fixture mprotect.c mprotect
+build_fixture mprotect.c mprotect_oracle -DMPROTECT_NATIVE_ORACLE=1
 
 # --- 2. the front end itself ----------------------------------------------
 say "building x64lang with c6c"
@@ -210,6 +415,60 @@ done
 if [ "$unit_failed" -eq 0 ]; then
     ok "unit tests: $unit_tests test(s) across $unit_nmodules modules, 0 failure(s) \
 ($unit_passes PASS lines; per-module counts:$unit_counts)"
+fi
+
+say "dispatcher: @__x64_call is a sorted table plus a binary search, never a switch"
+# One switch case per indirect target made @__x64_call a 216k-block function on
+# a whole-program lift, which clang could not compile in reasonable time, so it
+# is three parallel tables and one binary search now (src/x64/lift/dispatch.c6).
+# This leg pins the emitted shape on the smallest fixture. The behavior of a hit
+# is pinned by the nullcall, ifunc, midind, callstack and lift-all legs, which
+# compare the lifted run against the native one; the frozen reason-4 miss is
+# pinned by nullcall_live, badcall and midind_bad.
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/dispatch.ll" --stats \
+        >"$BUILD/dispatch.out" 2>"$BUILD/dispatch.err"; then
+    ok "lifted hello for the dispatcher shape check"
+else
+    bad "x64lang failed on hello while checking the dispatcher"
+fi
+if [ -f "$BUILD/dispatch.ll" ]; then
+    dispatch_n=$(sed -n 's/.*dispatcher=\([0-9]*\).*/\1/p' "$BUILD/dispatch.err" | head -1)
+    dispatch_shape=$(dispatch_rows "$BUILD/dispatch.ll" "${dispatch_n:-0}")
+    if [ "$dispatch_shape" = ok ]; then
+        ok "the dispatcher table is strictly ascending with one fn and kind row per \
+address (${dispatch_n:-0} row(s))"
+    else
+        bad "the dispatcher table is malformed: $dispatch_shape"
+    fi
+    # The @__x64_call body alone: awk stops at the next column-0 closing brace,
+    # so a switch inside a lifted function can never satisfy these greps.
+    awk '/^define void @__x64_call\(i64 %target, ptr %st\) \{$/ { inf = 1 }
+         inf && /^\}/ { exit } inf' "$BUILD/dispatch.ll" >"$BUILD/dispatch.call"
+    if [ -s "$BUILD/dispatch.call" ] \
+            && ! grep -q 'switch i64' "$BUILD/dispatch.call" \
+            && ! grep -qE 'label %c[0-9]+' "$BUILD/dispatch.call"; then
+        ok "@__x64_call has no switch i64 and no per-case label"
+    else
+        bad "@__x64_call still dispatches with a switch"
+    fi
+    if grep -q 'phi i64' "$BUILD/dispatch.call" \
+            && grep -q '@x64_dispatch_addr' "$BUILD/dispatch.call" \
+            && grep -q '@x64_dispatch_fn' "$BUILD/dispatch.call"; then
+        ok "@__x64_call binary-searches @x64_dispatch_addr and calls through @x64_dispatch_fn"
+    else
+        bad "@__x64_call does not search the dispatch table"
+    fi
+    if grep -qE '^  store i64 %target, ptr %t[0-9]+$' "$BUILD/dispatch.call"; then
+        ok "a hit stores the matched target in %st.rip, where a guest call leaves it"
+    else
+        bad "a hit does not publish the target in %st.rip"
+    fi
+    if [ "$(grep -A1 -F '  call void @__x64_trap(i64 %target, i64 4)' \
+              "$BUILD/dispatch.call" | tail -1)" = "  unreachable" ]; then
+        ok "a target outside the table is still the frozen reason-4 trap"
+    else
+        bad "the dispatcher's unknown arm is not the reason-4 trap"
+    fi
 fi
 
 say "CLI surface"
@@ -382,6 +641,338 @@ if [ -x "$BUILD/aluops.native" ] && [ -x "$FIXTURES/aluops" ]; then
         ok "lifted exit code $lifted_rc matches the native binary ($native_rc)"
     else
         bad "aluops exit codes differ: lifted=$lifted_rc native=$native_rc want=45"
+    fi
+fi
+
+# --- 4bb. wide16: the 0x66 16-bit operand forms ----------------------------
+# Every 16-bit form the decoder models is on this path: the partial register
+# writes, the 16-bit ALU and shift flags, cbw/cwd, pushw/popw, movzx/movsx and
+# the 0x67+0x66 pair. The fixture prints one record per check, so the diff is
+# the contract: a wrong width, a dropped upper-48 merge or a flag taken from
+# the wrong bit shows up as a byte difference, not as an expected string.
+say "wide16: 0x66 16-bit operands, compared with native"
+if lock ./"$BUILD/x64lang" "$FIXTURES/wide16" -o "$BUILD/wide16.ll"; then
+    ok "lifted wide16"
+else
+    bad "x64lang failed on wide16"
+fi
+if grep -q 'store volatile i16' "$BUILD/wide16.ll" \
+        && grep -q 'load volatile i16' "$BUILD/wide16.ll" \
+        && grep -q '= add i16' "$BUILD/wide16.ll" \
+        && grep -q '= icmp eq i16' "$BUILD/wide16.ll"; then
+    ok "the IR carries 16-bit loads, stores, arithmetic and flags"
+else
+    bad "the wide16 IR is missing its 16-bit accesses or flags"
+fi
+# The partial-write merge is the whole point: a 16-bit register write must only
+# replace the low half, which shows up as the keep mask 0xffffffffffff0000.
+if grep -q '18446744073709486080' "$BUILD/wide16.ll"; then
+    ok "16-bit register writes merge instead of clobbering the upper 48 bits"
+else
+    bad "the wide16 IR has no 16-bit read-modify-write merge"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/wide16.ll" "$BUILD/wide16.native" \
+        >"$BUILD/wide16-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/wide16.native"
+else
+    cat "$BUILD/wide16-link.log"
+    bad "build-wasm.sh --native failed on the lifted wide16 IR"
+fi
+if [ -x "$BUILD/wide16.native" ] && [ -x "$FIXTURES/wide16" ]; then
+    native_rc=0
+    lock "$FIXTURES/wide16" >"$BUILD/wide16.gcc.out" 2>/dev/null || native_rc=$?
+    lifted_rc=0
+    lock "$BUILD/wide16.native" >"$BUILD/wide16.native.out" \
+        2>"$BUILD/wide16.native.err" || lifted_rc=$?
+    records=$(wc -l <"$BUILD/wide16.gcc.out")
+    if [ "$records" -gt 0 ] && cmp -s "$BUILD/wide16.gcc.out" "$BUILD/wide16.native.out"; then
+        ok "stdout is byte-for-byte identical ($records records)"
+    else
+        bad "wide16 stdout differs from the native reference"
+        diff -u "$BUILD/wide16.gcc.out" "$BUILD/wide16.native.out" | head -40
+    fi
+    if [ "$lifted_rc" -eq "$native_rc" ]; then
+        ok "exit codes agree: $lifted_rc"
+    else
+        bad "wide16 exit codes differ: lifted=$lifted_rc native=$native_rc"
+    fi
+fi
+
+# --- 4bbc. cdqo: the 0x98/0x99 accumulator sign extensions ----------------
+# The family's write width is its semantics: cwde/cdq write 32 bits and clear
+# the upper half of the destination, cbw/cwd write 16 and merge into the upper
+# 48, cdqe/cqo write all 64. Every encoding runs as .byte over the 8/16/32-bit
+# boundary seeds with nonzero upper bits in rax and three different rdx seeds,
+# and each record carries the *whole* rax and rdx after the instruction plus
+# the CF/PF/ZF/SF/OF set on both sides (pushf/popf are outside the subset, so
+# the fixture reads them with setcc). A wrong width, a wrong sign bit or a flag
+# write is therefore a byte diff against the same ELF running natively, never a
+# hand-written expectation; the native run also folds "no form changed a flag"
+# into its own record (flagdiff:00).
+say "cdqo: 0x98/0x99 sign extensions, compared with native"
+if lock ./"$BUILD/x64lang" "$FIXTURES/cdqo" -o "$BUILD/cdqo.ll"; then
+    ok "lifted cdqo"
+else
+    bad "x64lang failed on cdqo"
+fi
+# Both write widths must be visible in the IR: the 32-bit clear mask for
+# cwde/cdq and the 16-bit keep mask for the merging cbw/cwd forms. Their
+# absence would mean one width was used for the whole family.
+if grep -q '4294967295' "$BUILD/cdqo.ll" \
+        && grep -q '18446744073709486080' "$BUILD/cdqo.ll" \
+        && grep -q '= ashr i16' "$BUILD/cdqo.ll" \
+        && grep -q '= ashr i32' "$BUILD/cdqo.ll" \
+        && grep -q '= ashr i64' "$BUILD/cdqo.ll"; then
+    ok "the IR carries the 32-bit clear, the 16-bit merge and all three sign widths"
+else
+    bad "the cdqo IR is missing a write width"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/cdqo.ll" "$BUILD/cdqo.native" \
+        >"$BUILD/cdqo-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/cdqo.native"
+else
+    cat "$BUILD/cdqo-link.log"
+    bad "build-wasm.sh --native failed on the lifted cdqo IR"
+fi
+if [ -x "$BUILD/cdqo.native" ] && [ -x "$FIXTURES/cdqo" ]; then
+    native_rc=0
+    lock "$FIXTURES/cdqo" >"$BUILD/cdqo.gcc.out" 2>/dev/null || native_rc=$?
+    lifted_rc=0
+    lock "$BUILD/cdqo.native" >"$BUILD/cdqo.native.out" \
+        2>"$BUILD/cdqo.native.err" || lifted_rc=$?
+    records=$(wc -l <"$BUILD/cdqo.gcc.out")
+    if [ "$records" -gt 0 ] && cmp -s "$BUILD/cdqo.gcc.out" "$BUILD/cdqo.native.out"; then
+        ok "stdout is byte-for-byte identical ($records records)"
+    else
+        bad "cdqo stdout differs from the native reference"
+        diff -u "$BUILD/cdqo.gcc.out" "$BUILD/cdqo.native.out" | head -40
+    fi
+    if grep -q '^flagdiff:00$' "$BUILD/cdqo.gcc.out"; then
+        ok "no form changed a modelled flag on hardware (flagdiff 0)"
+    else
+        bad "the native cdqo reference reports a flag change"
+    fi
+    if [ "$lifted_rc" -eq "$native_rc" ]; then
+        ok "exit codes agree: $lifted_rc"
+    else
+        bad "cdqo exit codes differ: lifted=$lifted_rc native=$native_rc"
+    fi
+fi
+
+# --- 4c. fsgs: the FS/GS segment bases and arch_prctl ----------------------
+# Every TLS access a static glibc program makes is one of these:
+# arch_prctl(ARCH_SET_FS, base) followed by `mov %fs:0x28,%rax` (the stack
+# canary) or its store mirror. The fixture drives the whole contract -- both
+# bases, the 64- and 32-bit canary reads, a base+disp read, the store, the
+# ineffectual `lea %fs:` override, -EFAULT/-EINVAL/-EPERM, and the glibc
+# mmap-then-set pattern -- and prints one line per check, so the lifted run is
+# compared byte for byte with the same ELF executed natively.
+say "fsgs: FS/GS segment bases, arch_prctl and the 0x64/0x65 overrides"
+if lock ./"$BUILD/x64lang" "$FIXTURES/fsgs" -o "$BUILD/fsgs.ll"; then
+    ok "lifted fsgs"
+else
+    bad "x64lang failed on fsgs"
+fi
+# The bases live in %x64.state (members 3 and 4) and only the memory path adds
+# them; the lea path must not, so the fixture's lea_fs_no_base line is the
+# semantic check and this is the structural one.
+if grep -q 'getelementptr %x64.state, ptr %st, i32 0, i32 3' "$BUILD/fsgs.ll" \
+        && grep -q 'getelementptr %x64.state, ptr %st, i32 0, i32 4' "$BUILD/fsgs.ll"; then
+    ok "fsgs.ll reads both segment bases out of %x64.state"
+else
+    bad "fsgs.ll does not read the FS/GS bases from %x64.state"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/fsgs.ll" "$BUILD/fsgs.native" \
+        >"$BUILD/fsgs-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/fsgs.native"
+else
+    cat "$BUILD/fsgs-link.log"
+    bad "build-wasm.sh --native failed on the lifted fsgs IR"
+fi
+if [ -x "$BUILD/fsgs.native" ] && [ -x "$FIXTURES/fsgs" ]; then
+    native_rc=0
+    lock "$FIXTURES/fsgs" >"$BUILD/fsgs.gcc.out" 2>"$BUILD/fsgs.gcc.err" || native_rc=$?
+    lifted_rc=0
+    lock "$BUILD/fsgs.native" >"$BUILD/fsgs.native.out" \
+        2>"$BUILD/fsgs.native.err" || lifted_rc=$?
+    if [ "$native_rc" -eq 0 ] && [ "$lifted_rc" -eq "$native_rc" ]; then
+        ok "lifted fsgs exit code $lifted_rc matches the native binary"
+    else
+        bad "fsgs exit codes differ: lifted=$lifted_rc native=$native_rc want=0"
+    fi
+    if cmp -s "$BUILD/fsgs.gcc.out" "$BUILD/fsgs.native.out"; then
+        ok "lifted fsgs printed the same bytes as the native binary"
+    else
+        diff "$BUILD/fsgs.gcc.out" "$BUILD/fsgs.native.out" | head -20
+        bad "fsgs output differs between the native and lifted runs"
+    fi
+fi
+# The same ELF on wasm32, where the runtime is the only thing that can carry
+# the bases: it is where sys_arch_prctl actually runs.
+if lock ./scripts/build-wasm.sh "$FIXTURES/fsgs" "$BUILD/fsgs.wasm" \
+        >"$BUILD/fsgs-wasm.log" 2>&1; then
+    ok "build-wasm.sh produced build/fsgs.wasm"
+else
+    cat "$BUILD/fsgs-wasm.log"
+    bad "build-wasm.sh could not build fsgs.wasm"
+fi
+if [ -f "$BUILD/fsgs.wasm" ] && [ -f "$BUILD/fsgs.gcc.out" ]; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/fsgs.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/fsgs.gcc.out" --save-out "$BUILD/fsgs.wasm.out"; then
+        ok "fsgs.wasm exited 0 and printed the expected bytes on wasm32"
+    else
+        bad "the wasm32 fsgs leg failed"
+    fi
+fi
+
+# --- 4d. segpfx: the legacy CS/DS/ES/SS prefixes and FS/GS combinations -----
+# In 64-bit mode only FS and GS still carry a base; ES/CS/SS/DS are legal
+# prefixes whose bases are 0, so they must be consumed and change nothing.
+# The fixture checks both directions on real code: a prefixed load or store
+# hits the same address as the unprefixed form, an FS/GS prefix still adds its
+# base even with CS/DS/ES/SS bytes on either side of it, the last FS/GS wins
+# when both appear (`64 65` is GS), the long-NOP padding between functions runs
+# (including the exact 11-byte run a real static binary contains), and the CET
+# NOTRACK spellings of an indirect call/jmp behave as the plain branches they
+# are outside a CET-enforcing process. Every line prints got/want, so the
+# native and lifted runs are compared byte for byte and the `want` column
+# states the architecture's answer independently of either run.
+say "segpfx: CS/DS/ES/SS consumed with no base, FS/GS bases and combinations"
+if lock ./"$BUILD/x64lang" "$FIXTURES/segpfx" -o "$BUILD/segpfx.ll"; then
+    ok "lifted segpfx"
+else
+    bad "x64lang failed on segpfx"
+fi
+# Structural control: the FS/GS accesses in the fixture must still read their
+# members 3 and 4, so the value checks above cannot pass by dropping every
+# segment base. The CS/DS/ES/SS half is pinned by the decode/lower unit tests
+# (byte-identical IR) and by the got/want columns.
+if grep -q 'getelementptr %x64.state, ptr %st, i32 0, i32 3' "$BUILD/segpfx.ll" \
+        && grep -q 'getelementptr %x64.state, ptr %st, i32 0, i32 4' "$BUILD/segpfx.ll"; then
+    ok "segpfx.ll still reads both base members for the FS/GS accesses"
+else
+    bad "segpfx.ll lost the FS/GS state reads"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/segpfx.ll" "$BUILD/segpfx.native" \
+        >"$BUILD/segpfx-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/segpfx.native"
+else
+    cat "$BUILD/segpfx-link.log"
+    bad "build-wasm.sh --native failed on the lifted segpfx IR"
+fi
+if [ -x "$BUILD/segpfx.native" ] && [ -x "$FIXTURES/segpfx" ]; then
+    native_rc=0
+    lock "$FIXTURES/segpfx" >"$BUILD/segpfx.gcc.out" \
+        2>"$BUILD/segpfx.gcc.err" || native_rc=$?
+    lifted_rc=0
+    lock "$BUILD/segpfx.native" >"$BUILD/segpfx.native.out" \
+        2>"$BUILD/segpfx.native.err" || lifted_rc=$?
+    if [ "$native_rc" -eq 0 ] && [ "$lifted_rc" -eq "$native_rc" ]; then
+        ok "lifted segpfx exit code $lifted_rc matches the native binary"
+    else
+        bad "segpfx exit codes differ: lifted=$lifted_rc native=$native_rc want=0"
+    fi
+    if cmp -s "$BUILD/segpfx.gcc.out" "$BUILD/segpfx.native.out"; then
+        ok "lifted segpfx printed the same bytes as the native binary"
+    else
+        diff "$BUILD/segpfx.gcc.out" "$BUILD/segpfx.native.out" | head -20
+        bad "segpfx output differs between the native and lifted runs"
+    fi
+fi
+# The same ELF on wasm32, where @x64_addr is the only address model there is.
+if lock ./scripts/build-wasm.sh "$FIXTURES/segpfx" "$BUILD/segpfx.wasm" \
+        >"$BUILD/segpfx-wasm.log" 2>&1; then
+    ok "build-wasm.sh produced build/segpfx.wasm"
+else
+    cat "$BUILD/segpfx-wasm.log"
+    bad "build-wasm.sh could not build segpfx.wasm"
+fi
+if [ -f "$BUILD/segpfx.wasm" ] && [ -f "$BUILD/segpfx.gcc.out" ]; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/segpfx.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/segpfx.gcc.out" \
+            --save-out "$BUILD/segpfx.wasm.out"; then
+        ok "segpfx.wasm exited 0 and printed the expected bytes on wasm32"
+    else
+        bad "the wasm32 segpfx leg failed"
+    fi
+fi
+
+# --- 4e. callstack: the guest call/ret stack ABI ---------------------------
+# docs/semantics.md 5: a guest `call` decrements %rsp by 8 and writes the
+# address after the call at [%rsp]; `ret` pops it and checks it before
+# resuming. The fixture's probes are hand-written call sites, so they pin the
+# model independently of gcc's own prologues: each probe records %rsp % 16 and
+# the qword at [%rsp], and the C driver compares the latter with the exact
+# address after the call. It covers a direct call, a nested call, an indirect
+# call through a function pointer, a tail call, a call to a function that
+# returns with `ret imm16`, and an indirect jump into the middle of a function
+# that must not be treated as a fresh symbol entry.
+say "callstack: direct, nested, indirect, tail, ret-imm16 and mid-entry frames"
+if lock ./"$BUILD/x64lang" "$FIXTURES/callstack" -o "$BUILD/callstack.ll"; then
+    ok "lifted callstack"
+else
+    bad "x64lang failed on callstack"
+fi
+# Structural control: the fixture cannot pass merely by ignoring the stack.
+# The lifted module must still store the return address through @x64_store_addr,
+# keep member 11 live, and emit both call-stack traps (7 and 8).
+if grep -q 'call ptr @x64_store_addr' "$BUILD/callstack.ll" \
+        && grep -q 'i32 0, i32 11' "$BUILD/callstack.ll" \
+        && grep -q 'call void @__x64_trap(i64 .*, i64 7)' "$BUILD/callstack.ll" \
+        && grep -q 'call void @__x64_trap(i64 .*, i64 8)' "$BUILD/callstack.ll"; then
+    ok "callstack.ll still pushes the return address and emits traps 7/8"
+else
+    bad "callstack.ll lost the call-stack push, member 11, or traps 7/8"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/callstack.ll" \
+        "$BUILD/callstack.native" >"$BUILD/callstack-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/callstack.native"
+else
+    cat "$BUILD/callstack-link.log"
+    bad "build-wasm.sh --native failed on the lifted callstack IR"
+fi
+if [ -x "$BUILD/callstack.native" ] && [ -x "$FIXTURES/callstack" ]; then
+    native_rc=0
+    lock "$FIXTURES/callstack" >"$BUILD/callstack.gcc.out" \
+        2>"$BUILD/callstack.gcc.err" || native_rc=$?
+    lifted_rc=0
+    lock "$BUILD/callstack.native" >"$BUILD/callstack.native.out" \
+        2>"$BUILD/callstack.native.err" || lifted_rc=$?
+    if [ "$native_rc" -eq 0 ] && [ "$lifted_rc" -eq "$native_rc" ]; then
+        ok "lifted callstack exit code $lifted_rc matches the native binary"
+    else
+        bad "callstack exit codes differ: lifted=$lifted_rc native=$native_rc want=0"
+    fi
+    if cmp -s "$BUILD/callstack.gcc.out" "$BUILD/callstack.native.out"; then
+        ok "lifted callstack printed the same bytes as the native binary"
+    else
+        diff "$BUILD/callstack.gcc.out" "$BUILD/callstack.native.out" | head -20
+        bad "callstack output differs between the native and lifted runs"
+    fi
+    # The fixture's own verdict: all eight probes must observe the SysV entry
+    # state and the exact return address, and the driver must report zero
+    # failures.
+    if [ "$(grep -c ' rsp=8 ret=ok$' "$BUILD/callstack.gcc.out")" -eq 8 ] \
+            && grep -q '^failures=0000000000000000$' "$BUILD/callstack.gcc.out"; then
+        ok "the native oracle observed 8 correct call frames and 0 failures"
+    else
+        bad "the native callstack oracle did not report 8 correct frames"
+    fi
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/callstack" "$BUILD/callstack.wasm" \
+        >"$BUILD/callstack-wasm.log" 2>&1; then
+    ok "build-wasm.sh produced build/callstack.wasm"
+else
+    cat "$BUILD/callstack-wasm.log"
+    bad "build-wasm.sh could not build callstack.wasm"
+fi
+if [ -f "$BUILD/callstack.wasm" ] && [ -f "$BUILD/callstack.gcc.out" ]; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/callstack.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/callstack.gcc.out" \
+            --save-out "$BUILD/callstack.wasm.out"; then
+        ok "callstack.wasm exited 0 and printed the expected bytes on wasm32"
+    else
+        bad "the wasm32 callstack leg failed"
     fi
 fi
 
@@ -636,6 +1227,2078 @@ if [ -f "$BUILD/badaddr.wasm" ]; then
     else
         bad "native and wasm32 bad-address diagnostics differ"
     fi
+fi
+
+# --- 8b. nullcall: a reloc-free direct call to address 0 traps at run time --
+# The linker resolves an undefined weak function to 0 and a static link drops
+# the PLT32/PC32 relocation that named it, so both fixtures hold a bare
+# `call 0` in .text. nullcall_dead is the regression that matters: the arm is
+# real code gcc kept (the guard is a volatile load) but never taken, so the
+# lift must succeed and the lifted run must match the native one byte for byte.
+# nullcall_live executes the call: there is no lifted function at 0, so the
+# dispatcher's reason-4 trap must fire (exit 132) -- never a lift-time error,
+# and never a silent nop. See docs/semantics.md §12.3/§12.4.
+say "nullcall: a reloc-free call 0 is the reason-4 trap, dead or live"
+if lock ./"$BUILD/x64lang" "$FIXTURES/nullcall_dead" -o "$BUILD/nullcall_dead.ll"; then
+    ok "lifted nullcall_dead (a dead null call is not a lift error)"
+else
+    bad "x64lang failed on nullcall_dead"
+fi
+if [ -f "$BUILD/nullcall_dead.ll" ]; then
+    if grep -q 'call void @__x64_call(i64 0, ptr %st)' "$BUILD/nullcall_dead.ll"; then
+        ok "the dead null call dispatches the literal 0 to @__x64_call"
+    else
+        bad "the lifted IR does not dispatch address 0"
+    fi
+    if grep -qE '^  unreachable$' "$BUILD/nullcall_dead.ll"; then
+        ok "the null call's trap path ends in unreachable"
+    else
+        bad "the lifted null call has no unreachable trap path"
+    fi
+    if dispatch_has "$BUILD/nullcall_dead.ll" 0; then
+        bad "the dispatcher must not contain a case at address 0"
+    else
+        ok "the dispatcher has no case at address 0"
+    fi
+fi
+if [ -f "$BUILD/nullcall_dead.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/nullcall_dead.ll" \
+            2>"$BUILD/nullcall_dead.verify"; then
+        ok "LLVM verifier accepts nullcall_dead.ll (the block after the trap takes a label)"
+    else
+        cat "$BUILD/nullcall_dead.verify"
+        bad "nullcall_dead.ll does not verify"
+    fi
+fi
+native_rc=0
+lock "$FIXTURES/nullcall_dead" >"$BUILD/nullcall_dead.gcc.out" \
+    2>"$BUILD/nullcall_dead.gcc.err" || native_rc=$?
+if [ "$native_rc" -eq 0 ]; then
+    ok "native nullcall_dead: exit 0 (the dead branch is not taken)"
+else
+    bad "native nullcall_dead: exit $native_rc, want 0"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/nullcall_dead.ll" \
+        "$BUILD/nullcall_dead.native" >"$BUILD/nullcall_dead-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/nullcall_dead.native"
+else
+    cat "$BUILD/nullcall_dead-link.log"
+    bad "build-wasm.sh --native failed on the lifted nullcall_dead IR"
+fi
+if [ -x "$BUILD/nullcall_dead.native" ]; then
+    lifted_rc=0
+    lock "$BUILD/nullcall_dead.native" >"$BUILD/nullcall_dead.native.out" \
+        2>"$BUILD/nullcall_dead.native.err" || lifted_rc=$?
+    if [ "$lifted_rc" -eq "$native_rc" ] \
+            && cmp -s "$BUILD/nullcall_dead.native.out" "$BUILD/nullcall_dead.gcc.out"; then
+        ok "lifted nullcall_dead: exit $lifted_rc and the native stdout"
+    else
+        bad "lifted nullcall_dead: exit $lifted_rc (want $native_rc) or stdout differs"
+    fi
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/nullcall_dead" "$BUILD/nullcall_dead.wasm" \
+        >"$BUILD/nullcall_dead-wasm.log" 2>&1; then
+    ok "build-wasm.sh produced build/nullcall_dead.wasm"
+else
+    cat "$BUILD/nullcall_dead-wasm.log"
+    bad "build-wasm.sh could not build nullcall_dead.wasm"
+fi
+if [ -f "$BUILD/nullcall_dead.wasm" ] && [ -f "$BUILD/nullcall_dead.gcc.out" ]; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/nullcall_dead.wasm" \
+            --expect-exit "$native_rc" --expect-out "$BUILD/nullcall_dead.gcc.out" \
+            --save-out "$BUILD/nullcall_dead.wasm.out"; then
+        ok "nullcall_dead.wasm: exit $native_rc and the native stdout"
+    else
+        bad "the wasm32 nullcall_dead leg failed"
+    fi
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/nullcall_live" -o "$BUILD/nullcall_live.ll"; then
+    ok "lifted nullcall_live"
+else
+    bad "x64lang failed on nullcall_live"
+fi
+live_native=0
+lock "$FIXTURES/nullcall_live" >/dev/null 2>"$BUILD/nullcall_live.gcc.err" \
+    || live_native=$?
+ok "native nullcall_live status $live_native (SIGSEGV; not a lifted reference)"
+if lock ./scripts/build-wasm.sh --native "$BUILD/nullcall_live.ll" \
+        "$BUILD/nullcall_live.native" >"$BUILD/nullcall_live-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/nullcall_live.native"
+else
+    cat "$BUILD/nullcall_live-link.log"
+    bad "build-wasm.sh --native failed on the lifted nullcall_live IR"
+fi
+if [ -x "$BUILD/nullcall_live.native" ]; then
+    lifted_rc=0
+    lock "$BUILD/nullcall_live.native" >"$BUILD/nullcall_live.native.out" \
+        2>"$BUILD/nullcall_live.native.err" || lifted_rc=$?
+    if [ "$lifted_rc" -eq 132 ] \
+            && grep -qE 'guest trap at 0x0+ reason 4' "$BUILD/nullcall_live.native.err"; then
+        ok "lifted-native nullcall_live: exit $lifted_rc and \
+$(head -1 "$BUILD/nullcall_live.native.err")"
+    else
+        bad "lifted-native nullcall_live: exit $lifted_rc (want 132) or no reason 4: \
+$(head -1 "$BUILD/nullcall_live.native.err" 2>/dev/null)"
+    fi
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/nullcall_live" "$BUILD/nullcall_live.wasm" \
+        >"$BUILD/nullcall_live-wasm.log" 2>&1; then
+    ok "build-wasm.sh produced build/nullcall_live.wasm"
+else
+    cat "$BUILD/nullcall_live-wasm.log"
+    bad "build-wasm.sh could not build nullcall_live.wasm"
+fi
+if [ -f "$BUILD/nullcall_live.wasm" ]; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/nullcall_live.wasm" --expect-exit 132 \
+            --expect-out "$EXPECTED/empty.out" \
+            --expect-err-regex 'guest trap at 0x0+ reason 4' \
+            --save-out "$BUILD/nullcall_live.wasm.out" \
+            --save-err "$BUILD/nullcall_live.wasm.err"; then
+        ok "wasm32 nullcall_live: exit 132 with the reason-4 diagnostic"
+    else
+        bad "the wasm32 nullcall_live leg failed"
+    fi
+    if [ -s "$BUILD/nullcall_live.wasm.err" ]; then
+        ok "wasm32 nullcall_live diagnostic: $(head -1 "$BUILD/nullcall_live.wasm.err")"
+    fi
+fi
+
+# --- 8c. IFUNC: R_X86_64_IRELATIVE resolved by the guest resolver ----------
+# A static non-PIE link keeps its IFUNC selection in .rela.plt: r_offset is the
+# .got.plt slot and r_addend is the resolver, and nothing in the image writes
+# the slot. The default build therefore prints the right byte only if the
+# lifted program runs the resolver before _start (@x64_apply_ifuncs); the
+# *_oracle builds walk the same table in C, which is the crt1.o step a static
+# PIE gets from libc, so those native binaries are the reference. The two modes
+# differ by one, so a slot that kept the .plt stub or the resolver's own
+# address prints the wrong byte instead of passing by accident.
+say "ifunc: R_X86_64_IRELATIVE resolved by the guest resolver"
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc2" -o "$BUILD/ifunc2.ll" --lift-all; then
+    ok "lifted ifunc2 (mode 2, --lift-all)"
+else
+    bad "x64lang failed on ifunc2"
+fi
+if grep -q '@x64_ifunc_slot = private constant \[1 x i64\]' "$BUILD/ifunc2.ll" \
+        && grep -q '@x64_ifunc_resolver = private constant \[1 x i64\]' "$BUILD/ifunc2.ll" \
+        && grep -q 'define void @x64_apply_ifuncs()' "$BUILD/ifunc2.ll"; then
+    ok "the IFUNC slot and resolver are recorded and @x64_apply_ifuncs is emitted"
+else
+    bad "the lifted IFUNC metadata is missing from $BUILD/ifunc2.ll"
+fi
+# The call must go through the slot, never to the resolver: the lifted _start
+# loads the GOT entry and dispatches its value.
+if grep -q 'load volatile i64, ptr' "$BUILD/ifunc2.ll" \
+        && grep -q 'call void @__x64_call(i64 ' "$BUILD/ifunc2.ll"; then
+    ok "the IFUNC call is an indirect dispatch through the GOT slot"
+else
+    bad "the IFUNC call was not lowered to an indirect dispatch"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/ifunc2.ll" -o /dev/null \
+            2>"$BUILD/ifunc2-verify.log"; then
+        ok "LLVM verifier accepts ifunc2.ll"
+    else
+        cat "$BUILD/ifunc2-verify.log"
+        bad "ifunc2.ll does not verify"
+    fi
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc" -o "$BUILD/ifunc.ll" --lift-all; then
+    ok "lifted ifunc (mode 1, --lift-all)"
+else
+    bad "x64lang failed on ifunc"
+fi
+# uya-agent's shape: a tail `jmp` to the IFUNC .plt stub. The bridge must lower
+# to "load the GOT slot + dispatch the value + ret void", never to a direct
+# call of the resolver or of an implementation; the native oracle comparison
+# below then proves the slot really was resolved before the jump ran.
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_tail" -o "$BUILD/ifunc_tail.ll" --lift-all; then
+    ok "lifted ifunc_tail (mode 1, tail jmp through the IFUNC slot, --lift-all)"
+else
+    bad "x64lang failed on ifunc_tail"
+fi
+tail_body=$(sed -n '/define internal void @[^ ]*pick_via_tail(ptr %st) {/,/^}/p' \
+    "$BUILD/ifunc_tail.ll" 2>/dev/null)
+if printf '%s\n' "$tail_body" | grep -q 'load volatile i64, ptr' \
+        && printf '%s\n' "$tail_body" | grep -q 'call void @__x64_call(i64 ' \
+        && printf '%s\n' "$tail_body" | grep -q 'ret void' \
+        && ! printf '%s\n' "$tail_body" | grep -q 'call void @x64_'; then
+    ok "the IFUNC tail jump loads the GOT slot, dispatches it and returns"
+else
+    bad "the IFUNC tail jump was not lowered to a slot dispatch: $tail_body"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/ifunc_tail.ll" -o /dev/null \
+            2>"$BUILD/ifunc_tail-verify.log"; then
+        ok "LLVM verifier accepts ifunc_tail.ll"
+    else
+        cat "$BUILD/ifunc_tail-verify.log"
+        bad "ifunc_tail.ll does not verify"
+    fi
+fi
+for one in ifunc ifunc2 ifunc_tail; do
+    if lock ./scripts/build-wasm.sh --native "$BUILD/$one.ll" "$BUILD/$one.native" \
+            >"$BUILD/$one-link.log" 2>&1; then
+        ok "build-wasm.sh --native linked build/$one.native"
+    else
+        cat "$BUILD/$one-link.log"
+        bad "build-wasm.sh --native failed on the lifted $one IR"
+    fi
+done
+for one in ifunc ifunc2 ifunc_tail; do
+    if [ -x "$BUILD/$one.native" ] && [ -x "$FIXTURES/${one}_oracle" ]; then
+        oracle_rc=0
+        lock "$FIXTURES/${one}_oracle" >"$BUILD/${one}.native.out" 2>/dev/null \
+            || oracle_rc=$?
+        lifted_rc=0
+        lock "$BUILD/$one.native" >"$BUILD/$one.lifted.out" \
+            2>"$BUILD/$one.lifted.err" || lifted_rc=$?
+        if [ "$oracle_rc" -eq 0 ] && [ "$lifted_rc" -eq 0 ] \
+                && cmp -s "$BUILD/$one.lifted.out" "$EXPECTED/$one.out" \
+                && cmp -s "$BUILD/$one.lifted.out" "$BUILD/$one.native.out"; then
+            ok "lifted $one printed $(cat "$BUILD/$one.lifted.out") like the native oracle"
+        else
+            bad "lifted $one differs from the native oracle: \
+oracle_rc=$oracle_rc lifted_rc=$lifted_rc \
+oracle=$(cat "$BUILD/$one.native.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/$one.lifted.out" 2>/dev/null) \
+$(head -1 "$BUILD/$one.lifted.err" 2>/dev/null)"
+        fi
+    fi
+done
+# The resolver's own code names every implementation it can return (the
+# `mov $impl,%eax` spelling this non-PIE build produces), so the reachable lift
+# discovers them as IFUNC candidates before the walk. Without --lift-all the
+# selected implementation is now a dispatcher case and must run like the native
+# binary; the reason-4 trap this leg used to require was the missed candidate.
+impl_one=$(nm "$FIXTURES/ifunc2" | awk '$3=="impl_one"{print $1}')
+impl_two=$(nm "$FIXTURES/ifunc2" | awk '$3=="impl_two"{print $1}')
+impl_two_dec=$((16#${impl_two:-0}))
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc2" -o "$BUILD/ifunc2_noreach.ll" \
+        --stats >"$BUILD/ifunc2_noreach.lift.out" \
+        2>"$BUILD/ifunc2_noreach.lift.err"; then
+    ok "lifted ifunc2 without --lift-all"
+else
+    bad "x64lang failed on ifunc2 without --lift-all: \
+$(head -1 "$BUILD/ifunc2_noreach.lift.err")"
+fi
+if [ -n "$impl_two" ] && dispatch_has "$BUILD/ifunc2_noreach.ll" "$impl_two_dec"; then
+    ok "the resolver-named implementation impl_two (0x$impl_two) is a dispatcher case"
+else
+    bad "the reachable lift missed the resolver-named implementation impl_two: \
+$(grep -o 'dispatcher=[0-9]*' "$BUILD/ifunc2_noreach.lift.err" | head -1)"
+fi
+if ! grep -q 'skipped=' "$BUILD/ifunc2_noreach.lift.err"; then
+    ok "ifunc2 has no CPU-feature candidate, so nothing is skipped"
+else
+    bad "ifunc2 unexpectedly skipped a candidate: \
+$(grep -o 'skipped=[0-9]*' "$BUILD/ifunc2_noreach.lift.err" | head -1)"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/ifunc2_noreach.ll" \
+        "$BUILD/ifunc2_noreach.native" >"$BUILD/ifunc2_noreach-link.log" 2>&1; then
+    noreach_rc=0
+    lock "$BUILD/ifunc2_noreach.native" >"$BUILD/ifunc2_noreach.out" \
+        2>"$BUILD/ifunc2_noreach.err" || noreach_rc=$?
+    if [ "$noreach_rc" -eq 0 ] \
+            && cmp -s "$BUILD/ifunc2_noreach.out" "$EXPECTED/ifunc2.out"; then
+        ok "without --lift-all the seeded implementation runs like the native binary: \
+$(cat "$BUILD/ifunc2_noreach.out")"
+    else
+        bad "the seeded IFUNC implementation did not run: rc=$noreach_rc \
+out=$(cat "$BUILD/ifunc2_noreach.out" 2>/dev/null) \
+$(head -1 "$BUILD/ifunc2_noreach.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/ifunc2_noreach-link.log"
+    bad "build-wasm.sh --native failed on ifunc2_noreach"
+fi
+
+# --- 8c2b. an IFUNC's .plt stub used as a function pointer ---------------
+# Taking the address of an IFUNC in a static non-PIE link yields the .plt stub
+# address, not the resolver or an implementation. glibc's __add_to_environ does
+# exactly that (`lea strcmp@plt,%rbp` and passes it to __tfind), so an indirect
+# call later enters the stub. The dispatcher must recognise the stub address
+# and follow its IRELATIVE slot; before this fix the same lift reported reason
+# 4 at the stub. The default fixture calls the IFUNC directly and through a
+# volatile function pointer in one run, so both paths must match the oracle.
+say "ifunc_ptr: an IFUNC .plt stub used as a function pointer follows its slot"
+ifunc_ptr_plt=$(objdump -h "$FIXTURES/ifunc_ptr" | awk '$2==".plt"{print $4}')
+if [ -n "$ifunc_ptr_plt" ]; then
+    ok "ifunc_ptr names its IFUNC .plt stub at 0x$ifunc_ptr_plt"
+else
+    bad "cannot read the .plt address from the ifunc_ptr fixture"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_ptr" -o "$BUILD/ifunc_ptr.ll" \
+        --stats >"$BUILD/ifunc_ptr.lift.out" 2>"$BUILD/ifunc_ptr.lift.err"; then
+    ok "lifted ifunc_ptr: \
+$(grep -o 'dispatcher=[0-9]*' "$BUILD/ifunc_ptr.lift.err" | head -1)"
+else
+    bad "x64lang failed on ifunc_ptr: $(head -1 "$BUILD/ifunc_ptr.lift.err")"
+fi
+if [ -n "$ifunc_ptr_plt" ] \
+        && dispatch_has "$BUILD/ifunc_ptr.ll" "$((16#$ifunc_ptr_plt))" \
+        && grep -q "define internal void @x64_plt_$ifunc_ptr_plt(ptr %st)" \
+                "$BUILD/ifunc_ptr.ll"; then
+    ok "the dispatcher recognises the IFUNC .plt stub and emits its slot thunk"
+else
+    bad "the IFUNC .plt stub 0x${ifunc_ptr_plt:-?} is not a dispatcher case"
+fi
+if grep -q 'load volatile i64, ptr' "$BUILD/ifunc_ptr.ll" \
+        && [ "$(grep -c 'call void @__x64_call(i64 ' "$BUILD/ifunc_ptr.ll")" -ge 3 ]; then
+    ok "the direct call and the function-pointer alias both dispatch through the slot"
+else
+    bad "the ifunc_ptr IR does not contain both dispatch shapes"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/ifunc_ptr.ll" -o /dev/null \
+            2>"$BUILD/ifunc_ptr-verify.log"; then
+        ok "LLVM verifier accepts ifunc_ptr.ll"
+    else
+        cat "$BUILD/ifunc_ptr-verify.log"
+        bad "ifunc_ptr.ll does not verify"
+    fi
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/ifunc_ptr.ll" \
+        "$BUILD/ifunc_ptr.native" >"$BUILD/ifunc_ptr-link.log" 2>&1; then
+    ptr_oracle_rc=0
+    lock "$FIXTURES/ifunc_ptr_oracle" >"$BUILD/ifunc_ptr.oracle.out" 2>/dev/null \
+        || ptr_oracle_rc=$?
+    ptr_lifted_rc=0
+    lock "$BUILD/ifunc_ptr.native" >"$BUILD/ifunc_ptr.lifted.out" \
+        2>"$BUILD/ifunc_ptr.lifted.err" || ptr_lifted_rc=$?
+    if [ "$ptr_oracle_rc" -eq 0 ] && [ "$ptr_lifted_rc" -eq 0 ] \
+            && cmp -s "$BUILD/ifunc_ptr.lifted.out" "$EXPECTED/ifunc_ptr.out" \
+            && cmp -s "$BUILD/ifunc_ptr.lifted.out" "$BUILD/ifunc_ptr.oracle.out"; then
+        ok "lifted ifunc_ptr printed $(cat "$BUILD/ifunc_ptr.lifted.out") like the native oracle"
+    else
+        bad "lifted ifunc_ptr differs from the native oracle: \
+oracle_rc=$ptr_oracle_rc lifted_rc=$ptr_lifted_rc \
+oracle=$(cat "$BUILD/ifunc_ptr.oracle.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/ifunc_ptr.lifted.out" 2>/dev/null) \
+$(head -1 "$BUILD/ifunc_ptr.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/ifunc_ptr-link.log"
+    bad "build-wasm.sh --native failed on ifunc_ptr"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/ifunc_ptr.ll" \
+        "$BUILD/ifunc_ptr.wasm" >"$BUILD/ifunc_ptr-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/ifunc_ptr.wasm" \
+            --expect-exit 0 --expect-out "$EXPECTED/ifunc_ptr.out" \
+            --save-out "$BUILD/ifunc_ptr.wasm.out"; then
+        ok "the lifted ifunc_ptr matches on wasm32"
+    else
+        bad "the wasm32 ifunc_ptr leg failed"
+    fi
+else
+    cat "$BUILD/ifunc_ptr-wasm.log"
+    bad "build-wasm.sh failed to build ifunc_ptr.wasm"
+fi
+
+# The negative shape: only a function pointer reaches the IFUNC, and the
+# resolver selects the VEX implementation the reachable lift skipped. Following
+# the stub must land on impl_avx's address (reason 4), never on the .plt stub;
+# a trap at the stub would mean the alias row is missing and the slot was not
+# followed at all.
+say "ifunc_ptr_skip: the pointer-only IFUNC select traps at the candidate"
+ptr_skip_avx=$(nm "$FIXTURES/ifunc_ptr_skip" | awk '$3=="impl_avx"{print $1}')
+ptr_skip_plt=$(objdump -h "$FIXTURES/ifunc_ptr_skip" | awk '$2==".plt"{print $4}')
+ptr_skip_avx_hex=$(printf '%016x' "$((16#${ptr_skip_avx:-0}))")
+if [ -n "${ptr_skip_avx:-}" ] && [ -n "${ptr_skip_plt:-}" ]; then
+    ok "ifunc_ptr_skip names impl_avx at 0x$ptr_skip_avx_hex and its stub at 0x$ptr_skip_plt"
+else
+    bad "cannot read impl_avx or the .plt address from ifunc_ptr_skip"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_ptr_skip" -o "$BUILD/ifunc_ptr_skip.ll" \
+        --stats >"$BUILD/ifunc_ptr_skip.lift.out" \
+        2>"$BUILD/ifunc_ptr_skip.lift.err"; then
+    ok "lifted ifunc_ptr_skip: \
+$(grep -o 'skipped=[0-9]*' "$BUILD/ifunc_ptr_skip.lift.err" | head -1)"
+else
+    bad "x64lang failed on ifunc_ptr_skip: $(head -1 "$BUILD/ifunc_ptr_skip.lift.err")"
+fi
+if [ -n "${ptr_skip_plt:-}" ] \
+        && dispatch_has "$BUILD/ifunc_ptr_skip.ll" "$((16#$ptr_skip_plt))" \
+        && ! dispatch_has "$BUILD/ifunc_ptr_skip.ll" "$((16#$ptr_skip_avx_hex))"; then
+    ok "the skipped candidate has no dispatcher row, but its .plt stub does"
+else
+    bad "the ifunc_ptr_skip dispatcher does not have the stub row or has the candidate"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/ifunc_ptr_skip.ll" \
+        "$BUILD/ifunc_ptr_skip.native" >"$BUILD/ifunc_ptr_skip-link.log" 2>&1; then
+    ptr_skip_rc=0
+    lock "$BUILD/ifunc_ptr_skip.native" >/dev/null \
+        2>"$BUILD/ifunc_ptr_skip.err" || ptr_skip_rc=$?
+    if [ "$ptr_skip_rc" -eq 132 ] \
+            && grep -qE "guest trap at 0x0*${ptr_skip_avx_hex} reason 4" \
+                "$BUILD/ifunc_ptr_skip.err" \
+            && ! grep -qE "guest trap at 0x0*${ptr_skip_plt} reason 4" \
+                "$BUILD/ifunc_ptr_skip.err"; then
+        ok "pointer-only IFUNC select traps at impl_avx, not the PLT stub: \
+$(head -1 "$BUILD/ifunc_ptr_skip.err")"
+    else
+        bad "the pointer-only IFUNC select did not trap at the candidate: \
+$(head -1 "$BUILD/ifunc_ptr_skip.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/ifunc_ptr_skip-link.log"
+    bad "build-wasm.sh --native failed on ifunc_ptr_skip"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/ifunc_ptr_skip.ll" \
+        "$BUILD/ifunc_ptr_skip.wasm" >"$BUILD/ifunc_ptr_skip-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/ifunc_ptr_skip.wasm" \
+            --expect-exit 132 \
+            --expect-err-regex "guest trap at 0x0*${ptr_skip_avx_hex} reason 4"; then
+        ok "the wasm32 pointer-only IFUNC select also traps at the candidate"
+    else
+        bad "the wasm32 ifunc_ptr_skip leg failed"
+    fi
+else
+    cat "$BUILD/ifunc_ptr_skip-wasm.log"
+    bad "build-wasm.sh failed to build ifunc_ptr_skip.wasm"
+fi
+
+# --- 8c3. a CPU-feature candidate is skipped in reachable mode ------------
+# ifunc_skip's resolver names impl_avx (VEX bytes) next to the supported
+# implementations and mode 3 selects it. The reachable lift must discover the
+# candidate from the resolver, record it as skipped -- with the deterministic
+# feature/address/bytes diagnostic -- instead of aborting the whole lift, and
+# leave the dispatcher without a case for it: selecting it is the honest
+# reason-4 trap, never guessed code. The supported candidates in the same
+# resolver stay lifted, so this is one skipped variant, not a surrender.
+say "ifunc: a VEX candidate is skipped in reachable mode, never guessed"
+skip_avx=$(nm "$FIXTURES/ifunc_skip" | awk '$3=="impl_avx"{print $1}')
+skip_one=$(nm "$FIXTURES/ifunc_skip" | awk '$3=="impl_one"{print $1}')
+skip_avx_hex=$(printf '%016x' "$((16#${skip_avx:-0}))")
+if [ -n "${skip_avx:-}" ]; then
+    ok "ifunc_skip names impl_avx at 0x$skip_avx_hex"
+else
+    bad "cannot read impl_avx from the ifunc_skip fixture"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_skip" -o "$BUILD/ifunc_skip.ll" \
+        --stats >"$BUILD/ifunc_skip.lift.out" \
+        2>"$BUILD/ifunc_skip.lift.err"; then
+    ok "lifted ifunc_skip without --lift-all: \
+$(grep -o 'skipped=[0-9]*' "$BUILD/ifunc_skip.lift.err" | head -1)"
+else
+    bad "x64lang failed on ifunc_skip (the VEX candidate must be skipped, not abort): \
+$(head -1 "$BUILD/ifunc_skip.lift.err")"
+fi
+if grep -q "skipped=1" "$BUILD/ifunc_skip.lift.err" \
+        && grep -qE "^x64lang: skipped impl_avx at 0x$skip_avx_hex .*VEX2/AVX at 0x$skip_avx_hex \[c5 f9 6e c7" \
+            "$BUILD/ifunc_skip.lift.err" \
+        && [ "$(grep -c '^x64lang: skipped ' "$BUILD/ifunc_skip.lift.err")" -eq 1 ]; then
+    ok "the VEX candidate is reported once, skipped, with its address and bytes: \
+$(grep '^x64lang: skipped ' "$BUILD/ifunc_skip.lift.err" | head -1)"
+else
+    bad "the reachable skip report does not name impl_avx at 0x$skip_avx_hex: \
+$(head -2 "$BUILD/ifunc_skip.lift.err")"
+fi
+if [ "$(grep -c '^; skipped ' "$BUILD/ifunc_skip.ll")" -eq 1 ] \
+        && ! grep -q "define internal void @x64_[0-9a-f]*_impl_avx(ptr %st)" \
+                "$BUILD/ifunc_skip.ll"; then
+    ok "the IR records the skip and emits no impl_avx body"
+else
+    bad "the IR does not carry exactly one skip record and no impl_avx body"
+fi
+if ! dispatch_has "$BUILD/ifunc_skip.ll" "$((16#$skip_avx_hex))" \
+        && [ -n "${skip_one:-}" ] \
+        && dispatch_has "$BUILD/ifunc_skip.ll" "$((16#$skip_one))"; then
+    ok "the dispatcher has no impl_avx case and still has the supported candidates"
+else
+    bad "the dispatcher does not match the skip (impl_avx 0x$skip_avx_hex, \
+impl_one 0x${skip_one:-?})"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/ifunc_skip.ll" -o /dev/null \
+            2>"$BUILD/ifunc_skip-verify.log"; then
+        ok "LLVM verifier accepts ifunc_skip.ll"
+    else
+        cat "$BUILD/ifunc_skip-verify.log"
+        bad "ifunc_skip.ll does not verify"
+    fi
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/ifunc_skip.ll" \
+        "$BUILD/ifunc_skip.native" >"$BUILD/ifunc_skip-link.log" 2>&1; then
+    skip_rc=0
+    lock "$BUILD/ifunc_skip.native" >/dev/null 2>"$BUILD/ifunc_skip.err" \
+        || skip_rc=$?
+    if [ "$skip_rc" -eq 132 ] \
+            && grep -qE "guest trap at 0x0*${skip_avx} reason 4" "$BUILD/ifunc_skip.err"; then
+        ok "selecting the skipped candidate traps reason 4, not a guess: \
+$(head -1 "$BUILD/ifunc_skip.err")"
+    else
+        bad "the skipped IFUNC candidate did not trap reason 4: \
+$(head -1 "$BUILD/ifunc_skip.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/ifunc_skip-link.log"
+    bad "build-wasm.sh --native failed on ifunc_skip"
+fi
+
+# --- 8c4. _start's absolute references seed functions ----------------------
+# A static crt `_start` does not call main: it loads main's address into a
+# register and hands it to __libc_start_main, which calls it later. The
+# startup-reference pass reads exactly that absolute immediate from the entry
+# function (and only from it). startref's _start loads a helper that has no
+# direct reference anywhere and calls it indirectly, so only this pass can put
+# it in the dispatcher; the lifted run must print "S" like the native binary.
+# startref_data is the negative control: the same load names a data object,
+# which must never become a lifted function.
+say "startref: _start's absolute function reference seeds the callee"
+sr_helper=$(nm "$FIXTURES/startref" | awk '$3=="startref_helper"{print $1}')
+sr_helper_hex=$(printf '%016x' "$((16#${sr_helper:-0}))")
+if [ -n "${sr_helper:-}" ] \
+        && readelf -sW "$FIXTURES/startref" \
+           | awk '$4=="FUNC" && $8=="startref_helper" && $3+0>0 {found=1} END{exit found?0:1}'; then
+    ok "startref names startref_helper as a sized STT_FUNC at 0x$sr_helper_hex"
+else
+    bad "startref_helper is not a sized STT_FUNC in the startref fixture"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/startref" -o "$BUILD/startref.ll" \
+        --stats >"$BUILD/startref.out" 2>"$BUILD/startref.err"; then
+    ok "lifted startref without --lift-all: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/startref.err" | head -1)"
+else
+    bad "x64lang failed on startref: $(head -1 "$BUILD/startref.err")"
+fi
+if [ -n "${sr_helper:-}" ] && dispatch_has "$BUILD/startref.ll" "$((16#$sr_helper))"; then
+    ok "the dispatcher includes the startup-referenced helper at 0x$sr_helper_hex"
+else
+    bad "the dispatcher missing startref_helper at 0x$sr_helper_hex"
+fi
+if grep -qE 'define internal void @x64_[0-9a-f]{16}_startref_helper\(ptr %st\)' \
+        "$BUILD/startref.ll"; then
+    ok "startref_helper is emitted as a lifted function"
+else
+    bad "startref_helper was not seeded by the startup-reference pass"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/startref.ll" -o /dev/null \
+            2>"$BUILD/startref-verify.log"; then
+        ok "LLVM verifier accepts startref.ll"
+    else
+        cat "$BUILD/startref-verify.log"
+        bad "startref.ll does not verify"
+    fi
+fi
+startref_native_rc=0
+lock "$FIXTURES/startref" >"$BUILD/startref.gcc.out" \
+    2>"$BUILD/startref.gcc.err" || startref_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/startref.ll" \
+        "$BUILD/startref.native" >"$BUILD/startref-link.log" 2>&1; then
+    startref_lifted_rc=0
+    lock "$BUILD/startref.native" >"$BUILD/startref.lifted.out" \
+        2>"$BUILD/startref.lifted.err" || startref_lifted_rc=$?
+    if [ "$startref_lifted_rc" -eq "$startref_native_rc" ] \
+            && cmp -s "$BUILD/startref.lifted.out" "$BUILD/startref.gcc.out" \
+            && [ "$(cat "$BUILD/startref.lifted.out")" = "S" ]; then
+        ok "lifted startref printed S and exited $startref_lifted_rc like the native binary"
+    else
+        bad "lifted startref differs: native_rc=$startref_native_rc \
+lifted_rc=$startref_lifted_rc native=$(cat "$BUILD/startref.gcc.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/startref.lifted.out" 2>/dev/null) \
+$(head -1 "$BUILD/startref.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/startref-link.log"
+    bad "build-wasm.sh --native failed on startref"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/startref.ll" \
+        "$BUILD/startref.wasm" >"$BUILD/startref-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/startref.wasm" \
+            --expect-exit "$startref_native_rc" \
+            --expect-out "$BUILD/startref.gcc.out" \
+            --save-out "$BUILD/startref.wasm.out"; then
+        ok "the lifted startref matches on wasm32"
+    else
+        bad "the wasm32 startref leg failed"
+    fi
+else
+    cat "$BUILD/startref-wasm.log"
+    bad "build-wasm.sh failed to build startref.wasm"
+fi
+
+# The negative control: the same _start shape, but the immediate names a data
+# object. The lift must succeed, keep the data object out of the dispatcher and
+# run the same way as native (read the byte, exit 0).
+say "startref_data: a data address in _start must not be seeded"
+sr_data=$(nm "$FIXTURES/startref_data" | awk '$3=="startref_data"{print $1}')
+sr_data_hex=$(printf '%016x' "$((16#${sr_data:-0}))")
+if [ -n "${sr_data:-}" ]; then
+    ok "startref_data names the data object at 0x$sr_data_hex"
+else
+    bad "cannot read startref_data from the startref_data fixture"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/startref_data" -o "$BUILD/startref_data.ll" \
+        --stats >"$BUILD/startref_data.out" 2>"$BUILD/startref_data.err"; then
+    ok "lifted startref_data: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/startref_data.err" | head -1)"
+else
+    bad "x64lang failed on startref_data: $(head -1 "$BUILD/startref_data.err")"
+fi
+if [ -n "${sr_data:-}" ] && ! dispatch_has "$BUILD/startref_data.ll" "$((16#$sr_data))"; then
+    ok "the dispatcher has no case for the data address 0x$sr_data_hex"
+else
+    bad "the data address 0x$sr_data_hex was seeded as a function"
+fi
+if grep -q 'functions=1 ' "$BUILD/startref_data.err"; then
+    ok "only the entry function is lifted in startref_data"
+else
+    bad "startref_data lifted more than the entry: \
+$(grep -o 'functions=[0-9]*' "$BUILD/startref_data.err" | head -1)"
+fi
+sr_data_native_rc=0
+lock "$FIXTURES/startref_data" >"$BUILD/startref_data.gcc.out" \
+    2>"$BUILD/startref_data.gcc.err" || sr_data_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/startref_data.ll" \
+        "$BUILD/startref_data.native" >"$BUILD/startref_data-link.log" 2>&1; then
+    sr_data_lifted_rc=0
+    lock "$BUILD/startref_data.native" >"$BUILD/startref_data.lifted.out" \
+        2>"$BUILD/startref_data.lifted.err" || sr_data_lifted_rc=$?
+    if [ "$sr_data_lifted_rc" -eq "$sr_data_native_rc" ] \
+            && cmp -s "$BUILD/startref_data.lifted.out" "$BUILD/startref_data.gcc.out"; then
+        ok "lifted startref_data exits $sr_data_lifted_rc like the native binary"
+    else
+        bad "lifted startref_data differs: native_rc=$sr_data_native_rc \
+lifted_rc=$sr_data_lifted_rc \
+$(head -1 "$BUILD/startref_data.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/startref_data-link.log"
+    bad "build-wasm.sh --native failed on startref_data"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/startref_data.ll" \
+        "$BUILD/startref_data.wasm" >"$BUILD/startref_data-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/startref_data.wasm" \
+            --expect-exit "$sr_data_native_rc" \
+            --expect-out "$BUILD/startref_data.gcc.out" \
+            --save-out "$BUILD/startref_data.wasm.out"; then
+        ok "the lifted startref_data matches on wasm32"
+    else
+        bad "the wasm32 startref_data leg failed"
+    fi
+else
+    cat "$BUILD/startref_data-wasm.log"
+    bad "build-wasm.sh failed to build startref_data.wasm"
+fi
+
+# --- 8c5. address-taken callbacks in reachable functions -------------------
+# The old startup pass decoded only _start. addrfunc puts the `lea` in an
+# ordinary function reached by a direct call from _start; the callback is
+# never called directly, so without the general address-taken pass the
+# dispatcher has no case for it and the indirect call traps reason 4.
+say "addrfunc: a reachable LEA of a callback seeds it"
+af_cb=$(nm "$FIXTURES/addrfunc" | awk '$3=="addrfunc_cb"{print $1}')
+af_cb_hex=$(printf '%016x' "$((16#${af_cb:-0}))")
+if [ -n "${af_cb:-}" ] \
+        && readelf -sW "$FIXTURES/addrfunc" \
+           | awk '$4=="FUNC" && $8=="addrfunc_cb" && $3+0>0 {found=1} END{exit found?0:1}'; then
+    ok "addrfunc names addrfunc_cb as a sized STT_FUNC at 0x$af_cb_hex"
+else
+    bad "addrfunc_cb is not a sized STT_FUNC in the addrfunc fixture"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc" -o "$BUILD/addrfunc.ll" \
+        --stats >"$BUILD/addrfunc.out" 2>"$BUILD/addrfunc.err"; then
+    ok "lifted addrfunc without --lift-all: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/addrfunc.err" | head -1)"
+else
+    bad "x64lang failed on addrfunc: $(head -1 "$BUILD/addrfunc.err")"
+fi
+if [ -n "${af_cb:-}" ] && dispatch_has "$BUILD/addrfunc.ll" "$((16#$af_cb))"; then
+    ok "the dispatcher includes the LEA-referenced callback at 0x$af_cb_hex"
+else
+    bad "the dispatcher is missing addrfunc_cb at 0x$af_cb_hex"
+fi
+if grep -qE 'define internal void @x64_[0-9a-f]{16}_addrfunc_cb\(ptr %st\)' \
+        "$BUILD/addrfunc.ll"; then
+    ok "addrfunc_cb is emitted as a lifted function"
+else
+    bad "addrfunc_cb was not seeded by the address-taken pass"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/addrfunc.ll" -o /dev/null \
+            2>"$BUILD/addrfunc-verify.log"; then
+        ok "LLVM verifier accepts addrfunc.ll"
+    else
+        cat "$BUILD/addrfunc-verify.log"
+        bad "addrfunc.ll does not verify"
+    fi
+fi
+af_native_rc=0
+lock "$FIXTURES/addrfunc" >"$BUILD/addrfunc.gcc.out" \
+    2>"$BUILD/addrfunc.gcc.err" || af_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/addrfunc.ll" \
+        "$BUILD/addrfunc.native" >"$BUILD/addrfunc-link.log" 2>&1; then
+    af_lifted_rc=0
+    lock "$BUILD/addrfunc.native" >"$BUILD/addrfunc.lifted.out" \
+        2>"$BUILD/addrfunc.lifted.err" || af_lifted_rc=$?
+    if [ "$af_lifted_rc" -eq "$af_native_rc" ] \
+            && cmp -s "$BUILD/addrfunc.lifted.out" "$BUILD/addrfunc.gcc.out" \
+            && [ "$(cat "$BUILD/addrfunc.lifted.out")" = "A" ]; then
+        ok "lifted addrfunc printed A and exited $af_lifted_rc like the native binary"
+    else
+        bad "lifted addrfunc differs: native_rc=$af_native_rc \
+lifted_rc=$af_lifted_rc native=$(cat "$BUILD/addrfunc.gcc.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/addrfunc.lifted.out" 2>/dev/null) \
+$(head -1 "$BUILD/addrfunc.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/addrfunc-link.log"
+    bad "build-wasm.sh --native failed on addrfunc"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/addrfunc.ll" \
+        "$BUILD/addrfunc.wasm" >"$BUILD/addrfunc-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/addrfunc.wasm" \
+            --expect-exit "$af_native_rc" \
+            --expect-out "$BUILD/addrfunc.gcc.out" \
+            --save-out "$BUILD/addrfunc.wasm.out"; then
+        ok "the lifted addrfunc matches on wasm32"
+    else
+        bad "the wasm32 addrfunc leg failed"
+    fi
+else
+    cat "$BUILD/addrfunc-wasm.log"
+    bad "build-wasm.sh failed to build addrfunc.wasm"
+fi
+
+# The negative control: the same function also materialises the address of a
+# data object in .text. The target is an exact STT_OBJECT start in an
+# executable section, so the pass must reject it by symbol type and leave the
+# dispatcher and the lifted bodies unchanged.
+say "addrfunc_data: a data address in .text must not be seeded"
+af_data=$(nm "$FIXTURES/addrfunc_data" | awk '$3=="addrfunc_data"{print $1}')
+af_data_hex=$(printf '%016x' "$((16#${af_data:-0}))")
+af_data_sec=$(readelf -sW "$FIXTURES/addrfunc_data" \
+    | awk '$4=="OBJECT" && $8=="addrfunc_data"{print $7}')
+af_data_flags=$(readelf -SW "$FIXTURES/addrfunc_data" \
+    | awk -v n="$af_data_sec" '$1=="[" && $2==n"]" {print $9}')
+if [ -n "${af_data:-}" ] && [ "$af_data_flags" = "AX" ]; then
+    ok "addrfunc_data names a data object in executable .text at 0x$af_data_hex"
+else
+    bad "addrfunc_data is not an OBJECT in an executable section"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc_data" -o "$BUILD/addrfunc_data.ll" \
+        --stats >"$BUILD/addrfunc_data.out" 2>"$BUILD/addrfunc_data.err"; then
+    ok "lifted addrfunc_data: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/addrfunc_data.err" | head -1)"
+else
+    bad "x64lang failed on addrfunc_data: $(head -1 "$BUILD/addrfunc_data.err")"
+fi
+if [ -n "${af_data:-}" ] && ! dispatch_has "$BUILD/addrfunc_data.ll" "$((16#$af_data))"; then
+    ok "the dispatcher has no case for the data address 0x$af_data_hex"
+else
+    bad "the data address 0x$af_data_hex was seeded as a function"
+fi
+if ! grep -qE 'define internal void @x64_[0-9a-f]{16}_addrfunc_data\(ptr %st\)' \
+        "$BUILD/addrfunc_data.ll"; then
+    ok "addrfunc_data has no lifted body"
+else
+    bad "addrfunc_data was emitted as a lifted function"
+fi
+af_data_native_rc=0
+lock "$FIXTURES/addrfunc_data" >"$BUILD/addrfunc_data.gcc.out" \
+    2>"$BUILD/addrfunc_data.gcc.err" || af_data_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/addrfunc_data.ll" \
+        "$BUILD/addrfunc_data.native" >"$BUILD/addrfunc_data-link.log" 2>&1; then
+    af_data_lifted_rc=0
+    lock "$BUILD/addrfunc_data.native" >"$BUILD/addrfunc_data.lifted.out" \
+        2>"$BUILD/addrfunc_data.lifted.err" || af_data_lifted_rc=$?
+    if [ "$af_data_lifted_rc" -eq "$af_data_native_rc" ] \
+            && cmp -s "$BUILD/addrfunc_data.lifted.out" "$BUILD/addrfunc_data.gcc.out"; then
+        ok "lifted addrfunc_data exits $af_data_lifted_rc like the native binary"
+    else
+        bad "lifted addrfunc_data differs: native_rc=$af_data_native_rc \
+lifted_rc=$af_data_lifted_rc \
+$(head -1 "$BUILD/addrfunc_data.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/addrfunc_data-link.log"
+    bad "build-wasm.sh --native failed on addrfunc_data"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/addrfunc_data.ll" \
+        "$BUILD/addrfunc_data.wasm" >"$BUILD/addrfunc_data-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/addrfunc_data.wasm" \
+            --expect-exit "$af_data_native_rc" \
+            --expect-out "$BUILD/addrfunc_data.gcc.out" \
+            --save-out "$BUILD/addrfunc_data.wasm.out"; then
+        ok "the lifted addrfunc_data matches on wasm32"
+    else
+        bad "the wasm32 addrfunc_data leg failed"
+    fi
+else
+    cat "$BUILD/addrfunc_data-wasm.log"
+    bad "build-wasm.sh failed to build addrfunc_data.wasm"
+fi
+
+# --- 8c5b. an address-materialised CPU-feature candidate ------------------
+# The callback is reached only through the `lea` in app_main; that seed is a
+# candidate, so its VEX body is skipped instead of aborting the reachable lift.
+# The skipped function must not be emitted or dispatched: calling it traps
+# reason 4 at its own address, exactly like any other non-lifted target.
+say "addrfunc_avx: an address-taken AVX callback is skipped, not executed"
+aa_cb=$(nm "$FIXTURES/addrfunc_avx" | awk '$3=="addrfunc_cb"{print $1}')
+aa_cb_hex=$(printf '%016x' "$((16#${aa_cb:-0}))")
+if [ -n "${aa_cb:-}" ]; then
+    ok "addrfunc_avx names the address-taken callback at 0x$aa_cb_hex"
+else
+    bad "cannot read addrfunc_cb from the addrfunc_avx fixture"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc_avx" -o "$BUILD/addrfunc_avx.ll" \
+        --stats >"$BUILD/addrfunc_avx.out" 2>"$BUILD/addrfunc_avx.err"; then
+    ok "lifted addrfunc_avx without --lift-all: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/addrfunc_avx.err" | head -1), \
+$(grep -o 'skipped=[0-9]*' "$BUILD/addrfunc_avx.err" | head -1)"
+else
+    bad "x64lang refused the address-taken AVX candidate: \
+$(head -1 "$BUILD/addrfunc_avx.err")"
+fi
+if grep -q "skipped=1" "$BUILD/addrfunc_avx.err" \
+        && grep -qE "^x64lang: skipped addrfunc_cb at 0x$aa_cb_hex .*VEX2/AVX at 0x$aa_cb_hex \[c5 f9 6e c0" \
+        "$BUILD/addrfunc_avx.err"; then
+    ok "the address-taken AVX callback is reported skipped with its bytes: \
+$(grep '^x64lang: skipped ' "$BUILD/addrfunc_avx.err" | head -1)"
+else
+    bad "the address-taken AVX callback is not reported skipped: \
+$(grep 'skipped' "$BUILD/addrfunc_avx.err" | head -2)"
+fi
+if ! dispatch_has "$BUILD/addrfunc_avx.ll" "$((16#$aa_cb))" \
+        && ! grep -qE 'define internal void @x64_[0-9a-f]*_addrfunc_cb\(ptr %st\)' \
+        "$BUILD/addrfunc_avx.ll"; then
+    ok "the skipped callback has no dispatcher row and no lifted body"
+else
+    bad "the skipped address-taken callback was emitted or dispatched"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/addrfunc_avx.ll" \
+        "$BUILD/addrfunc_avx.native" >"$BUILD/addrfunc_avx-link.log" 2>&1; then
+    aa_rc=0
+    lock "$BUILD/addrfunc_avx.native" >"$BUILD/addrfunc_avx.lifted.out" \
+        2>"$BUILD/addrfunc_avx.lifted.err" || aa_rc=$?
+    if [ "$aa_rc" -eq 132 ] \
+            && grep -qE "guest trap at 0x0*$aa_cb_hex reason 4" \
+                    "$BUILD/addrfunc_avx.lifted.err"; then
+        ok "calling the skipped address-taken callback traps reason 4 at 0x$aa_cb_hex"
+    else
+        bad "the skipped address-taken callback did not trap reason 4: rc=$aa_rc \
+$(head -1 "$BUILD/addrfunc_avx.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/addrfunc_avx-link.log"
+    bad "build-wasm.sh --native failed on addrfunc_avx"
+fi
+
+# --- 8c5c. a direct call overrides the address-taken candidate -------------
+# Same callback and bytes as 8c5b, but app_main also calls it directly. Direct
+# call targets are hard edges: the candidate mark from the materialised address
+# must be cleared, so the VEX bytes abort the lift instead of becoming a skip.
+say "addrfunc_avx_direct: a direct call keeps the AVX callback a hard error"
+ad_cb=$(nm "$FIXTURES/addrfunc_avx_direct" | awk '$3=="addrfunc_cb"{print $1}')
+ad_cb_hex=$(printf '%016x' "$((16#${ad_cb:-0}))")
+rm -f "$BUILD/addrfunc_avx_direct.ll"
+ad_rc=0
+lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc_avx_direct" \
+    -o "$BUILD/addrfunc_avx_direct.ll" --stats \
+    >"$BUILD/addrfunc_avx_direct.out" 2>"$BUILD/addrfunc_avx_direct.err" || ad_rc=$?
+if [ "$ad_rc" -ne 0 ] && [ "$ad_rc" -ne 132 ] \
+        && grep -qE "unsupported opcode at 0x$ad_cb_hex \[c5\] in addrfunc_cb" \
+                "$BUILD/addrfunc_avx_direct.err" \
+        && [ ! -e "$BUILD/addrfunc_avx_direct.ll" ]; then
+    ok "direct call target addrfunc_cb stays a hard VEX2/AVX error and writes no .ll"
+elif [ "$ad_rc" -eq 0 ]; then
+    bad "a direct call target was skipped as a candidate: \
+$(grep 'skipped=' "$BUILD/addrfunc_avx_direct.err" | head -1)"
+else
+    bad "addrfunc_avx_direct failed for the wrong reason (rc=$ad_rc): \
+$(head -1 "$BUILD/addrfunc_avx_direct.err")"
+fi
+
+# --- 8c6. data/vtable function pointers ------------------------------------
+# A vtable's aligned pointer word is the only reference to its callback; no
+# instruction names it. The data-section scan must seed the exact sized
+# STT_FUNC start it holds, and must ignore the neighbouring word that points
+# at a data object in the same .data.rel.ro section.
+say "vtable: a .data.rel.ro function pointer seeds its callback"
+vt_cb=$(nm "$FIXTURES/vtable" | awk '$3=="vtable_cb"{print $1}')
+vt_data=$(nm "$FIXTURES/vtable" | awk '$3=="vtable_data"{print $1}')
+vt_cb_hex=$(printf '%016x' "$((16#${vt_cb:-0}))")
+vt_data_hex=$(printf '%016x' "$((16#${vt_data:-0}))")
+vt_sec=$(readelf -sW "$FIXTURES/vtable" \
+    | awk '$4=="OBJECT" && $8=="vtable_ops"{print $7}')
+vt_secname=$(readelf -SW "$FIXTURES/vtable" \
+    | awk -v n="$vt_sec" '$1=="[" && $2==n"]" {print $3}')
+if [ -n "${vt_cb:-}" ] && [ -n "${vt_data:-}" ] \
+        && [ "$vt_secname" = ".data.rel.ro" ]; then
+    ok "vtable names vtable_cb at 0x$vt_cb_hex and a .data.rel.ro data object at 0x$vt_data_hex"
+else
+    bad "the vtable fixture lacks vtable_cb/vtable_data or the .data.rel.ro table"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/vtable" -o "$BUILD/vtable.ll" \
+        --stats >"$BUILD/vtable.out" 2>"$BUILD/vtable.err"; then
+    ok "lifted vtable without --lift-all: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/vtable.err" | head -1)"
+else
+    bad "x64lang failed on vtable: $(head -1 "$BUILD/vtable.err")"
+fi
+if [ -n "${vt_cb:-}" ] && dispatch_has "$BUILD/vtable.ll" "$((16#$vt_cb))"; then
+    ok "the dispatcher includes the .data.rel.ro callback at 0x$vt_cb_hex"
+else
+    bad "the dispatcher is missing vtable_cb at 0x$vt_cb_hex"
+fi
+if [ -n "${vt_data:-}" ] && ! dispatch_has "$BUILD/vtable.ll" "$((16#$vt_data))"; then
+    ok "the dispatcher has no case for the data address 0x$vt_data_hex"
+else
+    bad "the data address 0x$vt_data_hex was seeded as a function"
+fi
+if grep -qE 'define internal void @x64_[0-9a-f]{16}_vtable_cb\(ptr %st\)' \
+        "$BUILD/vtable.ll" \
+        && ! grep -qE 'define internal void @x64_[0-9a-f]{16}_vtable_data\(ptr %st\)' \
+        "$BUILD/vtable.ll"; then
+    ok "vtable_cb is emitted as a lifted function and vtable_data is not"
+else
+    bad "vtable_cb/vtable_data emission does not match the data-scan rule"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/vtable.ll" -o /dev/null \
+            2>"$BUILD/vtable-verify.log"; then
+        ok "LLVM verifier accepts vtable.ll"
+    else
+        cat "$BUILD/vtable-verify.log"
+        bad "vtable.ll does not verify"
+    fi
+fi
+vt_native_rc=0
+lock "$FIXTURES/vtable" >"$BUILD/vtable.gcc.out" \
+    2>"$BUILD/vtable.gcc.err" || vt_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/vtable.ll" \
+        "$BUILD/vtable.native" >"$BUILD/vtable-link.log" 2>&1; then
+    vt_lifted_rc=0
+    lock "$BUILD/vtable.native" >"$BUILD/vtable.lifted.out" \
+        2>"$BUILD/vtable.lifted.err" || vt_lifted_rc=$?
+    if [ "$vt_lifted_rc" -eq "$vt_native_rc" ] \
+            && cmp -s "$BUILD/vtable.lifted.out" "$BUILD/vtable.gcc.out" \
+            && [ "$(cat "$BUILD/vtable.lifted.out")" = "V" ]; then
+        ok "lifted vtable printed V and exited $vt_lifted_rc like the native binary"
+    else
+        bad "lifted vtable differs: native_rc=$vt_native_rc \
+lifted_rc=$vt_lifted_rc native=$(cat "$BUILD/vtable.gcc.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/vtable.lifted.out" 2>/dev/null) \
+$(head -1 "$BUILD/vtable.lifted.err" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/vtable-link.log"
+    bad "build-wasm.sh --native failed on vtable"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/vtable.ll" \
+        "$BUILD/vtable.wasm" >"$BUILD/vtable-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/vtable.wasm" \
+            --expect-exit "$vt_native_rc" \
+            --expect-out "$BUILD/vtable.gcc.out" \
+            --save-out "$BUILD/vtable.wasm.out"; then
+        ok "the lifted vtable matches on wasm32"
+    else
+        bad "the wasm32 vtable leg failed"
+    fi
+else
+    cat "$BUILD/vtable-wasm.log"
+    bad "build-wasm.sh failed to build vtable.wasm"
+fi
+
+# --- 8c2. --lift-all: an AVX implementation is skipped, not guessed -------
+# funcptr is one executable holding op_sse2 (a plain `lea`, fully implemented)
+# and op_avx (four VEX instructions), selected through a function pointer. No
+# seed reaches either implementation, so only the whole-program survey puts
+# op_sse2 in the dispatcher -- and op_avx must be reported skipped instead of
+# aborting the lift (it used to be "unsupported opcode at 0xc5"), never emitted
+# and never invented: a call to it is the dispatcher's reason-4 trap.
+say "lift-all: a VEX implementation is skipped and reported, the SSE2 one runs"
+fp_sse2=$(nm "$FIXTURES/funcptr" | awk '$3=="op_sse2"{print $1}')
+fp_avx=$(nm "$FIXTURES/funcptr" | awk '$3=="op_avx"{print $1}')
+fp_sse2_hex=$(printf '%016x' "$((16#${fp_sse2:-0}))")
+fp_avx_hex=$(printf '%016x' "$((16#${fp_avx:-0}))")
+if [ -n "${fp_sse2:-}" ] && [ -n "${fp_avx:-}" ]; then
+    ok "funcptr names op_sse2 at 0x$fp_sse2_hex and op_avx at 0x$fp_avx_hex"
+else
+    bad "cannot read op_sse2/op_avx from the funcptr fixture"
+fi
+for one in funcptr funcptr_skip; do
+    if lock ./"$BUILD/x64lang" "$FIXTURES/$one" --lift-all -o "$BUILD/$one.ll" \
+            --stats >"$BUILD/$one.out" 2>"$BUILD/$one.err"; then
+        ok "lifted $one with --lift-all: $(grep -o 'functions=[0-9]* instructions=[0-9]*' \
+"$BUILD/$one.err" | head -1)"
+    else
+        bad "x64lang refused $one under --lift-all: $(head -1 "$BUILD/$one.err")"
+    fi
+done
+if grep -q "skipped=1" "$BUILD/funcptr.err" \
+        && grep -q "skipped=1" "$BUILD/funcptr_skip.err"; then
+    ok "--stats reports the one skipped function in both builds"
+else
+    bad "--stats does not report skipped=1: \
+$(grep -o 'skipped=[0-9]*' "$BUILD/funcptr.err" | head -1)"
+fi
+if grep -qE "^x64lang: skipped op_avx at 0x$fp_avx_hex .*VEX2/AVX at 0x$fp_avx_hex \[c5 f9 6e c7" \
+        "$BUILD/funcptr.err" \
+        && [ "$(grep -c '^x64lang: skipped ' "$BUILD/funcptr.err")" -eq 1 ]; then
+    ok "the AVX implementation is reported once, with its address and bytes: \
+$(grep '^x64lang: skipped ' "$BUILD/funcptr.err" | head -1)"
+else
+    bad "the skip report does not name op_avx at 0x$fp_avx_hex: \
+$(head -2 "$BUILD/funcptr.err")"
+fi
+if [ "$(grep -c '^; skipped ' "$BUILD/funcptr.ll")" -eq 1 ] \
+        && grep -q '^; --lift-all skipped 1 function(s)' "$BUILD/funcptr.ll" \
+        && ! grep -q 'define internal void @x64_[0-9a-f]*_op_avx(ptr %st)' \
+                "$BUILD/funcptr.ll"; then
+    ok "the IR records the skip in its header and emits no op_avx body"
+else
+    bad "the IR does not carry exactly one skip record and no op_avx body"
+fi
+if dispatch_has "$BUILD/funcptr.ll" "$((16#$fp_sse2_hex))" \
+        && ! dispatch_has "$BUILD/funcptr.ll" "$((16#$fp_avx_hex))"; then
+    ok "the dispatcher has op_sse2 at 0x$fp_sse2_hex and no case for op_avx"
+else
+    bad "the dispatcher does not match the skip (op_sse2 0x$fp_sse2_hex, \
+op_avx 0x$fp_avx_hex)"
+fi
+# The skip must not hide a hard error: every other lift failure keeps aborting.
+if lock ./"$BUILD/x64lang" "$FIXTURES/badop" --lift-all -o "$BUILD/badop_all.ll" \
+        2>"$BUILD/badop_all.err"; then
+    bad "under --lift-all x64lang accepted a non-CPU-feature bad opcode"
+else
+    if grep -q "unsupported opcode at 0x" "$BUILD/badop_all.err"; then
+        ok "a non-CPU-feature bad opcode is still a hard --lift-all error: \
+$(cat "$BUILD/badop_all.err")"
+    else
+        bad "the --lift-all badop error lost its address: $(cat "$BUILD/badop_all.err")"
+    fi
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/funcptr.ll" -o /dev/null \
+            2>"$BUILD/funcptr-verify.log"; then
+        ok "LLVM verifier accepts funcptr.ll"
+    else
+        cat "$BUILD/funcptr-verify.log"
+        bad "funcptr.ll does not verify"
+    fi
+fi
+for one in funcptr funcptr_skip; do
+    if lock ./scripts/build-wasm.sh --native "$BUILD/$one.ll" "$BUILD/$one.native" \
+            >"$BUILD/$one-link.log" 2>&1; then
+        ok "build-wasm.sh --native linked build/$one.native"
+    else
+        cat "$BUILD/$one-link.log"
+        bad "build-wasm.sh --native failed on the lifted $one IR"
+    fi
+done
+# The supported implementation runs and prints 5, exactly like the native
+# binary: the skip did not cost the lifted program the code it does implement.
+if [ -x "$BUILD/funcptr.native" ]; then
+    native_rc=0
+    lock "$FIXTURES/funcptr" >"$BUILD/funcptr.guest.out" 2>/dev/null || native_rc=$?
+    lifted_rc=0
+    lock "$BUILD/funcptr.native" >"$BUILD/funcptr.lifted.out" \
+        2>"$BUILD/funcptr.lifted.err" || lifted_rc=$?
+    if [ "$native_rc" -eq 0 ] && [ "$lifted_rc" -eq 0 ] \
+            && cmp -s "$BUILD/funcptr.lifted.out" "$BUILD/funcptr.guest.out" \
+            && [ "$(cat "$BUILD/funcptr.lifted.out")" = "5" ]; then
+        ok "the lifted op_sse2 runs and prints 5 like the native binary"
+    else
+        bad "the lifted op_sse2 differs from the native binary: \
+native_rc=$native_rc lifted_rc=$lifted_rc \
+native=$(cat "$BUILD/funcptr.guest.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/funcptr.lifted.out" 2>/dev/null) \
+$(head -1 "$BUILD/funcptr.lifted.err" 2>/dev/null)"
+    fi
+fi
+# Calling the skipped implementation is the dispatcher's reason-4 trap at its
+# own address: no guessed body, no silent no-op, no exit 0.
+if [ -x "$BUILD/funcptr_skip.native" ]; then
+    skip_rc=0
+    lock "$BUILD/funcptr_skip.native" >/dev/null 2>"$BUILD/funcptr_skip.err" \
+        || skip_rc=$?
+    if [ "$skip_rc" -eq 132 ] \
+            && grep -qE "guest trap at 0x0*${fp_avx} reason 4" \
+                    "$BUILD/funcptr_skip.err"; then
+        ok "a call to the skipped op_avx traps reason 4 at 0x$fp_avx_hex: \
+$(head -1 "$BUILD/funcptr_skip.err")"
+    else
+        bad "the skipped op_avx did not trap reason 4 at 0x$fp_avx_hex: \
+rc=$skip_rc $(head -1 "$BUILD/funcptr_skip.err" 2>/dev/null)"
+    fi
+fi
+
+# --- 8d. fini_zero: a zero-sized crt .fini entry must lift and return ------
+# glibc's crti emits `_fini` in `.fini` with st_size 0, and every static glibc
+# binary tail-jumps to it from call_fini. The narrow rule decodes the entry to
+# its ret and records the exact end (9 bytes here), so the lift must succeed and
+# the lifted run must return from _fini and exit like the native binary.
+say "fini_zero: a zero-sized .fini entry is bounded by decoding to its ret"
+if lock ./"$BUILD/x64lang" "$FIXTURES/fini_zero" -o "$BUILD/fini_zero.ll" \
+        --stats >"$BUILD/fini_zero.out" 2>"$BUILD/fini_zero.err"; then
+    ok "lifted the zero-sized _fini: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/fini_zero.err" | head -1)"
+else
+    bad "x64lang refused the zero-sized _fini: $(head -1 "$BUILD/fini_zero.err")"
+fi
+if [ -f "$BUILD/fini_zero.ll" ] && grep -q '_fini(ptr %st)' "$BUILD/fini_zero.ll"; then
+    ok "_fini is its own lifted function"
+else
+    bad "_fini did not become a lifted function"
+fi
+if [ -f "$BUILD/fini_zero.ll" ] && grep -q 'i64 9\], align 8' "$BUILD/fini_zero.ll"; then
+    ok "the recorded .fini size is the decoded 9-byte extent, not the symbol's 0"
+else
+    bad "the .fini size is not the decoded extent"
+fi
+fini_native_rc=0
+"$FIXTURES/fini_zero" || fini_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/fini_zero.ll" \
+        "$BUILD/fini_zero.native" >"$BUILD/fini_zero-link.log" 2>&1; then
+    fini_lifted_rc=0
+    lock "$BUILD/fini_zero.native" || fini_lifted_rc=$?
+    if [ "$fini_native_rc" -eq "$fini_lifted_rc" ] && [ "$fini_lifted_rc" -eq 0 ]; then
+        ok "_fini was called and returned: native and lifted both exit 0"
+    else
+        bad "fini_zero exit codes differ: native=$fini_native_rc lifted=$fini_lifted_rc"
+    fi
+else
+    cat "$BUILD/fini_zero-link.log"
+    bad "build-wasm.sh --native failed on fini_zero"
+fi
+
+# --- 8e. fini_bad: the same shape without a terminator stays a hard error --
+# No ret/hlt inside `.fini` means the end cannot be verified. The lift must
+# refuse it with a diagnostic naming the symbol, and must not leave a .ll.
+say "fini_bad: a zero-sized .fini without ret/hlt must be refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/fini_bad" -o "$BUILD/fini_bad.ll" \
+        2>"$BUILD/fini_bad.err"; then
+    bad "x64lang accepted a .fini whose end cannot be verified"
+else
+    if grep -q 'zero-sized _fini' "$BUILD/fini_bad.err" \
+            && grep -q 'no ret/hlt' "$BUILD/fini_bad.err"; then
+        ok "refused without guessing a size: $(cat "$BUILD/fini_bad.err")"
+    else
+        bad "the refusal does not explain the unbounded .fini: \
+$(head -1 "$BUILD/fini_bad.err")"
+    fi
+fi
+if [ -f "$BUILD/fini_bad.ll" ]; then
+    bad "a failed lift left $BUILD/fini_bad.ll behind"
+else
+    ok "a failed lift wrote no .ll"
+fi
+
+# --- 8d2. init_array: static ET_EXEC constructors and destructors ----------
+# A static non-PIE image has no PT_DYNAMIC, so its .init_array/.fini_array must
+# come from the section headers (cross-checked by __init_array_start/__end).
+# Both entries name zero-sized `.text` stubs: init_stub calls note_init and
+# tail-jumps to tm_stub, while fini_stub calls note_fini and returns. _start
+# walks both arrays explicitly (the -nostdlib crt1.o job), so the native,
+# lifted-native and wasm32 runs must all print "ISF" and exit 0.
+say "init_array: static .init_array/.fini_array and zero-sized .text stubs"
+if lock ./"$BUILD/x64lang" "$FIXTURES/init_array" -o "$BUILD/init_array.ll" \
+        --stats >"$BUILD/init_array.out" 2>"$BUILD/init_array.err"; then
+    ok "lifted the static init/fini arrays: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/init_array.err" | head -1)"
+else
+    bad "x64lang refused the static init/fini arrays: \
+$(head -1 "$BUILD/init_array.err")"
+fi
+if [ -f "$BUILD/init_array.ll" ] \
+        && grep -qE 'define internal void @x64_[0-9a-f]{16}_init_stub\(ptr %st\)' \
+                "$BUILD/init_array.ll" \
+        && grep -qE 'define internal void @x64_[0-9a-f]{16}_tm_stub\(ptr %st\)' \
+                "$BUILD/init_array.ll" \
+        && grep -qE 'define internal void @x64_[0-9a-f]{16}_fini_stub\(ptr %st\)' \
+                "$BUILD/init_array.ll"; then
+    ok "the .init_array/.fini_array zero-sized stubs are lifted functions"
+else
+    bad "the static array entries were not seeded as lifted functions"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -S "$BUILD/init_array.ll" -o /dev/null \
+            2>"$BUILD/init_array-verify.log"; then
+        ok "LLVM verifier accepts init_array.ll"
+    else
+        cat "$BUILD/init_array-verify.log"
+        bad "init_array.ll does not verify"
+    fi
+fi
+init_native_rc=0
+lock "$FIXTURES/init_array" >"$BUILD/init_array.gcc.out" \
+    2>"$BUILD/init_array.gcc.err" || init_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/init_array.ll" \
+        "$BUILD/init_array.native" >"$BUILD/init_array-link.log" 2>&1; then
+    init_lifted_rc=0
+    lock "$BUILD/init_array.native" >"$BUILD/init_array.lifted.out" \
+        2>"$BUILD/init_array.lifted.err" || init_lifted_rc=$?
+    if [ "$init_lifted_rc" -eq "$init_native_rc" ] \
+            && cmp -s "$BUILD/init_array.lifted.out" "$BUILD/init_array.gcc.out"; then
+        ok "lifted init_array matches the native run byte-for-byte and exits \
+$init_lifted_rc: $(cat "$BUILD/init_array.lifted.out")"
+    else
+        bad "lifted init_array differs: native_rc=$init_native_rc \
+lifted_rc=$init_lifted_rc native=$(cat "$BUILD/init_array.gcc.out" 2>/dev/null) \
+lifted=$(cat "$BUILD/init_array.lifted.out" 2>/dev/null)"
+    fi
+else
+    cat "$BUILD/init_array-link.log"
+    bad "build-wasm.sh --native failed on init_array"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/init_array.ll" \
+        "$BUILD/init_array.wasm" >"$BUILD/init_array-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/init_array.wasm" \
+            --expect-exit "$init_native_rc" \
+            --expect-out "$BUILD/init_array.gcc.out" \
+            --save-out "$BUILD/init_array.wasm.out"; then
+        ok "the lifted init_array matches on wasm32"
+    else
+        bad "the wasm32 init_array leg failed"
+    fi
+else
+    cat "$BUILD/init_array-wasm.log"
+    bad "build-wasm.sh failed to build init_array.wasm"
+fi
+
+# --- 8d3. malformed static arrays stay deterministic hard errors -----------
+say "init_bad: a .init_array whose size is not a multiple of 8 is refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/init_bad" -o "$BUILD/init_bad.ll" \
+        2>"$BUILD/init_bad.err"; then
+    bad "x64lang accepted a .init_array with a partial entry"
+else
+    if grep -q '\.init_array size 0xc is not a multiple of 8' "$BUILD/init_bad.err"; then
+        ok "refused the partial .init_array: $(cat "$BUILD/init_bad.err")"
+    else
+        bad "the .init_array size error is not deterministic: \
+$(head -1 "$BUILD/init_bad.err")"
+    fi
+fi
+if [ -f "$BUILD/init_bad.ll" ]; then
+    bad "a failed init_bad lift left a .ll behind"
+else
+    ok "init_bad wrote no .ll"
+fi
+say "init_many: a .init_array over LF_INITFN_MAX is refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/init_many" -o "$BUILD/init_many.ll" \
+        2>"$BUILD/init_many.err"; then
+    bad "x64lang accepted a .init_array with more than 128 entries"
+else
+    if grep -q 'more than 128 \.init_array entries' "$BUILD/init_many.err"; then
+        ok "refused the oversized .init_array: $(cat "$BUILD/init_many.err")"
+    else
+        bad "the .init_array bound error is not deterministic: \
+$(head -1 "$BUILD/init_many.err")"
+    fi
+fi
+say "init_oob: a .fini_array slot outside the image is refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/init_oob" -o "$BUILD/init_oob.ll" \
+        2>"$BUILD/init_oob.err"; then
+    bad "x64lang accepted a .fini_array entry outside every module"
+else
+    if grep -q 'fini_array entry 0x0000000000000010 is outside every module image' \
+            "$BUILD/init_oob.err"; then
+        ok "refused the out-of-image .fini_array slot: \
+$(cat "$BUILD/init_oob.err")"
+    else
+        bad "the .fini_array entry error is not deterministic: \
+$(head -1 "$BUILD/init_oob.err")"
+    fi
+fi
+
+# --- 8f. midjump: a direct jump into a valid instruction boundary ----------
+# Hot/cold splitting points a direct jump inside a sized function (uya-agent's
+# `jmp uw_update_context_1.cold+0x5`). The target is not a symbol entry but is
+# the first byte of the containing symbol's second instruction, so the lifter
+# must seed it as its own entry from exactly that address, bounded by
+# st_value + st_size. The 5-byte prologue before it must not run and the mid
+# block's ret must return to the caller: the native and lifted runs both have
+# to exit 42.
+say "midjump: a mid-function direct-jump target is its own lifted entry"
+if lock ./"$BUILD/x64lang" "$FIXTURES/midjump" -o "$BUILD/midjump.ll" \
+        --stats >"$BUILD/midjump.out" 2>"$BUILD/midjump.err"; then
+    ok "lifted the mid-function target: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/midjump.err" | head -1)"
+else
+    bad "x64lang refused a valid mid-function target: $(head -1 "$BUILD/midjump.err")"
+fi
+mid_sym=$(readelf -sW "$FIXTURES/midjump" \
+    | awk '$4=="FUNC" && $8=="midjump_target" {print $2; exit}')
+mid_addr=$(grep -oE 'x64_[0-9a-f]{16}_midjump_target\(ptr %st\)' \
+    "$BUILD/midjump.ll" 2>/dev/null | head -1 \
+    | sed -E 's/^x64_([0-9a-f]{16})_.*/\1/')
+mid_sym_hex=""
+[ -n "$mid_sym" ] && mid_sym_hex=$(printf '%016x' "$((16#$mid_sym))")
+if [ -n "$mid_sym_hex" ] && [ -n "$mid_addr" ] && [ "$mid_addr" != "$mid_sym_hex" ]; then
+    ok "midjump_target is lifted from 0x$mid_addr, not its symbol entry 0x$mid_sym"
+else
+    bad "the mid entry was not seeded from the target address \
+(entry=0x$mid_sym, lifted=0x$mid_addr)"
+fi
+if [ -n "$mid_addr" ] && dispatch_has "$BUILD/midjump.ll" "$((16#$mid_addr))"; then
+    ok "the dispatcher includes the mid entry 0x$mid_addr"
+else
+    bad "the dispatcher does not include the mid entry 0x$mid_addr"
+fi
+if [ -f "$BUILD/midjump.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/midjump.ll" \
+            2>"$BUILD/midjump.verify"; then
+        ok "LLVM verifier accepts midjump.ll"
+    else
+        cat "$BUILD/midjump.verify"
+        bad "midjump.ll does not verify"
+    fi
+fi
+mid_native_rc=0
+"$FIXTURES/midjump" || mid_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/midjump.ll" \
+        "$BUILD/midjump.native" >"$BUILD/midjump-link.log" 2>&1; then
+    mid_lifted_rc=0
+    lock "$BUILD/midjump.native" || mid_lifted_rc=$?
+    if [ "$mid_native_rc" -eq "$mid_lifted_rc" ] && [ "$mid_lifted_rc" -eq 42 ]; then
+        ok "midjump returned normally: native and lifted both exit 42"
+    else
+        bad "midjump exit codes differ or are wrong: \
+native=$mid_native_rc lifted=$mid_lifted_rc"
+    fi
+else
+    cat "$BUILD/midjump-link.log"
+    bad "build-wasm.sh --native failed on midjump"
+fi
+
+# --- 8g. midjump_bad: a mid-instruction target is still a hard error -------
+# The same shape, but the jump lands two bytes into the 5-byte `mov` immediate.
+# That address is not an instruction boundary of the containing symbol, so the
+# lifter must refuse it (naming the exact address and bytes) instead of lifting
+# from a middle-of-instruction address, and it must leave no .ll behind.
+say "midjump_bad: a mid-instruction direct-jump target must be refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/midjump_bad" -o "$BUILD/midjump_bad.ll" \
+        2>"$BUILD/midjump_bad.err"; then
+    bad "x64lang accepted a target that is not an instruction boundary"
+else
+    mid_bad_sym=$(readelf -sW "$FIXTURES/midjump_bad" \
+        | awk '$4=="FUNC" && $8=="midjump_bad_target" {print $2; exit}')
+    mid_bad_hex=$(printf '0x%016x' "$((16#$mid_bad_sym + 2))")
+    if grep -q "$mid_bad_hex is inside midjump_bad_target (+0x2) but is not an \
+instruction boundary" "$BUILD/midjump_bad.err" \
+            && grep -q '\[33 22 11' "$BUILD/midjump_bad.err"; then
+        ok "refused with the exact address and bytes: $(cat "$BUILD/midjump_bad.err")"
+    else
+        bad "the refusal does not name the address and bytes: \
+$(head -1 "$BUILD/midjump_bad.err")"
+    fi
+fi
+if [ -f "$BUILD/midjump_bad.ll" ]; then
+    bad "a failed mid-instruction lift left $BUILD/midjump_bad.ll behind"
+else
+    ok "a failed mid-instruction lift wrote no .ll"
+fi
+
+# --- 8h. midjcc: a cross-function conditional branch keeps both edges ------
+# uya-agent's reachable path hits `je __libc_message.cold` at 0x8618b9. The
+# fixture has that shape twice (rel8 and rel32): a jcc into the middle of
+# another sized function. The taken edge must become a call to the seeded mid
+# entry -- the skipped prologue must not run -- and the fall-through must stay
+# a real edge. The native and lifted runs must both exit 42, which is only true
+# if every taken and fall-through call reached the right block.
+say "midjcc: a conditional branch into another function's middle keeps both successors"
+if lock ./"$BUILD/x64lang" "$FIXTURES/midjcc" -o "$BUILD/midjcc.ll" \
+        --stats >"$BUILD/midjcc.out" 2>"$BUILD/midjcc.err"; then
+    ok "lifted the conditional mid-function targets: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/midjcc.err" | head -1)"
+else
+    bad "x64lang refused a valid conditional mid-function target: \
+$(head -1 "$BUILD/midjcc.err")"
+fi
+midjcc_sym=$(readelf -sW "$FIXTURES/midjcc" \
+    | awk '$4=="FUNC" && $8=="midjcc_target" {print $2; exit}')
+midjcc_sym32=$(readelf -sW "$FIXTURES/midjcc" \
+    | awk '$4=="FUNC" && $8=="midjcc_target32" {print $2; exit}')
+midjcc_mid=""
+midjcc_mid32=""
+midjcc_entry=""
+midjcc_entry32=""
+[ -n "$midjcc_sym" ] && midjcc_mid=$(printf '%016x' "$((16#$midjcc_sym + 6))")
+[ -n "$midjcc_sym32" ] && midjcc_mid32=$(printf '%016x' "$((16#$midjcc_sym32 + 205))")
+[ -n "$midjcc_sym" ] && midjcc_entry=$(printf '%016x' "$((16#$midjcc_sym))")
+[ -n "$midjcc_sym32" ] && midjcc_entry32=$(printf '%016x' "$((16#$midjcc_sym32))")
+if [ -n "$midjcc_mid" ] && [ -n "$midjcc_mid32" ] \
+        && grep -q "x64_${midjcc_mid}_midjcc_target(ptr %st)" "$BUILD/midjcc.ll" \
+        && grep -q "x64_${midjcc_mid32}_midjcc_target32(ptr %st)" "$BUILD/midjcc.ll"; then
+    ok "both jcc targets are lifted from 0x$midjcc_mid and 0x$midjcc_mid32, \
+not their symbol entries"
+else
+    bad "the jcc targets were not seeded from their target addresses"
+fi
+if [ -n "$midjcc_entry" ] && [ -n "$midjcc_entry32" ] \
+        && ! grep -q "define internal void @x64_${midjcc_entry}_midjcc_target(ptr %st)" \
+                "$BUILD/midjcc.ll" \
+        && ! grep -q "define internal void @x64_${midjcc_entry32}_midjcc_target32(ptr %st)" \
+                "$BUILD/midjcc.ll"; then
+    ok "neither jcc was rewritten to the containing symbol entry"
+else
+    bad "a cross-function jcc was rewritten to the symbol entry"
+fi
+if grep -qE '^  br i1 %t[0-9]+, label %x64x[0-9a-f]{16}, label %L[0-9]+$' \
+        "$BUILD/midjcc.ll"; then
+    ok "the cross-function jcc is still a two-target br i1 (taken and fall-through)"
+else
+    bad "the cross-function jcc lost one of its successors"
+fi
+if [ -f "$BUILD/midjcc.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/midjcc.ll" \
+            2>"$BUILD/midjcc.verify"; then
+        ok "LLVM verifier accepts midjcc.ll"
+    else
+        cat "$BUILD/midjcc.verify"
+        bad "midjcc.ll does not verify"
+    fi
+fi
+midjcc_native_rc=0
+"$FIXTURES/midjcc" || midjcc_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/midjcc.ll" \
+        "$BUILD/midjcc.native" >"$BUILD/midjcc-link.log" 2>&1; then
+    midjcc_lifted_rc=0
+    lock "$BUILD/midjcc.native" || midjcc_lifted_rc=$?
+    if [ "$midjcc_native_rc" -eq "$midjcc_lifted_rc" ] && [ "$midjcc_lifted_rc" -eq 42 ]; then
+        ok "midjcc took and skipped both branches: native and lifted both exit 42"
+    else
+        bad "midjcc exit codes differ or are wrong: \
+native=$midjcc_native_rc lifted=$midjcc_lifted_rc"
+    fi
+else
+    cat "$BUILD/midjcc-link.log"
+    bad "build-wasm.sh --native failed on midjcc"
+fi
+
+# --- 8i. midjcc_bad: a mid-instruction jcc target is still a hard error -----
+# The same conditional shape with the jump landing two bytes into the 5-byte
+# `mov` immediate. That address is not an instruction boundary of the
+# containing symbol, so the lifter must refuse it (naming the exact address and
+# bytes) instead of lifting from a middle-of-instruction address, and it must
+# leave no .ll behind.
+say "midjcc_bad: a mid-instruction conditional-branch target must be refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/midjcc_bad" -o "$BUILD/midjcc_bad.ll" \
+        2>"$BUILD/midjcc_bad.err"; then
+    bad "x64lang accepted a conditional target that is not an instruction boundary"
+else
+    midjcc_bad_sym=$(readelf -sW "$FIXTURES/midjcc_bad" \
+        | awk '$4=="FUNC" && $8=="midjcc_bad_target" {print $2; exit}')
+    midjcc_bad_hex=$(printf '0x%016x' "$((16#$midjcc_bad_sym + 2))")
+    if grep -q "$midjcc_bad_hex is inside midjcc_bad_target (+0x2) but is not an \
+instruction boundary" "$BUILD/midjcc_bad.err" \
+            && grep -q '\[33 22 11' "$BUILD/midjcc_bad.err"; then
+        ok "refused with the exact address and bytes: $(cat "$BUILD/midjcc_bad.err")"
+    else
+        bad "the refusal does not name the address and bytes: \
+$(head -1 "$BUILD/midjcc_bad.err")"
+    fi
+fi
+if [ -f "$BUILD/midjcc_bad.ll" ]; then
+    bad "a failed mid-instruction lift left $BUILD/midjcc_bad.ll behind"
+else
+    ok "a failed mid-instruction conditional lift wrote no .ll"
+fi
+
+# --- 8j. lockskip: a jcc that lands just past a LOCK prefix ----------------
+# uya-agent's reachable path hits `74 01` (je +1) at 0x8b6602 inside _dl_mcount:
+# the taken edge enters the byte after the 0xf0 of
+# `lock incl 0x40b9f5(%rip)`. That address is not an instruction boundary of
+# the symbol's linear decode, but it is the first byte after a run of legacy
+# prefixes, so it IS a real instruction start. It must become its own entry
+# bounded by st_value + st_size while both successors survive: the fall-through
+# keeps the locked RMW, the taken edge enters the unlocked suffix, and the
+# branch is never rewritten. The counter makes both edges observable, so the
+# native and lifted runs must both exit 42, and the module may contain exactly
+# one atomic RMW -- the one on the fall-through.
+say "lockskip: a jcc over a LOCK prefix seeds the prefix-skipped entry"
+if lock ./"$BUILD/x64lang" "$FIXTURES/lockskip" -o "$BUILD/lockskip.ll" \
+        --stats >"$BUILD/lockskip.out" 2>"$BUILD/lockskip.err"; then
+    ok "lifted the prefix-skipped target: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/lockskip.err" | head -1)"
+else
+    bad "x64lang refused a valid prefix-skipped target: \
+$(head -1 "$BUILD/lockskip.err")"
+fi
+lockskip_sym=$(readelf -sW "$FIXTURES/lockskip" \
+    | awk '$4=="FUNC" && $8=="lockskip_entry" {print $2; exit}')
+lockskip_mid=""
+lockskip_je=""
+[ -n "$lockskip_sym" ] && lockskip_mid=$(printf '%016x' "$((16#$lockskip_sym + 5))")
+[ -n "$lockskip_sym" ] && lockskip_je=$(printf '%016x' "$((16#$lockskip_sym + 2))")
+if [ -n "$lockskip_mid" ] \
+        && grep -q "define internal void @x64_${lockskip_mid}_lockskip_entry(ptr %st)" \
+                "$BUILD/lockskip.ll"; then
+    ok "the byte after the LOCK prefix is lifted as its own entry 0x$lockskip_mid"
+else
+    bad "the prefix-skipped entry was not seeded from 0x${lockskip_mid:-?}"
+fi
+if [ -n "$lockskip_mid" ] \
+        && dispatch_has "$BUILD/lockskip.ll" "$((16#$lockskip_mid))"; then
+    ok "the dispatcher includes the prefix-skipped entry 0x$lockskip_mid"
+else
+    bad "the dispatcher does not include the prefix-skipped entry 0x$lockskip_mid"
+fi
+if [ -n "$lockskip_je" ] \
+        && grep -qE "^  br i1 %t[0-9]+, label %x64x${lockskip_je}, label %L[0-9]+$" \
+                "$BUILD/lockskip.ll"; then
+    ok "the jcc is still a two-target br i1, never rewritten"
+else
+    bad "the jcc over the LOCK prefix lost a successor or was rewritten"
+fi
+lockskip_atomic=0
+[ -f "$BUILD/lockskip.ll" ] \
+    && lockskip_atomic=$(grep -c 'atomicrmw' "$BUILD/lockskip.ll")
+if [ "$lockskip_atomic" -eq 1 ]; then
+    ok "only the fall-through keeps the locked RMW (1 atomicrmw in the module)"
+else
+    bad "the LOCK prefix must stay on the fall-through only: \
+$lockskip_atomic atomicrmw line(s)"
+fi
+if [ -f "$BUILD/lockskip.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/lockskip.ll" \
+            2>"$BUILD/lockskip.verify"; then
+        ok "LLVM verifier accepts lockskip.ll"
+    else
+        cat "$BUILD/lockskip.verify"
+        bad "lockskip.ll does not verify"
+    fi
+fi
+lockskip_native_rc=0
+"$FIXTURES/lockskip" || lockskip_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/lockskip.ll" \
+        "$BUILD/lockskip.native" >"$BUILD/lockskip-link.log" 2>&1; then
+    lockskip_lifted_rc=0
+    lock "$BUILD/lockskip.native" || lockskip_lifted_rc=$?
+    if [ "$lockskip_native_rc" -eq "$lockskip_lifted_rc" ] \
+            && [ "$lockskip_lifted_rc" -eq 42 ]; then
+        ok "lockskip took and skipped both branches: native and lifted both exit 42"
+    else
+        bad "lockskip exit codes differ or are wrong: \
+native=$lockskip_native_rc lifted=$lockskip_lifted_rc"
+    fi
+else
+    cat "$BUILD/lockskip-link.log"
+    bad "build-wasm.sh --native failed on lockskip"
+fi
+
+# --- 8k. lockskip_bad: a target inside the LOCK instruction's disp32 -------
+# The same `je`, but it lands on the first byte of the displacement of
+# `lock incl 0(%rip)`. The skipped bytes are the LOCK, its opcode and its
+# ModRM -- not a run of legacy prefixes -- so the target is not an instruction
+# start. The prefix-skipped rule must reject it with the exact address and
+# bytes, must leave no .ll behind, and must never seed a function from the
+# middle of the displacement.
+say "lockskip_bad: a jcc into a LOCK instruction's displacement must be refused"
+if lock ./"$BUILD/x64lang" "$FIXTURES/lockskip_bad" -o "$BUILD/lockskip_bad.ll" \
+        2>"$BUILD/lockskip_bad.err"; then
+    bad "x64lang accepted a target inside a LOCK instruction's displacement"
+else
+    lockskip_bad_sym=$(readelf -sW "$FIXTURES/lockskip_bad" \
+        | awk '$4=="FUNC" && $8=="lockskip_bad_entry" {print $2; exit}')
+    lockskip_bad_hex=$(printf '0x%016x' "$((16#$lockskip_bad_sym + 7))")
+    if grep -q "$lockskip_bad_hex is inside lockskip_bad_entry (+0x7) but is not an \
+instruction boundary" "$BUILD/lockskip_bad.err" \
+            && grep -q '\[00 00 00 00 b8 01' "$BUILD/lockskip_bad.err"; then
+        ok "refused with the exact address and bytes: \
+$(cat "$BUILD/lockskip_bad.err")"
+    else
+        bad "the refusal does not name the address and bytes: \
+$(head -1 "$BUILD/lockskip_bad.err")"
+    fi
+fi
+if [ -f "$BUILD/lockskip_bad.ll" ]; then
+    bad "a failed lock-displacement lift left $BUILD/lockskip_bad.ll behind"
+else
+    ok "a failed lock-displacement lift wrote no .ll"
+fi
+
+# --- 8k1. midind: an indirect jump/call to a mid-function block leader -----
+# uya-agent's __libc_start_main dispatches a compiler switch through a table of
+# local labels (jmp *%rdx at 0x85b54f; the default block is another local label
+# 0xffa bytes in). Those targets are basic-block leaders, not symbol entries, so
+# the dispatcher must know every leader: it stores the target in %st.rip, calls
+# the containing function, and that function's synthetic entry switches on
+# %st.rip. The two targets here are leaders only because the indirect branch
+# (and the ud2 in front of the call target) ends a block -- no direct branch
+# names them and no separate function may be created from their address. The
+# mid block and the code after the indirect call both have to run, so native and
+# lifted exit 42 only when the resume worked. midind_bad jumps two bytes into a
+# mov immediate: that address is not a leader, so it gets no case and the lifted
+# run stops at the exact reason-4 trap while the native binary really executes
+# the middle of the instruction.
+say "midind: an indirect jump/call to a mid-function local label"
+if lock ./"$BUILD/x64lang" "$FIXTURES/midind" -o "$BUILD/midind.ll" \
+        --stats >"$BUILD/midind.out" 2>"$BUILD/midind.err"; then
+    ok "lifted the indirect mid-function targets: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]* dispatcher=[0-9]*' \
+    "$BUILD/midind.err" | head -1)"
+else
+    bad "x64lang refused a valid indirect mid-function target: \
+$(head -1 "$BUILD/midind.err")"
+fi
+midind_jump_entry=$(readelf -sW "$FIXTURES/midind" \
+    | awk '$4=="FUNC" && $8=="midind_jump" {print $2; exit}')
+midind_jump_mid=$(readelf -sW "$FIXTURES/midind" \
+    | awk '$4=="NOTYPE" && $8=="midind_jump_target" {print $2; exit}')
+midind_call_entry=$(readelf -sW "$FIXTURES/midind" \
+    | awk '$4=="FUNC" && $8=="midind_call" {print $2; exit}')
+midind_call_mid=$(readelf -sW "$FIXTURES/midind" \
+    | awk '$4=="NOTYPE" && $8=="midind_call_target" {print $2; exit}')
+if [ -n "$midind_jump_mid" ] && [ -n "$midind_call_mid" ] \
+        && dispatch_has "$BUILD/midind.ll" "$((16#$midind_jump_mid))" \
+        && dispatch_has "$BUILD/midind.ll" "$((16#$midind_call_mid))"; then
+    ok "the dispatcher includes the block leaders \
+0x$midind_jump_mid and 0x$midind_call_mid"
+else
+    bad "the dispatcher is missing a mid-function block leader"
+fi
+if [ -n "$midind_jump_mid" ] \
+        && ! grep -q "define internal void @x64_${midind_jump_mid}_midind_jump(ptr %st)" \
+                "$BUILD/midind.ll" \
+        && ! grep -q "define internal void @x64_${midind_call_mid}_midind_call(ptr %st)" \
+                "$BUILD/midind.ll"; then
+    ok "an intra-function leader did not become a separate lifted function"
+else
+    bad "a mid-function leader was seeded as a function entry"
+fi
+if [ -n "$midind_jump_entry" ] && [ -n "$midind_jump_mid" ] \
+        && awk -v f="define internal void @x64_${midind_jump_entry}_midind_jump(ptr %st) {" \
+               -v c="i64 $((16#$midind_jump_mid)), label %L$((16#$midind_jump_mid))" \
+            'index($0,f)==1 {inf=1} inf&&index($0,c) {found=1} inf&&/^}/ {exit}
+             END{exit found?0:1}' "$BUILD/midind.ll" \
+        && awk -v f="define internal void @x64_${midind_call_entry}_midind_call(ptr %st) {" \
+               -v c="i64 $((16#$midind_call_mid)), label %L$((16#$midind_call_mid))" \
+            'index($0,f)==1 {inf=1} inf&&index($0,c) {found=1} inf&&/^}/ {exit}
+             END{exit found?0:1}' "$BUILD/midind.ll"; then
+    ok "each containing function switches on %st.rip to its own mid-label"
+else
+    bad "a containing function has no resume case for its mid-label"
+fi
+if [ -n "$midind_jump_mid" ] \
+        && [ "$(grep -cE '^  store i64 %target, ptr %t[0-9]+$' "$BUILD/midind.ll")" -eq 1 ]; then
+    ok "the dispatcher writes the matched target into %st.rip before the call"
+else
+    bad "a dispatcher case does not resume at the block leader"
+fi
+if [ -f "$BUILD/midind.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/midind.ll" \
+            2>"$BUILD/midind.verify"; then
+        ok "LLVM verifier accepts midind.ll"
+    else
+        cat "$BUILD/midind.verify"
+        bad "midind.ll does not verify"
+    fi
+fi
+midind_native_rc=0
+"$FIXTURES/midind" || midind_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/midind.ll" \
+        "$BUILD/midind.native" >"$BUILD/midind-link.log" 2>&1; then
+    midind_lifted_rc=0
+    lock "$BUILD/midind.native" || midind_lifted_rc=$?
+    if [ "$midind_native_rc" -eq "$midind_lifted_rc" ] \
+            && [ "$midind_lifted_rc" -eq 42 ]; then
+        ok "indirect jump and call resumed mid-function: native and lifted exit 42"
+    else
+        bad "midind exit codes differ or are wrong: \
+native=$midind_native_rc lifted=$midind_lifted_rc"
+    fi
+else
+    cat "$BUILD/midind-link.log"
+    bad "build-wasm.sh --native failed on midind"
+fi
+
+say "midind_bad: a mid-instruction indirect target is still a reason-4 trap"
+if lock ./"$BUILD/x64lang" "$FIXTURES/midind_bad" -o "$BUILD/midind_bad.ll" \
+        --stats >"$BUILD/midind_bad.out" 2>"$BUILD/midind_bad.err"; then
+    ok "lifted the indirect shape without guessing the run-time target"
+else
+    bad "x64lang refused a valid indirect shape: $(head -1 "$BUILD/midind_bad.err")"
+fi
+midind_bad_sym=$(readelf -sW "$FIXTURES/midind_bad" \
+    | awk '$4=="NOTYPE" && $8=="midind_bad_label" {print $2; exit}')
+midind_bad_hex=""
+[ -n "$midind_bad_sym" ] && midind_bad_hex=$(printf '%016x' "$((16#$midind_bad_sym + 2))")
+if [ -n "$midind_bad_hex" ] \
+        && ! grep -q "i64 $((16#$midind_bad_hex)), label %" "$BUILD/midind_bad.ll" \
+        && ! grep -q "L$((16#$midind_bad_hex))" "$BUILD/midind_bad.ll"; then
+    ok "no block case or label was invented for mid-instruction 0x$midind_bad_hex"
+else
+    bad "a mid-instruction target 0x${midind_bad_hex:-?} became a block leader"
+fi
+if [ -f "$BUILD/midind_bad.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/midind_bad.ll" \
+            2>"$BUILD/midind_bad.verify"; then
+        ok "LLVM verifier accepts midind_bad.ll"
+    else
+        cat "$BUILD/midind_bad.verify"
+        bad "midind_bad.ll does not verify"
+    fi
+fi
+midind_bad_native_rc=0
+"$FIXTURES/midind_bad" || midind_bad_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/midind_bad.ll" \
+        "$BUILD/midind_bad.native" >"$BUILD/midind_bad-link.log" 2>&1; then
+    midind_bad_lifted_rc=0
+    lock "$BUILD/midind_bad.native" 2>"$BUILD/midind_bad.run.err" \
+        || midind_bad_lifted_rc=$?
+    if [ "$midind_bad_native_rc" -ne 42 ] && [ "$midind_bad_lifted_rc" -eq 132 ] \
+            && [ -n "$midind_bad_hex" ] \
+            && grep -q "guest trap at 0x$midind_bad_hex reason 4" \
+                    "$BUILD/midind_bad.run.err"; then
+        ok "the lifted run reported the exact unknown target 0x$midind_bad_hex \
+(reason 4) instead of executing from a guessed offset"
+    else
+        bad "midind_bad did not report reason 4 at 0x${midind_bad_hex:-?}: \
+native=$midind_bad_native_rc lifted=$midind_bad_lifted_rc \
+$(head -1 "$BUILD/midind_bad.run.err")"
+    fi
+else
+    cat "$BUILD/midind_bad-link.log"
+    bad "build-wasm.sh --native failed on midind_bad"
+fi
+
+# --- 8k2. backedge: a first instruction that is a branch target ----------
+# LLVM requires the first block of a function -- the entry block -- to have no
+# predecessors, but a lifted function's first instruction is a branch target
+# whenever the symbol is a loop and, in the mid-function case, whenever the
+# fragment's first byte is a loop latch. glibc's _dl_mcount is lifted as five
+# such fragments, so the emitter must give every function a synthetic `entry`
+# block that branches to the guest head: the guest labels and branch targets
+# stay untouched, and `entry` is not a guest address so no guest edge can point
+# at it. This fixture makes the shape visible three ways: the whole-function
+# loop `backedge_entry`, and two fragments of one containing symbol
+# (`backedge_container+6` and the byte after fragment A's ret, both with a back
+# edge to their own first instruction). The old emitter wrote the guest label
+# as the entry block and `opt -passes=verify` rejected all three. The exit
+# status is the behavioral oracle: 15 + 10 + 12 only when every loop ran and
+# no cold prologue ran.
+say "backedge: a first instruction that is a branch target still lifts and verifies"
+if lock ./"$BUILD/x64lang" "$FIXTURES/backedge" -o "$BUILD/backedge.ll" \
+        --stats >"$BUILD/backedge.out" 2>"$BUILD/backedge.err"; then
+    ok "lifted the back-edge entries: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/backedge.err" | head -1)"
+else
+    bad "x64lang refused a valid back-edge entry: $(head -1 "$BUILD/backedge.err")"
+fi
+backedge_entry_sym=$(readelf -sW "$FIXTURES/backedge" \
+    | awk '$4=="FUNC" && $8=="backedge_entry" {print $2; exit}')
+backedge_frag_a=$(readelf -sW "$FIXTURES/backedge" \
+    | awk '$4=="NOTYPE" && $8=="backedge_fragA" {print $2; exit}')
+backedge_frag_b=$(readelf -sW "$FIXTURES/backedge" \
+    | awk '$4=="NOTYPE" && $8=="backedge_fragB" {print $2; exit}')
+backedge_entry_hex=""
+backedge_a_hex=""
+backedge_b_hex=""
+[ -n "$backedge_entry_sym" ] \
+    && backedge_entry_hex=$(printf '%016x' "$((16#$backedge_entry_sym))")
+[ -n "$backedge_frag_a" ] \
+    && backedge_a_hex=$(printf '%016x' "$((16#$backedge_frag_a))")
+[ -n "$backedge_frag_b" ] \
+    && backedge_b_hex=$(printf '%016x' "$((16#$backedge_frag_b))")
+# A lifted name carries the 16-digit guest address; a mid-function fragment
+# keeps the name of the symbol that contains it. The entry block is the first
+# block after the define, it branches to the guest head, and the guest head is
+# still named by a real (guest) branch edge.
+backedge_has_entry_block() {   # <16-hex address> <symbol>
+    local body
+    body=$(sed -n "/define internal void @x64_${1}_${2}(ptr %st) {/,/^}/p" \
+        "$BUILD/backedge.ll" 2>/dev/null)
+    [ -n "$body" ] \
+        && [ "$(printf '%s\n' "$body" | sed -n '2p')" = "entry:" ] \
+        && printf '%s\n' "$body" \
+            | grep -q "^  switch i64 %t[0-9]*, label %L$((16#$1)) \[$"
+}
+if [ -n "$backedge_entry_hex" ] && [ -n "$backedge_a_hex" ] \
+        && [ -n "$backedge_b_hex" ] \
+        && backedge_has_entry_block "$backedge_entry_hex" backedge_entry \
+        && backedge_has_entry_block "$backedge_a_hex" backedge_container \
+        && backedge_has_entry_block "$backedge_b_hex" backedge_container; then
+    ok "every back-edge head sits behind a predecessor-free entry block"
+else
+    bad "a back-edge head was emitted as the LLVM entry block; it would have \
+predecessors"
+fi
+if [ -f "$BUILD/backedge.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/backedge.ll" \
+            2>"$BUILD/backedge.verify"; then
+        ok "LLVM verifier accepts backedge.ll"
+    else
+        cat "$BUILD/backedge.verify"
+        bad "backedge.ll does not verify"
+    fi
+fi
+backedge_native_rc=0
+"$FIXTURES/backedge" || backedge_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/backedge.ll" \
+        "$BUILD/backedge.native" >"$BUILD/backedge-link.log" 2>&1; then
+    backedge_lifted_rc=0
+    lock "$BUILD/backedge.native" || backedge_lifted_rc=$?
+    if [ "$backedge_native_rc" -eq "$backedge_lifted_rc" ] \
+            && [ "$backedge_lifted_rc" -eq 42 ]; then
+        ok "backedge ran every loop: native and lifted both exit 42"
+    else
+        bad "backedge exit codes differ or are wrong: \
+native=$backedge_native_rc lifted=$backedge_lifted_rc"
+    fi
+else
+    cat "$BUILD/backedge-link.log"
+    bad "build-wasm.sh --native failed on backedge"
+fi
+
+# --- 8l. cpuid: the fixed guest model, not the host's leaves ---------------
+# The lifter is the virtual CPU: docs/semantics.md 2.10 fixes an SSE2-only
+# baseline, so the lifted run must print the model on any host. The native run
+# prints the host's leaves and is deliberately NOT the reference here; the
+# reference is tests/expected/cpuid.out.
+say "cpuid: the lifted run answers the documented model, not the host CPU"
+if lock ./"$BUILD/x64lang" "$FIXTURES/cpuid" -o "$BUILD/cpuid.ll" \
+        --stats >"$BUILD/cpuid.out" 2>"$BUILD/cpuid.err"; then
+    ok "lifted the cpuid fixture: \
+$(grep -o 'instructions=[0-9]*' "$BUILD/cpuid.err" | head -1)"
+else
+    bad "x64lang refused cpuid: $(head -1 "$BUILD/cpuid.err")"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/cpuid.ll" "$BUILD/cpuid.native" \
+        >"$BUILD/cpuid-link.log" 2>&1; then
+    cpuid_rc=0
+    lock "$BUILD/cpuid.native" >"$BUILD/cpuid.model.out" 2>"$BUILD/cpuid-run.err" \
+        || cpuid_rc=$?
+    if [ "$cpuid_rc" -eq 0 ] && cmp -s "$EXPECTED/cpuid.out" "$BUILD/cpuid.model.out"; then
+        ok "the lifted leaves match docs/semantics.md 2.10 byte for byte"
+    else
+        diff -u "$EXPECTED/cpuid.out" "$BUILD/cpuid.model.out" | head -20
+        bad "the lifted leaves do not match the documented model (rc=$cpuid_rc)"
+    fi
+else
+    cat "$BUILD/cpuid-link.log"
+    bad "build-wasm.sh --native failed on cpuid"
+fi
+
+# --- 8m. i128: the 64x64->128 product and the __multi3 libcall -------------
+# The guest `mulq` becomes LLVM i128 multiplication in the lifted IR, and
+# wasm32 has no 128-bit multiply: at -O0 clang asks for the compiler-rt helper
+# __multi3. This link is -nostdlib and the host clang ships no wasm32
+# compiler-rt archive, so without the runtime's own implementation
+# (wasm/x64_runtime.c) the helper stays an "env" import and instantiation
+# fails before the guest runs. This leg links at -O0 on purpose (at -O2 LLVM
+# folds the sext/mul/trunc shape back into an i64 multiply), compares stdout
+# and exit status with the gcc reference byte for byte, and requires every
+# remaining import to be one of the ten host services.
+say "i128: 64x64->128 multiply resolved by __multi3 on wasm32 (-O0)"
+i128_ref_rc=0
+lock "$FIXTURES/i128" >"$BUILD/i128.gcc.out" 2>"$BUILD/i128.gcc.err" \
+    || i128_ref_rc=$?
+if [ "$i128_ref_rc" -eq 0 ] && [ -s "$BUILD/i128.gcc.out" ] \
+        && ! grep -q 'FAIL' "$BUILD/i128.gcc.out"; then
+    ok "gcc reference: exit 0 and $(wc -l <"$BUILD/i128.gcc.out") full products, no FAIL"
+else
+    bad "gcc reference for i128: exit $i128_ref_rc or a FAIL line"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/i128" -o "$BUILD/i128.ll"; then
+    ok "lifted i128"
+else
+    bad "x64lang failed on i128"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/i128.ll" "$BUILD/i128.native" \
+        >"$BUILD/i128-link.log" 2>&1; then
+    ok "build-wasm.sh --native linked build/i128.native"
+else
+    cat "$BUILD/i128-link.log"
+    bad "build-wasm.sh --native failed on the lifted i128 IR"
+fi
+if [ -x "$BUILD/i128.native" ]; then
+    i128_lifted_rc=0
+    lock "$BUILD/i128.native" >"$BUILD/i128.native.out" \
+        2>"$BUILD/i128.native.err" || i128_lifted_rc=$?
+    if [ "$i128_lifted_rc" -eq 0 ] \
+            && cmp -s "$BUILD/i128.native.out" "$BUILD/i128.gcc.out"; then
+        ok "lifted native i128: exit 0 and the gcc stdout"
+    else
+        bad "lifted native i128: exit $i128_lifted_rc, want 0, or stdout differs"
+    fi
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/i128.ll" "$BUILD/i128.wasm" -O0 \
+        >"$BUILD/i128-wasm.log" 2>&1; then
+    ok "build-wasm.sh produced build/i128.wasm at -O0"
+else
+    cat "$BUILD/i128-wasm.log"
+    bad "build-wasm.sh could not build i128.wasm"
+fi
+if [ -f "$BUILD/i128.wasm" ]; then
+    i128_imports=$("$NODE" -e '
+const fs = require("node:fs");
+const module = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+const all = WebAssembly.Module.imports(module);
+const env = all.filter((item) => item.module === "env");
+const onlyHostFns = all.every((item) =>
+    item.module === "env" && item.kind === "function");
+console.log(env.map((item) => item.name).sort().join(",") + " " + onlyHostFns);
+' "$BUILD/i128.wasm" 2>"$BUILD/i128-imports.log")
+    want_i128_imports="__x64_host_arg,__x64_host_argc,__x64_host_clock_gettime"
+    want_i128_imports="$want_i128_imports,__x64_host_env,__x64_host_envc,__x64_host_exit"
+    want_i128_imports="$want_i128_imports,__x64_host_fd_close,__x64_host_fd_read"
+    want_i128_imports="$want_i128_imports,__x64_host_fd_write,__x64_host_getpid true"
+    if [ "$i128_imports" = "$want_i128_imports" ]; then
+        ok "wasm -O0 imports only the ten host services: no unresolved compiler-rt helper"
+    else
+        cat "$BUILD/i128-imports.log"
+        bad "i128.wasm left a non-host import: $i128_imports"
+    fi
+    if lock "$NODE" tests/run_host.mjs "$BUILD/i128.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/i128.gcc.out" --save-out "$BUILD/i128.wasm.out" \
+            --save-err "$BUILD/i128.wasm.err"; then
+        ok "wasm -O0 i128: exit 0 and the gcc stdout (__multi3 supplies the high word)"
+    else
+        bad "the wasm32 i128 leg failed"
+    fi
+fi
+
+# --- 8m. the 0f ae fences on all three backends ---------------------------
+# lfence/mfence/sfence are `0f ae /5,/6,/7` with ModRM.mod = 3. The fixture
+# executes the canonical bytes plus the r/m=1 and REX.B forms hardware also
+# accepts, with known registers and flags, a store before each fence and a
+# reload after it. The lift used to skip any function whose first
+# undecodable instruction was in the 0f ae group, so this is the encoding that
+# kept __memmove_sse2_unaligned_erms out of uya-agent's dispatcher.
+say "fences: lfence/mfence/sfence agree on native, lifted native and wasm32"
+fences_ref_rc=0
+lock "$FIXTURES/fences" >"$BUILD/fences.gcc.out" 2>"$BUILD/fences.gcc.err" \
+    || fences_ref_rc=$?
+fences_records=$(grep -c '^[a-z].*:0000' "$BUILD/fences.gcc.out" 2>/dev/null)
+if [ "$fences_ref_rc" -eq 42 ] && [ "${fences_records:-0}" -eq 9 ]; then
+    ok "gcc reference: ${fences_records} fence records and exit 42"
+else
+    bad "gcc reference for fences: exit $fences_ref_rc, \
+${fences_records:-0} record(s), want 9 and exit 42"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/fences" -o "$BUILD/fences.ll" --stats \
+        2>"$BUILD/fences.stats.log"; then
+    fences_ir=$(grep -c '^  fence seq_cst$' "$BUILD/fences.ll")
+    if [ "${fences_ir:-0}" -eq 9 ]; then
+        ok "the lifted IR has one fence seq_cst line per fence (9)"
+    else
+        bad "the lifted IR has ${fences_ir:-0} fence seq_cst line(s), want 9"
+    fi
+else
+    bad "x64lang failed on fences: $(tail -1 "$BUILD/fences.stats.log")"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/fences.ll" "$BUILD/fences.native" \
+        >"$BUILD/fences-link.log" 2>&1; then
+    fences_lifted_rc=0
+    lock "$BUILD/fences.native" >"$BUILD/fences.native.out" \
+        2>"$BUILD/fences.native.err" || fences_lifted_rc=$?
+    if [ "$fences_lifted_rc" -eq 42 ] \
+            && cmp -s "$BUILD/fences.native.out" "$BUILD/fences.gcc.out"; then
+        ok "lifted native fences: exit 42 and the gcc stdout"
+    else
+        bad "lifted native fences: exit $fences_lifted_rc, want 42, or stdout differs"
+    fi
+else
+    cat "$BUILD/fences-link.log"
+    bad "build-wasm.sh --native failed on the lifted fences IR"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/fences" "$BUILD/fences.wasm" \
+        >"$BUILD/fences-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/fences.wasm" --expect-exit 42 \
+            --expect-out "$BUILD/fences.gcc.out" \
+            --save-out "$BUILD/fences.wasm.out"; then
+        ok "wasm32 fences: exit 42 and the native bytes"
+    else
+        bad "the wasm32 fences leg failed"
+    fi
+    if [ -f "$BUILD/fences.native.out" ] \
+            && cmp -s "$BUILD/fences.native.out" "$BUILD/fences.wasm.out"; then
+        ok "wasm32 stdout is byte-for-byte the lifted native stdout"
+    else
+        bad "wasm32 and lifted native fences stdout differ"
+    fi
+else
+    cat "$BUILD/fences-wasm.log"
+    bad "build-wasm.sh could not build fences.wasm"
+fi
+
+# --- 8n. mprotect: validation and the documented no-op ---------------------
+# x86-64 syscall 10. The model has no MMU, so an accepted call returns 0 and
+# changes no protection; the fixture still requires the two calls that a real
+# kernel accepts (PROT_READ on a writable page, then PROT_READ|PROT_WRITE
+# again) to succeed and the reloads to see the stored bytes. The four rejected
+# cases are -EINVAL: nonzero prot bits (0x10 and a bit above 32), a misaligned
+# addr, and addr+len wrapping 64 bits; len==0 is 0.
+#
+# The native reference is mprotect_oracle because Linux 6.12 answers the
+# overflowing range with -ENOMEM before it diagnoses the wrap, while this
+# model's documented contract is -EINVAL. The oracle substitutes exactly that
+# one documented value; the raw kernel run below is kept as its own check so
+# the divergence is visible rather than papered over.
+say "mprotect: validation and the documented no-op agree on native, lifted native and wasm32"
+mprotect_raw_rc=0
+lock "$FIXTURES/mprotect" >"$BUILD/mprotect.kernel.out" \
+    2>"$BUILD/mprotect.kernel.err" || mprotect_raw_rc=$?
+if [ "$mprotect_raw_rc" -eq 0 ] \
+        && grep -qx 'overflow:fffffffffffffff4' "$BUILD/mprotect.kernel.out"; then
+    ok "raw kernel reference: the overflowing range is the documented -ENOMEM divergence"
+else
+    bad "raw kernel mprotect reference: exit $mprotect_raw_rc or no -ENOMEM overflow record"
+fi
+mprotect_ref_rc=0
+lock "$FIXTURES/mprotect_oracle" >"$BUILD/mprotect.gcc.out" \
+    2>"$BUILD/mprotect.gcc.err" || mprotect_ref_rc=$?
+mprotect_records=$(grep -cE '^[a-z][a-z0-9-]*:' "$BUILD/mprotect.gcc.out" 2>/dev/null)
+if [ "$mprotect_ref_rc" -eq 0 ] && [ "${mprotect_records:-0}" -eq 12 ] \
+        && grep -qx 'load:0000000000000042' "$BUILD/mprotect.gcc.out" \
+        && grep -qx 'load2:0000000000000043' "$BUILD/mprotect.gcc.out" \
+        && grep -qx 'len0:0000000000000000' "$BUILD/mprotect.gcc.out" \
+        && grep -qx 'misalign:ffffffffffffffea' "$BUILD/mprotect.gcc.out" \
+        && grep -qx 'badprot:ffffffffffffffea' "$BUILD/mprotect.gcc.out" \
+        && grep -qx 'highprot:ffffffffffffffea' "$BUILD/mprotect.gcc.out" \
+        && grep -qx 'overflow:ffffffffffffffea' "$BUILD/mprotect.gcc.out"; then
+    ok "gcc reference: 12 records, reloads after PROT_READ/PROT_READ|WRITE, four -EINVAL cases"
+else
+    bad "gcc reference for mprotect: exit $mprotect_ref_rc, ${mprotect_records:-0} record(s), or a value differs"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/mprotect" -o "$BUILD/mprotect.ll" --stats \
+        2>"$BUILD/mprotect.stats.log"; then
+    mprotect_stats=$(tail -1 "$BUILD/mprotect.stats.log")
+    if printf '%s\n' "$mprotect_stats" | grep -q 'traps=0'; then
+        ok "lifted the mprotect fixture: $mprotect_stats"
+    else
+        bad "the mprotect fixture lifted with traps: $mprotect_stats"
+    fi
+else
+    bad "x64lang failed on mprotect: $(tail -1 "$BUILD/mprotect.stats.log")"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/mprotect.ll" \
+        "$BUILD/mprotect.native" >"$BUILD/mprotect-link.log" 2>&1; then
+    mprotect_lifted_rc=0
+    lock "$BUILD/mprotect.native" >"$BUILD/mprotect.native.out" \
+        2>"$BUILD/mprotect.native.err" || mprotect_lifted_rc=$?
+    if [ "$mprotect_lifted_rc" -eq 0 ] \
+            && cmp -s "$BUILD/mprotect.native.out" "$BUILD/mprotect.gcc.out"; then
+        ok "lifted native mprotect: exit 0 and the reference stdout"
+    else
+        bad "lifted native mprotect: exit $mprotect_lifted_rc, want 0, or stdout differs"
+    fi
+else
+    cat "$BUILD/mprotect-link.log"
+    bad "build-wasm.sh --native failed on the lifted mprotect IR"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/mprotect" "$BUILD/mprotect.wasm" \
+        >"$BUILD/mprotect-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/mprotect.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/mprotect.gcc.out" \
+            --save-out "$BUILD/mprotect.wasm.out"; then
+        ok "wasm32 mprotect: exit 0 and the reference bytes"
+    else
+        bad "the wasm32 mprotect leg failed"
+    fi
+    if [ -f "$BUILD/mprotect.native.out" ] \
+            && cmp -s "$BUILD/mprotect.native.out" "$BUILD/mprotect.wasm.out"; then
+        ok "wasm32 stdout is byte-for-byte the lifted native stdout"
+    else
+        bad "wasm32 and lifted native mprotect stdout differ"
+    fi
+else
+    cat "$BUILD/mprotect-wasm.log"
+    bad "build-wasm.sh could not build mprotect.wasm"
 fi
 
 # --- 9. unsupported input is refused, with an address ---------------------
@@ -993,8 +3656,11 @@ if grep -q '@__x64_call' "$M2OUT/indirect.ll" 2>/dev/null; then
 else
     bad "the indirect IR has no @__x64_call"
 fi
-m2_cases=$(grep -cE '^ *i64 [0-9]+, label %c[0-9]+' \
-    "$M2OUT/indirect.ll" 2>/dev/null || true)
+m2_cases=$(awk '
+    /^@x64_dispatch_addr = private constant \[/ { tab = 1; next }
+    tab && /^\]/ { exit }
+    tab && /^    i64 [0-9]+,?$/ { n++ }
+    END { print n + 0 }' "$M2OUT/indirect.ll" 2>/dev/null || true)
 if [ "${m2_cases:-0}" -ge 2 ]; then
     ok "the dispatcher has $m2_cases indirect-call case(s)"
 else
@@ -1729,6 +4395,8 @@ m3_evidence 32 "deterministic lift" "$M3LOG/L26-m3_panel.log" \
     'ok: two lifts of the same ELF are byte-identical'
 m3_evidence 32 "cross-engine argv" "$M3LOG/L23-m3_args.log" \
     'ok: native fallback output is byte-for-byte the gcc argv=[x64lang] output'
+m3_evidence 23 "AT_RANDOM" "$M3LOG/L23-m3_args.log" \
+    'ok: lifted wasm AT_RANDOM: present, 16 readable bytes, stable and disjoint'
 
 # --- L33: negative argv and sink inputs fail closed ------------------------
 say "M3 L33: negative argv and sink inputs fail closed"
@@ -1880,7 +4548,7 @@ output $(cat "$M3LOG/L36-legacy.out" 2>/dev/null)"
     if [ "$m3_native_rc" -eq 42 ] \
             && cmp -s "$M3LOG/L36-native.out" "$EXPECTED/m3/args-rsp-native.out" \
             && [ ! -s "$M3LOG/L36-native.err" ]; then
-        ok "L36 lifted native rsp is 00007fffff80ff90 and the fixture returns 42"
+        ok "L36 lifted native rsp is 00007fffff80ff20 and the fixture returns 42"
     else
         bad "L36 lifted native run: exit $m3_native_rc, \
 output $(cat "$M3LOG/L36-native.out" 2>/dev/null)"

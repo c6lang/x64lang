@@ -94,8 +94,13 @@ per-card evidence.
   foo@plt` becomes a direct call to the defining module, while `call *r/m` and
   `jmp *r/m` (`ff /2`, `ff /4`) keep the indirect shape.
 - **Dispatcher**: indirect targets go through `@__x64_call`, a deterministic
-  `switch` over the lifted function entries. An unknown target is
-  `guest trap ... reason 4` (exit 132); there is no interpreter fallback.
+  `switch` over every lifted function entry **and every basic-block leader of
+  every lifted function** (deduplicated). A block case stores the target in
+  `%st.rip`, calls the function that owns the block, and the function's
+  synthetic `entry` block switches on `%st.rip` to the matching guest label;
+  direct calls, init/fini and IFUNC resolvers store the callee entry there too.
+  An unknown or non-boundary target is `guest trap ... reason 4` (exit 132);
+  there is no interpreter fallback.
 - **Closed-set `dlopen`**: `dlopen`/`dlsym`/`dlclose`/`dlerror` work only for
   libraries that were lifted (`DT_NEEDED` or `--lib`). Failure returns 0 or -1
   plus a `dlerror` string; runtime `dlopen` of a new `.so` is not supported.
@@ -107,10 +112,12 @@ per-card evidence.
   write to 0x... width N` and exits 132. Rewriting data (function-pointer
   tables, GOT slots) still takes effect on the next indirect call.
 - The M1 base is unchanged: ELF64 reader, bounded x86_64 decoder, explicit
-  `%x64.state`/ZF/SF/CF/OF/PF, four guest windows, the 11-syscall runtime
-  (`read`, `write`, `writev`, `close`, `brk`, `mmap`, `munmap`,
+  `%x64.state`/ZF/SF/CF/OF/PF, four guest windows, the 12-syscall runtime
+  (`read`, `write`, `writev`, `close`, `brk`, `mmap`, `mprotect`, `munmap`,
   `clock_gettime`, `getpid`, `exit`, `exit_group`), deterministic IR, and
-  native/wasm32 differential tests.
+  native/wasm32 differential tests. `mprotect` validates its arguments and
+  returns 0 as a documented no-op: there is no MMU, so protection is not
+  enforced (`docs/semantics.md` §7).
 
 ## What M3 does not do
 
@@ -122,18 +129,30 @@ Each limit is an error or a trap, never a silent guess:
 - **No arbitrary `dlopen`.** Only lift-time inputs are loadable; `dlclose` is
   NODELETE (no unmap, no fini, no data reset), binding is immediate, and there
   is no lazy binding or PLT lifting.
-- **No TLS, IFUNC, `DT_RELR`, `DT_REL`, `TEXTREL`, `DT_SYMBOLIC`, symbol
-  versions, `mprotect`/RELRO, threads, signals, `fork`/`exec`, guest signals or
-  guest `errno`.** `AbortSignal`/`timeoutMs` are host cancellation, not
+- **No TLS, `STT_GNU_IFUNC` symbol lookup, `DT_RELR`, `DT_REL`, `TEXTREL`,
+  `DT_SYMBOLIC`, symbol versions, RELRO page protection, threads, signals,
+  `fork`/`exec`, guest signals or guest `errno`.** `mprotect` exists but is a
+  validation-only no-op (no MMU), so it does not enforce protection.
+  `R_X86_64_IRELATIVE` slots
+  are supported: the guest resolver runs before `_start` and its return value
+  fills the GOT slot (`docs/semantics.md` §12.7). `AbortSignal`/`timeoutMs` are host cancellation, not
   signals; on the main thread they are cooperative (checked at host import
   boundaries), and only a worker run is hard-terminated.
 - **No general 64-bit address space.** wasm32 can address only the module
-  windows (≤ 8 MiB each, ≤ 16 modules), the 64 KiB stack, the 4 MiB heap, the
+  windows (≤ 16 MiB each, ≤ 16 modules), the 64 KiB stack, the 4 MiB heap, the
   16 MiB mmap window and the 64 KiB rt window.
-- **Only the 11 syscalls above.** No `open`/`stat`/socket, no file mappings,
+- **Only the 12 syscalls above.** No `open`/`stat`/socket, no file mappings,
   no `MAP_FIXED`, no partial `munmap`.
-- **Integer subset only.** No `adc`/`sbb`, general 16-bit (`0x66`) operands,
-  x87/SSE/AVX/MMX, string ops, `loop`/`jrcxz`, atomics or `musttail`.
+- **Integer subset only.** No x87/AVX/MMX, `loop`/`jrcxz`, `pushf`/`popf` or
+  `musttail`; `adc`/`sbb` (the accumulator forms and every group-1
+  register/r-m form), general 16-bit (`0x66`) operands, the SSE2 subset,
+  `bsf`/`bsr` and `tzcnt`/`lzcnt` (`f3 0f bc`/`f3 0f bd`) are lifted (§2.2 — a
+  zero-source `bsf`/`bsr` leaves the destination unchanged, which is this
+  implementation's documented choice for an architecturally undefined result,
+  while a zero-source `tzcnt`/`lzcnt` returns the operand width and sets CF).
+  `movs`/`stos`/`lods`/
+  `cmps`/`scas` and their `rep`/`repe`/`repne` forms are lifted (§2.8), with
+  `cld`/`std` maintaining `DF`.
 - **`call`/`ret` stay flattened** onto LLVM calls (no guest return address),
   the `rcx`/`r11` clobber after `syscall` is not modelled, and `AF` is not
   updated.
@@ -344,12 +363,21 @@ The CLI takes exactly one positional input (the main program); DSOs are given
 with repeatable `--lib <path>` or resolved through repeatable
 `--lib-path <dir>` from `DT_NEEDED`. `--lift-all` also lifts every sized
 `STT_FUNC` in `.symtab` (needed when a local function is only called through a
-pointer). `--dump-symbols` prefixes each line with `[<module>]` once there is
-more than one module; `--stats` reports `functions`, `instructions`,
-`syscalls`, `traps`, `modules`, `relocs`, `exports` and `dispatcher` (the case
-count of `@__x64_call`). A failed lift never leaves a half-written `.ll`
-behind; errors print `x64lang: <message>` on stderr with exit code 1 (input
-error) or 2 (usage error), and a guest trap exits 132 (134 for a bad address).
+pointer). A seeded function whose only lift failure is a CPU-feature encoding
+the decoder does not implement yet (VEX/EVEX/AVX prefixes, the SSE `0f ae`
+fence/state group, the `0f 38`/`0f 3a` SIMD maps) is not an abort under
+`--lift-all`: it is recorded, left out of the module and reported — one
+`; skipped <symbol> at 0x<addr> ...` line in the IR header, the same line on
+stderr, and a `skipped=<n>` field on the stats line (omitted when zero). Every
+other lift error is still a hard, whole-program error, and a call to a skipped
+function is the dispatcher's reason-4 trap, never a guessed body, so a survey
+never claims to have lifted code it left out. `--dump-symbols` prefixes each
+line with `[<module>]` once there is more than one module; `--stats` reports
+`functions`, `instructions`, `syscalls`, `traps`, `modules`, `relocs`,
+`exports` and `dispatcher` (the case count of `@__x64_call`). A failed lift
+never leaves a half-written `.ll` behind; errors print `x64lang: <message>` on
+stderr with exit code 1 (input error) or 2 (usage error), and a guest trap
+exits 132 (134 for a bad address).
 
 The CLI lifts only; it does **not** run the guest. `inspect`/`build`/`verify`
 subcommands remain product targets of a later release, not part of M3. The
@@ -419,8 +447,8 @@ and §12):
 
 | window | base | size |
 | --- | --- | --- |
-| image (module 0) | ELF `image_base` (ET_EXEC) or `0x10000000` (ET_DYN) | `image_size` ≤ 8 MiB |
-| DSO module (id 1..n) | `0x10000000 + id * 0x01000000` | `image_size` ≤ 8 MiB |
+| image (module 0) | ELF `image_base` (ET_EXEC) or `0x10000000` (ET_DYN) | `image_size` ≤ 16 MiB |
+| DSO module (id 1..n) | `0x10000000 + id * 0x01000000` | `image_size` ≤ 16 MiB |
 | stack | `0x7fffff800000` | 64 KiB |
 | heap | `0x4000000` | 4 MiB |
 | mmap | `0x5000000` | 16 MiB |

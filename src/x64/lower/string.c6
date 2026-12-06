@@ -1,0 +1,231 @@
+/* src/x64/lower/string.c6 -- part of x64.lower: string instructions and rep, was src/x64/lower.c6:1996-2223. */
+module x64.lower;
+
+/* ---- string instructions and rep ----------------------------------------- */
+
+/* The address registers of a string instruction are implicit: RSI/RDI/RCX are
+ * not encoded anywhere, so the lifter reads and writes them directly. 0x67
+ * shrinks the trio to ESI/EDI/ECX, and a 32-bit register write zero-extends
+ * into the 64-bit register -- store_reg(.., 4, ..) already implements that,
+ * which is what makes a borrow past zero (`esi = 0xffffffff` after `dec esi`)
+ * behave like the hardware instead of producing 0x1_00000000 - 1. */
+static u32!error str_reg(Lifter *l, Insn *ins, u8 reg)
+{
+    return x64.machine.load_reg(l, reg, ins->addr32 != 0 ? 4 : 8);
+}
+
+static void!error str_put_reg(Lifter *l, Insn *ins, u8 reg, u32 v)
+{
+    try x64.machine.store_reg(l, reg, ins->addr32 != 0 ? 4 : 8, v);
+}
+
+/* DF (RFLAGS bit 10) is the direction bit: 1 walks the index registers down,
+ * 0 walks them up. `cld`/`std` are the only writers in the subset, so a guest
+ * that never executes them keeps the entry value 0 (RFLAGS = 0x202). */
+static u32!error df_bit(Lifter *l)
+{
+    return x64.machine.flag_bit(l, (u64)x64.types.DF);
+}
+
+/* +element or -element, selected by DF. The add is i64 arithmetic that wraps
+ * mod 2^64, exactly what the hardware does to RSI/RDI. */
+static u32!error str_delta(Lifter *l, u8 size)
+{
+    u32 df = try df_bit(l);
+    i64 down = (i64)0 - (i64)size;
+    u32 t = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(t)} = select i1 {r_tmp(df)}, i64 {r_i64(down)},");
+    try x64.machine.line(l, f" i64 {(int)size}");
+    return t;
+}
+
+static void!error str_advance(Lifter *l, Insn *ins, u8 reg, u32 delta)
+{
+    u32 cur = try str_reg(l, ins, reg);
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = add i64 {r_tmp(cur)}, {r_tmp(delta)}");
+    try str_put_reg(l, ins, reg, t);
+}
+
+/* Load one element from a guest address that came out of an implicit register
+ * instead of a ModRM operand: same width, volatility and @x64_addr validation
+ * rules as load_mem (semantics.md 6). */
+static u32!error load_at(Lifter *l, u32 addr, u8 size)
+{
+    u32 p = try x64.machine.checked_ptr(l, addr, (u64)size);
+    if (size >= 8) {
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(t)} = load volatile i64, ptr {r_tmp(p)}, align 1");
+        return t;
+    }
+    u32 raw = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(raw)} = load volatile {r_ty(size)}, ptr {r_tmp(p)},");
+    try x64.machine.line(l, " align 1");
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = zext {r_ty(size)} {r_tmp(raw)} to i64");
+    return t;
+}
+
+/* Store one element. Every guest store goes through @x64_store_addr, so the
+ * self-modifying-code check runs for string writes too (semantics.md 12.5). */
+static void!error store_at(Lifter *l, u32 addr, u8 size, u32 val)
+{
+    u32 w = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(w)} = add i64 0, {(int)size}");
+    u32 p = try x64.machine.emit_store_addr_call(l, addr, w);
+    if (size >= 8) {
+        try x64.machine.line(l, f"  store volatile i64 {r_tmp(val)}, ptr {r_tmp(p)}, align 1");
+        return;
+    }
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = trunc i64 {r_tmp(val)} to {r_ty(size)}");
+    try x64.machine.line(l, f"  store volatile {r_ty(size)} {r_tmp(t)}, ptr {r_tmp(p)}, align 1");
+}
+
+/* Source-side address of a string instruction: [RSI] (or [ESI] under 0x67),
+ * plus the FS/GS base when the instruction carries that override. The
+ * destination of MOVS/CMPS and the operand of STOS/SCAS address ES, whose base
+ * is 0 in 64-bit mode, so no base is added there -- and the decoder refuses a
+ * segment override on the ES-destination forms instead of dropping it. */
+static u32!error str_src(Lifter *l, Insn *ins)
+{
+    u32 addr = try str_reg(l, ins, RSI);
+    if (ins->seg == 0)
+        return addr;
+    u32 base = try x64.machine.seg_base(l, ins->seg);
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = add i64 {r_tmp(addr)}, {r_tmp(base)}");
+    return t;
+}
+
+/* One iteration of a string instruction: the memory access, the accumulator
+ * update, the comparison flags, and the index-register advance. RCX is *not*
+ * touched here; the repeat loop owns the counter, so the single-shot forms
+ * never read or write it. */
+static void!error str_step(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 delta = try str_delta(l, size);
+    if (ins->mnem == M_MOVS) {
+        u32 src = try str_src(l, ins);
+        u32 v = try load_at(l, src, size);
+        u32 dst = try str_reg(l, ins, RDI);
+        try store_at(l, dst, size, v);
+        try str_advance(l, ins, RSI, delta);
+        try str_advance(l, ins, RDI, delta);
+        return 0;
+    }
+    if (ins->mnem == M_STOS) {
+        u32 v = try x64.machine.load_reg(l, RAX, size);
+        u32 dst = try str_reg(l, ins, RDI);
+        try store_at(l, dst, size, v);
+        try str_advance(l, ins, RDI, delta);
+        return 0;
+    }
+    if (ins->mnem == M_LODS) {
+        u32 src = try str_src(l, ins);
+        u32 v = try load_at(l, src, size);
+        try x64.machine.store_reg(l, RAX, size, v);
+        try str_advance(l, ins, RSI, delta);
+        return 0;
+    }
+    if (ins->mnem == M_CMPS) {
+        u32 src = try str_src(l, ins);
+        u32 dst = try str_reg(l, ins, RDI);
+        u32 a64 = try load_at(l, src, size);
+        u32 b64 = try load_at(l, dst, size);
+        u32 aw = try x64.machine.to_w(l, a64, size);
+        u32 bw = try x64.machine.to_w(l, b64, size);
+        u32 rw = x64.machine.tnew(l);
+        try x64.machine.emit_bin(l, "sub", size, rw, aw, bw);
+        try commit_sub_flags(l, size, aw, bw, rw);
+        try str_advance(l, ins, RSI, delta);
+        try str_advance(l, ins, RDI, delta);
+        return 0;
+    }
+    /* scas: compare the accumulator with ES:[RDI]. */
+    u32 acc = try x64.machine.load_reg(l, RAX, size);
+    u32 esdi = try str_reg(l, ins, RDI);
+    u32 m64 = try load_at(l, esdi, size);
+    u32 aw = try x64.machine.to_w(l, acc, size);
+    u32 bw = try x64.machine.to_w(l, m64, size);
+    u32 rw = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "sub", size, rw, aw, bw);
+    try commit_sub_flags(l, size, aw, bw, rw);
+    try str_advance(l, ins, RDI, delta);
+}
+
+/* `rep`/`repe`/`repne` on a string instruction: RCX is the architectural
+ * repeat counter. RCX == 0 must not touch memory and must leave RCX at 0, so
+ * the counter is tested before the first element, exactly like the hardware.
+ *
+ * Every iteration reloads the guest state it uses from %st and writes it back.
+ * That keeps the loop-carried values the architectural registers themselves
+ * rather than SSA copies that could drift from what a later instruction (or a
+ * diagnostic) reads; it also keeps the counter observable when the loop ends.
+ * MOVS/STOS/LODS repeat while RCX != 0; CMPS/SCAS repeat while the ZF of the
+ * element comparison matches -- REPE (F3) while equal, REPNE (F2) while
+ * different -- and both stop when RCX reaches 0. */
+static void!error emit_str_rep(Lifter *l, Insn *ins)
+{
+    u64 a = ins->addr;
+    u32 cnt = try str_reg(l, ins, RCX);
+    u32 zero = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(zero)} = icmp eq i64 {r_tmp(cnt)}, 0");
+    try ir.put(l->out, f"  br i1 {r_tmp(zero)}, label %rep_done{ir.ref_hex(a, 16)},");
+    try x64.machine.line(l, f" label %rep_body{ir.ref_hex(a, 16)}");
+    try x64.machine.line(l, f"rep_body{ir.ref_hex(a, 16)}:");
+    try str_step(l, ins);
+    /* RCX is decremented after the element, so the counter is architectural
+     * even when a comparison ends the loop early. */
+    u32 c = try str_reg(l, ins, RCX);
+    u32 dec = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(dec)} = add i64 {r_tmp(c)}, -1");
+    try str_put_reg(l, ins, RCX, dec);
+    u32 more = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(more)} = icmp ne i64 {r_tmp(dec)}, 0");
+    u32 cond = more;
+    if (ins->mnem == M_CMPS || ins->mnem == M_SCAS) {
+        u32 zf = try x64.machine.flag_bit(l, (u64)x64.types.ZF);
+        u32 want = zf;
+        if (ins->rep == 2) {
+            /* REPNE: keep going while the elements differ. */
+            u32 inv = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(inv)} = xor i1 {r_tmp(zf)}, true");
+            want = inv;
+        }
+        u32 both = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(both)} = and i1 {r_tmp(more)}, {r_tmp(want)}");
+        cond = both;
+    }
+    try ir.put(l->out, f"  br i1 {r_tmp(cond)}, label %rep_body{ir.ref_hex(a, 16)},");
+    try x64.machine.line(l, f" label %rep_done{ir.ref_hex(a, 16)}");
+    try x64.machine.line(l, f"rep_done{ir.ref_hex(a, 16)}:");
+}
+
+void!error emit_str(Lifter *l, Insn *ins)
+{
+    if (ins->rep == 0) {
+        try str_step(l, ins);
+        return 0;
+    }
+    try emit_str_rep(l, ins);
+}
+
+/* cld/std touch DF and nothing else. The flag word lives in %st, so the update
+ * is a masked load/or/store instead of a commit of the five arithmetic flags
+ * (which must keep their values across cld/std, as on hardware). */
+static void!error emit_df(Lifter *l, bool set)
+{
+    u64 bit = (u64)x64.types.DF;
+    i64 clear = (i64)0 - (i64)bit - 1;      /* ~DF, as a negative i64 literal */
+    u32 f = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(f)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+    u32 t = x64.machine.tnew(l);
+    if (set)
+        try x64.machine.line(l, f"  {r_tmp(t)} = or i64 {r_tmp(f)}, {r_u64(bit)}");
+    else
+        try x64.machine.line(l, f"  {r_tmp(t)} = and i64 {r_tmp(f)}, {r_i64(clear)}");
+    try x64.machine.line(l, f"  store i64 {r_tmp(t)}, ptr {r_tmp(l->fr.flg_p)}");
+}
+

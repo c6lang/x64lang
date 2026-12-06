@@ -1,0 +1,1442 @@
+/* src/x64/lift/discover.c6 -- part of x64.lift: module and address helpers, was src/x64/lift.c6:306-765. */
+module x64.lift;
+
+/* ---- module and address helpers ------------------------------------------ */
+
+static u64 lf_abs(LiftMod *m, u64 vaddr)
+{
+    return m->mod->base + (vaddr - m->elf->image_base);
+}
+
+static bool lf_has_abs(LiftMod *m, u64 abs)
+{
+    u64 size = m->elf->image_size;
+    return m->mod->base != 0 && size != 0 && abs >= m->mod->base
+           && abs - m->mod->base < size;
+}
+
+static LiftMod *lf_module_of(Prog *p, u64 abs)
+{
+    u32 i = 0;
+    while (i < p->nmod) {
+        if (lf_has_abs(&p->mods[i], abs))
+            return &p->mods[i];
+        i++;
+    }
+    return 0;
+}
+
+static Func *lf_func_in(Prog *p, u32 mod, u64 abs)
+{
+    LiftMod *m = &p->mods[mod];
+    u32 i = 0;
+    while (i < m->nfunc) {
+        if (m->funcs[i].addr == abs)
+            return &m->funcs[i];
+        i++;
+    }
+    return 0;
+}
+
+/* The sized STT_FUNC symbol at absolute address `abs`, when it starts inside
+ * the executable section. Size-0 symbols are not entries: nothing says where
+ * their bytes end (docs/semantics.md 1). */
+static bool lf_sym_in_text(LiftMod *m, Symbol *s)
+{
+    Section *text = x64.elf.text_section(m->elf);
+    if (text == 0 || s->size == 0)
+        return 0;
+    if (s->value < text->addr || s->value - text->addr >= text->size)
+        return 0;
+    if (s->size > text->size - (s->value - text->addr))
+        return 0;
+    return 1;
+}
+
+static Symbol *lf_sized_func(LiftMod *m, u64 abs)
+{
+    if (!lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
+    Symbol *s = x64.elf.find_func(m->elf, vaddr);
+    if (s == 0 || !lf_sym_in_text(m, s))
+        return 0;
+    return s;
+}
+
+/* The executable section that owns `vaddr`, or NULL. `.text` is the common
+ * home of a sized function symbol, but hot/cold splitting also produces
+ * `.text.unlikely`/`.text.hot` (and compiler-specific names), so the mid-entry
+ * rule below accepts any allocated executable section that carries bytes. */
+static Section *lf_exec_section_at(LiftMod *m, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < m->elf->nsec) {
+        Section *c = &m->elf->secs[i];
+        if ((c->flags & (u64)SHF_ALLOC) != 0 && (c->flags & (u64)SHF_EXEC) != 0
+            && x64.elf.has_bytes(m->elf, c) && vaddr >= c->addr
+            && vaddr - c->addr < c->size)
+            return c;
+        i++;
+    }
+    return 0;
+}
+
+/* Hex for up to eight bytes at `off` in `code`, for the "exact bytes" part of
+ * a mid-entry diagnostic. `out[0]` is always terminated. */
+static void lf_fmt_bytes(char *out, usize cap, u8[:] code, u64 off)
+{
+    const char *hex = "0123456789abcdef";
+    usize at = 0;
+    u32 n = 0;
+    out[0] = 0;
+    while (n < 8 && off + (u64)n < code.len && at + 3 < cap) {
+        if (n != 0)
+            out[at++] = ' ';
+        u8 v = code[off + (u64)n];
+        out[at++] = hex[(v >> 4) & 0xf];
+        out[at++] = hex[v & 0xf];
+        n++;
+    }
+    out[at] = 0;
+}
+
+/* The legacy (non-REX) prefix bytes of 64-bit mode. Each one is architecturally
+ * independent of the opcode that follows it, so the byte right after a run of
+ * them is a real instruction start even when the containing symbol's linear
+ * decode walks the whole thing as one longer instruction (docs/semantics.md 1).
+ * REX (0x40..0x4f) is deliberately absent: it is part of the instruction it
+ * modifies, so skipping one changes the operand width instead of the prefix. */
+static bool lf_legacy_prefix(u8 b)
+{
+    switch (b) {
+    case 0x26:                  /* ES */
+    case 0x2e:                  /* CS */
+    case 0x36:                  /* SS */
+    case 0x3e:                  /* DS */
+    case 0x64:                  /* FS */
+    case 0x65:                  /* GS */
+    case 0x66:                  /* operand size */
+    case 0x67:                  /* address size */
+    case 0xf0:                  /* LOCK */
+    case 0xf2:                  /* REPNE, or a mandatory SSE prefix */
+    case 0xf3:                  /* REP, or a mandatory SSE prefix */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* `[from, to)` is a non-empty run of legacy prefixes inside one decoded
+ * instruction: the byte at `to` is what the hardware executes after a branch
+ * lands there, so it is an instruction start and not a middle-of-instruction
+ * offset. */
+static bool lf_prefix_run(u8[:] code, u64 from, u64 to)
+{
+    if (to <= from || to > code.len)
+        return 0;
+    u64 i = from;
+    while (i < to) {
+        if (!lf_legacy_prefix(code[i]))
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* A direct call/jump may name a block that is not its own symbol entry:
+ * -fipa-icf folds two functions that share a suffix, and it also points a
+ * branch straight at a `.cold` block inside a sized local symbol. The target
+ * is a real lifted entry as long as it is an instruction boundary of the
+ * containing symbol's linear decode: it is decoded from exactly that address,
+ * bounded by st_value + st_size, and never runs the skipped prologue.
+ *
+ * The policy is deliberately narrow:
+ *   - the target must be strictly inside a sized STT_FUNC that lies wholly in
+ *     the executable section that owns it (`st_value + st_size` is the bound);
+ *   - exactly one distinct (start, end) extent may contain it -- two aliases
+ *     with identical extents are one bound, two different extents are
+ *     ambiguous and a hard error;
+ *   - the target must be the first byte of one of the symbol's instructions.
+ *     Bytes that merely happen to decode from the target are not a boundary;
+ *     a mid-instruction target is a hard error with its exact bytes;
+ *   - the one exception is a prefix-skipped boundary, and only for a direct
+ *     jcc (`allow_prefix_skip`, see lf_vet_prefix_skip): when the instruction
+ *     that spans the target begins with a run of legacy prefixes and the
+ *     target is the byte right after that run, the target is a real
+ *     instruction start of the following opcode. uya-agent reaches this shape
+ *     with `74 01` (je +1) at 0x8b6602 jumping over the 0xf0 of
+ *     `lock incl 0x40b9f5(%rip)`: both successors are real (locked and
+ *     unlocked RMW), the branch is never rewritten, and the unlocked suffix
+ *     becomes its own entry. Anything else returns NULL, and the caller keeps
+ *     its "not a lifted function entry" error.
+ *
+ * The independent decode is what keeps the rule honest: a prefix-skipped
+ * entry is only accepted when the bytes from the target form a well-formed
+ * instruction stream to the containing symbol's end (lf_vet_prefix_skip). A
+ * target inside an immediate or a displacement has no prefix run and stays a
+ * hard error with its exact bytes. */
+
+/* The independent decode of a prefix-skipped entry: from `best->value + want`
+ * to the end of the containing symbol. The stream must be entirely decodable,
+ * may not contain a zero-length instruction, and no instruction may cross the
+ * symbol end; only then is the target a real instruction start whose bytes
+ * form a well-formed function of their own. Every rejection names the exact
+ * address and bytes. */
+static void!error lf_vet_prefix_skip(LiftMod *m, Symbol *best, u8[:] code, u64 off,
+                                     u64 want)
+{
+    const char *bname = best->name == 0 ? "<unnamed>" : best->name;
+    u64 start = best->value + want;
+    u64 size = best->size - want;
+    u64 pos = 0;
+    while (pos < size) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + want + pos, start + pos, &ins) catch ex {
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, off + want + pos);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s: prefix-skipped entry 0x%016llx does not decode at "
+                     "0x%016llx [%s]: %s", m->mod->name, bname, start,
+                     start + pos, bytes, ex.msg == 0 ? "decode failed" : ex.msg);
+            return err(ex.id, lf_msg);
+        };
+        if (ins.len == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s: prefix-skipped entry 0x%016llx decoded a "
+                     "zero-length instruction at 0x%016llx", m->mod->name, bname,
+                     start, start + pos);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        if ((u64)ins.len > size - pos) {
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, off + want + pos);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s: prefix-skipped entry 0x%016llx runs past the end "
+                     "of the symbol at 0x%016llx [%s]", m->mod->name, bname,
+                     start, best->value + best->size, bytes);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        pos += (u64)ins.len;
+    }
+    return 0;
+}
+
+static Symbol!error *lf_entry_inside(LiftMod *m, u64 abs, u64 *size,
+                                     bool allow_prefix_skip)
+{
+    Elf *e = m->elf;
+    if (!lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = e->image_base + (abs - m->mod->base);
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0)
+        return 0;
+    u8[:] code = x64.elf.bytes_of(e, sec);
+    Symbol *best = 0;
+    u64 best_start = 0;
+    u64 best_end = 0;
+    u32 i = 0;
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        i++;
+        if (s->type != (u8)LF_STT_FUNC || s->size == 0)
+            continue;
+        if (s->value >= vaddr || vaddr - s->value >= s->size)
+            continue;
+        u64 end = s->value + s->size;
+        const char *sname = s->name == 0 ? "<unnamed>" : s->name;
+        if (s->value < sec->addr || end > sec->addr + sec->size) {
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, vaddr - sec->addr);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: direct branch target 0x%016llx is inside %s, whose "
+                     "extent 0x%016llx..0x%016llx is not contained by its "
+                     "executable section [%s]", m->mod->name, vaddr, sname,
+                     s->value, end, bytes);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        if (best != 0 && (s->value != best_start || end != best_end)) {
+            char bytes[32] = {0};
+            const char *bname = best->name == 0 ? "<unnamed>" : best->name;
+            lf_fmt_bytes(bytes, sizeof(bytes), code, vaddr - sec->addr);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: direct branch target 0x%016llx is contained by both "
+                     "%s (0x%016llx..0x%016llx) and %s (0x%016llx..0x%016llx); "
+                     "its bound is ambiguous [%s]", m->mod->name, vaddr, bname,
+                     best_start, best_end, sname, s->value, end, bytes);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        if (best == 0 || (best->name == 0 && s->name != 0)) {
+            best = s;
+            best_start = s->value;
+            best_end = end;
+        }
+    }
+    if (best == 0)
+        return 0;
+    const char *bname = best->name == 0 ? "<unnamed>" : best->name;
+    u64 off = best->value - sec->addr;
+    u64 want = vaddr - best->value;
+    u64 pos = 0;
+    while (pos < want) {
+        u64 at = pos;
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, best->value + pos, &ins) catch ex {
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
+            snprintf(lf_msg, sizeof(lf_msg), "%s: %s does not decode at "
+                     "0x%016llx [%s]: %s", m->mod->name, bname,
+                     best->value + pos, bytes,
+                     ex.msg == 0 ? "decode failed" : ex.msg);
+            return err(ex.id, lf_msg);
+        };
+        if (ins.len == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s decoded a zero-length instruction at 0x%016llx "
+                     "before the mid-function target 0x%016llx", m->mod->name,
+                     bname, best->value + pos, vaddr);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        pos += (u64)ins.len;
+        if (pos > want) {
+            /* Prefix-skipped boundary, jcc only (see the policy above): the
+             * spanning instruction opens with a run of legacy prefixes and the
+             * target is the first byte after that run. The bytes from the
+             * target must then decode on their own to the symbol end. */
+            if (allow_prefix_skip && lf_prefix_run(code, off + at, off + want)) {
+                try lf_vet_prefix_skip(m, best, code, off, want);
+                *size = best_end - vaddr;
+                return best;
+            }
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, off + want);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: direct branch target 0x%016llx is inside %s "
+                     "(+0x%llx) but is not an instruction boundary [%s]",
+                     m->mod->name, vaddr, bname, want, bytes);
+            return err(x64.machine.TARGET, lf_msg);
+        }
+    }
+    *size = best_end - vaddr;
+    return best;
+}
+
+/* ---- zero-sized function entries -----------------------------------------
+ *
+ * Two kinds of real function entries carry st_size 0 and must still be
+ * seeded:
+ *
+ *   - the crt objects put _init and _fini in their own sections and record
+ *     st_size 0 for both. They are reached by a tail jump from `call_fini`, but
+ *     taking the size from the symbol would say "zero bytes". The `.init`/
+ *     `.fini` rule stays deliberately narrow: `lf_bound_zero_entry` walks the
+ *     section bytes from st_value and stops at the first architectural
+ *     terminator (ret/ret imm/hlt). If the bytes run into the section bound
+ *     without a terminator, or an unconditional jump makes the linear end
+ *     meaningless, the lift is a hard error: a size the model cannot verify is
+ *     never invented.
+ *
+ *   - a normal compiler emits local stubs like glibc's `frame_dummy`,
+ *     `register_tm_clones` and `deregister_tm_clones` as STT_FUNC with st_size
+ *     0 inside `.text`. Their real extent is the bytes up to the next STT_FUNC
+ *     symbol in the same section (or the section end), decoded from st_value.
+ *     The body may end in `ret`, `ret imm`, `hlt`, or an unconditional direct
+ *     or indirect `jmp`; a tail `jmp` ends the function immediately after the
+ *     jump and its target is seeded by the ordinary branch-target path. A
+ *     conditional branch that targets bytes after such a tail jump (the
+ *     `jne` around a `jmp *%rax` exit block glibc emits) is still part of the
+ *     same function, so the linear walk keeps going until every in-function
+ *     branch target has been covered. An undecodable byte, a branch target
+ *     that is not an instruction boundary, a decode that leaves the bound, or
+ *     no terminator at all is a hard error naming the symbol, its address and
+ *     its section -- never a guessed size.
+ *
+ * Everything else keeps the sized-function contract of docs/semantics.md 1. */
+static bool lf_crt_entry_section(Section *sec)
+{
+    return sec != 0 && sec->name != 0
+        && (strcmp(sec->name, ".init") == 0 || strcmp(sec->name, ".fini") == 0);
+}
+
+static Section *lf_sym_section(Elf *e, Symbol *s)
+{
+    if (s == 0 || e == 0 || s->shndx >= e->nsec)
+        return 0;
+    return &e->secs[s->shndx];
+}
+
+/* End of `sec` as a bound for linear decoding: the section's own end, clamped
+ * to the start of any allocated section that begins inside it. The clamp is
+ * defensive -- well-formed ELF sections do not overlap -- but it keeps a
+ * zero-sized symbol from decoding into neighbouring section data if a
+ * malformed image ever made one. */
+static u64 lf_section_end(Elf *e, Section *sec)
+{
+    u64 end = sec->addr + sec->size;
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *c = &e->secs[i];
+        if (c != sec && (c->flags & (u64)SHF_ALLOC) != 0 && c->size != 0
+            && c->addr > sec->addr && c->addr < end)
+            end = c->addr;
+        i++;
+    }
+    return end;
+}
+
+static void!error lf_bound_zero_entry(LiftMod *m, Symbol *s, Section *sec, u64 *size)
+{
+    Elf *e = m->elf;
+    const char *sym = s->name == 0 ? "<unnamed>" : s->name;
+    if (!x64.elf.has_bytes(e, sec)) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: zero-sized %s is in %s, which has no bytes", m->mod->name, sym,
+                 sec->name);
+        return err(x64.machine.FUNC_RANGE, lf_msg);
+    }
+    u64 end = lf_section_end(e, sec);
+    if (s->value < sec->addr || s->value >= end) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: zero-sized %s starts outside its section %s", m->mod->name, sym,
+                 sec->name);
+        return err(x64.machine.FUNC_RANGE, lf_msg);
+    }
+    u8[:] code = x64.elf.bytes_of(e, sec);
+    u64 off = s->value - sec->addr;
+    u64 pos = 0;
+    while (off + pos < end - sec->addr) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, s->value + pos, &ins) catch ex {
+            snprintf(lf_msg, sizeof(lf_msg), "%s: zero-sized %s in %s: %s",
+                     m->mod->name, sym, sec->name,
+                     ex.msg == 0 ? "decode failed" : ex.msg);
+            return err(ex.id, lf_msg);
+        };
+        if (ins.len == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: zero-sized %s in %s decoded a zero-length instruction",
+                     m->mod->name, sym, sec->name);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        pos += (u64)ins.len;
+        if (ins.mnem == M_RET || ins.mnem == M_RET_IMM || ins.mnem == M_HLT) {
+            *size = pos;
+            return 0;
+        }
+        if (ins.mnem == M_JMP || ins.mnem == M_JMP_IND) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: zero-sized %s in %s jumps away at 0x%016llx before "
+                     "ret/hlt; its end cannot be verified",
+                     m->mod->name, sym, sec->name, ins.addr);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+    }
+    snprintf(lf_msg, sizeof(lf_msg),
+             "%s: zero-sized %s in %s has no ret/hlt before the section bound "
+             "0x%016llx; refusing to guess its size",
+             m->mod->name, sym, sec->name, end);
+    return err(x64.machine.FUNC_RANGE, lf_msg);
+}
+
+/* The end of a zero-sized STT_FUNC in an ordinary executable section: the next
+ * STT_FUNC symbol with a larger st_value in the same section, or the section
+ * end when there is none. Aliases at the same value are not a bound; a symbol
+ * outside its own section is malformed and ignored rather than used to shrink
+ * the range. `lf_section_end` keeps an overlapping alloc section from leaking
+ * into the decode. */
+static u64 lf_zero_func_bound(Elf *e, Symbol *s, Section *sec)
+{
+    u64 end = lf_section_end(e, sec);
+    u64 next = 0;
+    u32 i = 0;
+    while (i < e->nsym) {
+        Symbol *c = &e->syms[i];
+        i++;
+        if (c->type != (u8)LF_STT_FUNC || c->shndx != s->shndx)
+            continue;
+        if (c->value <= s->value)
+            continue;
+        if (c->value < sec->addr || c->value - sec->addr >= sec->size)
+            continue;
+        if (next == 0 || c->value < next)
+            next = c->value;
+    }
+    if (next != 0 && next < end)
+        end = next;
+    return end;
+}
+
+/* Bound and linearly decode one zero-sized STT_FUNC that is not in .init/.fini.
+ * The function ends at the first architectural terminator that dominates every
+ * direct branch target already seen. A conditional branch may jump over a tail
+ * `jmp` to a shared return block (glibc's register_tm_clones emits exactly
+ * that), so `need` records the furthest in-function target that still has to be
+ * discovered; the walk may pass a ret/jmp whose end has not reached it yet.
+ * `jmp` to an address outside [st_value, bound) is a tail jump: it ends the
+ * function, and the ordinary branch-target path seeds its destination. */
+static void!error lf_bound_zero_text_entry(LiftMod *m, Symbol *s, Section *sec,
+                                           u64 *size)
+{
+    Elf *e = m->elf;
+    const char *sym = s->name == 0 ? "<unnamed>" : s->name;
+    if (!x64.elf.has_bytes(e, sec)) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: zero-sized %s at 0x%016llx is in %s, which has no bytes",
+                 m->mod->name, sym, s->value, sec->name);
+        return err(x64.machine.FUNC_RANGE, lf_msg);
+    }
+    u64 end = lf_zero_func_bound(e, s, sec);
+    if (s->value < sec->addr || s->value >= end) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: zero-sized %s at 0x%016llx starts outside %s or its "
+                 "symbol bound 0x%016llx", m->mod->name, sym, s->value,
+                 sec->name, end);
+        return err(x64.machine.FUNC_RANGE, lf_msg);
+    }
+    u8[:] code = x64.elf.bytes_of(e, sec);
+    u64 off = s->value - sec->addr;
+    u64 limit = end - sec->addr;
+    u64 pos = 0;
+    u64 need = 0;
+    while (pos < limit) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, s->value + pos, &ins) catch ex {
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: zero-sized %s at 0x%016llx in %s does not decode at "
+                     "0x%016llx [%s]: %s", m->mod->name, sym, s->value,
+                     sec->name, s->value + pos, bytes,
+                     ex.msg == 0 ? "decode failed" : ex.msg);
+            return err(ex.id, lf_msg);
+        };
+        if (ins.len == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: zero-sized %s at 0x%016llx in %s decoded a "
+                     "zero-length instruction", m->mod->name, sym, s->value,
+                     sec->name);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        u64 nextpos = pos + (u64)ins.len;
+        if (nextpos > limit) {
+            char bytes[32] = {0};
+            lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: zero-sized %s at 0x%016llx in %s runs past its "
+                     "symbol bound 0x%016llx [%s]", m->mod->name, sym, s->value,
+                     sec->name, end, bytes);
+            return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        if (need > pos && need < nextpos) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: zero-sized %s at 0x%016llx in %s: direct branch "
+                     "target 0x%016llx is not an instruction boundary",
+                     m->mod->name, sym, s->value, sec->name, s->value + need);
+            return err(x64.machine.TARGET, lf_msg);
+        }
+        bool term = 0;
+        if (ins.mnem == M_RET || ins.mnem == M_RET_IMM || ins.mnem == M_HLT) {
+            term = 1;
+        } else if (ins.mnem == M_JMP) {
+            u64 target = (u64)ins.dst.disp;
+            if (target >= s->value && target < end) {
+                u64 toff = target - s->value;
+                if (toff > need)
+                    need = toff;
+            } else {
+                term = 1;
+            }
+        } else if (ins.mnem == M_JMP_IND) {
+            term = 1;
+        } else if (ins.mnem == M_JCC || ins.mnem == M_JRCXZ) {
+            u64 target = (u64)ins.dst.disp;
+            if (target >= s->value && target < end) {
+                u64 toff = target - s->value;
+                if (toff > need)
+                    need = toff;
+            }
+        }
+        pos = nextpos;
+        if (term && pos > need) {
+            *size = pos;
+            return 0;
+        }
+    }
+    snprintf(lf_msg, sizeof(lf_msg),
+             "%s: zero-sized %s at 0x%016llx in %s has no ret/hlt/jmp "
+             "terminator before its bound 0x%016llx; refusing to guess its size",
+             m->mod->name, sym, s->value, sec->name, end);
+    return err(x64.machine.FUNC_RANGE, lf_msg);
+}
+
+/* The function entry at absolute `abs` and the size to lift: a sized STT_FUNC
+ * in .text as before, the narrow zero-sized .init/.fini case, or a zero-sized
+ * STT_FUNC body in any other executable section bounded by its next function
+ * symbol. Zero-sized data symbols and symbols in non-executable sections still
+ * have no entry. */
+static Symbol!error *lf_entry_at(LiftMod *m, u64 abs, u64 *size)
+{
+    Symbol *s = lf_sized_func(m, abs);
+    if (s != 0) {
+        *size = s->size;
+        return s;
+    }
+    if (!lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
+    s = x64.elf.find_func(m->elf, vaddr);
+    if (s == 0 || s->size != 0 || s->shndx == (u16)LF_SHN_UNDEF)
+        return 0;
+    Section *sec = lf_sym_section(m->elf, s);
+    if (lf_crt_entry_section(sec)) {
+        try lf_bound_zero_entry(m, s, sec, size);
+        return s;
+    }
+    if (sec == 0 || (sec->flags & (u64)SHF_EXEC) == 0)
+        return 0;
+    try lf_bound_zero_text_entry(m, s, sec, size);
+    return s;
+}
+
+/* Symbol visibility lives in byte 5 of the 24-byte Elf64_Sym entry; the raw
+ * dynamic table is the only place the parser keeps it (link.c6 has the same
+ * reader, but that one is static there). */
+static u8 lf_vis(Elf *e, u32 idx)
+{
+    if (e == 0 || e->raw == 0 || e->dyn.symtab == 0)
+        return (u8)LF_STV_DEFAULT;
+    u64 va = e->dyn.symtab + (u64)idx * 24;
+    u64 off = x64.elf.vaddr_to_file(e, va, 24) catch ex {
+        return (u8)LF_STV_DEFAULT;
+    };
+    return (u8)((e->raw[off + 5] >> 4) & 0x3);
+}
+
+static bool lf_reloc_abs(LiftMod *m, Reloc *r, u64 *out)
+{
+    Elf *e = m->elf;
+    if (e->image_size == 0)
+        return 0;
+    if (r->offset < e->image_base || r->offset - e->image_base >= e->image_size)
+        return 0;
+    *out = m->mod->base + (r->offset - e->image_base);
+    return 1;
+}
+
+static bool lf_in_exec(LiftMod *m, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < m->elf->nseg) {
+        Segment *s = &m->elf->segs[i];
+        if (s->type == (u32)x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+            && s->memsz != 0 && vaddr >= s->vaddr
+            && vaddr - s->vaddr < s->memsz)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* Relocation symbol that stays undefined but names a runtime service. */
+static void!error lf_runtime_sym(Prog *p, LiftMod *m, Reloc *r, u32 *rt)
+{
+    *rt = 4;
+    Symbol *s = x64.elf.dynsym_at(m->elf, r->sym);
+    if (s == 0 || s->name == 0 || s->shndx != (u16)LF_SHN_UNDEF)
+        return 0;
+    u32 idx = lf_rt_index(s->name);
+    if (idx >= 4)
+        return 0;
+    SymbolView v = {0};
+    bool found = try x64.link.find_global(p->lk, s->name, &v);
+    if (found)
+        return 0;
+    *rt = idx;
+    return 0;
+}
+
+/* ---- reachable-set discovery --------------------------------------------- */
+
+/* Initial capacity of one module's lifted-function table: the number of
+ * STT_FUNC symbols its symbol table carries. Every symbol-named function enters
+ * the table through lf_seed_symbol/lf_seed_at -> x64.elf.find_func(), which only
+ * returns a STT_FUNC symbol, and lf_add_func_sized de-duplicates by address, so
+ * a reachable set made only of symbol entries fits exactly.
+ *
+ * Mid-function entries (lf_entry_inside) are extra functions inside those
+ * symbols, so the table may grow past this initial value; lf_grow_funcs doubles
+ * it on demand. MAX_FUNCS stays the documented hard bound and is checked here,
+ * before anything is allocated, so an oversized symbol table is still a hard
+ * error instead of an unbounded allocation. */
+static void!error lf_func_cap(Elf *e, u32 *out)
+{
+    u64 n = 0;
+    u32 i = 0;
+    while (i < e->nsym) {
+        if (e->syms[i].type == (u8)LF_STT_FUNC)
+            n++;
+        i++;
+    }
+    if (n > (u64)MAX_FUNCS)
+        return err(x64.machine.TOO_MANY,
+                   diag.at_addr("more STT_FUNC symbols than MAX_FUNCS in one module", n));
+    /* A module with no STT_FUNC symbol can never seed a symbol entry (find_func
+     * scans the same table); one slot keeps realloc() away from a zero-byte
+     * request and makes the first growth deterministic. */
+    *out = n == 0 ? 1 : (u32)n;
+    return 0;
+}
+
+/* Capacity of the per-function decode arrays: the largest function the lift
+ * can decode, in bytes. lf_decode_function walks [addr, addr+size) linearly and
+ * every x86-64 instruction is at least one byte, so the resulting instruction
+ * count can never exceed the byte size. Sizing the arrays from the input is
+ * what lets a 34 KiB function (6,165 instructions in the 7.6 MiB static
+ * binary) lift without a fixed 4096-instruction wall; MAX_INSNS stays the
+ * documented hard bound and is checked here, before allocation.
+ *
+ * A zero-sized .init/.fini entry is bounded at seeding time (see
+ * lf_bound_zero_entry), and its decoded size is at most its section's size, so
+ * the section size is the upper bound to size the arrays with. A zero-sized
+ * .text entry is bounded by its next STT_FUNC symbol (see
+ * lf_zero_func_bound), which is the same end the decoder will stop at. Without
+ * this, a binary whose largest sized function is smaller than its crt sections
+ * or its zero-sized stub could size the arrays below what the decode needs. */
+static void!error lf_insn_cap(Linker *lk, u32 *out)
+{
+    u64 max = 0;
+    u32 i = 0;
+    while (i < lk->nmod) {
+        Elf *e = lk->mods[i].elf;
+        u32 k = 0;
+        while (k < e->nsym) {
+            Symbol *s = &e->syms[k];
+            if (s->type == (u8)LF_STT_FUNC) {
+                u64 n = s->size;
+                if (n == 0) {
+                    Section *sec = lf_sym_section(e, s);
+                    if (lf_crt_entry_section(sec)) {
+                        n = sec->size;
+                    } else if (sec != 0 && (sec->flags & (u64)SHF_EXEC) != 0) {
+                        u64 end = lf_zero_func_bound(e, s, sec);
+                        if (end > s->value)
+                            n = end - s->value;
+                    }
+                }
+                if (n > max)
+                    max = n;
+            }
+            k++;
+        }
+        i++;
+    }
+    if (max > (u64)MAX_INSNS)
+        return err(x64.machine.TOO_MANY,
+                   diag.at_addr("a function needs more bytes than MAX_INSNS", max));
+    *out = max == 0 ? 1 : (u32)max;
+    return 0;
+}
+
+/* Grow one module's lifted-function table. The table starts at the module's
+ * STT_FUNC count (the reachable set without mid-function entries) and doubles
+ * until MAX_FUNCS, because mid-function entries are extra functions inside a
+ * symbol and can outnumber the symbol table (a hot/cold or ICF-heavy image
+ * routinely branches into many shared suffixes). Growing one module's own
+ * allocation keeps the memory cost proportional to what is actually lifted
+ * instead of reserving MODULE_MAX * MAX_FUNCS * sizeof(Func). */
+static void!error lf_grow_funcs(LiftMod *m)
+{
+    u32 cap = 0;
+    if (m->cap == 0)
+        try lf_func_cap(m->elf, &cap);
+    else if (m->cap > (u32)MAX_FUNCS / 2)
+        cap = (u32)MAX_FUNCS;
+    else
+        cap = m->cap * 2;
+    if (cap <= m->cap)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("a module needs more lifted functions than MAX_FUNCS"));
+    Func *grown = realloc(m->funcs, (usize)cap * sizeof(Func));
+    if (grown == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the lifted-function table"));
+    m->funcs = grown;
+    m->cap = cap;
+    return 0;
+}
+
+/* Seed one function with an explicit size. The size is the symbol's st_size
+ * for the normal path and the decoded end for a zero-sized .init/.fini entry;
+ * a mid-function entry passes the suffix length computed by lf_entry_inside.
+ * Either way it is what lf_decode_function walks. */
+static void!error lf_add_func_sized(Prog *p, LiftMod *m, Symbol *s, u64 abs, u64 size)
+{
+    u32 i = 0;
+    while (i < m->nfunc) {
+        if (m->funcs[i].addr == abs)
+            return 0;
+        i++;
+    }
+    if (m->nfunc >= m->cap)
+        try lf_grow_funcs(m);
+    if (p->total_funcs >= (u32)LF_MAX_FUNCS_TOTAL)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more lifted functions than LF_MAX_FUNCS_TOTAL"));
+    Func *f = &m->funcs[m->nfunc];
+    f->addr = abs;
+    f->size = size;
+    f->mod = m->id;
+    f->skip = 0;
+    f->cand = 0;
+    x64.machine.sanitize(f->name, s->name, MAX_NAME);
+    m->nfunc++;
+    p->total_funcs++;
+    return 0;
+}
+
+static void!error lf_add_func(Prog *p, LiftMod *m, Symbol *s, u64 abs)
+{
+    try lf_add_func_sized(p, m, s, abs, s->size);
+    return 0;
+}
+
+/* Record one block-level entry: a basic-block leader of a lifted function.
+ * An indirect branch may name any block of a lifted function, not just its
+ * symbol entry (compiler switch tables point inside the containing function),
+ * so every leader becomes a dispatcher case that calls the function with the
+ * leader in %st.rip; the function's entry block switches on it and resumes at
+ * that guest label (lf_emit_function). The function's own start is skipped
+ * because the function-entry case already covers it. Called from the same
+ * pre-scan that decodes every reachable function, so no extra decode is
+ * needed; lf_build_dispatch merges this raw list into p->disp. */
+static void!error lf_record_block_case(Prog *p, LiftMod *m, Func *f, u64 addr)
+{
+    if (addr == f->addr)
+        return 0;
+    if (p->nblocks >= (u32)LF_MAX_BLOCK_ENTRIES)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more block-level entries than LF_MAX_BLOCK_ENTRIES"));
+    if (p->nblocks >= p->capblocks) {
+        u32 cap = p->capblocks == 0 ? 256 : p->capblocks;
+        if (cap > (u32)LF_MAX_BLOCK_ENTRIES / 2)
+            cap = (u32)LF_MAX_BLOCK_ENTRIES;
+        else
+            cap = cap * 2;
+        BlockCase *grown = realloc(p->blocks, (usize)cap * sizeof(BlockCase));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the block-level dispatcher entries"));
+        p->blocks = grown;
+        p->capblocks = cap;
+    }
+    BlockCase *c = &p->blocks[p->nblocks];
+    c->addr = addr;
+    c->fn_addr = f->addr;
+    c->mod = m->id;
+    p->nblocks++;
+    return 0;
+}
+
+/* The per-module function tables are owned by x64.lift and grow during
+ * discovery, so lift_program frees them at the end through this helper: a
+ * `defer free(m->funcs)` would capture the pointer before the first growth and
+ * leave the final allocation behind (and free NULL on the empty path). */
+static void lf_free_func_tables(Prog *p)
+{
+    u32 i = 0;
+    while (i < p->nmod) {
+        free(p->mods[i].funcs);
+        p->mods[i].funcs = 0;
+        i++;
+    }
+}
+
+static void!error lf_seed_symbol(Prog *p, LiftMod *m, Symbol *s)
+{
+    u64 abs = lf_abs(m, s->value);
+    try lf_add_func(p, m, s, abs);
+    /* An export is a hard entry: if an earlier optional seed already put the
+     * same address in the table, clear that candidate mark. */
+    Func *f = lf_func_in(p, m->id, abs);
+    if (f != 0)
+        f->cand = 0;
+    return 0;
+}
+
+/* Seed one absolute address that a constructor/destructor entry names. */
+static void!error lf_seed_abs(Prog *p, u64 abs, const char *what)
+{
+    LiftMod *m = lf_module_of(p, abs);
+    /* Already seeded (for example as an exported entry): nothing to look up,
+     * but an init/fini target is a hard edge and must not remain optional. */
+    if (m != 0) {
+        Func *known = lf_func_in(p, m->id, abs);
+        if (known != 0) {
+            known->cand = 0;
+            return 0;
+        }
+    }
+    Symbol *s = 0;
+    u64 size = 0;
+    if (m != 0)
+        s = try lf_entry_at(m, abs, &size);
+    if (s == 0) {
+        if (m == 0)
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s 0x%016llx is outside every module image", what, abs);
+        else
+            snprintf(lf_msg, sizeof(lf_msg), "%s: %s 0x%016llx is not a lifted function",
+                     m->mod->name, what, abs);
+        return err(x64.machine.PROGRAM, lf_msg);
+    }
+    try lf_add_func_sized(p, m, s, abs, size);
+    return 0;
+}
+
+/* ---- address-taken function references -----------------------------------
+ *
+ * Discovery follows direct branches and init/fini entries. A function whose
+ * address is only materialised into a register (the shape a static crt uses
+ * for `mov $main,%rdi` before __libc_start_main calls it, or a callback
+ * passed to pthread_once) has no such edge and would stay out of the
+ * dispatcher (a reason-4 trap on its first call). The reachable walk therefore
+ * looks at every decoded instruction of every reachable function for an
+ * address materialisation:
+ *   - REX.W C7 /0 (`mov r64, imm32`, the imm32 sign-extended), B8+rd without
+ *     REX.W (`mov r32, imm32`, zero-extended by the 32-bit register write),
+ *     REX.W B8+rd (`movabs r64, imm64`), or a RIP-relative LEA with a 64-bit
+ *     destination (the PIE spelling of the same C source);
+ *   - the value must be the exact start of a sized STT_FUNC whose whole
+ *     extent lies in an executable section of the module that owns it. Data
+ *     symbols, mid-symbol addresses, PLT stubs, arithmetic results and
+ *     unresolved weak symbols are never guessed.
+ * Seeding is idempotent through lf_add_func_sized's address de-duplication,
+ * and the discovery worklist rescans any function seeded here before
+ * lf_finish_funcs/lf_build_dispatch finalise the dispatcher. */
+static Symbol *lf_code_func_at(LiftMod *m, u64 abs)
+{
+    if (!lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
+    /* Cheap section test first: most absolute immediates name data or lie
+     * outside the image, and find_func() is a linear symbol-table scan. */
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0 || lf_plt_section(m, vaddr) != 0)
+        return 0;
+    Symbol *s = x64.elf.find_func(m->elf, vaddr);
+    if (s == 0 || s->size == 0 || s->shndx == (u16)LF_SHN_UNDEF)
+        return 0;
+    if (s->value < sec->addr || s->size > sec->size - (s->value - sec->addr))
+        return 0;
+    return s;
+}
+
+/* Seed the exact sized STT_FUNC named by one materialised code address. Not a
+ * function start (data, PLT, mid-symbol, outside every module) is ignored:
+ * this pass only adds reachable entries, it never reinterprets a reference.
+ *
+ * A function that enters the reachable set *only* through a materialised
+ * address is an optional implementation: the instruction that names it is a
+ * function-pointer value, not a direct call. Mark that fresh seed `cand` so
+ * the existing CPU-feature skip rule can leave it out (a runtime CPU probe
+ * may well choose a different variant). A function already seeded through a
+ * direct call, export, init/fini entry or IFUNC remains non-candidate unless
+ * one of those paths marked it; a direct call target that is not a candidate
+ * stays a hard error when its own bytes cannot lift. */
+static void!error lf_seed_code_ref(Prog *p, u64 abs)
+{
+    LiftMod *m = lf_module_of(p, abs);
+    if (m == 0)
+        return 0;
+    Symbol *s = lf_code_func_at(m, abs);
+    if (s == 0)
+        return 0;
+    bool fresh = lf_func_in(p, m->id, abs) == 0;
+    try lf_add_func_sized(p, m, s, abs, s->size);
+    if (fresh) {
+        Func *f = lf_func_in(p, m->id, abs);
+        if (f != 0)
+            f->cand = 1;
+    }
+    return 0;
+}
+
+/* ---- data/vtable function pointers ---------------------------------------
+ *
+ * A vtable or callback table holds a function address in allocated data and
+ * no instruction ever names it. The branch walk cannot see it and the
+ * address-materialisation pass rejects data targets, so without this scan the
+ * callback is not in the dispatcher and the first indirect call through the
+ * table traps reason 4. Scan the allocated non-executable data sections for
+ * aligned 8-byte words that are exactly the virtual address of a sized
+ * STT_FUNC entry lying wholly in an executable section of the same module.
+ *
+ * Only ET_EXEC is scanned: a dynamic image's pointer slots are relocation
+ * addends, not runtime values, and reading the raw file would guess. A word
+ * that is not exactly a function entry (a data symbol, a mid-symbol address,
+ * an unmapped value) is ignored -- never rounded, never typed as code. The
+ * section size is bounded by LF_MAX_DATA_SCAN; the seed count is bounded by
+ * LF_MAX_FUNCS_TOTAL inside lf_add_func_sized, and address de-duplication
+ * makes repeated words and repeated scans harmless. */
+static bool lf_data_pointer_section(Section *s)
+{
+    if (s == 0 || s->name == 0)
+        return 0;
+    /* .data, .data.rel.ro and their .local variants hold writable-once or
+     * relocated pointer tables; .got and .got.plt are pointer arrays too.
+     * Exclude .rodata: it is mostly strings/constants, and nothing in the
+     * supported shape needs read-only data scanned. */
+    if (strncmp(s->name, ".data", 5) == 0)
+        return 1;
+    if (strncmp(s->name, ".got", 4) == 0)
+        return 1;
+    return 0;
+}
+
+static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
+{
+    Elf *e = m->elf;
+    if (e->type != (u16)LF_ET_EXEC)
+        return 0;
+    u32 si = 0;
+    while (si < e->nsec) {
+        Section *sec = &e->secs[si];
+        si++;
+        if ((sec->flags & (u64)SHF_ALLOC) == 0)
+            continue;
+        if ((sec->flags & (u64)SHF_EXEC) != 0)
+            continue;
+        if (!lf_data_pointer_section(sec))
+            continue;
+        if (sec->size > (u64)LF_MAX_DATA_SCAN)
+            continue;
+        u8[:] code = x64.elf.bytes_of(e, sec);
+        if (code.len == 0)
+            continue;
+        u64 words = (u64)code.len / 8;
+        u64 wi = 0;
+        while (wi < words) {
+            u64 val = 0;
+            u32 b = 0;
+            while (b < 8) {
+                val |= ((u64)code[wi * 8 + (u64)b]) << (u32)(8 * b);
+                b++;
+            }
+            if (val >= e->image_base && val - e->image_base < e->image_size) {
+                u64 abs = lf_abs(m, val);
+                Symbol *s = lf_code_func_at(m, abs);
+                if (s != 0)
+                    try lf_add_func_sized(p, m, s, abs, s->size);
+            }
+            wi++;
+        }
+    }
+    return 0;
+}
+
+/* ---- startup references ---------------------------------------------------
+ *
+ * The ELF entry function is the oldest user of the rule above: a non-PIE crt's
+ * `_start` loads `main` with `mov $main,%rdi` and passes the pointer to
+ * __libc_start_main, which calls it later. The dedicated pre-walk below keeps
+ * that startup edge even before the entry function is decoded by the normal
+ * reachable walk. Its bounds are the same as lf_code_func_at's, checked only
+ * against the main module for this one entry.
+ *
+ * The decode stops at the first byte it cannot decode. `_start` is lifted by
+ * the reachable walk and raises the authoritative diagnostic for its own
+ * bytes, so this optional pass adds no error of its own. Seeding is idempotent
+ * through lf_add_func_sized's address de-duplication. */
+static Symbol *lf_startup_func(LiftMod *m, u64 abs)
+{
+    return lf_code_func_at(m, abs);
+}
+
+/* The absolute address one decoded instruction loads into a GPR, if any.
+ * `ins->src.imm` is already sign-extended to the operand width by the decoder,
+ * so a 64-bit destination carries the architectural value of both C7 /0
+ * (imm32 sign-extended) and B8+rd (imm64); a 32-bit destination is masked to
+ * reproduce the zero-extension of a 32-bit register write. */
+static bool lf_startup_addr(Insn *ins, u64 *out)
+{
+    if (ins->mnem == M_LEA) {
+        if (ins->dst.kind != (u8)K_REG || ins->dst.file != 0
+            || ins->dst.size != 8 || ins->addr32)
+            return 0;
+        if (ins->src.kind != (u8)K_MEM || !ins->src.rip)
+            return 0;
+        *out = ins->addr + (u64)ins->len + (u64)ins->src.disp;
+        return 1;
+    }
+    if (ins->mnem != M_MOV || ins->dst.kind != (u8)K_REG
+        || ins->dst.file != 0 || ins->src.kind != (u8)K_IMM)
+        return 0;
+    if (ins->dst.size == 8)
+        *out = ins->src.imm;
+    else if (ins->dst.size == 4)
+        *out = ins->src.imm & (u64)0xffffffffu;
+    else
+        return 0;
+    return 1;
+}
+
+static void!error lf_seed_startup_refs(Prog *p)
+{
+    if (p->nmod == 0)
+        return 0;
+    LiftMod *m = &p->mods[0];
+    u64 entry = m->elf->entry;
+    if (entry == 0)
+        return 0;
+    u64 abs = lf_abs(m, entry);
+    Symbol *es = lf_startup_func(m, abs);
+    if (es == 0)
+        return 0;
+    Section *sec = lf_exec_section_at(m, entry);
+    if (sec == 0)
+        return 0;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 off = entry - sec->addr;
+    if (es->size > sec->size - off || off + es->size > code.len)
+        return 0;
+    u64 pos = 0;
+    while (pos < es->size) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, abs + pos, &ins) catch ex {
+            return 0;
+        };
+        u64 target = 0;
+        if (lf_startup_addr(&ins, &target)) {
+            Symbol *s = lf_startup_func(m, target);
+            if (s != 0)
+                try lf_add_func_sized(p, m, s, target, s->size);
+        }
+        if (ins.len == 0 || (u64)ins.len > es->size - pos)
+            return 0;
+        pos += (u64)ins.len;
+    }
+    /* glibc's static startup registers `call_fini` through __cxa_atexit:
+     * it is a local sized STT_FUNC, not an init/fini-array entry, and its
+     * only reference is the LEA in __libc_start_main. The generic discovery
+     * rule intentionally does not seed arbitrary function-pointer locals, so
+     * name this one documented finalizer. It runs after main returns and
+     * walks .fini_array; without it a successful guest exit would trap at its
+     * first instruction. */
+    Symbol *cf = x64.elf.find_symbol(m->elf, "call_fini");
+    if (cf != 0) {
+        u64 cfa = lf_abs(m, cf->value);
+        Symbol *cs = lf_startup_func(m, cfa);
+        if (cs != 0)
+            try lf_add_func_sized(p, m, cs, cfa, cs->size);
+    }
+    return 0;
+}
+
+/* Cross-module direct branch target: the definition must be a sized function
+ * symbol (or a zero-sized entry lf_entry_at can bound), but it
+ * does not have to be exported (a same-module call seeds it the same way M1's
+ * discover did). A target that is strictly inside a sized symbol at an
+ * instruction boundary is a mid-function entry (lf_entry_inside); it gets its
+ * own decoded function from that address, never the skipped prologue.
+ *
+ * `what` names the branch in the diagnostic ("call target", "tail jump
+ * target", "conditional branch target", "IFUNC resolver") and `eid` is the
+ * error code its caller already uses for a target that cannot be lifted, so a
+ * conditional branch reports x64.machine.TARGET exactly like its other
+ * invalid-target diagnostics. `allow_prefix_skip` is set by the conditional
+ * branch caller only: a jcc may land right after a run of legacy prefixes
+ * (lf_entry_inside / lf_vet_prefix_skip), a call or tail jump may not.
+ * `cand` marks an implementation an IFUNC resolver can return; it is carried
+ * onto a mid-function fragment only when the branch that seeds it comes from
+ * candidate code, so the CPU-feature skip stays a candidate-only rule. */
+static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int eid,
+                             bool allow_prefix_skip, bool cand)
+{
+    LiftMod *m = &p->mods[mod];
+    /* The callee may already be lifted through its affected .symtab symbol
+     * even when the call itself carries no relocation (and a stripped DSO has
+     * no .symtab at all), so the lifted set is the first place to look. */
+    Func *known = lf_func_in(p, mod, abs);
+    if (known != 0) {
+        /* A direct branch is a hard edge even when an earlier address
+         * materialisation seeded the same function as an optional candidate;
+         * only a branch found inside candidate code may keep the candidate
+         * mark. */
+        known->cand = cand ? 1 : 0;
+        return 0;
+    }
+    u64 size = 0;
+    Symbol *s = try lf_entry_at(m, abs, &size);
+    if (s == 0)
+        s = try lf_entry_inside(m, abs, &size, allow_prefix_skip);
+    if (s == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s 0x%016llx is not a lifted function entry",
+                 m->mod->name, what, abs);
+        return err(eid, lf_msg);
+    }
+    try lf_add_func_sized(p, m, s, abs, size);
+    known = lf_func_in(p, mod, abs);
+    if (known != 0 && cand)
+        known->cand = 1;
+    return 0;
+}
+
+/* Seeds of m2-design.md 4.6: every defined, default-visibility exported
+ * STT_FUNC with a size, plus every sized .symtab function under --lift-all.
+ * Size-0 exports are not entries, so they are never seeded. */
+static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
+{
+    Elf *e = m->elf;
+    u32 i = 0;
+    while (i < e->ndynsym) {
+        Symbol *s = &e->dynsyms[i];
+        u8 bind = s->bind;
+        bool exported = s->name != 0 && s->type == (u8)LF_STT_FUNC
+                        && s->shndx != (u16)LF_SHN_UNDEF
+                        && (bind == (u8)LF_STB_GLOBAL || bind == (u8)LF_STB_WEAK)
+                        && lf_vis(e, i) == (u8)LF_STV_DEFAULT;
+        if (exported && lf_sym_in_text(m, s))
+            try lf_seed_symbol(p, m, s);
+        i++;
+    }
+    if (!lift_all)
+        return 0;
+    i = 0;
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        if (s->name != 0 && s->type == (u8)LF_STT_FUNC && s->size != 0
+            && s->shndx != (u16)LF_SHN_UNDEF && lf_sym_in_text(m, s))
+            try lf_seed_symbol(p, m, s);
+        i++;
+    }
+    return 0;
+}
+
+/* ---- CPU-feature skips (--lift-all) --------------------------------------
+ *
+ * The decoder is deliberately a subset: it rejects every instruction it does
+ * not model and names the exact bytes. For most of those a whole-program lift
+ * must stop, because silently dropping the instruction would execute something
+ * the guest never wrote. Two families are different: they are CPU-feature
+ * encodings the front end has not implemented yet (not a sign of a corrupt or
+ * mis-bounded function), and a whole-program *survey* can record them and
+ * leave their functions out:
+ *
+ *   - VEX/EVEX: 0xc4, 0xc5 and 0x62. In 64-bit mode those bytes can only be
+ *     the AVX/AVX-512 prefixes (LES/LDS/BOUND are invalid there).
+ *   - the 0f ae group: the SSE/SSE2 fence and extended-state encodings. This
+ *     model implements the three fences (0f ae e8/f0/f8 and the whole mod=3
+ *     /5../7 row), fxsave/fxrstor and ldmxcsr/stmxcsr; the remaining memory
+ *     extended-state forms (/4 xsave, /5 xrstor, /6 xsaveopt) are the XSAVE
+ *     skip. clflush (/7) is a cache opcode and stays a hard error, as do the
+ *     register forms of /0../4. The supported fences are not a skip: a
+ *     function that fails on one is a hard error, because the decoder claims
+ *     that encoding. The group is not one class -- only the genuinely
+ *     unimplemented members are listed here.
+ *   - the 0f c7 group: memory /3 xrstors, /4 xsavec and /5 xsaves are the
+ *     other half of the XSAVE CPU feature. The register forms /6 and /7 are
+ *     rdrand/rdseed and stay hard errors (the fixed CPUID model advertises
+ *     neither), and the unused memory digits are not a CPU-feature class.
+ *     Extended-state save/restore is what uya-agent's startup resolver
+ *     variants use, and its __memmove_sse2_unaligned_erms opens with sfence,
+ *     which is now lifted instead of skipped.
+ *
+ * `--lift-all` is exactly that survey mode: a seeded function that fails to
+ * lift *only* because its first non-decoding instruction is one of those
+ * encodings is recorded (module, symbol, address, bytes), marked skipped, and
+ * left out of the lifted module. Every other lift error keeps its hard,
+ * whole-program meaning, the entry function is never skipped, and a call to a
+ * skipped function becomes the dispatcher's reason-4 trap -- the same answer a
+ * function pointer to a non-lifted implementation already gets. No instruction
+ * is invented and no skipped function is ever executed. */
+
+/* The static name of the encoding the failing opcode bytes open, or NULL.
+ * Only the encodings the decoder rejects as "not implemented CPU feature" are
+ * listed; a random unsupported byte is not one of them. `op` is the offset of
+ * the first opcode byte inside `code`; the ModRM byte is read for the 0f ae
+ * group, because its supported member is selected per row/digit and must never
+ * be turned into a skip. */
+static const char *lf_skip_feature(u8[:] code, u64 op)
+{
+    if (op >= code.len)
+        return 0;
+    u8 b0 = code[op];
+    if (b0 == 0xc4)
+        return "VEX3/AVX";
+    if (b0 == 0xc5)
+        return "VEX2/AVX";
+    if (b0 == 0x62)
+        return "EVEX/AVX-512";
+    if (b0 != 0x0f)
+        return 0;
+    if (op + 1 >= code.len)
+        return 0;
+    u8 b1 = code[op + 1];
+    /* The mandatory-prefix SIMD escape maps exist only for the CPU feature
+     * extensions this front end models a subset of. A 0f 0b (ud2), 0f 05
+     * (syscall) or 0f 31 (rdtsc) never lands here: those decode. */
+    if (b1 == 0xae) {
+        /* The decoder coalesces the whole mod=3 /5../7 fence row into
+         * lfence/mfence/sfence and implements the memory fxsave/fxrstor
+         * (/0,/1) and ldmxcsr/stmxcsr (/2,/3) forms, so a failure there is a
+         * decoder bug or an unsupported prefix/encoding -- keep it a hard
+         * error rather than hiding it behind a CPU-feature skip. The only
+         * unimplemented members are the memory extended-state forms /4 xsave,
+         * /5 xrstor and /6 xsaveopt; /7 is clflush (a cache opcode, not
+         * extended state) and stays a hard error too. */
+        if (op + 2 >= code.len)
+            return 0;
+        u8 modrm = code[op + 2];
+        u8 digit = (u8)((modrm >> 3) & 7);
+        if ((modrm >> 6) != 3 && digit >= 4 && digit <= 6)
+            return "XSAVE";
+        return 0;
+    }
+    if (b1 == 0x38)
+        return "SSSE3/SSE4 0f 38 map";
+    if (b1 == 0xc7) {
+        /* 0f c7 memory /3 xrstors, /4 xsavec and /5 xsaves are the XSAVE
+         * group; the register forms /6 and /7 are rdrand/rdseed and stay
+         * hard errors (the fixed CPUID model advertises neither). */
+        if (op + 2 >= code.len)
+            return 0;
+        u8 modrm = code[op + 2];
+        u8 digit = (u8)((modrm >> 3) & 7);
+        if ((modrm >> 6) != 3 && digit >= 3 && digit <= 5)
+            return "XSAVE";
+        return 0;
+    }
+    if (b1 == 0x3a)
+        return "SSSE3/SSE4 0f 3a map";
+    return 0;
+}
+
+/* Classify one failed function decode. Re-walks the function's bytes exactly
+ * like lf_decode_function and looks at the first instruction that does not
+ * decode: when its error is the decoder's OPCODE error and its opcode bytes
+ * (after any legacy prefixes the decoder does consume, e.g. 0x67) are one of
+ * the CPU-feature encodings above, return that feature's name and fill the
+ * guest address and first bytes of the opcode. Anything else returns NULL,
+ * which keeps the
+ * caller's original hard error authoritative. The walk only runs after a
+ * failure, so a successful lift pays nothing for it. */
+static const char *lf_skip_scan(LiftMod *m, Func *f, u64 *where, u8 *bytes,
+                                u8 *nbytes)
+{
+    *nbytes = 0;
+    if (!lf_has_abs(m, f->addr))
+        return 0;
+    u64 vaddr = m->elf->image_base + (f->addr - m->mod->base);
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0)
+        return 0;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 off = vaddr - sec->addr;
+    if (f->size == 0 || off + f->size > code.len)
+        return 0;
+    u64 pos = 0;
+    while (pos < f->size) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, f->addr + pos, &ins) catch ex {
+            /* Only an unknown opcode can be a CPU-feature encoding; a prefix
+             * error, a truncation or a bad ModRM stays a hard error. */
+            if (ex.id != (int)x64.decode.OPCODE)
+                return 0;
+            u64 op = off + pos;
+            while (op < code.len && lf_legacy_prefix(code[op]))
+                op++;
+            if (op >= code.len)
+                return 0;
+            const char *feat = lf_skip_feature(code, op);
+            if (feat == 0)
+                return 0;
+            *where = f->addr + (op - off);
+            u8 n = 0;
+            while (n < 8 && op + (u64)n < code.len) {
+                bytes[n] = code[op + (u64)n];
+                n++;
+            }
+            *nbytes = n;
+            return feat;
+        };
+        /* A zero-length instruction cannot happen in the decoder; treat it as
+         * "not a CPU-feature skip" rather than looping forever. */
+        if (ins.len == 0)
+            return 0;
+        pos += (u64)ins.len;
+    }
+    return 0;
+}
+
+/* Append one skip row. Bounded by LF_MAX_FUNCS_TOTAL (one row per seeded
+ * function at most), so a malformed image cannot make the report unbounded. */
+static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
+                                 const char *feature, u8 *bytes, u8 nbytes)
+{
+    if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));
+    if (p->nskips >= p->capskips) {
+        u32 cap = p->capskips == 0 ? 16 : p->capskips * 2;
+        if (cap > (u32)LF_MAX_FUNCS_TOTAL)
+            cap = (u32)LF_MAX_FUNCS_TOTAL;
+        SkipFunc *grown = realloc(p->skips, (usize)cap * sizeof(SkipFunc));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the skipped-function report"));
+        p->skips = grown;
+        p->capskips = cap;
+    }
+    SkipFunc *s = &p->skips[p->nskips];
+    s->mod = m->id;
+    s->addr = f->addr;
+    s->feature = feature;
+    s->nbytes = nbytes;
+    u8 i = 0;
+    while (i < nbytes) {
+        s->bytes[i] = bytes[i];
+        i++;
+    }
+    /* The row is reported by symbol, and the symbol name is already sanitized
+     * for the IR (lf_add_func_sized ran the sanitizer); a nameless function
+     * keeps the sub_<addr> shape x64.lift's diagnostic table uses. */
+    if (f->name[0] != 0)
+        snprintf(s->name, sizeof(s->name), "%s", f->name);
+    else
+        snprintf(s->name, sizeof(s->name), "sub_%016llx", (unsigned long long)f->addr);
+    s->where = where;
+    f->skip = 1;
+    p->nskips++;
+    return 0;
+}
+
+/* Deterministic report order: module id, then function address. */
+static int cmp_skip(const void *pa, const void *pb)
+{
+    const SkipFunc *a = (const SkipFunc *)pa;
+    const SkipFunc *b = (const SkipFunc *)pb;
+    if (a->mod < b->mod)
+        return -1;
+    if (a->mod > b->mod)
+        return 1;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    return 0;
+}
+
+static void lf_finish_skips(Prog *p)
+{
+    if (p->nskips > 1)
+        qsort(p->skips, p->nskips, sizeof(SkipFunc), cmp_skip);
+}
+

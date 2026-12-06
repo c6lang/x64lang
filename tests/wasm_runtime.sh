@@ -97,11 +97,45 @@ u64 x64_heap_size = 0x400000ULL;
 u64 x64_mmap_base = 0x5000000ULL;
 u64 x64_mmap_size = 0x1000000ULL;
 
-extern i64 __x64_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6);
+extern i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5,
+                         i64 a6);
 extern void __x64_bad_addr(i64 addr, i64 width);
 extern void __x64_trap(i64 where, i64 reason);
 /* M3 ABI 3: @_start's initial-stack entry point. */
 extern unsigned long long x64_init_stack(void);
+
+/* The lifted module's %x64.state is { [16 x i64], i64, i64, i64, i64 }: gprs,
+ * rip, rflags, fs_base, gs_base. This mock never sets a segment base, so it
+ * only has to hand the runtime a correctly shaped context (20 i64 slots, FS at
+ * 18 and GS at 19). */
+static u64 g_state[20];
+
+/* FS/GS accessors and the non-trapping window probe the real lifted module
+ * exports (src/x64/lift.c6); arch_prctl lives in the runtime and links against
+ * them. */
+i64 x64_state_seg_base(void *st, i64 which)
+{
+    u64 *p = (u64 *)st;
+    return (i64)p[which == 1 ? 18 : 19];
+}
+
+void x64_state_set_seg_base(void *st, i64 which, i64 base)
+{
+    u64 *p = (u64 *)st;
+    p[which == 1 ? 18 : 19] = (u64)base;
+}
+
+i64 x64_probe(i64 addr, i64 width)
+{
+    u64 a = (u64)addr;
+    u64 w = (u64)width;
+    if (w != 0 && w <= GUEST_SIZE) {
+        u64 off = a - GUEST_BASE;
+        if (a >= GUEST_BASE && off <= GUEST_SIZE - w)
+            return 1;
+    }
+    return 0;
+}
 
 /* Same address rule as the lifter: base, size, and no overflow in addr+width. */
 void *x64_addr(i64 addr, i64 width)
@@ -135,7 +169,7 @@ void x64_check_range(i64 addr, i64 len)
 
 static i64 sys(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
 {
-    return __x64_syscall(nr, a1, a2, a3, a4, a5, a6);
+    return __x64_syscall(g_state, nr, a1, a2, a3, a4, a5, a6);
 }
 
 static i64 guest_addr(u64 off)

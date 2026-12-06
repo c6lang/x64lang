@@ -1,0 +1,209 @@
+/* src/x64/decode/incssp.c6 -- part of x64.decode: CET shadow-stack increment
+ * (f3 [REX.W] 0f ae /5). */
+module x64.decode;
+
+/* ---- CET shadow-stack increment (f3 [REX.W] 0f ae /5) -------------------- */
+
+/* incsspd/incsspq: F3 is a mandatory prefix, so `Insn.rep` must be 0 and the
+ * instruction must never be mistaken for a string form. The ModRM byte is the
+ * whole rest of the opcode: reg is the /5 digit, mod must be 3 because the
+ * count is a register, and r/m is the count (REX.B extends it). The count is
+ * recorded as `src` -- the instruction only reads it -- and dst/aux stay
+ * K_NONE. REX.W selects the 64-bit form, REX.R belongs to the digit and is
+ * ignored.
+ *
+ * The literal from the blocker and its neighbours are pinned first:
+ * `f3 48 0f ae e9` is `incsspq %rcx` in _Unwind_Resume, and `e8`/`ef` are the
+ * 32-bit forms that must not inherit the 64-bit width. */
+test "incsspd/incsspq 解出 f3 [REX.W] 0f ae /5：计数是 r/m、rep 清零" {
+    u8 code[39] = {
+        0xf3, 0x0f, 0xae, 0xe8,                  /* incsspd %eax             */
+        0xf3, 0x48, 0x0f, 0xae, 0xe9,            /* incsspq %rcx             */
+        0xf3, 0x0f, 0xae, 0xef,                  /* incsspd %edi             */
+        0xf3, 0x41, 0x0f, 0xae, 0xe8,            /* incsspd %r8d (REX.B)     */
+        0xf3, 0x49, 0x0f, 0xae, 0xe9,            /* incsspq %r9 (REX.W|B)    */
+        0xf3, 0x44, 0x0f, 0xae, 0xe9,            /* incsspd %ecx (REX.R=digit)*/
+        0xf3, 0x48, 0x0f, 0xae, 0xee,            /* incsspq %rsi             */
+        0x67, 0xf3, 0x48, 0x0f, 0xae, 0xe9,      /* 0x67 incsspq %rcx        */
+    };
+    u8[:] view = {code, 39};
+    u8 want_reg[8] = {RAX, RCX, RDI, R8, R9, RCX, RSI, RCX};
+    u8 want_size[8] = {4, 8, 4, 4, 8, 4, 8, 8};
+    u32 want_len[8] = {4, 5, 4, 5, 5, 5, 5, 6};
+    u8 want_a32[8] = {0, 0, 0, 0, 0, 0, 0, 1};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 8) {
+        Insn ins = {0};
+        decode(view, pos, 0x8c8500 + pos, &ins) catch ex {
+            return err(1, "every incssp form must decode");
+        };
+        if (ins.mnem != (int)x64.decode.M_INCSSP)
+            return err(2, "f3 0f ae /5 mod=3 must be M_INCSSP");
+        if (ins.len != want_len[i])
+            return err(3, "the prefixes and the ModRM must be counted");
+        if (ins.rep != 0)
+            return err(4, "the mandatory F3 must not survive as a rep bit");
+        if (ins.src.kind != (int)x64.decode.K_REG || ins.src.size != want_size[i])
+            return err(5, "the count is a GPR at the operand size");
+        if (ins.src.reg != want_reg[i])
+            return err(6, "the count is ModRM.r/m, extended by REX.B only");
+        if (ins.src.file != 0)
+            return err(7, "incssp reads a GPR, never an XMM register");
+        if (ins.dst.kind != (int)x64.decode.K_NONE
+            || ins.aux.kind != (int)x64.decode.K_NONE)
+            return err(8, "incssp has exactly one operand, and it is a source");
+        if (ins.locked != 0)
+            return err(9, "incssp is not a lockable form");
+        if (ins.addr32 != want_a32[i])
+            return err(10, "0x67 is consumed and recorded like any other prefix");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 39)
+        return err(11, "every incssp form must consume its whole encoding");
+}
+
+/* 0x66 in front of the mandatory F3 is still the generic hard error: the
+ * decoder's documented policy is that a rep-prefixed 0x66 form is refused,
+ * never silently reduced to a 16-bit incssp (the instruction has no 16-bit
+ * form; REX.W, not 0x66, selects the width). */
+test "66 与 f3 0f ae /5 组合仍是前缀硬错误" {
+    u8 p66[5] = {0x66, 0xf3, 0x0f, 0xae, 0xe9};
+    u8[:] pv = {p66, 5};
+    if (expect_msg(pv, 0x8c8500, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(1, "66 f3 0f ae /5 must stay the f3 prefix error");
+}
+
+/* /4 is not incsspd. With F3 the same group byte and digit are ptwrite (and
+ * without F3, xsave on memory); aliasing /4 to the 32-bit form is the exact
+ * mistake this arm must not make. Every other digit and every non-register
+ * mod is refused *with its own name* and the consumed bytes, so a decoder
+ * that accepted the whole 0f ae group (or a bare "0f ae with f3") cannot
+ * pass. */
+test "f3 0f ae 的其它 /digit 与访存形式按名字精确拒绝" {
+    /* /0../3, mod=3: the fsgsbase encodings, not CET. */
+    u8 a0[4] = {0xf3, 0x0f, 0xae, 0xc0};
+    u8 a1[4] = {0xf3, 0x0f, 0xae, 0xc8};
+    u8 a2[4] = {0xf3, 0x0f, 0xae, 0xd0};
+    u8 a3[4] = {0xf3, 0x0f, 0xae, 0xd8};
+    /* /0../3 on memory: fxsave/fxrstor/ldmxcsr/stmxcsr carry no F3. */
+    u8 m0[4] = {0xf3, 0x0f, 0xae, 0x00};
+    u8 m2[4] = {0xf3, 0x0f, 0xae, 0x10};
+    /* /4: ptwrite, in both mod forms -- never incsspd. */
+    u8 p3[4] = {0xf3, 0x0f, 0xae, 0xe0};
+    u8 pm[4] = {0xf3, 0x0f, 0xae, 0x20};
+    /* /5 with a memory operand is #UD: the count is a register. */
+    u8 sm[4] = {0xf3, 0x0f, 0xae, 0x29};
+    /* /6 on memory is clrssbsy; mod=3 is not an encoding. */
+    u8 cm[4] = {0xf3, 0x0f, 0xae, 0x31};
+    u8 c3[4] = {0xf3, 0x0f, 0xae, 0xf0};
+    /* /7 is not an encoding in this group. */
+    u8 s3[4] = {0xf3, 0x0f, 0xae, 0xf8};
+    u8[:] v0 = {a0, 4};
+    u8[:] v1 = {a1, 4};
+    u8[:] v2 = {a2, 4};
+    u8[:] v3 = {a3, 4};
+    u8[:] vm0 = {m0, 4};
+    u8[:] vm2 = {m2, 4};
+    u8[:] vp3 = {p3, 4};
+    u8[:] vpm = {pm, 4};
+    u8[:] vsm = {sm, 4};
+    u8[:] vcm = {cm, 4};
+    u8[:] vc3 = {c3, 4};
+    u8[:] vs3 = {s3, 4};
+    if (expect_decode_error(v0, 0x8c8500, (int)x64.decode.PREFIX,
+                            "0x00000000008c8500", "f3 0f ae c0") != 0)
+        return err(1, "f3 0f ae /0 mod=3 must be refused with its bytes");
+    if (expect_msg(v1, 0x8c8500, (int)x64.decode.PREFIX, "/0../3 mod=3") != 0)
+        return err(2, "f3 0f ae /1 mod=3 must name the fsgsbase group");
+    if (expect_msg(v2, 0x8c8500, (int)x64.decode.PREFIX, "/0../3 mod=3") != 0)
+        return err(3, "f3 0f ae /2 mod=3 must name the fsgsbase group");
+    if (expect_msg(v3, 0x8c8500, (int)x64.decode.PREFIX, "/0../3 mod=3") != 0)
+        return err(4, "f3 0f ae /3 mod=3 must name the fsgsbase group");
+    if (expect_msg(vm0, 0x8c8500, (int)x64.decode.PREFIX,
+                   "fxsave/fxrstor/ldmxcsr/stmxcsr") != 0)
+        return err(5, "f3 0f ae /0 memory must name the fxsave family");
+    if (expect_msg(vm2, 0x8c8500, (int)x64.decode.PREFIX,
+                   "fxsave/fxrstor/ldmxcsr/stmxcsr") != 0)
+        return err(6, "f3 0f ae /2 memory must name the mxcsr family");
+    if (expect_msg(vp3, 0x8c8500, (int)x64.decode.PREFIX, "/4 (ptwrite") != 0)
+        return err(7, "f3 0f ae /4 mod=3 is ptwrite, never incsspd");
+    if (expect_msg(vpm, 0x8c8500, (int)x64.decode.PREFIX, "/4 (ptwrite") != 0)
+        return err(8, "f3 0f ae /4 memory is ptwrite, never incsspd");
+    if (expect_msg(vsm, 0x8c8500, (int)x64.decode.PREFIX,
+                   "/5 with a memory operand") != 0)
+        return err(9, "f3 0f ae /5 with mod != 3 is #UD and must be named");
+    if (expect_msg(vcm, 0x8c8500, (int)x64.decode.PREFIX, "/6 (clrssbsy") != 0)
+        return err(10, "f3 0f ae /6 memory is clrssbsy, not incssp");
+    if (expect_msg(vc3, 0x8c8500, (int)x64.decode.PREFIX,
+                   "only /5 mod=3 is incsspd/incsspq") != 0)
+        return err(11, "f3 0f ae /6 mod=3 has no incssp meaning");
+    if (expect_msg(vs3, 0x8c8500, (int)x64.decode.PREFIX,
+                   "only /5 mod=3 is incsspd/incsspq") != 0)
+        return err(12, "f3 0f ae /7 must not be accepted");
+}
+
+/* Without F3 the same ModRM byte is a different instruction: `0f ae e9` is
+ * lfence (0f ae /5, mod=3) -- the fence row this decoder now supports, with
+ * ModRM.r/m ignored -- not incssp. F2 is not a CET prefix at all. A missing
+ * ModRM byte and a REX placed *before* F3 (and so ignored by the
+ * architecture) are pinned too. */
+test "0f ae /5 没有 F3 不是 incssp；f2、截断与 REX 次序都精确处理" {
+    /* f3 is mandatory: without it the same ModRM byte is lfence, never
+     * incsspd (and never a skip). */
+    u8 lf[3] = {0x0f, 0xae, 0xe9};
+    u8[:] lfv = {lf, 3};
+    Insn lins = {0};
+    decode(lfv, 0, 0x8c8500, &lins) catch ex {
+        return err(1, "0f ae e9 must decode as lfence, not incssp");
+    };
+    if (lins.mnem != (int)x64.decode.M_LFENCE || lins.len != 3)
+        return err(2, "0f ae e9 is a three-byte lfence with r/m ignored");
+    if (lins.dst.kind != (int)x64.decode.K_NONE
+        || lins.src.kind != (int)x64.decode.K_NONE)
+        return err(3, "lfence has no decoded operand");
+    /* F2 is a different prefix and keeps the generic f2 error. */
+    u8 f2[5] = {0xf2, 0x48, 0x0f, 0xae, 0xe9};
+    u8[:] f2v = {f2, 5};
+    if (expect_msg(f2v, 0x8c8500, (int)x64.decode.PREFIX,
+                   "unsupported 0xf2 prefix") != 0)
+        return err(2, "f2 48 0f ae /5 must be the f2 prefix error");
+    /* The ModRM byte is required: a truncated encoding cannot be guessed. */
+    u8 tr[4] = {0xf3, 0x48, 0x0f, 0xae};
+    u8[:] trv = {tr, 4};
+    if (expect_msg(trv, 0x8c8500, (int)x64.decode.TRUNCATED, "") != 0)
+        return err(3, "a missing 0f ae ModRM byte must be TRUNCATED");
+
+    /* 48 f3 0f ae e9: the F3 comes after the REX, so the REX is not the last
+     * prefix and hardware ignores it. The form is incsspd %ecx, not incsspq. */
+    u8 order[5] = {0x48, 0xf3, 0x0f, 0xae, 0xe9};
+    u8[:] ov = {order, 5};
+    Insn oins = {0};
+    decode(ov, 0, 0x8c8500, &oins) catch ex {
+        return err(4, "48 f3 0f ae e9 must decode");
+    };
+    if (oins.mnem != (int)x64.decode.M_INCSSP || oins.len != 5)
+        return err(5, "48 f3 0f ae e9 must be a five-byte incssp");
+    if (oins.src.kind != (int)x64.decode.K_REG || oins.src.size != 4
+        || oins.src.reg != RCX)
+        return err(6, "a REX before F3 is ignored: this is incsspd %ecx");
+}
+
+/* LOCK on incssp is #UD: there is no read-modify-write memory operand (the
+ * count is a register and the shadow stack is not memory the guest names).
+ * The generic LOCK validation must reject it with the consumed bytes instead
+ * of annotating the no-op as locked. */
+test "lock 前缀在 incssp 上是硬错误" {
+    u8 code[6] = {0xf0, 0xf3, 0x48, 0x0f, 0xae, 0xe9};
+    u8[:] view = {code, 6};
+    Insn ins = {0};
+    decode(view, 0, 0x8c8500, &ins) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
+            || strstr(ex.msg, "non-lockable") == 0)
+            return err(1, "lock incsspq must be a non-lockable prefix error");
+        return 0;
+    };
+    return err(2, "lock incsspq must not decode");
+}

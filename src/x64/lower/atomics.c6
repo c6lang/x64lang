@@ -1,0 +1,238 @@
+/* src/x64/lower/atomics.c6 -- part of x64.lower: M4 atomics and fences, was src/x64/lower.c6:4811-5026. */
+module x64.lower;
+
+/* ---- M4 atomics and fences ------------------------------------------------ */
+
+/* Number of non-overlapping occurrences of `needle` in `text`. The IR buffer
+ * is plain text, so a substring walk is enough and no regex is needed. */
+static u32 count_of(const char *text, const char *needle)
+{
+    u32 n = 0;
+    const char *p = strstr(text, needle);
+    while (p != 0) {
+        n++;
+        p = strstr(p + 1, needle);
+    }
+    return n;
+}
+
+test "LOCK add 降成唯一的 atomicrmw 且不再二次写内存" {
+    u8 code[9] = {0xf0, 0x48, 0x83, 0x05, 0x34, 0x12, 0x00, 0x00, 0x11};
+    u8[:] view = {code, 9};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "lock addq imm8 must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a locked add must lower");
+    };
+    char *at = strstr(b.p, "= atomicrmw add ptr");
+    bool atomic_ok = at != 0 && strstr(at, ", i64 %t") != 0 && strstr(at, "seq_cst") != 0;
+    u32 natomic = count_of(b.p, "atomicrmw");
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    bool cf_ok = strstr(b.p, "= icmp ult i64") != 0;
+    bool flags_ok = strstr(b.p, "-2246") != 0;   /* CF/OF/PF/ZF/SF all replaced */
+    x64.ir.release(&b);
+    if (!atomic_ok)
+        return err(3, "a locked add must emit seq_cst atomicrmw add on an i64");
+    if (natomic != 1)
+        return err(4, "the RMW must be the only atomic operation emitted");
+    if (!no_store)
+        return err(5, "the atomicrmw must not be followed by a plain store");
+    if (!cf_ok || !flags_ok)
+        return err(6, "the add flags must come from the plain ALU path");
+    return 0;
+}
+
+test "LOCK incb 用 i8 宽度并保留 CF，LOCK decq 走 sub" {
+    u8 code[3] = {0xf0, 0xfe, 0x00};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "lock incb [rax] must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a locked inc must lower");
+    };
+    char *at = strstr(b.p, "= atomicrmw add ptr");
+    bool inc_ok = at != 0 && strstr(at, ", i8 %t") != 0 && strstr(at, "seq_cst") != 0;
+    bool one_ok = strstr(b.p, "= add i8 0, 1") != 0;
+    bool keep_cf = strstr(b.p, "-2245") != 0;   /* CF is inherited, not replaced */
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    if (!inc_ok || !one_ok || !keep_cf || !no_store) {
+        x64.ir.release(&b);
+        return err(3, "lock incb must be one i8 atomicrmw add of 1 keeping CF");
+    }
+    b.len = 0;
+    b.p[0] = 0;
+    u8 dec[8] = {0xf0, 0x48, 0xff, 0x0d, 0x34, 0x12, 0x00, 0x00};
+    u8[:] dec_view = {dec, 8};
+    Insn dins = {0};
+    if (lower_setup(dec_view, &dins, &l, &b) != 0) {
+        x64.ir.release(&b);
+        return err(4, "lock decq must decode into a fresh buffer");
+    };
+    x64.lower.emit_insn(&l, &dins) catch ex {
+        x64.ir.release(&b);
+        return err(5, "a locked dec must lower");
+    };
+    char *dat = strstr(b.p, "= atomicrmw sub ptr");
+    bool dec_ok = dat != 0 && strstr(dat, ", i64 %t") != 0;
+    bool dec_one = strstr(b.p, "= add i64 0, 1") != 0;
+    bool dec_keep_cf = strstr(b.p, "-2245") != 0;
+    bool dec_no_store = strstr(b.p, "store volatile") == 0;
+    x64.ir.release(&b);
+    if (!dec_ok || !dec_one)
+        return err(6, "lock decq must be one i64 atomicrmw sub of 1");
+    if (!dec_keep_cf || !dec_no_store)
+        return err(7, "lock decq must keep CF and skip the plain store");
+    return 0;
+}
+
+test "内存 xchg 是 atomicrmw xchg 且旧值写回寄存器" {
+    u8 code[7] = {0x48, 0x87, 0x05, 0x34, 0x12, 0x00, 0x00};
+    u8[:] view = {code, 7};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "xchgq %rax, disp32(%rip) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a memory xchg must lower");
+    };
+    bool atomic_ok = strstr(b.p, "= atomicrmw xchg ptr") != 0
+                     && strstr(b.p, "seq_cst") != 0;
+    bool no_store = strstr(b.p, "store volatile") == 0;
+    bool reg_write = strstr(b.p, "store i64 %t") != 0;
+    bool no_flags = strstr(b.p, "icmp") == 0;
+    x64.ir.release(&b);
+    if (!atomic_ok)
+        return err(3, "a memory xchg must emit one seq_cst atomicrmw xchg");
+    if (!no_store)
+        return err(4, "the atomicrmw must be the only memory write");
+    if (!reg_write)
+        return err(5, "the old memory value must be stored into the register");
+    if (!no_flags)
+        return err(6, "xchg must not touch any flag");
+    return 0;
+}
+
+test "寄存器 xchg 保持普通交换" {
+    u8 code[3] = {0x48, 0x87, 0xc8};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "xchg rax, rcx must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a register xchg must lower");
+    };
+    bool no_atomic = strstr(b.p, "atomicrmw") == 0;
+    u32 stores = count_of(b.p, "store i64");
+    bool no_fence = strstr(b.p, "fence") == 0;
+    x64.ir.release(&b);
+    if (!no_atomic)
+        return err(3, "a register-register xchg must not become an atomicrmw");
+    if (stores != 2)
+        return err(4, "a register-register xchg must still swap the two slots");
+    if (!no_fence)
+        return err(5, "a register xchg must not emit a fence");
+    return 0;
+}
+
+/* Decode one fence encoding and require the lifter to emit exactly one
+ * `fence seq_cst` line and nothing else. All three fences have the same
+ * lowering: seq_cst is the strongest ordering, so it is a valid (possibly
+ * over-strong) replacement for lfence/sfence, never a weaker one. */
+static int fence_lower_case(u8[:] view)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return 1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    bool fence_ok = strcmp(b.p, "  fence seq_cst\n") == 0;
+    x64.ir.release(&b);
+    if (!fence_ok)
+        return 3;
+    return 0;
+}
+
+test "lfence/mfence/sfence 都降成 fence seq_cst" {
+    u8 lf[3] = {0x0f, 0xae, 0xe8};
+    u8[:] lfv = {lf, 3};
+    if (fence_lower_case(lfv) != 0)
+        return err(1, "lfence must lower to exactly one seq_cst fence line");
+    u8 mf[3] = {0x0f, 0xae, 0xf0};
+    u8[:] mfv = {mf, 3};
+    if (fence_lower_case(mfv) != 0)
+        return err(2, "mfence must lower to exactly one seq_cst fence line");
+    u8 sf[3] = {0x0f, 0xae, 0xf8};
+    u8[:] sfv = {sf, 3};
+    if (fence_lower_case(sfv) != 0)
+        return err(3, "sfence must lower to exactly one seq_cst fence line");
+    return 0;
+}
+
+/* The trap reason is the only channel that separates the guest-visible causes,
+ * so the mapping is pinned per instruction: #UD (ud2/int3) stays 3, and the
+ * privileged hlt gets 5. Reusing 3 for hlt would report SIGILL for a #GP that
+ * Linux delivers as SIGSEGV; lifting it as a nop would silently resume. */
+test "hlt 降成 reason 5 而 ud2 仍是 reason 3" {
+    u8 hcode[1] = {0xf4};
+    u8[:] hview = {hcode, 1};
+    Insn hins = {0};
+    Lifter hl = {0};
+    ir.Buf hb = {0};
+    if (lower_setup(hview, &hins, &hl, &hb) != 0)
+        return err(1, "f4 must decode into a fresh buffer");
+    x64.lower.emit_insn(&hl, &hins) catch ex {
+        x64.ir.release(&hb);
+        return err(2, "hlt must lower");
+    };
+    bool hcall = strstr(hb.p, "call void @__x64_trap(i64 4198400, i64 5)") != 0;
+    bool hdead = strstr(hb.p, "  unreachable\n") != 0;
+    bool hno_nop = strstr(hb.p, "store i64") == 0;
+    x64.ir.release(&hb);
+    if (!hcall)
+        return err(3, "hlt must call @__x64_trap(addr, 5)");
+    if (!hdead)
+        return err(4, "hlt must end in unreachable, never fall through");
+    if (!hno_nop)
+        return err(5, "hlt must not be lifted as a register or memory write");
+
+    u8 ucode[2] = {0x0f, 0x0b};
+    u8[:] uview = {ucode, 2};
+    Insn uins = {0};
+    Lifter ul = {0};
+    ir.Buf ub = {0};
+    if (lower_setup(uview, &uins, &ul, &ub) != 0)
+        return err(6, "0f 0b must decode into a fresh buffer");
+    x64.lower.emit_insn(&ul, &uins) catch ex {
+        x64.ir.release(&ub);
+        return err(7, "ud2 must lower");
+    };
+    bool ucall = strstr(ub.p, "call void @__x64_trap(i64 4198400, i64 3)") != 0;
+    x64.ir.release(&ub);
+    if (!ucall)
+        return err(8, "ud2 must keep reason 3 (#UD), not the privileged reason");
+    return 0;
+}
+
+test "hlt 是基本块的终结指令" {
+    if (!x64.lower.is_term(M_HLT))
+        return err(1, "hlt ends a basic block: its lowering is unreachable");
+    return 0;
+}
+

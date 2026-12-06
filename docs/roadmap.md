@@ -71,7 +71,7 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 
 已知缺口（与 M1 实现一致，细节见 `docs/semantics.md`）：
 
-- wasm32 指针是 32 位，guest 地址只能落在四个窗口里：映像 ≤ 8 MiB、栈 64 KiB、
+- wasm32 指针是 32 位，guest 地址只能落在四个窗口里：映像 ≤ 16 MiB、栈 64 KiB、
   堆 4 MiB、mmap 16 MiB；没有通用 64 位地址空间；
 - `call`/`ret` 仍是平坦的（不压/不弹 guest 返回地址）；`rcx`/`r11` 被
   `syscall` 破坏这件事未写回 `%st`；AF 不建模；
@@ -101,9 +101,9 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - 重定位：`64`、`PC32`、`PLT32`、`GLOB_DAT`、`JUMP_SLOT`、`RELATIVE`、`COPY`、
   `32`、`32S`、`PC64`；GOT 槽是真实客户机内存，`.plt` 字节随映像复制但
   **不提升**：`call foo@plt` 直接解析成目标模块 `define` 的调用；
-- 间接 `call`/`jmp`（`ff /2`、`ff /4`）→ `@__x64_call` 的 `switch`
-  dispatcher；未知目标 = `guest trap ... reason 4`（退出 132），**没有解释器
-  回退**；
+- 间接 `call`/`jmp`（`ff /2`、`ff /4`）→ `@__x64_call` 的分派表
+  dispatcher（升序地址表 + 二分查找）；未知目标 = `guest trap ... reason 4`
+  （退出 132），**没有解释器回退**；
 - 闭集 `dlopen`/`dlsym`/`dlclose`/`dlerror`：只能打开提升期见过的库；失败返回
   0/-1 + `dlerror` 文本；`dlclose` 是 NODELETE（不卸载、不跑 fini）；
 - `DT_INIT`/`init_array` 依赖先行，`DT_FINI`/`fini_array` 反序；
@@ -184,7 +184,7 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - 仍不在门禁内（详见 `TODO.md` 的“剩余 / 限制”）：浏览器 Cache API、
   Node-worker 冷启动预算断言、S-1 文件规模拆分、大端后端与未对齐访存验证。
 - 已知限制与 M2 相同并加上 M3 的取舍：没有解释器/JIT/运行时重提升，SMC 是
-  trap（132）；`dlopen` 闭集；没有 TLS/IFUNC/`DT_RELR`/线程/信号/`fork`/
+  trap（132）；`dlopen` 闭集；没有 TLS/`STT_GNU_IFUNC` 符号查找/`DT_RELR`/线程/信号/`fork`/
   `exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
   协作式的，只在 host import 边界检查；没有真实 libc userland。
 

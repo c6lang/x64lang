@@ -652,6 +652,30 @@ void x64_check_range(i64 addr, i64 len)
     (void)len;
 }
 
+/* The runtime's arch_prctl links against the lifted module's FS/GS accessors
+ * and the non-trapping window probe (src/x64/lift.c6). This mock never sets a
+ * segment base and never probes, so the symbols only have to exist. */
+i64 x64_state_seg_base(void *st, i64 which)
+{
+    (void)st;
+    (void)which;
+    return 0;
+}
+
+void x64_state_set_seg_base(void *st, i64 which, i64 base)
+{
+    (void)st;
+    (void)which;
+    (void)base;
+}
+
+i64 x64_probe(i64 addr, i64 width)
+{
+    (void)addr;
+    (void)width;
+    return 0;
+}
+
 void __x64_trap(i64 where, i64 reason);
 void __x64_smc(i64 where, i64 addr, i64 width);
 unsigned long long x64_init_stack(void);

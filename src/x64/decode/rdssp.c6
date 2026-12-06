@@ -1,0 +1,156 @@
+/* src/x64/decode/rdssp.c6 -- part of x64.decode: CET shadow-stack read
+ * (f3 [REX.W] 0f 1e /1). */
+module x64.decode;
+
+/* ---- CET shadow-stack read (f3 [REX.W] 0f 1e /1) ------------------------- */
+
+/* rdsspd/rdsspq: F3 is a mandatory prefix here, so `Insn.rep` must be 0 and
+ * the instruction must never look like a string form. ModRM.reg is the /1
+ * digit (REX.R is part of it and ignored), ModRM.r/m is the destination
+ * register (REX.B extends it), and REX.W selects the 64-bit form. The
+ * destination register is the only decoded operand: no memory access, no
+ * flags, no implicit register.
+ *
+ * The encoding is the exact one a real CET-compiled binary contains:
+ * `f3 48 0f 1e ca` is `rdsspq %rdx` in _Unwind_Resume, and `f3 49 0f 1e cc`
+ * is `rdsspq %r12` in the same function. The lengths include both prefixes. */
+test "rdsspd/rdsspq 解出 f3 [REX.W] 0f 1e /1：目的地是 r/m、rep 清零" {
+    u8 code[32] = {
+        0xf3, 0x0f, 0x1e, 0xca,                  /* rdsspd %edx             */
+        0xf3, 0x48, 0x0f, 0x1e, 0xca,            /* rdsspq %rdx             */
+        0xf3, 0x0f, 0x1e, 0xc8,                  /* rdsspd %eax             */
+        0xf3, 0x41, 0x0f, 0x1e, 0xc8,            /* rdsspd %r8d (REX.B)     */
+        0xf3, 0x49, 0x0f, 0x1e, 0xcc,            /* rdsspq %r12 (REX.W|B)   */
+        0xf3, 0x0f, 0x1e, 0xcf,                  /* rdsspd %edi             */
+        0xf3, 0x44, 0x0f, 0x1e, 0xca,            /* rdsspd %edx (REX.R=digit)*/
+    };
+    u8[:] view = {code, 32};
+    u8 want_reg[7] = {RDX, RDX, RAX, R8, R12, RDI, RDX};
+    u8 want_size[7] = {4, 8, 4, 4, 8, 4, 4};
+    u32 want_len[7] = {4, 5, 4, 5, 5, 4, 5};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 7) {
+        Insn ins = {0};
+        decode(view, pos, 0x8c84d6 + pos, &ins) catch ex {
+            return err(1, "every rdssp form must decode");
+        };
+        if (ins.mnem != (int)x64.decode.M_RDSSP)
+            return err(2, "f3 0f 1e /1 must be M_RDSSP, never endbr/nop");
+        if (ins.len != want_len[i])
+            return err(3, "the prefix bytes and the ModRM must be counted");
+        if (ins.rep != 0)
+            return err(4, "the mandatory F3 must not survive as a rep bit");
+        if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.size != want_size[i])
+            return err(5, "the destination is a GPR at the operand size");
+        if (ins.dst.reg != want_reg[i])
+            return err(6, "the destination is ModRM.r/m, extended by REX.B only");
+        if (ins.dst.file != 0)
+            return err(7, "rdssp writes a GPR, never an XMM register");
+        if (ins.src.kind != (int)x64.decode.K_NONE
+            || ins.aux.kind != (int)x64.decode.K_NONE)
+            return err(8, "rdssp has exactly one operand");
+        if (ins.locked != 0)
+            return err(9, "rdssp is not a lockable form");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 32)
+        return err(10, "every rdssp form must consume its whole encoding");
+}
+
+/* endbr64 must keep its exact old decode. `f3 0f 1e fa` is /7 with rm=2, which
+ * is *not* /1, so it has to stay the 4-byte no-op; REX.W is architecturally
+ * ignored on it (REX is not part of the ENDBR encoding) and must not turn it
+ * into a 64-bit anything. A decoder that keyed on the opcode byte alone would
+ * swallow `rdsspd %edx` as endbr, and one that keyed on `0f 1e` would lose
+ * endbr. Both are pinned here. */
+test "endbr64 与 rdssp 分开：f3 0f 1e fa 仍是 4 字节 no-op" {
+    u8 e[4] = {0xf3, 0x0f, 0x1e, 0xfa};
+    u8[:] ev = {e, 4};
+    Insn eins = {0};
+    decode(ev, 0, 0x401744, &eins) catch ex {
+        return err(1, "f3 0f 1e fa must still decode");
+    };
+    if (eins.mnem != (int)x64.decode.M_NOP || eins.len != 4)
+        return err(2, "endbr64 must stay a 4-byte nop");
+    if (eins.dst.kind != (int)x64.decode.K_NONE)
+        return err(3, "endbr64 has no operand");
+    u8 w[5] = {0xf3, 0x48, 0x0f, 0x1e, 0xfa};
+    u8[:] wv = {w, 5};
+    Insn wins = {0};
+    decode(wv, 0, 0x401744, &wins) catch ex {
+        return err(4, "f3 48 0f 1e fa must decode");
+    };
+    if (wins.mnem != (int)x64.decode.M_NOP || wins.len != 5)
+        return err(5, "REX.W before endbr64 is ignored, not a wider form");
+}
+
+/* Every other 0f 1e spelling is a named hard error carrying the consumed
+ * bytes: the group has exactly two defined register pairs (/1 mod=3 and /7
+ * rm=2), so /0, /2../6, /7 with another r/m and the /1 memory form (which
+ * hardware #UDs) are refused instead of being guessed. endbr32 (`fb`) keeps
+ * its pre-existing refusal, and F2 is not a CET prefix. */
+test "0f 1e 的其它 /digit 与访存形式是带字节的硬错误" {
+    u8 r1[4] = {0xf3, 0x0f, 0x1e, 0xc1};    /* /0, mod=3            */
+    u8 r2[4] = {0xf3, 0x0f, 0x1e, 0xd1};    /* /2, mod=3            */
+    u8 r3[4] = {0xf3, 0x0f, 0x1e, 0xe9};    /* /5, mod=3            */
+    u8 r4[4] = {0xf3, 0x0f, 0x1e, 0xf9};    /* /7, rm=1             */
+    u8 r5[4] = {0xf3, 0x0f, 0x1e, 0x0a};    /* /1, mod=0 (memory)   */
+    u8 r6[4] = {0xf3, 0x0f, 0x1e, 0xfb};    /* endbr32: still out   */
+    u8 r7[5] = {0xf2, 0x48, 0x0f, 0x1e, 0xca}; /* F2 is not a CET pfx */
+    u8 r8[4] = {0xf3, 0x48, 0x0f, 0x1e};    /* truncated: no ModRM  */
+    u8[:] v1 = {r1, 4};
+    u8[:] v2 = {r2, 4};
+    u8[:] v3 = {r3, 4};
+    u8[:] v4 = {r4, 4};
+    u8[:] v5 = {r5, 4};
+    u8[:] v6 = {r6, 4};
+    u8[:] v7 = {r7, 5};
+    u8[:] v8 = {r8, 4};
+    if (expect_msg(v1, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(1, "f3 0f 1e /0 must stay a prefix error");
+    if (expect_msg(v2, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(2, "f3 0f 1e /2 must stay a prefix error");
+    if (expect_msg(v3, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(3, "f3 0f 1e /5 must stay a prefix error");
+    if (expect_msg(v4, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(4, "0f 1e /7 must stay refused when rm != 2/3");
+    if (expect_msg(v5, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(5, "the /1 memory form is #UD and must be refused");
+    if (expect_msg(v6, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(6, "endbr32 must keep its pre-existing refusal");
+    if (expect_msg(v7, 0x1000, (int)x64.decode.PREFIX, "unsupported 0xf2 prefix") != 0)
+        return err(7, "f2 before 0f 1e must be the f2 prefix error");
+    if (expect_msg(v8, 0x1000, (int)x64.decode.TRUNCATED, "") != 0)
+        return err(8, "a missing 0f 1e ModRM byte must be TRUNCATED");
+
+    /* The unprefixed 0f 1e is the reserved NOP r/m form, which this subset
+     * does not model: it must not become an rdssp (there is no F3) and must
+     * not become an endbr64 either. */
+    u8 plain[3] = {0x0f, 0x1e, 0xfa};
+    u8[:] pv = {plain, 3};
+    Insn pins = {0};
+    decode(pv, 0, 0x401744, &pins) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE)
+            return err(9, "0f 1e without F3 must be an opcode error");
+        return 0;
+    };
+    return err(10, "0f 1e without F3 must not decode");
+}
+
+/* LOCK on rdssp is #UD in hardware (the destination is a register, and the
+ * form is not a read-modify-write): the generic LOCK validation must reject it
+ * with its bytes instead of dropping the prefix. */
+test "lock 前缀在 rdssp 上是硬错误" {
+    u8 code[6] = {0xf0, 0xf3, 0x48, 0x0f, 0x1e, 0xca};
+    u8[:] view = {code, 6};
+    Insn ins = {0};
+    decode(view, 0, 0x8c84d6, &ins) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
+            || strstr(ex.msg, "non-lockable") == 0)
+            return err(1, "lock rdsspq must be a non-lockable prefix error");
+        return 0;
+    };
+    return err(2, "lock rdsspq must not decode");
+}

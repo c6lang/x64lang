@@ -1,0 +1,643 @@
+/* src/x64/decode/sse_forms.c6 -- part of x64.decode: SSE/SSE2, was src/x64/decode.c6:6076-6558. */
+module x64.decode;
+
+/* ---- SSE/SSE2 ------------------------------------------------------------
+ *
+ * Every encoding the survey found is decoded here from its real bytes, with
+ * the mandatory prefix that selects it. The checks are deliberately explicit
+ * about the operand *file*: telling `movd %eax,%xmm0` from `movd %xmm0,%eax`
+ * is exactly the distinction a wrong decode would lose.
+ */
+
+/* Decode `code` and require an M_SSE with `op` and `len`, no leftover rep
+ * prefix, and the given operand shapes. A field passed as -1 is not checked;
+ * that is how a helper states "this is a memory operand, I do not care which
+ * base register the encoding picked" without hard-coding the base. */
+static int check_sse(const u8 *code, u64 n, int op, u32 len,
+                     int dkind, int dfile, int dreg, int dsize,
+                     int skind, int sfile, int sreg, int ssize)
+{
+    u8[:] view = {(u8 *)code, n};
+    Insn in = {0};
+    decode(view, 0, 0x401000, &in) catch ex {
+        return 1;
+    };
+    if (in.mnem != (int)x64.decode.M_SSE)
+        return 2;
+    if (in.sse_op != (u8)op)
+        return 3;
+    if (in.len != len)
+        return 4;
+    if (in.rep != 0)
+        return 5;
+    if (in.dst.kind != (int)dkind || in.dst.size != (u8)dsize)
+        return 6;
+    if (dfile >= 0 && in.dst.file != (u8)dfile)
+        return 7;
+    if (dreg >= 0 && in.dst.reg != (u8)dreg)
+        return 8;
+    if (in.src.kind != (int)skind || in.src.size != (u8)ssize)
+        return 9;
+    if (sfile >= 0 && in.src.file != (u8)sfile)
+        return 10;
+    if (sreg >= 0 && in.src.reg != (u8)sreg)
+        return 11;
+    return 0;
+}
+
+/* dst = xmm[dreg], src = xmm[sreg] (both 16 bytes, register file 1). */
+static int check_sse_xr(const u8 *code, u64 n, int op, u32 len, int dreg, int sreg)
+{
+    return check_sse(code, n, op, len, (int)x64.decode.K_REG, 1, dreg, 16,
+                     (int)x64.decode.K_REG, 1, sreg, 16);
+}
+
+/* dst = xmm[dreg], src = m[width] (any base). */
+static int check_sse_xm(const u8 *code, u64 n, int op, u32 len, int dreg, int width)
+{
+    return check_sse(code, n, op, len, (int)x64.decode.K_REG, 1, dreg, 16,
+                     (int)x64.decode.K_MEM, -1, -1, width);
+}
+
+/* dst = m[width] (any base), src = xmm[sreg]. */
+static int check_sse_mx(const u8 *code, u64 n, int op, u32 len, int width, int sreg)
+{
+    return check_sse(code, n, op, len, (int)x64.decode.K_MEM, -1, -1, width,
+                     (int)x64.decode.K_REG, 1, sreg, 16);
+}
+
+test "SSE movd/movq:两个方向、REX.W 宽度与 GPR/XMM 寄存器堆" {
+    /* 66 0f 6e c0 = movd %eax,%xmm0: the XMM is written, the GPR read. */
+    u8 a1[] = {0x66, 0x0f, 0x6e, 0xc0};
+    if (check_sse(a1, 4, (int)x64.decode.SS_MOVD_XMM, 4,
+                  (int)x64.decode.K_REG, 1, 0, 16,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4) != 0)
+        return err(1, "66 0f 6e c0 must be movd eax -> xmm0");
+    /* 66 48 0f 6e c0 = movq %rax,%xmm0: REX.W widens the source to 64 bits. */
+    u8 a2[] = {0x66, 0x48, 0x0f, 0x6e, 0xc0};
+    if (check_sse(a2, 5, (int)x64.decode.SS_MOVD_XMM, 5,
+                  (int)x64.decode.K_REG, 1, 0, 16,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 8) != 0)
+        return err(2, "66 48 0f 6e c0 must be movq rax -> xmm0");
+    /* 66 0f 7e c0 = movd %xmm0,%eax: the opposite direction. */
+    u8 a3[] = {0x66, 0x0f, 0x7e, 0xc0};
+    if (check_sse(a3, 4, (int)x64.decode.SS_MOVD_RM, 4,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(3, "66 0f 7e c0 must be movd xmm0 -> eax");
+    /* 66 48 0f 7e c0 = movq %xmm0,%rax. */
+    u8 a4[] = {0x66, 0x48, 0x0f, 0x7e, 0xc0};
+    if (check_sse(a4, 5, (int)x64.decode.SS_MOVD_RM, 5,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 8,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(4, "66 48 0f 7e c0 must be movq xmm0 -> rax");
+    /* f3 0f 7e 04 24 = movq (%rsp),%xmm0 (SIB, no base+disp trickery). */
+    u8 a5[] = {0xf3, 0x0f, 0x7e, 0x04, 0x24};
+    if (check_sse(a5, 5, (int)x64.decode.SS_MOVQ_XMM, 5,
+                  (int)x64.decode.K_REG, 1, 0, 16,
+                  (int)x64.decode.K_MEM, -1, -1, 8) != 0)
+        return err(5, "f3 0f 7e 04 24 must be movq (%rsp) -> xmm0");
+    /* f3 0f 7e d1 = movq %xmm1,%xmm2: both sides are XMM registers. */
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x7e, 0xd1}, 4,
+                     (int)x64.decode.SS_MOVQ_XMM, 4, 2, 1) != 0)
+        return err(6, "f3 0f 7e d1 must be movq xmm1 -> xmm2");
+    /* 66 0f d6 85 40 ff ff ff = movq %xmm0,-0xc0(%rbp). */
+    u8 a7[] = {0x66, 0x0f, 0xd6, 0x85, 0x40, 0xff, 0xff, 0xff};
+    if (check_sse(a7, 8, (int)x64.decode.SS_MOVQ_RM, 8,
+                  (int)x64.decode.K_MEM, -1, -1, 8,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(7, "66 0f d6 must be movq xmm0 -> m64");
+}
+
+test "SSE 的 128 位整块移动：对齐与不对齐形式" {
+    /* 0f 10 / 0f 11 = movups: 16 bytes, no alignment requirement. */
+    u8 b1[] = {0x0f, 0x10, 0x06};
+    if (check_sse_xm(b1, 3, (int)x64.decode.SS_MOVUPS_LD, 3, 0, 16) != 0)
+        return err(1, "0f 10 06 must be movups (%rsi) -> xmm0");
+    u8 b2[] = {0x0f, 0x11, 0x00};
+    if (check_sse_mx(b2, 3, (int)x64.decode.SS_MOVUPS_ST, 3, 16, 0) != 0)
+        return err(2, "0f 11 00 must be movups xmm0 -> m128");
+    /* 0f 28 / 0f 29 = movaps: 16 bytes, 16-byte alignment required. */
+    u8 b3[] = {0x0f, 0x28, 0x0e};
+    if (check_sse_xm(b3, 3, (int)x64.decode.SS_MOVAPS_LD, 3, 1, 16) != 0)
+        return err(3, "0f 28 0e must be movaps (%rsi) -> xmm1");
+    u8 b4[] = {0x0f, 0x29, 0x85, 0x30, 0xff, 0xff, 0xff};
+    if (check_sse_mx(b4, 7, (int)x64.decode.SS_MOVAPS_ST, 7, 16, 0) != 0)
+        return err(4, "0f 29 must be movaps xmm0 -> m128");
+    /* 66 0f 28 c8 = movapd %xmm0,%xmm1: the same 16-byte move. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x28, 0xc8}, 4,
+                     (int)x64.decode.SS_MOVAPD_LD, 4, 1, 0) != 0)
+        return err(5, "66 0f 28 c8 must be movapd xmm0 -> xmm1");
+    /* 66 0f 6f / 66 0f 7f = movdqa. */
+    u8 b6[] = {0x66, 0x0f, 0x6f, 0x45, 0xc0};
+    if (check_sse_xm(b6, 5, (int)x64.decode.SS_MOVDQA_LD, 5, 0, 16) != 0)
+        return err(6, "66 0f 6f must be movdqa -> xmm0");
+    u8 b7[] = {0x66, 0x0f, 0x7f, 0x07};
+    if (check_sse_mx(b7, 4, (int)x64.decode.SS_MOVDQA_ST, 4, 16, 0) != 0)
+        return err(7, "66 0f 7f must be movdqa xmm0 -> m128");
+    /* f3 0f 6f / f3 0f 7f = movdqu: no alignment requirement. */
+    u8 b8[] = {0xf3, 0x0f, 0x6f, 0x00};
+    if (check_sse_xm(b8, 4, (int)x64.decode.SS_MOVDQU_LD, 4, 0, 16) != 0)
+        return err(8, "f3 0f 6f must be movdqu -> xmm0");
+    u8 b9[] = {0xf3, 0x0f, 0x7f, 0x0f};
+    if (check_sse_mx(b9, 4, (int)x64.decode.SS_MOVDQU_ST, 4, 16, 1) != 0)
+        return err(9, "f3 0f 7f must be movdqu xmm1 -> m128");
+    /* 66 0f e7 = movntdq (a store, memory only). */
+    u8 b10[] = {0x66, 0x0f, 0xe7, 0x07};
+    if (check_sse_mx(b10, 4, (int)x64.decode.SS_MOVNTDQ_ST, 4, 16, 0) != 0)
+        return err(10, "66 0f e7 must be movntdq xmm0 -> m128");
+}
+
+test "SSE 标量移动：前缀决定 32 位、64 位与整块" {
+    /* f3 0f 10 00 = movss (%rax),%xmm0: the memory operand is 4 bytes. */
+    u8 c1[] = {0xf3, 0x0f, 0x10, 0x00};
+    if (check_sse_xm(c1, 4, (int)x64.decode.SS_MOVSS_LD, 4, 0, 4) != 0)
+        return err(1, "f3 0f 10 must be movss m32 -> xmm0");
+    /* f3 0f 10 c1 = movss %xmm1,%xmm0: a register source is the whole XMM. */
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x10, 0xc1}, 4,
+                     (int)x64.decode.SS_MOVSS_LD, 4, 0, 1) != 0)
+        return err(2, "f3 0f 10 c1 must read xmm1");
+    /* f3 0f 11 45 d4 = movss %xmm0,-0x2c(%rbp). */
+    u8 c3[] = {0xf3, 0x0f, 0x11, 0x45, 0xd4};
+    if (check_sse_mx(c3, 5, (int)x64.decode.SS_MOVSS_ST, 5, 4, 0) != 0)
+        return err(3, "f3 0f 11 must store 4 bytes");
+    /* f2 0f 10 / f2 0f 11 = movsd, 8 bytes. */
+    u8 c4[] = {0xf2, 0x0f, 0x10, 0x00};
+    if (check_sse_xm(c4, 4, (int)x64.decode.SS_MOVSD_LD, 4, 0, 8) != 0)
+        return err(4, "f2 0f 10 must be movsd m64 -> xmm0");
+    u8 c5[] = {0xf2, 0x0f, 0x11, 0x40, 0x10};
+    if (check_sse_mx(c5, 5, (int)x64.decode.SS_MOVSD_ST, 5, 8, 0) != 0)
+        return err(5, "f2 0f 11 must store 8 bytes");
+    /* 0f 10 / 0f 11 without a prefix is the 16-byte movups, never a 4-byte
+     * move: the prefix is what selects the scalar form. */
+    u8 c6[] = {0x0f, 0x10, 0x00};
+    if (check_sse_xm(c6, 3, (int)x64.decode.SS_MOVUPS_LD, 3, 0, 16) != 0)
+        return err(6, "0f 10 must stay movups");
+}
+
+test "SSE 的半块移动：movlpd/movhpd/movhps/movhlps 的宽度" {
+    /* 66 0f 12 0f = movlpd (%rdi),%xmm1 (low 64 from memory). */
+    u8 d1[] = {0x66, 0x0f, 0x12, 0x0f};
+    if (check_sse_xm(d1, 4, (int)x64.decode.SS_MOVLPD, 4, 1, 8) != 0)
+        return err(1, "66 0f 12 must be movlpd m64 -> xmm1");
+    /* 66 0f 16 4f 08 = movhpd 0x8(%rdi),%xmm1. */
+    u8 d2[] = {0x66, 0x0f, 0x16, 0x4f, 0x08};
+    if (check_sse_xm(d2, 5, (int)x64.decode.SS_MOVHPD, 5, 1, 8) != 0)
+        return err(2, "66 0f 16 must be movhpd m64 -> xmm1");
+    /* 0f 16 84 24 98 00 00 00 = movhps 0x98(%rsp),%xmm0. */
+    u8 d3[] = {0x0f, 0x16, 0x84, 0x24, 0x98, 0x00, 0x00, 0x00};
+    if (check_sse_xm(d3, 8, (int)x64.decode.SS_MOVHPS, 8, 0, 8) != 0)
+        return err(3, "0f 16 must be movhps m64 -> xmm0");
+    /* 0f 17 47 18 = movhps %xmm0,0x18(%rdi). */
+    u8 d4[] = {0x0f, 0x17, 0x47, 0x18};
+    if (check_sse_mx(d4, 4, (int)x64.decode.SS_MOVHPS_ST, 4, 8, 0) != 0)
+        return err(4, "0f 17 must be movhps xmm0 -> m64");
+    /* 0f 12 c8 = movhlps %xmm0,%xmm1 (register form, 128-bit operands). */
+    if (check_sse_xr((const u8[]){0x0f, 0x12, 0xc8}, 3,
+                     (int)x64.decode.SS_MOVHLPS, 3, 1, 0) != 0)
+        return err(5, "0f 12 c8 must be movhlps xmm0 -> xmm1");
+    /* 0f 16 da = movlhps %xmm2,%xmm3. */
+    if (check_sse_xr((const u8[]){0x0f, 0x16, 0xda}, 3,
+                     (int)x64.decode.SS_MOVHPS, 3, 3, 2) != 0)
+        return err(6, "0f 16 da must be movlhps xmm2 -> xmm3");
+}
+
+test "SSE 位运算与按 lane 比较" {
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xef, 0xc0}, 4,
+                     (int)x64.decode.SS_PXOR, 4, 0, 0) != 0)
+        return err(1, "pxor");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xdb, 0xc1}, 4,
+                     (int)x64.decode.SS_PAND, 4, 0, 1) != 0)
+        return err(2, "pand");
+    /* 66 44 0f df c7 = pandn %xmm7,%xmm8: both operands REX-extended. */
+    if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0xdf, 0xc7}, 5,
+                     (int)x64.decode.SS_PANDN, 5, 8, 7) != 0)
+        return err(3, "pandn with REX.R/REX.B");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xeb, 0xc4}, 4,
+                     (int)x64.decode.SS_POR, 4, 0, 4) != 0)
+        return err(4, "por");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x74, 0xc1}, 4,
+                     (int)x64.decode.SS_PCMPEQB, 4, 0, 1) != 0)
+        return err(5, "pcmpeqb");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x75, 0xc1}, 4,
+                     (int)x64.decode.SS_PCMPEQW, 4, 0, 1) != 0)
+        return err(6, "pcmpeqw");
+    /* 66 0f 76 00 = pcmpeqd (%rax),%xmm0: a full 128-bit memory source. */
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x76, 0x00}, 4,
+                     (int)x64.decode.SS_PCMPEQD, 4, 0, 16) != 0)
+        return err(7, "pcmpeqd");
+    if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0x64, 0xc6}, 5,
+                     (int)x64.decode.SS_PCMPGTB, 5, 8, 6) != 0)
+        return err(8, "pcmpgtb with REX");
+}
+
+/* xorps (no prefix) and xorpd (0x66) are the same bitwise operation but two
+ * encodings, so each gets its own id; both read a full XMM or 16 guest bytes.
+ * The memory form is m128 *and* requires 16-byte alignment (probed on the
+ * CPU), which is why the decoder records a 16-byte access, not an 8- or
+ * 4-byte one: the lifter's @x64_addr width and the alignment trap both read
+ * `src.size`. */
+test "SSE 的 xorps/xorpd：两个前缀、XMM/16 字节内存源与 REX 扩展" {
+    /* 0f 57 c1 = xorps %xmm1,%xmm0 */
+    if (check_sse_xr((const u8[]){0x0f, 0x57, 0xc1}, 3,
+                     (int)x64.decode.SS_XORPS, 3, 0, 1) != 0)
+        return err(1, "0f 57 c1 must be xorps xmm1 -> xmm0");
+    /* 66 0f 57 c1 = xorpd %xmm1,%xmm0 */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x57, 0xc1}, 4,
+                     (int)x64.decode.SS_XORPD, 4, 0, 1) != 0)
+        return err(2, "66 0f 57 c1 must be xorpd xmm1 -> xmm0");
+    /* 0f 57 00 = xorps (%rax),%xmm0: a full 16-byte memory source. */
+    if (check_sse_xm((const u8[]){0x0f, 0x57, 0x00}, 3,
+                     (int)x64.decode.SS_XORPS, 3, 0, 16) != 0)
+        return err(3, "0f 57 00 must read 16 guest bytes");
+    /* 66 0f 57 05 b2 9e 19 00 = xorpd 0x199eb2(%rip),%xmm0, the exact form
+     * glibc's strtod uses (address 0x9f7b20 in the surveyed binary). */
+    u8 rip[8] = {0x66, 0x0f, 0x57, 0x05, 0xb2, 0x9e, 0x19, 0x00};
+    Insn rins = {0};
+    u8[:] rview = {rip, 8};
+    x64.decode.decode(rview, 0, 0x85dc66, &rins) catch ex {
+        return err(4, "the rip-relative xorpd must decode");
+    };
+    if (rins.mnem != (int)x64.decode.M_SSE || rins.sse_op != (u8)x64.decode.SS_XORPD
+        || rins.len != 8)
+        return err(5, "the rip-relative xorpd must stay 8 bytes");
+    if (rins.src.kind != (int)x64.decode.K_MEM || rins.src.size != 16
+        || rins.src.disp != 0x199eb2)
+        return err(6, "the xorpd source must be a 16-byte rip-relative memory operand");
+    /* 66 44 0f 57 c6 = xorpd %xmm6,%xmm8: both operands REX-extended. */
+    if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0x57, 0xc6}, 5,
+                     (int)x64.decode.SS_XORPD, 5, 8, 6) != 0)
+        return err(7, "xorpd with REX.R/REX.B must name xmm8/xmm6");
+    /* F2/F3 are not xorps/xorpd under another prefix: hard errors, never a
+     * decode by analogy. */
+    u8 f3[4] = {0xf3, 0x0f, 0x57, 0xc0};
+    u8[:] f3v = {f3, 4};
+    if (expect_msg(f3v, 0x401000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(8, "f3 0f 57 must stay an unsupported prefix");
+    u8 f2[4] = {0xf2, 0x0f, 0x57, 0xc0};
+    u8[:] f2v = {f2, 4};
+    if (expect_msg(f2v, 0x401000, (int)x64.decode.PREFIX, "unsupported 0xf2 prefix") != 0)
+        return err(9, "f2 0f 57 must stay an unsupported prefix");
+}
+
+/* andps/andpd: the packed bitwise AND. It is the same shape as xorps/xorpd
+ * (destination is also the first source, second source XMM or m128), so the
+ * test pins the two prefixes, the exact rip-relative form found at 0x8b9fa1
+ * in the surveyed uya-agent, REX.R/REX.B, and the F2/F3 refusals. */
+test "SSE 的 andps/andpd：两个前缀、XMM/16 字节内存源与 REX 扩展" {
+    /* 0f 54 c1 = andps %xmm1,%xmm0 */
+    if (check_sse_xr((const u8[]){0x0f, 0x54, 0xc1}, 3,
+                     (int)x64.decode.SS_ANDPS, 3, 0, 1) != 0)
+        return err(1, "0f 54 c1 must be andps xmm1 -> xmm0");
+    /* 66 0f 54 c1 = andpd %xmm1,%xmm0 */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x54, 0xc1}, 4,
+                     (int)x64.decode.SS_ANDPD, 4, 0, 1) != 0)
+        return err(2, "66 0f 54 c1 must be andpd xmm1 -> xmm0");
+    /* 66 0f 54 0d 27 dc 13 00 = andpd 0x13dc27(%rip),%xmm1: the exact bytes
+     * at 0x8b9fa1 in the uya-agent (disp 0x13dc27 reaches 0x9f7bd0). */
+    u8 rip[8] = {0x66, 0x0f, 0x54, 0x0d, 0x27, 0xdc, 0x13, 0x00};
+    Insn rins = {0};
+    u8[:] rview = {rip, 8};
+    x64.decode.decode(rview, 0, 0x8b9fa1, &rins) catch ex {
+        return err(3, "the rip-relative andpd must decode");
+    };
+    if (rins.mnem != (int)x64.decode.M_SSE || rins.sse_op != (u8)x64.decode.SS_ANDPD
+        || rins.len != 8)
+        return err(4, "the rip-relative andpd must stay 8 bytes");
+    if (rins.src.kind != (int)x64.decode.K_MEM || rins.src.size != 16
+        || rins.src.disp != 0x13dc27)
+        return err(5, "the andpd source must be a 16-byte rip-relative memory operand");
+    /* 0f 54 00 = andps (%rax),%xmm0: a full 16-byte memory source. */
+    if (check_sse_xm((const u8[]){0x0f, 0x54, 0x00}, 3,
+                     (int)x64.decode.SS_ANDPS, 3, 0, 16) != 0)
+        return err(6, "0f 54 00 must read 16 guest bytes");
+    /* 66 44 0f 54 c6 = andpd %xmm6,%xmm8: both operands REX-extended. */
+    if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0x54, 0xc6}, 5,
+                     (int)x64.decode.SS_ANDPD, 5, 8, 6) != 0)
+        return err(7, "andpd with REX.R/REX.B must name xmm8/xmm6");
+    /* F2/F3 are not andps/andpd under another prefix: hard errors. */
+    u8 f3[4] = {0xf3, 0x0f, 0x54, 0xc0};
+    u8[:] f3v = {f3, 4};
+    if (expect_msg(f3v, 0x401000, (int)x64.decode.PREFIX, "unsupported 0xf3 prefix") != 0)
+        return err(8, "f3 0f 54 must stay an unsupported prefix");
+    u8 f2[4] = {0xf2, 0x0f, 0x54, 0xc0};
+    u8[:] f2v = {f2, 4};
+    if (expect_msg(f2v, 0x401000, (int)x64.decode.PREFIX, "unsupported 0xf2 prefix") != 0)
+        return err(9, "f2 0f 54 must stay an unsupported prefix");
+    return 0;
+}
+
+test "SSE 按 lane 的整数算术、min/max 与交织" {
+    if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0xfc, 0xc1}, 5,
+                     (int)x64.decode.SS_PADDB, 5, 8, 1) != 0)
+        return err(1, "paddb");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xfe, 0xc1}, 4,
+                     (int)x64.decode.SS_PADDD, 4, 0, 1) != 0)
+        return err(2, "paddd");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xd4, 0xc1}, 4,
+                     (int)x64.decode.SS_PADDQ, 4, 0, 1) != 0)
+        return err(3, "paddq");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xf8, 0xc8}, 4,
+                     (int)x64.decode.SS_PSUBB, 4, 1, 0) != 0)
+        return err(4, "psubb");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xfb, 0xc8}, 4,
+                     (int)x64.decode.SS_PSUBQ, 4, 1, 0) != 0)
+        return err(5, "psubq");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0xda, 0x2f}, 4,
+                     (int)x64.decode.SS_PMINUB, 4, 5, 16) != 0)
+        return err(6, "pminub");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xde, 0xd8}, 4,
+                     (int)x64.decode.SS_PMAXUB, 4, 3, 0) != 0)
+        return err(7, "pmaxub");
+    /* 66 0f 38 3b 40 50 = pminud 0x50(%rax),%xmm0: the three-byte escape. */
+    u8 e8[] = {0x66, 0x0f, 0x38, 0x3b, 0x40, 0x50};
+    if (check_sse_xm(e8, 6, (int)x64.decode.SS_PMINUD, 6, 0, 16) != 0)
+        return err(8, "pminud");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x60, 0xc0}, 4,
+                     (int)x64.decode.SS_PUNPCKLBW, 4, 0, 0) != 0)
+        return err(9, "punpcklbw");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x61, 0xc0}, 4,
+                     (int)x64.decode.SS_PUNPCKLWD, 4, 0, 0) != 0)
+        return err(10, "punpcklwd");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x62, 0xc2}, 4,
+                     (int)x64.decode.SS_PUNPCKLDQ, 4, 0, 2) != 0)
+        return err(11, "punpckldq");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x6a, 0xc0}, 4,
+                     (int)x64.decode.SS_PUNPCKHDQ, 4, 0, 0) != 0)
+        return err(12, "punpckhdq");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x6c, 0xc0}, 4,
+                     (int)x64.decode.SS_PUNPCKLQDQ, 4, 0, 0) != 0)
+        return err(13, "punpcklqdq");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x6d, 0xc0}, 4,
+                     (int)x64.decode.SS_PUNPCKHQDQ, 4, 0, 0) != 0)
+        return err(14, "punpckhqdq");
+}
+
+test "SSE 的 imm8 形式、0f 73 组与 pmovmskb" {
+    /* 66 0f 70 c0 00 = pshufd $0,%xmm0,%xmm0: imm8 after the ModRM. */
+    u8 f1[] = {0x66, 0x0f, 0x70, 0xc0, 0x00};
+    if (check_sse_xr(f1, 5, (int)x64.decode.SS_PSHUFD, 5, 0, 0) != 0)
+        return err(1, "pshufd");
+    /* 66 0f c6 c1 02 = shufpd $2,%xmm1,%xmm0. */
+    u8 f2[] = {0x66, 0x0f, 0xc6, 0xc1, 0x02};
+    if (check_sse_xr(f2, 5, (int)x64.decode.SS_SHUFPD, 5, 0, 1) != 0)
+        return err(2, "shufpd");
+    /* 66 0f 73 fa 0f = pslldq $0xf,%xmm2: the ModRM reg field is /7, not a
+     * register, so the destination comes from the r/m field. */
+    u8 f3[] = {0x66, 0x0f, 0x73, 0xfa, 0x0f};
+    if (check_sse(f3, 5, (int)x64.decode.SS_PSLLDQ, 5,
+                  (int)x64.decode.K_REG, 1, 2, 16,
+                  (int)x64.decode.K_NONE, -1, -1, 0) != 0)
+        return err(3, "pslldq must write xmm2 and read no second operand");
+    /* 66 0f 73 da 04 = psrldq $4,%xmm2 (/3). */
+    u8 f4[] = {0x66, 0x0f, 0x73, 0xda, 0x04};
+    if (check_sse(f4, 5, (int)x64.decode.SS_PSRLDQ, 5,
+                  (int)x64.decode.K_REG, 1, 2, 16,
+                  (int)x64.decode.K_NONE, -1, -1, 0) != 0)
+        return err(4, "psrldq");
+    /* 66 0f d7 c0 = pmovmskb %xmm0,%eax: a 32-bit GPR write. */
+    if (check_sse((const u8[]){0x66, 0x0f, 0xd7, 0xc0}, 4,
+                  (int)x64.decode.SS_PMOVMSKB, 4,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(5, "pmovmskb must write a GPR");
+    /* 66 0f 38 00 c2 = pshufb %xmm2,%xmm0. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x38, 0x00, 0xc2}, 5,
+                     (int)x64.decode.SS_PSHUFB, 5, 0, 2) != 0)
+        return err(6, "pshufb");
+    /* The imm8 really is carried in aux. */
+    u8[:] fv = {f1, 5};
+    Insn fi = {0};
+    decode(fv, 0, 0x401000, &fi) catch ex {
+        return err(7, "pshufd must decode");
+    };
+    if (fi.aux.kind != (int)x64.decode.K_IMM || fi.aux.imm != 0 || fi.aux.size != 1)
+        return err(8, "pshufd imm8 must be in aux");
+    u8[:] fv2 = {f3, 5};
+    Insn fi2 = {0};
+    decode(fv2, 0, 0x401000, &fi2) catch ex {
+        return err(9, "pslldq must decode");
+    };
+    if (fi2.aux.kind != (int)x64.decode.K_IMM || fi2.aux.imm != 0x0f)
+        return err(10, "pslldq imm8 must be in aux");
+}
+
+test "SSE 标量浮点：单双精度由前缀选择" {
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x58, 0xc1}, 4,
+                     (int)x64.decode.SS_ADDSS, 4, 0, 1) != 0)
+        return err(1, "addss");
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0x5c, 0x45, 0xec}, 5,
+                     (int)x64.decode.SS_SUBSS, 5, 0, 4) != 0)
+        return err(2, "subss from m32");
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0x59, 0x45, 0xe8}, 5,
+                     (int)x64.decode.SS_MULSS, 5, 0, 4) != 0)
+        return err(3, "mulss from m32");
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x5e, 0xc0}, 4,
+                     (int)x64.decode.SS_DIVSS, 4, 0, 0) != 0)
+        return err(4, "divss");
+    if (check_sse_xr((const u8[]){0xf2, 0x0f, 0x58, 0xc0}, 4,
+                     (int)x64.decode.SS_ADDSD, 4, 0, 0) != 0)
+        return err(5, "addsd");
+    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0x5c, 0x45, 0xe8}, 5,
+                     (int)x64.decode.SS_SUBSD, 5, 0, 8) != 0)
+        return err(6, "subsd from m64");
+    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0x59, 0x4d, 0xc0}, 5,
+                     (int)x64.decode.SS_MULSD, 5, 1, 8) != 0)
+        return err(7, "mulsd from m64");
+    if (check_sse_xm((const u8[]){0xf2, 0x0f, 0x5e, 0x45, 0xc0}, 5,
+                     (int)x64.decode.SS_DIVSD, 5, 0, 8) != 0)
+        return err(8, "divsd from m64");
+}
+
+test "SSE 转换：cvtsi2s*、cvt*2s*、cvtt*2si 的宽度" {
+    /* f2 0f 2a d0 = cvtsi2sd %eax,%xmm2 (32-bit integer source). */
+    if (check_sse((const u8[]){0xf2, 0x0f, 0x2a, 0xd0}, 4,
+                  (int)x64.decode.SS_CVTSI2SD, 4,
+                  (int)x64.decode.K_REG, 1, 2, 16,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4) != 0)
+        return err(1, "cvtsi2sd from eax");
+    /* f2 48 0f 2a 45 f0 = cvtsi2sdq -0x10(%rbp),%xmm0: REX.W makes it m64. */
+    u8 g2[] = {0xf2, 0x48, 0x0f, 0x2a, 0x45, 0xf0};
+    if (check_sse_xm(g2, 6, (int)x64.decode.SS_CVTSI2SD, 6, 0, 8) != 0)
+        return err(2, "cvtsi2sdq must read 8 bytes");
+    if (check_sse((const u8[]){0xf3, 0x0f, 0x2a, 0xd0}, 4,
+                  (int)x64.decode.SS_CVTSI2SS, 4,
+                  (int)x64.decode.K_REG, 1, 2, 16,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4) != 0)
+        return err(3, "cvtsi2ss from eax");
+    /* f3 0f 5a 55 ec = cvtss2sd -0x14(%rbp),%xmm2. */
+    if (check_sse_xm((const u8[]){0xf3, 0x0f, 0x5a, 0x55, 0xec}, 5,
+                     (int)x64.decode.SS_CVTSS2SD, 5, 2, 4) != 0)
+        return err(4, "cvtss2sd from m32");
+    /* f2 0f 5a c0 = cvtsd2ss %xmm0,%xmm0. */
+    if (check_sse_xr((const u8[]){0xf2, 0x0f, 0x5a, 0xc0}, 4,
+                     (int)x64.decode.SS_CVTSD2SS, 4, 0, 0) != 0)
+        return err(5, "cvtsd2ss");
+    /* f2 48 0f 2c c0 = cvttsd2si %xmm0,%rax: a 64-bit GPR destination. */
+    if (check_sse((const u8[]){0xf2, 0x48, 0x0f, 0x2c, 0xc0}, 5,
+                  (int)x64.decode.SS_CVTTSD2SI, 5,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 8,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(6, "cvttsd2si to rax");
+    /* f2 0f 2c d0 = cvttsd2si %xmm0,%edx: no REX.W, so a 32-bit write. */
+    if (check_sse((const u8[]){0xf2, 0x0f, 0x2c, 0xd0}, 4,
+                  (int)x64.decode.SS_CVTTSD2SI, 4,
+                  (int)x64.decode.K_REG, 0, (int)RDX, 4,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(7, "cvttsd2si to edx");
+    if (check_sse((const u8[]){0xf3, 0x0f, 0x2c, 0xc0}, 4,
+                  (int)x64.decode.SS_CVTTSS2SI, 4,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(8, "cvttss2si to eax");
+}
+
+test "SSE 的比较置标志形式与前缀" {
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x2e, 0x45, 0xe8}, 5,
+                     (int)x64.decode.SS_UCOMISD, 5, 0, 8) != 0)
+        return err(1, "ucomisd from m64");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x2f, 0x45, 0xe8}, 5,
+                     (int)x64.decode.SS_COMISD, 5, 0, 8) != 0)
+        return err(2, "comisd from m64");
+    if (check_sse_xm((const u8[]){0x0f, 0x2e, 0x45, 0xec}, 4,
+                     (int)x64.decode.SS_UCOMISS, 4, 0, 4) != 0)
+        return err(3, "ucomiss from m32");
+    if (check_sse_xm((const u8[]){0x0f, 0x2f, 0x45, 0xec}, 4,
+                     (int)x64.decode.SS_COMISS, 4, 0, 4) != 0)
+        return err(4, "comiss from m32");
+}
+
+test "SSE 的 prefetch 只解析长度与 /digit,从不解引用" {
+    /* 0f 18 8e 80 00 00 00 = prefetcht0 0x80(%rsi). */
+    u8 h1[] = {0x0f, 0x18, 0x8e, 0x80, 0x00, 0x00, 0x00};
+    if (check_sse(h1, 7, (int)x64.decode.SS_PREFETCH, 7,
+                  (int)x64.decode.K_MEM, -1, -1, 1,
+                  (int)x64.decode.K_NONE, -1, -1, 0) != 0)
+        return err(1, "0f 18 /1 must be a prefetch with a parsed operand");
+    /* /0 and /2 of the same group parse too; /4 is not a prefetch. */
+    u8 h2[] = {0x0f, 0x18, 0x08};
+    if (check_sse(h2, 3, (int)x64.decode.SS_PREFETCH, 3,
+                  (int)x64.decode.K_MEM, -1, -1, 1,
+                  (int)x64.decode.K_NONE, -1, -1, 0) != 0)
+        return err(2, "0f 18 /1 with no displacement");
+    u8 h3[] = {0x0f, 0x18, 0x20};
+    u8[:] vh3 = {h3, 3};
+    if (expect_msg(vh3, 0x401000, (int)x64.decode.OPCODE, "unsupported 0f 18") != 0)
+        return err(3, "0f 18 /4 must be refused");
+}
+
+test "SSE 的不支持形式是带字节的硬错误,而不是猜一个" {
+    /* f2 0f 6e is not movd: movd exists only under 0x66. */
+    u8 k1[] = {0xf2, 0x0f, 0x6e, 0xc0};
+    u8[:] vk1 = {k1, 4};
+    if (expect_msg(vk1, 0x401000, (int)x64.decode.PREFIX, "unsupported 0xf2 prefix") != 0)
+        return err(1, "f2 0f 6e must be refused");
+    /* 66 0f 10 is movupd, which the survey did not find. */
+    u8 k2[] = {0x66, 0x0f, 0x10, 0xc0};
+    u8[:] vk2 = {k2, 4};
+    if (expect_msg(vk2, 0x401000, (int)x64.decode.OPCODE,
+                   "unsupported two-byte opcode 0x0f") != 0)
+        return err(2, "66 0f 10 must stay outside the subset");
+    /* 0f 6f without a prefix is the MMX movq, not movdqa. */
+    u8 k3[] = {0x0f, 0x6f, 0xc0};
+    u8[:] vk3 = {k3, 3};
+    if (expect_msg(vk3, 0x401000, (int)x64.decode.OPCODE,
+                   "unsupported two-byte opcode 0x0f") != 0)
+        return err(3, "0f 6f must stay MMX");
+    /* 66 0f 73 /2 is not psrldq or pslldq. */
+    u8 k4[] = {0x66, 0x0f, 0x73, 0xd0, 0x01};
+    u8[:] vk4 = {k4, 5};
+    if (expect_msg(vk4, 0x401000, (int)x64.decode.OPCODE, "0f 73 group member") != 0)
+        return err(4, "66 0f 73 /2 must be refused by name");
+    /* pmovmskb has no memory form. */
+    u8 k5[] = {0x66, 0x0f, 0xd7, 0x00};
+    u8[:] vk5 = {k5, 4};
+    if (expect_msg(vk5, 0x401000, (int)x64.decode.OPCODE, "pmovmskb") != 0)
+        return err(5, "66 0f d7 with memory must be refused");
+    /* movntdq needs memory. */
+    u8 k6[] = {0x66, 0x0f, 0xe7, 0xc0};
+    u8[:] vk6 = {k6, 4};
+    if (expect_msg(vk6, 0x401000, (int)x64.decode.OPCODE, "movntdq") != 0)
+        return err(6, "66 0f e7 with a register must be refused");
+    /* movhps has no register store form. */
+    u8 k7[] = {0x0f, 0x17, 0xc0};
+    u8[:] vk7 = {k7, 3};
+    if (expect_msg(vk7, 0x401000, (int)x64.decode.OPCODE, "movhps") != 0)
+        return err(7, "0f 17 with a register must be refused");
+    /* movlpd's register form is a different instruction. */
+    u8 k8[] = {0x66, 0x0f, 0x12, 0xc0};
+    u8[:] vk8 = {k8, 4};
+    if (expect_msg(vk8, 0x401000, (int)x64.decode.OPCODE, "movlpd") != 0)
+        return err(8, "66 0f 12 with a register must be refused");
+    /* endbr64 still decodes as a no-op after the SSE dispatch. */
+    u8 k9[] = {0xf3, 0x0f, 0x1e, 0xfa};
+    u8[:] vk9 = {k9, 4};
+    Insn i9 = {0};
+    decode(vk9, 0, 0x401000, &i9) catch ex {
+        return err(9, "endbr64 must still decode");
+    };
+    if (i9.mnem != (int)x64.decode.M_NOP || i9.len != 4)
+        return err(10, "endbr64 must stay a 4-byte nop");
+}
+
+
+test "movmskps/movmskpd 只取符号位且源必须是 XMM 寄存器" {
+    /* 0f 50 c3 = movmskps %xmm3,%eax: the destination is a 32-bit GPR, the
+     * source an XMM register, and the mask width is implied by the opcode. */
+    if (check_sse((const u8[]){0x0f, 0x50, 0xc3}, 3,
+                  (int)x64.decode.SS_MOVMSKPS, 3,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 3, 16) != 0)
+        return err(1, "movmskps must write eax from xmm3");
+    /* REX.W names a 64-bit destination. */
+    if (check_sse((const u8[]){0x48, 0x0f, 0x50, 0xc3}, 4,
+                  (int)x64.decode.SS_MOVMSKPS, 4,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 8,
+                  (int)x64.decode.K_REG, 1, 3, 16) != 0)
+        return err(2, "48 0f 50 must write rax");
+    /* REX.R extends the destination; REX.B extends the XMM source. */
+    if (check_sse((const u8[]){0x44, 0x0f, 0x50, 0xc3}, 4,
+                  (int)x64.decode.SS_MOVMSKPS, 4,
+                  (int)x64.decode.K_REG, 0, (int)R8, 4,
+                  (int)x64.decode.K_REG, 1, 3, 16) != 0)
+        return err(3, "REX.R must extend the movmskps destination");
+    if (check_sse((const u8[]){0x41, 0x0f, 0x50, 0xc3}, 4,
+                  (int)x64.decode.SS_MOVMSKPS, 4,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 11, 16) != 0)
+        return err(4, "REX.B must extend the movmskps source");
+    /* 66 0f 50 = movmskpd: two lanes instead of four, same register-only
+     * rule, REX.W still selects a 64-bit write. */
+    if (check_sse((const u8[]){0x66, 0x0f, 0x50, 0xc3}, 4,
+                  (int)x64.decode.SS_MOVMSKPD, 4,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 3, 16) != 0)
+        return err(5, "66 0f 50 must be movmskpd");
+    if (check_sse((const u8[]){0x66, 0x48, 0x0f, 0x50, 0xc3}, 5,
+                  (int)x64.decode.SS_MOVMSKPD, 5,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 8,
+                  (int)x64.decode.K_REG, 1, 3, 16) != 0)
+        return err(6, "66 48 0f 50 must write rax");
+    /* A memory source is #UD, not an m128 load, and the diagnostic names the
+     * exact encoding instead of reporting a generic operands error. */
+    u8 m1[] = {0x0f, 0x50, 0x00};
+    u8[:] m1v = {m1, 3};
+    if (expect_msg(m1v, 0x401000, (int)x64.decode.OPCODE, "(movmskps)") != 0)
+        return err(7, "movmskps with memory must be refused by name");
+    u8 m2[] = {0x66, 0x0f, 0x50, 0x00};
+    u8[:] m2v = {m2, 4};
+    if (expect_msg(m2v, 0x401000, (int)x64.decode.OPCODE, "(movmskpd)") != 0)
+        return err(8, "movmskpd with memory must be refused by name");
+    /* An F3 prefix is not a synonym: it must stay the hard unsupported-opcode
+     * error rather than being decoded as movmskps. */
+    u8 f3[] = {0xf3, 0x0f, 0x50, 0xc0};
+    u8[:] f3v = {f3, 4};
+    Insn ins = {0};
+    x64.decode.decode(f3v, 0, 0x401000, &ins) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
+            || strstr(ex.msg, "0xf3") == 0)
+            return err(9, "f3 0f 50 must stay an unsupported-prefix error");
+        return 0;
+    };
+    return err(10, "f3 0f 50 must not decode");
+}

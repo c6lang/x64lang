@@ -1,0 +1,345 @@
+/* src/x64/lift/addr.c6 -- part of x64.lift: @x64_addr and @x64_store_addr, was src/x64/lift.c6:2269-2610. */
+module x64.lift;
+
+/* ---- @x64_addr and @x64_store_addr --------------------------------------- */
+
+/* One window of @x64_addr: `off = addr - base` wraps on purpose, so the
+ * unsigned bounds test below is exactly "the whole access fits in the window".
+ * `ok` is the in-window block and `next` is where a miss continues.
+ *
+ * `probe` switches the hit block from "return the host pointer" to "return 1",
+ * which is what @x64_probe needs; the arithmetic and the bounds rule are the
+ * same statements either way, so a probe hit is exactly an @x64_addr hit. */
+static void!error lf_emit_window(Lifter *l, const char *mem, u64 base, u64 size,
+                                 const char *ok, const char *next, bool probe)
+{
+    u32 off = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(base)}");
+    u32 nz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(nz)} = icmp ugt i64 %width, 0");
+    u32 wok = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 %width, {ir.ref_u64(size)}");
+    u32 both = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(both)} = and i1 {ir.ref_tmp(nz)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(wok)}");
+    u32 lim = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(lim)} = sub i64 {ir.ref_u64(size)}, %width");
+    u32 offok = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(lim)}");
+    u32 valid = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(valid)} = and i1 {ir.ref_tmp(both)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(offok)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(valid)}, label %{ok}, label %{next}");
+    try x64.machine.line(l, f"{ok}:");
+    if (probe) {
+        try x64.machine.line(l, "  ret i64 1");
+        return 0;
+    }
+    u32 ptr = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ptr)} = getelementptr [{ir.ref_u64(size)} x i8],");
+    try x64.machine.line(l, f" ptr @{mem}, i64 0, i64 {ir.ref_tmp(off)}");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(ptr)}");
+    return 0;
+}
+
+/* One row of the guest window table: the global holding the bytes, its guest
+ * base and its size. @x64_addr, @x64_probe and the SMC checks all read this
+ * one table in this one order. */
+static void lf_window_row(Prog *p, u32 k, char *glob, usize cap, u64 *base, u64 *size)
+{
+    if (k < p->nmod) {
+        if (k == 0)
+            snprintf(glob, cap, "x64_mem");
+        else
+            snprintf(glob, cap, "x64_mod_%u", (unsigned)k);
+        *base = p->mods[k].mod->base;
+        *size = p->mods[k].elf->image_size;
+    } else if (k == p->nmod) {
+        snprintf(glob, cap, "x64_stack");
+        *base = x64.machine.stack_base();
+        *size = (u64)STACK_SIZE;
+    } else if (k == p->nmod + 1) {
+        snprintf(glob, cap, "x64_heap");
+        *base = (u64)HEAP_BASE;
+        *size = (u64)HEAP_SIZE;
+    } else if (k == p->nmod + 2) {
+        snprintf(glob, cap, "x64_mmap");
+        *base = (u64)MMAP_BASE;
+        *size = (u64)MMAP_SIZE;
+    } else {
+        snprintf(glob, cap, "x64_rt");
+        *base = (u64)RT_BASE;
+        *size = (u64)RT_SIZE;
+    }
+}
+
+static void!error lf_emit_addr(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest address -> host pointer, or a diagnosed trap.");
+    try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt.");
+    try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
+    try x64.machine.line(l, "entry:");
+    u32 k = 0;
+    u32 total = p->nmod + 4;
+    while (k < total) {
+        char glob[24] = {0};
+        u64 base = 0;
+        u64 size = 0;
+        lf_window_row(p, k, glob, sizeof(glob), &base, &size);
+        char ok[16] = {0};
+        char next[16] = {0};
+        snprintf(ok, sizeof(ok), "ok%u", k);
+        if (k + 1 < total)
+            snprintf(next, sizeof(next), "w%u", k + 1);
+        else
+            snprintf(next, sizeof(next), "bad");
+        try lf_emit_window(l, glob, base, size, ok, next, 0);
+        if (k + 1 < total)
+            try x64.machine.line(l, f"w{(int)k + 1}:");
+        k++;
+    }
+    try x64.machine.line(l, "bad:");
+    try x64.machine.line(l, "  call void @__x64_bad_addr(i64 %addr, i64 %width)");
+    try x64.machine.line(l, "  unreachable");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* @x64_probe(addr, width) -> i64: 1 when the whole access fits one guest
+ * window, 0 otherwise -- no diagnostic, no trap.
+ *
+ * arch_prctl's ARCH_GET_FS/ARCH_GET_GS write through a user pointer and Linux
+ * answers a bad one with -EFAULT, not with a signal. @x64_addr cannot express
+ * that (it traps by design, which is what a real guest access must do), so the
+ * runtime asks this non-trapping sibling first. It walks the same window table
+ * with the same bounds rule, so probe(x) == 1 exactly when x64_addr(x) would
+ * return a pointer. */
+static void!error lf_emit_probe(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; non-trapping window test for runtime out-parameters:");
+    try x64.machine.line(l, "; 1 when the whole [addr, addr+width) lies in one window, else 0.");
+    try x64.machine.line(l, "define i64 @x64_probe(i64 %addr, i64 %width) {");
+    try x64.machine.line(l, "entry:");
+    u32 k = 0;
+    u32 total = p->nmod + 4;
+    while (k < total) {
+        char glob[24] = {0};
+        u64 base = 0;
+        u64 size = 0;
+        lf_window_row(p, k, glob, sizeof(glob), &base, &size);
+        char ok[16] = {0};
+        char next[16] = {0};
+        snprintf(ok, sizeof(ok), "p%u", k);
+        if (k + 1 < total)
+            snprintf(next, sizeof(next), "q%u", k + 1);
+        else
+            snprintf(next, sizeof(next), "miss");
+        try lf_emit_window(l, glob, base, size, ok, next, 1);
+        if (k + 1 < total)
+            try x64.machine.line(l, f"q{(int)k + 1}:");
+        k++;
+    }
+    try x64.machine.line(l, "miss:");
+    try x64.machine.line(l, "  ret i64 0");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* The typed accessors the runtime uses for arch_prctl. `which` is 1 for FS and
+ * 2 for GS (the Insn.seg numbering, which is also what the segment prefix
+ * decoder produces). The member indices live here, next to the type they
+ * belong to, and the runtime never repeats them. */
+static void!error lf_emit_state_api(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; per-context FS/GS base, for arch_prctl(ARCH_SET_FS/GS).");
+    try x64.machine.line(l, "; which: 1 = FS (member 3), 2 = GS (member 4).");
+    try x64.machine.line(l, "define i64 @x64_state_seg_base(ptr %st, i64 %which) {");
+    try x64.machine.line(l, "entry:");
+    u32 fp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fp)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try x64.machine.line(l, " i32 3");
+    u32 gp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(gp)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try x64.machine.line(l, " i32 4");
+    u32 isfs = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(isfs)} = icmp eq i64 %which, 1");
+    u32 sel = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sel)} = select i1 {ir.ref_tmp(isfs)}, ptr ");
+    try ir.put(l->out, f"{ir.ref_tmp(fp)}, ptr {ir.ref_tmp(gp)}");
+    try x64.machine.line(l, "");
+    u32 v = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(v)} = load i64, ptr {ir.ref_tmp(sel)}");
+    try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(v)}");
+    try x64.machine.line(l, "}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "define void @x64_state_set_seg_base(ptr %st, i64 %which, i64 %base) {");
+    try x64.machine.line(l, "entry:");
+    u32 f2 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(f2)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try x64.machine.line(l, " i32 3");
+    u32 g2 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(g2)} = getelementptr %x64.state, ptr %st, i32 0,");
+    try x64.machine.line(l, " i32 4");
+    u32 is2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(is2)} = icmp eq i64 %which, 1");
+    u32 se2 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(se2)} = select i1 {ir.ref_tmp(is2)}, ptr ");
+    try ir.put(l->out, f"{ir.ref_tmp(f2)}, ptr {ir.ref_tmp(g2)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store i64 %base, ptr {ir.ref_tmp(se2)}");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* One executable-byte window of @x64_store_addr. A hit jumps to `smc`, a miss
+ * continues at `next`; the range is the segment's memory extent, so a write
+ * into the zero tail of an executable segment traps too. */
+static void!error lf_emit_smc_check(Lifter *l, u64 base, u64 size, const char *smc,
+                                    const char *next)
+{
+    u32 off = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(base)}");
+    u32 nz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(nz)} = icmp ugt i64 %width, 0");
+    u32 wok = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 %width, {ir.ref_u64(size)}");
+    u32 both = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(both)} = and i1 {ir.ref_tmp(nz)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(wok)}");
+    u32 lim = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(lim)} = sub i64 {ir.ref_u64(size)}, %width");
+    u32 offok = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(lim)}");
+    u32 hit = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(hit)} = and i1 {ir.ref_tmp(both)},");
+    try x64.machine.line(l, f" {ir.ref_tmp(offok)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(hit)}, label %{smc}, label %{next}");
+    return 0;
+}
+
+/* Every guest store goes through here first, so a write into a lifted
+ * instruction's bytes is a diagnosed trap instead of silently stale code
+ * (m2-design.md 3.5 and 9.3). The chain covers every PF_X segment of every
+ * module, then forwards to @x64_addr exactly like a load. */
+static void!error lf_emit_store_addr(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; guest store -> host pointer, but an executable-byte write");
+    try x64.machine.line(l, "; traps first: the lifted code for those bytes is already fixed.");
+    try x64.machine.line(l, "define ptr @x64_store_addr(ptr %st, i64 %addr, i64 %width) {");
+    try x64.machine.line(l, "entry:");
+    u32 count = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+                && s->filesz != 0)
+                count++;
+            i++;
+        }
+        mid++;
+    }
+    if (count == 0)
+        try x64.machine.line(l, "  br label %via");
+    u32 k = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+                && s->filesz != 0) {
+                char smc[16] = {0};
+                char next[16] = {0};
+                snprintf(smc, sizeof(smc), "smc%u", k);
+                if (k + 1 < count) {
+                    snprintf(next, sizeof(next), "c%u", k + 1);
+                    try lf_emit_smc_check(l, p->mods[mid].mod->base
+                                          + (s->vaddr - e->image_base),
+                                          s->filesz, smc, next);
+                    try x64.machine.line(l, f"{next}:");
+                } else {
+                    try lf_emit_smc_check(l, p->mods[mid].mod->base
+                                          + (s->vaddr - e->image_base),
+                                          s->filesz, smc, "via");
+                }
+                k++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    k = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && (s->flags & (u32)LF_PF_X) != 0
+                && s->filesz != 0) {
+                char smc[16] = {0};
+                snprintf(smc, sizeof(smc), "smc%u", k);
+                try x64.machine.line(l, f"{smc}:");
+                u32 rp = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr %x64.state,");
+                try x64.machine.line(l, " ptr %st, i32 0, i32 1");
+                u32 rv = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {ir.ref_tmp(rv)} = load i64, ptr {ir.ref_tmp(rp)}");
+                try ir.put(l->out, f"  call void @__x64_smc(i64 {ir.ref_tmp(rv)},");
+                try x64.machine.line(l, " i64 %addr, i64 %width)");
+                try x64.machine.line(l, "  unreachable");
+                k++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    try x64.machine.line(l, "via:");
+    u32 ptr = x64.machine.tnew(l);
+    try x64.machine.line(l,
+                         f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 %addr, i64 %width)");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(ptr)}");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_check_range(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; validate a whole guest range (syscall buffers) in one call.");
+    try x64.machine.line(l, "define void @x64_check_range(i64 %addr, i64 %len) {");
+    try x64.machine.line(l, "entry:");
+    u32 zero = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(zero)} = icmp eq i64 %len, 0");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(zero)}, label %done, label %chk");
+    try x64.machine.line(l, "chk:");
+    u32 ptr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 %addr, i64 %len)");
+    try x64.machine.line(l, "  br label %done");
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+

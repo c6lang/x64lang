@@ -1,0 +1,541 @@
+/* src/x64/lower/opsize16.c6 -- part of x64.lower: 0x66: 16-bit operand size, was src/x64/lower.c6:5581-6044. */
+module x64.lower;
+
+/* ---- 0x66: 16-bit operand size ------------------------------------------ */
+
+/* The IR this pins was read off the real lifter
+ * (`x64lang --lift-all --dump-ir` over a fixture holding exactly these bytes),
+ * so the assertions are the shapes the re-lift of uya-agent relies on. */
+
+test "0x66 的 16 位 ALU 在 16 位上算 flags 并把结果合并回 64 位寄存器" {
+    u8 code[3] = {0x66, 0x01, 0xd8};
+    u8[:] view = {code, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "66 01 d8 (add %bx,%ax) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "add %bx,%ax must lower");
+    };
+    bool res16 = strstr(b.p, "= add i16") != 0;
+    bool zf16 = strstr(b.p, "= icmp eq i16") != 0;
+    bool sf16 = strstr(b.p, "= icmp slt i16") != 0;
+    bool cf16 = strstr(b.p, "= icmp ult i16") != 0;
+    bool keep = strstr(b.p, "18446744073709486080") != 0;
+    bool low = strstr(b.p, " 65535") != 0;
+    u32 stores = count_of(b.p, "store i64");
+    x64.ir.release(&b);
+    if (!res16)
+        return err(3, "the sum must be computed at i16, not i64");
+    if (!zf16 || !sf16 || !cf16)
+        return err(4, "ZF/SF/CF must come from the 16-bit result");
+    if (!keep || !low)
+        return err(5, "the 16-bit write must merge, preserving the upper 48 bits");
+    if (stores != 2)
+        return err(6, "one rflags store plus one merged gpr store, nothing wider");
+}
+
+test "0x66 的 mov：内存访问是 16 位，寄存器写合并" {
+    /* 66 89 45 fe = mov %ax,-0x2(%rbp): a real two-byte store, never a wider
+     * one that would clobber the neighbouring slots. */
+    u8 code[4] = {0x66, 0x89, 0x45, 0xfe};
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "66 89 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "the 16-bit store must lower");
+    };
+    bool st16 = strstr(b.p, "store volatile i16") != 0;
+    bool width = strstr(b.p, "= add i64 0, 2") != 0;
+    u32 wide = count_of(b.p, "store volatile i64");
+    x64.ir.release(&b);
+    if (!st16 || !width)
+        return err(3, "the store and its @x64_store_addr width must be 2 bytes");
+    if (wide != 0)
+        return err(4, "a 16-bit store must not widen to 8 bytes");
+
+    /* 66 8b 36 = mov (%rsi),%si: a 16-bit load plus a read-modify-write merge
+     * of the destination register. */
+    u8 load[3] = {0x66, 0x8b, 0x36};
+    u8[:] lview = {load, 3};
+    Insn li = {0};
+    if (lower_setup(lview, &li, &l, &b) != 0)
+        return err(5, "66 8b must decode");
+    x64.lower.emit_insn(&l, &li) catch ex {
+        x64.ir.release(&b);
+        return err(6, "the 16-bit load must lower");
+    };
+    bool ld16 = strstr(b.p, "load volatile i16") != 0;
+    bool keep = strstr(b.p, "18446744073709486080") != 0;
+    bool low = strstr(b.p, " 65535") != 0;
+    u32 stores = count_of(b.p, "store i64");
+    x64.ir.release(&b);
+    if (!ld16)
+        return err(7, "the load must be 16 bits wide");
+    if (!keep || !low || stores != 1)
+        return err(8, "the destination write must merge into the upper 48 bits");
+
+    /* 66 b8 34 12 = mov $0x1234,%ax: the immediate is 16 bits, and the merge
+     * must still be the only gpr write. */
+    u8 imm[4] = {0x66, 0xb8, 0x34, 0x12};
+    u8[:] iview = {imm, 4};
+    Insn ii = {0};
+    if (lower_setup(iview, &ii, &l, &b) != 0)
+        return err(9, "66 b8 must decode");
+    x64.lower.emit_insn(&l, &ii) catch ex {
+        x64.ir.release(&b);
+        return err(10, "mov ax, imm16 must lower");
+    };
+    bool have_imm = strstr(b.p, "4660") != 0;
+    bool merged = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!have_imm || !merged)
+        return err(11, "mov ax, 0x1234 must move 4660 into the low half only");
+}
+
+test "0x66 的 rol/ror 用移位重组，CF 取结果的端位" {
+    /* 66 c1 c0 08 = rol $8,%ax: rotate = shl|lshr by the complement, masked to
+     * the operand width, then CF = bit 0 and OF = MSB^CF. */
+    u8 rol[4] = {0x66, 0xc1, 0xc0, 0x08};
+    u8[:] rview = {rol, 4};
+    Insn ri = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(rview, &ri, &l, &b) != 0)
+        return err(1, "66 c1 /0 must decode as rol");
+    x64.lower.emit_insn(&l, &ri) catch ex {
+        x64.ir.release(&b);
+        return err(2, "rol $8,%ax must lower");
+    };
+    bool shl = strstr(b.p, "= shl i64") != 0;
+    bool lshr = strstr(b.p, "= lshr i64") != 0;
+    bool ored = strstr(b.p, "= or i64") != 0;
+    bool mask = strstr(b.p, "18446744073709486080") != 0;
+    bool bit0 = strstr(b.p, ", 1") != 0;
+    u32 nz = count_of(b.p, "icmp ne i64");
+    x64.ir.release(&b);
+    if (!shl || !lshr || !ored)
+        return err(3, "a rotate must become the shift-or pair at the operand width");
+    if (!mask)
+        return err(4, "the rotated result must be merged into the 16-bit slot");
+    if (!bit0 || nz == 0)
+        return err(5, "rol's CF is bit 0 and the count is tested for zero");
+
+    /* 66 c1 c8 03 = ror $3,%ax: CF is bit 15 instead. */
+    u8 ror[4] = {0x66, 0xc1, 0xc8, 0x03};
+    u8[:] oview = {ror, 4};
+    Insn oi = {0};
+    if (lower_setup(oview, &oi, &l, &b) != 0)
+        return err(6, "66 c1 /1 must decode as ror");
+    x64.lower.emit_insn(&l, &oi) catch ex {
+        x64.ir.release(&b);
+        return err(7, "ror $3,%ax must lower");
+    };
+    /* ror's OF looks at bit W-2 = 14, which only the ror arm shifts out. */
+    bool high = strstr(b.p, ", 14") != 0;
+    bool both = strstr(b.p, "= shl i64") != 0 && strstr(b.p, "= lshr i64") != 0;
+    x64.ir.release(&b);
+    if (!both)
+        return err(8, "ror is the same shift-or pair");
+    if (!high)
+        return err(9, "ror's OF uses bit W-2 of the 16-bit result");
+}
+
+test "0x66 的 cbw/cwd 只写 16 位寄存器" {
+    /* 66 98 = cbw: sign-extend AL into AX. The sext is i8 -> i16 and the write
+     * merges, so AH/AX is the only thing that changes. */
+    u8 cbw[2] = {0x66, 0x98};
+    u8[:] cview = {cbw, 2};
+    Insn ci = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(cview, &ci, &l, &b) != 0)
+        return err(1, "66 98 must decode");
+    x64.lower.emit_insn(&l, &ci) catch ex {
+        x64.ir.release(&b);
+        return err(2, "cbw must lower");
+    };
+    bool sext = strstr(b.p, "= sext i8") != 0;
+    bool merged = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!sext)
+        return err(3, "cbw must sign-extend an i8 to an i16");
+    if (!merged)
+        return err(4, "cbw writes only the low 16 bits of rax");
+
+    /* 66 99 = cwd: RDX = AX >> 15, a 16-bit write into the rdx slot. */
+    u8 cwd[2] = {0x66, 0x99};
+    u8[:] wview = {cwd, 2};
+    Insn wi = {0};
+    if (lower_setup(wview, &wi, &l, &b) != 0)
+        return err(5, "66 99 must decode");
+    x64.lower.emit_insn(&l, &wi) catch ex {
+        x64.ir.release(&b);
+        return err(6, "cwd must lower");
+    };
+    bool ashr = strstr(b.p, "= ashr i16") != 0;
+    bool rdx = strstr(b.p, "i32 0, i64 2") != 0;
+    bool mrg = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!ashr)
+        return err(7, "cwd is the sign bit of ax, an i16 shift");
+    if (!rdx)
+        return err(8, "cwd targets the rdx slot");
+    if (!mrg)
+        return err(12, "cwd writes only the low 16 bits of rdx");
+
+    /* 48 99 = cqo stays the 64-bit form: no i16 arithmetic at all. */
+    u8 cqo[2] = {0x48, 0x99};
+    u8[:] qview = {cqo, 2};
+    Insn qi = {0};
+    if (lower_setup(qview, &qi, &l, &b) != 0)
+        return err(9, "48 99 must decode");
+    x64.lower.emit_insn(&l, &qi) catch ex {
+        x64.ir.release(&b);
+        return err(10, "cqo must lower");
+    };
+    u32 narrow = count_of(b.p, "ashr i16") + count_of(b.p, "trunc i64 %t1 to i16");
+    bool wide = strstr(b.p, "= ashr i64") != 0;
+    x64.ir.release(&b);
+    if (narrow != 0 || !wide)
+        return err(11, "cqo must stay a 64-bit sign extension");
+}
+
+/* The 32- and 64-bit forms of the same family, and the write width each one
+ * produces. The width *is* the semantics here, so the IR shape is the
+ * assertion: cwde/cdq produce an i32 result that store_reg writes with the
+ * 0xffffffff mask (32-bit writes clear the upper half of the slot), cbw/cwd
+ * produce the read-modify-write merge (the 0xffffffffffff0000 keep mask), and
+ * cdqe/cqo store all 64 bits with no mask at all. The concrete boundary values
+ * (0x7f/0x80/0x7fff/0x8000/0x7fffffff/0x80000000 and their 64-bit neighbours)
+ * are pinned against the real CPU by tests/fixtures/cdqo.c; a unit test can
+ * only pin the widths that make them behave, which is what this does. */
+test "cwde/cdqe 与 cdq/cqo 的写宽度，前缀顺序决定形式" {
+    /* 98 = cwde: ax -> eax. i16 sign-extended to i32, then the 32-bit write. */
+    u8 cwde[1] = {0x98};
+    u8[:] vcwde = {cwde, 1};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(vcwde, &ins, &l, &b) != 0)
+        return err(1, "98 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "cwde must lower");
+    };
+    bool sext16 = strstr(b.p, "= sext i16") != 0;
+    bool widen32 = strstr(b.p, "= zext i32") != 0;
+    bool clear32 = strstr(b.p, "4294967295") != 0;
+    bool merge16 = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!sext16 || !widen32)
+        return err(3, "cwde is an i16 sign extension widened to i64");
+    if (!clear32)
+        return err(4, "cwde writes eax, so the upper half of rax must be cleared");
+    if (merge16)
+        return err(5, "cwde must not merge like a 16-bit write");
+
+    /* 48 98 = cdqe: eax -> rax, a full 64-bit store with no mask. */
+    u8 cdqe[2] = {0x48, 0x98};
+    u8[:] vcdqe = {cdqe, 2};
+    if (lower_setup(vcdqe, &ins, &l, &b) != 0)
+        return err(6, "48 98 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(7, "cdqe must lower");
+    };
+    bool sext32 = strstr(b.p, "= sext i32") != 0;
+    bool full64 = strstr(b.p, "4294967295") == 0 && strstr(b.p, "18446744073709486080") == 0;
+    x64.ir.release(&b);
+    if (!sext32)
+        return err(8, "cdqe sign-extends an i32 into an i64");
+    if (!full64)
+        return err(9, "cdqe writes all 64 bits, so it must not mask the result");
+
+    /* 66 48 98: the REX is the last prefix, so REX.W wins and it is still
+     * cdqe -- the same shape as 48 98. */
+    u8 wcdqe[3] = {0x66, 0x48, 0x98};
+    u8[:] vwcdqe = {wcdqe, 3};
+    if (lower_setup(vwcdqe, &ins, &l, &b) != 0)
+        return err(10, "66 48 98 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(11, "66 48 98 must lower");
+    };
+    bool w_sext32 = strstr(b.p, "= sext i32") != 0;
+    bool w_no16 = strstr(b.p, "= sext i16") == 0 && strstr(b.p, "65535") == 0;
+    x64.ir.release(&b);
+    if (!w_sext32 || !w_no16)
+        return err(12, "66 48 98 is cdqe: REX.W wins over 0x66");
+
+    /* 48 66 98: a legacy prefix after the REX kills it, so the form is cbw and
+     * the 16-bit merge is the only correct shape (hardware executes cbw). */
+    u8 wcbw[3] = {0x48, 0x66, 0x98};
+    u8[:] vwcbw = {wcbw, 3};
+    if (lower_setup(vwcbw, &ins, &l, &b) != 0)
+        return err(13, "48 66 98 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(14, "48 66 98 must lower as cbw");
+    };
+    bool w_sext8 = strstr(b.p, "= sext i8") != 0;
+    bool w_merge16 = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!w_sext8 || !w_merge16)
+        return err(15, "48 66 98 must lower as cbw (dead REX), not cdqe");
+
+    /* 99 = cdq: sign of eax into edx, a 32-bit write of the rdx slot. */
+    u8 cdq[1] = {0x99};
+    u8[:] vcdq = {cdq, 1};
+    if (lower_setup(vcdq, &ins, &l, &b) != 0)
+        return err(16, "99 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(17, "cdq must lower");
+    };
+    bool d_ashr32 = strstr(b.p, "= ashr i32") != 0;
+    bool d_rdx = strstr(b.p, "i32 0, i64 2") != 0;
+    bool d_clear32 = strstr(b.p, "4294967295") != 0;
+    bool d_16 = strstr(b.p, "i16") != 0;
+    x64.ir.release(&b);
+    if (!d_ashr32 || !d_rdx)
+        return err(18, "cdq shifts the sign of eax into the rdx slot");
+    if (!d_clear32 || d_16)
+        return err(19, "cdq is a 32-bit write: mask 0xffffffff and no 16-bit op");
+
+    /* 48 99 = cqo: sign of rax into rdx, all 64 bits, no mask. */
+    u8 cqo[2] = {0x48, 0x99};
+    u8[:] vcqo = {cqo, 2};
+    if (lower_setup(vcqo, &ins, &l, &b) != 0)
+        return err(20, "48 99 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(21, "cqo must lower");
+    };
+    bool q_ashr64 = strstr(b.p, "= ashr i64") != 0;
+    bool q_no32 = strstr(b.p, "4294967295") == 0;
+    bool q_rdx = strstr(b.p, "i32 0, i64 2") != 0;
+    x64.ir.release(&b);
+    if (!q_ashr64 || !q_rdx)
+        return err(22, "cqo shifts the sign of rax into the rdx slot");
+    if (!q_no32)
+        return err(23, "cqo writes all 64 bits, so it must not mask");
+
+    /* 48 66 99: the 0x66 kills the REX, so this is cwd -- the 16-bit merge into
+     * rdx, exactly like 66 99 (verified on hardware). */
+    u8 wcwd[3] = {0x48, 0x66, 0x99};
+    u8[:] vwcwd = {wcwd, 3};
+    if (lower_setup(vwcwd, &ins, &l, &b) != 0)
+        return err(24, "48 66 99 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(25, "48 66 99 must lower as cwd");
+    };
+    bool w_ashr16 = strstr(b.p, "= ashr i16") != 0;
+    bool w_keep = strstr(b.p, "18446744073709486080") != 0;
+    bool w_rdx = strstr(b.p, "i32 0, i64 2") != 0;
+    x64.ir.release(&b);
+    if (!w_ashr16 || !w_keep || !w_rdx)
+        return err(26, "48 66 99 is cwd: an i16 sign bit merged into the low 16 bits of rdx");
+}
+
+test "0x66 的 push/pop 按 2 字节移动 rsp" {
+    u8 push[2] = {0x66, 0x50};
+    u8[:] pview = {push, 2};
+    Insn pi = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(pview, &pi, &l, &b) != 0)
+        return err(1, "66 50 must decode");
+    x64.lower.emit_insn(&l, &pi) catch ex {
+        x64.ir.release(&b);
+        return err(2, "push %ax must lower");
+    };
+    bool sub2 = strstr(b.p, "= sub i64") != 0 && strstr(b.p, ", 2") != 0;
+    bool st16 = strstr(b.p, "store volatile i16") != 0;
+    bool width = strstr(b.p, "= add i64 0, 2") != 0;
+    u32 wide = count_of(b.p, "store volatile i64");
+    x64.ir.release(&b);
+    if (!sub2 || !st16 || !width)
+        return err(3, "push %ax must store two bytes and move rsp by 2");
+    if (wide != 0)
+        return err(4, "push %ax must not write an eight-byte slot");
+
+    u8 pop[2] = {0x66, 0x58};
+    u8[:] oview = {pop, 2};
+    Insn oi = {0};
+    if (lower_setup(oview, &oi, &l, &b) != 0)
+        return err(5, "66 58 must decode");
+    x64.lower.emit_insn(&l, &oi) catch ex {
+        x64.ir.release(&b);
+        return err(6, "pop %ax must lower");
+    };
+    bool add2 = strstr(b.p, "= add i64") != 0 && strstr(b.p, ", 2") != 0;
+    bool ld16 = strstr(b.p, "load volatile i16") != 0;
+    bool merged = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!add2 || !ld16)
+        return err(7, "pop %ax must load two bytes and move rsp by 2");
+    if (!merged)
+        return err(8, "pop into ax must preserve the upper 48 bits");
+
+    /* The unprefixed forms stay 8 bytes wide. */
+    u8 push64[1] = {0x50};
+    u8[:] qview = {push64, 1};
+    Insn qi = {0};
+    if (lower_setup(qview, &qi, &l, &b) != 0)
+        return err(9, "50 must decode");
+    x64.lower.emit_insn(&l, &qi) catch ex {
+        x64.ir.release(&b);
+        return err(10, "push %rax must lower");
+    };
+    bool sub8 = strstr(b.p, ", 8") != 0;
+    bool st64 = strstr(b.p, "store volatile i64") != 0;
+    x64.ir.release(&b);
+    if (!sub8 || !st64)
+        return err(11, "push %rax stays an eight-byte slot");
+}
+
+test "FF /6 的 r/m 形式默认八字节，0x66 选两字节" {
+    /* ff 30 = pushq (%rax): an 8-byte load through @x64_addr, rsp -= 8, an
+     * 8-byte store through @x64_store_addr. No REX.W is needed. */
+    u8 m64[2] = {0xff, 0x30};
+    u8[:] mview = {m64, 2};
+    Insn mi = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(mview, &mi, &l, &b) != 0)
+        return err(1, "ff /6 must decode");
+    x64.lower.emit_insn(&l, &mi) catch ex {
+        x64.ir.release(&b);
+        return err(2, "pushq (%rax) must lower");
+    };
+    bool load64 = strstr(b.p, "load volatile i64") != 0;
+    bool addr8 = strstr(b.p, "call ptr @x64_addr(i64 ") != 0
+                 && strstr(b.p, "i64 8)") != 0;
+    bool sub8 = strstr(b.p, "= sub i64") != 0 && strstr(b.p, ", 8") != 0;
+    bool st64 = strstr(b.p, "store volatile i64") != 0;
+    x64.ir.release(&b);
+    if (!load64 || !addr8 || !sub8 || !st64)
+        return err(3, "pushq (%rax) must load eight bytes and move rsp by 8");
+
+    /* ff f0 = pushq %rax: the register form is the same eight-byte slot but
+     * never touches @x64_addr (there is no memory operand). */
+    u8 r64[2] = {0xff, 0xf0};
+    u8[:] rview = {r64, 2};
+    Insn ri = {0};
+    if (lower_setup(rview, &ri, &l, &b) != 0)
+        return err(4, "ff f0 must decode");
+    x64.lower.emit_insn(&l, &ri) catch ex {
+        x64.ir.release(&b);
+        return err(5, "pushq %rax must lower");
+    };
+    bool reg_sub8 = strstr(b.p, "= sub i64") != 0 && strstr(b.p, ", 8") != 0;
+    bool reg_st64 = strstr(b.p, "store volatile i64") != 0;
+    bool no_addr = strstr(b.p, "@x64_addr") == 0;
+    x64.ir.release(&b);
+    if (!reg_sub8 || !reg_st64 || !no_addr)
+        return err(6, "pushq %rax stays an eight-byte store without an address read");
+
+    /* 66 ff 30 = pushw (%rax): two-byte load/store and rsp -= 2. */
+    u8 m16[3] = {0x66, 0xff, 0x30};
+    u8[:] wview = {m16, 3};
+    Insn wi = {0};
+    if (lower_setup(wview, &wi, &l, &b) != 0)
+        return err(7, "66 ff /6 must decode");
+    x64.lower.emit_insn(&l, &wi) catch ex {
+        x64.ir.release(&b);
+        return err(8, "pushw (%rax) must lower");
+    };
+    bool load16 = strstr(b.p, "load volatile i16") != 0;
+    bool sub2 = strstr(b.p, "= sub i64") != 0 && strstr(b.p, ", 2") != 0;
+    bool width2 = strstr(b.p, "= add i64 0, 2") != 0;
+    bool st16 = strstr(b.p, "store volatile i16") != 0;
+    bool no_wide = strstr(b.p, "store volatile i64") == 0;
+    x64.ir.release(&b);
+    if (!load16 || !sub2 || !width2 || !st16)
+        return err(9, "pushw (%rax) must load/store two bytes and move rsp by 2");
+    if (!no_wide)
+        return err(10, "pushw (%rax) must not write an eight-byte slot");
+}
+
+
+test "shld/shrd 的宽度、计数掩码与 count=0 的写语义" {
+    /* 66 0f a4 c8 05 = shldw $5,%cx,%ax: a 16-bit shift-or pair, count masked
+     * with 0x1f, result masked to 16 bits, flags committed through a select so
+     * a masked count of 0 restores the old rflags, and the 16-bit register
+     * write merges into the slot instead of replacing it. */
+    u8 w[5] = {0x66, 0x0f, 0xa4, 0xc8, 0x05};
+    u8[:] wv = {w, 5};
+    Insn wi = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(wv, &wi, &l, &b) != 0)
+        return err(1, "66 0f a4 c8 05 must decode");
+    x64.lower.emit_insn(&l, &wi) catch ex {
+        x64.ir.release(&b);
+        return err(2, "shldw $5,%cx,%ax must lower");
+    };
+    bool pair = strstr(b.p, "= shl i64") != 0 && strstr(b.p, "= lshr i64") != 0
+                && strstr(b.p, "= or i64") != 0;
+    bool cmask = strstr(b.p, ", 31\n") != 0;
+    bool rmask = strstr(b.p, ", 65535\n") != 0;
+    bool merge = strstr(b.p, "18446744073709486080") != 0;
+    u32 selects = count_of(b.p, "= select i1");
+    x64.ir.release(&b);
+    if (!pair)
+        return err(3, "shld must be a shift-or pair over the 64-bit temps");
+    if (!cmask)
+        return err(4, "a 16/32-bit shld must mask the count with 0x1f");
+    if (!rmask || !merge)
+        return err(5, "a 16-bit destination must be masked and merged back");
+    if (selects < 2)
+        return err(6, "count=0 must restore the flags, so both the result and rflags are selected");
+
+    /* 0f a5 c8 = shld %cl,%ecx,%eax: 32-bit, still 0x1f, and the 32-bit write
+     * masks to 0xffffffff (upper half cleared) without a merge. */
+    u8 d[3] = {0x0f, 0xa5, 0xc8};
+    u8[:] dv = {d, 3};
+    Insn di = {0};
+    if (lower_setup(dv, &di, &l, &b) != 0)
+        return err(7, "0f a5 c8 must decode");
+    x64.lower.emit_insn(&l, &di) catch ex {
+        x64.ir.release(&b);
+        return err(8, "shld %cl,%ecx,%eax must lower");
+    };
+    bool cmask32 = strstr(b.p, ", 31\n") != 0;
+    bool rmask32 = strstr(b.p, ", 4294967295\n") != 0;
+    bool merge32 = strstr(b.p, "18446744073709486080") != 0;
+    x64.ir.release(&b);
+    if (!cmask32 || !rmask32)
+        return err(9, "a 32-bit shld must use the 0x1f mask and a 32-bit write");
+    if (merge32)
+        return err(10, "a 32-bit register write must not merge the old value");
+
+    /* 48 0f ad d8 = shrd %cl,%rbx,%rax: the 64-bit form masks the count with
+     * 0x3f and needs no result-width or write-width mask at all. */
+    u8 q[4] = {0x48, 0x0f, 0xad, 0xd8};
+    u8[:] qv = {q, 4};
+    Insn qi = {0};
+    if (lower_setup(qv, &qi, &l, &b) != 0)
+        return err(11, "48 0f ad d8 must decode");
+    x64.lower.emit_insn(&l, &qi) catch ex {
+        x64.ir.release(&b);
+        return err(12, "shrd %cl,%rbx,%rax must lower");
+    };
+    bool cmask64 = strstr(b.p, ", 31\n") == 0;
+    bool pair64 = strstr(b.p, "= shl i64") != 0 && strstr(b.p, "= lshr i64") != 0;
+    bool extra64 = strstr(b.p, "65535") != 0 || strstr(b.p, "4294967295") != 0;
+    x64.ir.release(&b);
+    if (!cmask64 || !pair64)
+        return err(13, "a 64-bit shrd must use the 0x3f mask and the shift-or pair");
+    if (extra64)
+        return err(14, "a 64-bit destination must not be masked down to 32/16 bits");
+    return 0;
+}

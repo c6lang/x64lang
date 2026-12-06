@@ -1,0 +1,125 @@
+/* src/x64/decode/xadd.c6 -- part of x64.decode: xadd and pop r/m, was src/x64/decode.c6:6793-6914. */
+module x64.decode;
+
+/* ---- xadd and pop r/m ---------------------------------------------------- */
+
+/* `xadd r/m, r` (0f c0 byte, 0f c1 word/dword/qword) is the one member of
+ * Intel's locked RMW family this subset had not decoded. Unlike every other
+ * ALU member it writes *both* operands: the source register receives the
+ * destination's old value, so the decoder's job is exactly the cmpxchg shape
+ * (dst = r/m, src = ModRM.reg, same width) plus LOCK on the memory form. */
+test "0f c0/0f c1 解出 XADD 的宽度、操作数与 lock 位" {
+    u8 code[25] = {
+        0x0f, 0xc0, 0x0b,                        /* xadd %cl,(%rbx)        */
+        0x0f, 0xc1, 0x0b,                        /* xadd %ecx,(%rbx)       */
+        0x48, 0x0f, 0xc1, 0x0b,                  /* xadd %rcx,(%rbx)       */
+        0x66, 0x0f, 0xc1, 0x0b,                  /* xadd %cx,(%rbx)        */
+        0x0f, 0xc1, 0xc8,                        /* xadd %ecx,%eax         */
+        0x48, 0x0f, 0xc1, 0xc8,                  /* xadd %rcx,%rax         */
+        0xf0, 0x0f, 0xc1, 0x0b,                  /* lock xadd %ecx,(%rbx)  */
+    };
+    u8[:] view = {code, 25};
+    u8 want_size[7] = {1, 4, 8, 2, 4, 8, 4};
+    u8 want_lock[7] = {0, 0, 0, 0, 0, 0, 1};
+    u32 want_len[7] = {3, 3, 4, 4, 3, 4, 4};
+    u8 want_mem[7] = {1, 1, 1, 1, 0, 0, 1};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 7) {
+        Insn ins = {0};
+        decode(view, pos, 0x401700 + pos, &ins) catch ex {
+            return err(1, "every xadd form must decode");
+        };
+        if (ins.mnem != (int)x64.decode.M_XADD)
+            return err(2, "0f c0/c1 must decode as xadd");
+        if (ins.len != want_len[i] || ins.locked != want_lock[i])
+            return err(3, "the length and the lock bit must match the encoding");
+        if (ins.dst.size != want_size[i] || ins.src.size != want_size[i])
+            return err(4, "the two operands share the operand width");
+        if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RCX)
+            return err(5, "the source is the ModRM.reg operand (rcx here)");
+        if (want_mem[i]) {
+            if (ins.dst.kind != (int)x64.decode.K_MEM || ins.dst.reg != RBX)
+                return err(6, "the memory destination is [rbx]");
+        } else if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != RAX) {
+            return err(7, "the register destination is rax/eax");
+        }
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 25)
+        return err(8, "every xadd form must consume its whole encoding");
+    /* f0 0f c1 c8 = lock xadd %ecx,%eax: a register destination is #UD under
+     * LOCK, exactly like every other member of the family. */
+    u8 bself[4] = {0xf0, 0x0f, 0xc1, 0xc8};
+    u8[:] vself = {bself, 4};
+    if (expect_msg(vself, 0x401720, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(9, "lock xadd with a register destination must be refused");
+}
+
+/* `8F /0` is pop's ModRM form. In 64-bit mode the slot is 64 bits by default
+ * (a 32-bit pop r/m is never encodable), 2 bytes under 0x66, and 64 bits again
+ * when 0x66 and REX.W are both present because REX.W overrides the 66H
+ * operand-size prefix (checked on the CPU: `66 48 8f c0` moves rsp by 8).
+ * A memory destination computes its EA from the *incremented* RSP; this test
+ * pins the decode (dst = r/m, width, length), the lifter owns the order and
+ * tests/fixtures/poprm.c checks it against the CPU. */
+test "8F /0 是 POP r/m：64 位默认、0x66、REX.W 胜过 0x66 与 /digit 检查" {
+    u8 code[21] = {
+        0x8f, 0x00,                              /* popq (%rax)            */
+        0x8f, 0xc0,                              /* popq %rax              */
+        0x48, 0x8f, 0x00,                        /* popq (%rax), REX.W     */
+        0x66, 0x8f, 0x00,                        /* popw (%rax)            */
+        0x66, 0x8f, 0xc0,                        /* popw %ax               */
+        0x8f, 0x44, 0x24, 0x08,                  /* popq 8(%rsp)           */
+        0x66, 0x48, 0x8f, 0x00,                  /* popq (%rax): REX.W wins */
+    };
+    u8[:] view = {code, 21};
+    u8 want_size[7] = {8, 8, 8, 2, 2, 8, 8};
+    u32 want_len[7] = {2, 2, 3, 3, 3, 4, 4};
+    u8 want_mem[7] = {1, 0, 1, 1, 0, 1, 1};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 7) {
+        Insn ins = {0};
+        decode(view, pos, 0x401800 + pos, &ins) catch ex {
+            return err(1, "every 8f /0 form must decode");
+        };
+        if (ins.mnem != (int)x64.decode.M_POP_RM)
+            return err(2, "8f /0 must decode as pop r/m");
+        if (ins.len != want_len[i] || ins.dst.size != want_size[i])
+            return err(3, "the slot width is the stack width, not an operand size");
+        if (ins.locked != 0)
+            return err(4, "no 8f form here carries lock");
+        if (want_mem[i]) {
+            if (ins.dst.kind != (int)x64.decode.K_MEM)
+                return err(5, "the memory destination must stay a memory operand");
+        } else if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.reg != RAX) {
+            return err(6, "mod=3 is the register destination rax");
+        }
+        if (i == 5 && (ins.dst.reg != RSP || ins.dst.disp != 8))
+            return err(7, "8f 44 24 08 is popq 8(%rsp)");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 21)
+        return err(8, "every pop r/m form must consume its whole encoding");
+    /* 8f /1../7 are not pop encodings in 64-bit mode. */
+    u8 bdigit[2] = {0x8f, 0xc8};
+    u8[:] vdigit = {bdigit, 2};
+    if (expect_msg(vdigit, 0x401820, (int)x64.decode.MODRM, "8f /digit") != 0)
+        return err(9, "8f /1 must be refused by name");
+    /* LOCK is not lockable on pop, in either operand form. */
+    u8 bmem[3] = {0xf0, 0x8f, 0x00};
+    u8[:] vmem = {bmem, 3};
+    if (expect_msg(vmem, 0x401824, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(10, "lock pop must be refused on the memory form");
+    u8 breg[3] = {0xf0, 0x8f, 0xc0};
+    u8[:] vreg = {breg, 3};
+    if (expect_msg(vreg, 0x401828, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(11, "lock pop must be refused on the register form");
+}
+

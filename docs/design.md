@@ -137,7 +137,11 @@ syscall 与 M2 的多模块/重定位/闭集 `dlopen`/SMC 全部保留。冻结�
 客户机的 CPU 状态是一个显式聚合，住在 `@_start` 的 alloca 里：
 
 ```llvm
-%x64.state = type { [16 x i64], i64, i64 }   ; gpr[16], rip, rflags
+%x64.state = type { [16 x i64], i64, i64, i64, i64,
+                    [16 x i128], [8 x i128], i64, i64, i64, i64 }
+; gpr[16], rip, rflags, fs_base, gs_base, xmm[16],
+; x87 data[8] (80-bit encodings), x87 status / control / tag words,
+; MXCSR (32-bit word, reset 0x1f80; docs/semantics.md 2.12.1)
 ```
 
 - **寄存器**：每次读都是 `getelementptr` + `load`，每次写都是 `store`。
@@ -150,8 +154,14 @@ syscall 与 M2 的多模块/重定位/闭集 `dlopen`/SMC 全部保留。冻结�
   CF/PF/ZF/SF/OF 并合并进 rflags（AF 与 DF/IF 继承入口值，子集里没人读它们，
   `lahf`/`pushf` 直接拒绝）。移位、`mul/imul`、`div/idiv` 的 flags 规则见
   `docs/semantics.md` §3；`jcc` 再把位取出来做条件分支。
+- **SSE 与 x87**：`xmm[16]` 是 i128 槽；`x87` 的 8 个数据寄存器也存 80 位
+  编码本身（i128，低 80 位有效），加上状态字/控制字/标记字三个 16 位字。
+  x87 的 TOP 在状态字 bit 11–13，标记字按物理寄存器顺序 2 位一组，所以
+  “栈”是真的按 TOP 索引的。语义、掩码与已记录的差距见
+  `docs/semantics.md` §2.12；`fxst`/`fxrstor` 之类只在本子集实测出现的
+  形式才建模，其余按名字拒绝，不做 SSE 近似。
 - **内存**：四个全局窗口 `@x64_mem`（ELF 映像，基址 `image_base`）、
-  `@x64_stack`（64 KiB，基址 `0x7fffff800000`）、`@x64_heap`（4 MiB，基址
+  `@x64_stack`（8 MiB，基址 `0x7fffff010000`）、`@x64_heap`（4 MiB，基址
   `0x4000000`）与 `@x64_mmap`（16 MiB，基址 `0x5000000`）。M2 起另有模块
   窗口与 `@x64_rt`（见 `docs/semantics.md` §6）。所有客户机访存都
   经过 `@x64_addr(i64, i64) -> ptr`（地址 + 访问宽度）：窗口依次判定，
@@ -161,7 +171,8 @@ syscall 与 M2 的多模块/重定位/闭集 `dlopen`/SMC 全部保留。冻结�
   **被诊断的 trap**，不是宿主段错误。
 - **初始栈（M3）**：`@_start` 不再把 `rsp` 写死，而是 `call i64
   @x64_init_stack()`。运行时有 argv/env 时按 Linux 形状写 `argc`/`argv`/
-  `envp` 与四个固定 auxv 项并返回对齐后的新 `rsp`；没有 argv/env 时返回
+  `envp` 与五个固定 auxv 项（含指向 rt 窗口 16 个确定性字节的
+  `AT_RANDOM`）并返回对齐后的新 `rsp`；没有 argv/env 时返回
   M2 常量 `x64_stack_base + x64_stack_size` 且不写任何栈字节。M3 的进程
   接口因此是**显式 opt-in**，旧夹具输出逐字节不变。
 
@@ -209,6 +220,8 @@ syscall 与 M2 的多模块/重定位/闭集 `dlopen`/SMC 全部保留。冻结�
 把返回地址当数据用的 thunk）在 M1/M2 下不正确。`push/pop` 仍然用真实的
 客户机栈，所以 `sumloop` 的 `push %rbx` 与局部变量访问是忠实的。M2 只补了
 间接/跨模块 dispatcher（§7.4），**没有**实现“压返回地址”；后者仍未做。
+后续里程碑已经补上这个模型：现在 `call`/`ret` 真的压/弹客户机返回地址，
+细节见 `docs/semantics.md` §5。
 
 `@_start` 是唯一导出入口（`define i64 @_start() #0`），返回客户机 `rax`，并带
 `attributes #0 = { "stackrealign" }`：native 宿主用 `-Wl,-e,_start` 直接进入
@@ -382,5 +395,5 @@ GOT 的**数据形状**仍然保留（§7.2 的那半句成立），只是 PLT �
 | §11 每个模块至少一个测试 | `x64.*` 的 9 个模块加 `hash`，逐模块 `c6c -test` |
 | §12 只读输入、限制规模 | `FILE_MAX`/`PHDR_MAX`/`SHDR_MAX`/`SYM_MAX` 等上限全部显式 |
 
-仍存在的偏差只有两处，都是**有意记录**而不是遗漏：`call`/`ret` 不压客户机
-返回地址（§5 已解释），错误码不集中在一个枚举里（§6 已解释）。
+M1 设计时留下的偏差只剩错误码不集中在一个枚举里（§6 已解释）；`call`/`ret`
+的客户机返回地址模型已在后续里程碑补上（§5 末注，详见 `docs/semantics.md` §5）。

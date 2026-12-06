@@ -1,0 +1,417 @@
+/* src/x64/lift/plt.c6 -- part of x64.lift: PLT stubs, was src/x64/lift.c6:967-1208. */
+module x64.lift;
+
+/* ---- PLT stubs ------------------------------------------------------------
+ *
+ * M2 does not lift .plt: a call foo@plt becomes a direct call to foo's
+ * definition. A linked ET_DYN usually keeps no code relocation for that call,
+ * so the driver recovers the target from the stub itself:
+ *
+ *   .plt stub:   ff 25 <disp32>        jmp *disp32(%rip)
+ *                GOT slot = stub + 6 + disp32
+ *
+ * The slot names a JUMP_SLOT (or GLOB_DAT) relocation whose r_offset is that
+ * absolute vaddr; the relocation's symbol is the definition. The scan looks at
+ * the first ff 25 in the first 16 bytes, which also covers ELF's 16-byte
+ * PLT entry shape and CET's endbr64-prefixed .plt.sec stubs.
+ *
+ * Limits: only calls whose target lands inside a section named ".plt*" take
+ * this path, an unrecognised stub is a hard error (never guess), and an
+ * actual code relocation always wins because the fixup pre-scan runs first.
+ */
+static Section *lf_plt_section(LiftMod *m, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < m->elf->nsec) {
+        Section *s = &m->elf->secs[i];
+        if (s->name != 0 && strncmp(s->name, ".plt", 4) == 0 && s->size != 0
+            && vaddr >= s->addr && vaddr - s->addr < s->size)
+            return s;
+        i++;
+    }
+    return 0;
+}
+
+/* The relocation that owns one GOT slot. R_X86_64_IRELATIVE is included: a
+ * static executable's glibc keeps its IFUNC selection table in .rela.plt, so
+ * the PLT slot that a `call foo@plt` names is filled by a resolver, not by a
+ * JUMP_SLOT whose symbol is the definition. */
+static Reloc *lf_plt_reloc(Elf *e, u64 slot)
+{
+    u32 i = 0;
+    while (i < e->nreloc) {
+        Reloc *r = &e->relocs[i];
+        if (r->offset == slot
+            && (r->type == (u32)LF_R_JUMP_SLOT || r->type == (u32)LF_R_GLOB_DAT
+                || r->type == (u32)LF_R_IRELATIVE))
+            return r;
+        i++;
+    }
+    return 0;
+}
+
+/* IR name of the synthetic thunk behind one PLT-stub dispatcher row. The
+ * address makes it unique per stub and independent of discovery order. */
+static void lf_plt_alias_name(char *out, usize cap, u64 stub)
+{
+    snprintf(out, cap, "x64_plt_%016llx", stub);
+}
+
+static void!error lf_plt_alias_add(Prog *p, u32 mod, u64 stub, u64 slot)
+{
+    u32 i = 0;
+    while (i < p->nplt) {
+        if (p->plt_aliases[i].mod == mod && p->plt_aliases[i].stub == stub)
+            return 0;
+        i++;
+    }
+    if (p->nplt >= p->capplt) {
+        u32 cap = p->capplt == 0 ? 16 : p->capplt * 2;
+        PltAlias *grown = realloc(p->plt_aliases, (usize)cap * sizeof(PltAlias));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the PLT alias table"));
+        p->plt_aliases = grown;
+        p->capplt = cap;
+    }
+    PltAlias *a = &p->plt_aliases[p->nplt];
+    a->mod = mod;
+    a->stub = stub;
+    a->slot = slot;
+    p->nplt++;
+    return 0;
+}
+
+/* Record every .plt/.plt.sec/.plt.got stub whose `ff 25` GOT jump names
+ * `slot`. This is the same decode rule lf_plt_lookup applies to one call
+ * target, run over the whole section: a guest that takes `strcmp@plt` as a
+ * function pointer names the stub, not the IFUNC symbol, so the dispatcher
+ * must recognise the stub address too. Only a stub owned by an IRELATIVE
+ * slot contributes an alias; a JUMP_SLOT/GLOB_DAT stub keeps its existing
+ * path. A CET `.plt.sec` entry starts with endbr64 before its ff 25, so the
+ * stub address is four bytes before the jmp there. */
+static void!error lf_plt_collect_slot(Prog *p, LiftMod *m, u64 slot)
+{
+    Elf *e = m->elf;
+    u32 si = 0;
+    while (si < e->nsec) {
+        Section *s = &e->secs[si];
+        si++;
+        if (s->name == 0 || strncmp(s->name, ".plt", 4) != 0 || s->size < 6)
+            continue;
+        if (!x64.elf.has_bytes(e, s))
+            continue;
+        u8[:] b = x64.elf.bytes_of(e, s);
+        u64 at = 0;
+        while (at + 6 <= b.len) {
+            if (b[at] == 0xff && b[at + 1] == 0x25) {
+                u32 raw = (u32)b[at + 2]
+                          | ((u32)b[at + 3] << 8)
+                          | ((u32)b[at + 4] << 16)
+                          | ((u32)b[at + 5] << 24);
+                i64 disp = (i64)(i32)raw;
+                u64 vaddr = s->addr + at;
+                u64 got = vaddr + 6 + (u64)disp;
+                if (got == slot) {
+                    u64 stub = vaddr;
+                    if (at >= 4 && b[at - 4] == 0xf3 && b[at - 3] == 0x0f
+                        && b[at - 2] == 0x1e && b[at - 1] == 0xfa)
+                        stub = vaddr - 4;
+                    try lf_plt_alias_add(p, m->id, lf_abs(m, stub), slot);
+                }
+                at += 6;
+                continue;
+            }
+            at++;
+        }
+    }
+    return 0;
+}
+
+static void!error lf_plt_lookup(Prog *p, LiftMod *m, u64 target, PltHit *out)
+{
+    out->hit = 0;
+    out->rt = 0;
+    if (!lf_has_abs(m, target))
+        return 0;
+    Elf *e = m->elf;
+    u64 vaddr = e->image_base + (target - m->mod->base);
+    Section *s = lf_plt_section(m, vaddr);
+    if (s == 0)
+        return 0;
+    u64 avail = s->addr + s->size - vaddr;
+    if (avail > 16)
+        avail = 16;
+    if (avail < 6) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: PLT stub at 0x%016llx is too short",
+                 m->mod->name, target);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    u64 off = try x64.elf.vaddr_to_file(e, vaddr, avail);
+    u64 at = 0;
+    bool found = 0;
+    while (at + 6 <= avail) {
+        if (e->raw[off + at] == 0xff && e->raw[off + at + 1] == 0x25) {
+            found = 1;
+            break;
+        }
+        at++;
+    }
+    if (!found) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: PLT stub at 0x%016llx has no ff 25 GOT jump",
+                 m->mod->name, target);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    u32 raw = (u32)e->raw[off + at + 2]
+              | ((u32)e->raw[off + at + 3] << 8)
+              | ((u32)e->raw[off + at + 4] << 16)
+              | ((u32)e->raw[off + at + 5] << 24);
+    i64 disp = (i64)(i32)raw;
+    u64 slot = vaddr + at + 6 + (u64)disp;
+    Reloc *r = lf_plt_reloc(e, slot);
+    if (r == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: PLT stub at 0x%016llx has no JUMP_SLOT or IRELATIVE "
+                 "relocation for its GOT slot 0x%016llx",
+                 m->mod->name, target, slot);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    if (r->type == (u32)LF_R_IRELATIVE) {
+        /* IFUNC: the resolver decides the implementation at run time, so the
+         * call stays an indirect branch through the slot. lf_collect_ifuncs
+         * validates the resolver and seeds it before the reachable-set walk,
+         * and @x64_apply_ifuncs stores its result here before the entry. */
+        out->hit = 1;
+        out->ifunc = 1;
+        out->slot = lf_abs(m, slot);
+        return 0;
+    }
+    Symbol *sym = x64.elf.dynsym_at(e, r->sym);
+    const char *name = (sym == 0 || sym->name == 0) ? "" : sym->name;
+    u32 rt = 4;
+    if (sym != 0 && sym->shndx == (u16)LF_SHN_UNDEF) {
+        SymbolView g = {0};
+        u32 idx = lf_rt_index(name);
+        if (idx < 4) {
+            bool found_global = try x64.link.find_global(p->lk, name, &g);
+            if (!found_global)
+                rt = idx;
+        }
+    }
+    out->hit = 1;
+    if (rt < 4) {
+        out->rt = LF_RT_NAMES[rt];
+        p->rt_used[rt] = 1;
+        return 0;
+    }
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    SymbolView view = {0};
+    try x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view);
+    if (view.sym != 0) {
+        if (view.sym->type != (u8)LF_STT_FUNC) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: PLT stub at 0x%016llx names non-function '%s'",
+                     m->mod->name, target, name);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+        out->mod = view.mod;
+        out->addr = view.addr;
+        x64.machine.sanitize(out->name, name, MAX_NAME);
+    }
+    return 0;
+}
+
+static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
+{
+    u64 target = (u64)ins->dst.disp;
+    if (ins->mnem == M_JMP && x64.machine.find_insn(p->l, target) >= 0)
+        return 0;
+    bool tail = ins->mnem == M_JMP;
+    const char *what = tail ? "tail jump target" : "call target";
+    int eid = tail ? (int)x64.machine.TARGET : (int)x64.machine.CALL;
+    PltHit hit = {0};
+    try lf_plt_lookup(p, m, target, &hit);
+    if (hit.hit) {
+        if (hit.ifunc)
+            return 0;   /* the resolver is seeded by lf_collect_ifuncs */
+        if (hit.rt != 0)
+            return 0;
+        if (hit.addr == 0 && hit.name[0] == 0)
+            return 0;       /* unresolved weak: dispatching address 0 traps */
+        try lf_seed_at(p, hit.mod, hit.addr, what, eid, 0, cand);
+        return 0;
+    }
+    LiftMod *tm = lf_module_of(p, target);
+    if (tm == 0) {
+        /* A direct branch to address 0 that no image contains is a null
+         * target: the linker resolved an undefined weak function to 0 and a
+         * static link (or a stripped image) dropped the relocation that named
+         * it. There is no callee to seed, and the branch may be dead code, so
+         * x64.lower emits the dispatcher's reason-4 trap instead of the lift
+         * failing here. Only exactly 0 is special: any other address outside
+         * every image still means the reachable set is missing a function, and
+         * that must stay a hard error. */
+        if (target == 0)
+            return 0;
+        if (!tail)
+            return err(x64.machine.CALL,
+                       diag.at_insn("call target is not a lifted function entry",
+                                    ins->addr, ins->raw));
+        return err(x64.machine.TARGET,
+                   diag.at_insn("tail jump target is not a lifted function entry",
+                                ins->addr, ins->raw));
+    }
+    try lf_seed_at(p, tm->id, target, what, eid, 0, cand);
+    return 0;
+}
+
+/* A conditional branch that leaves its own function. Both successors are
+ * real, so the target has to become a lifted entry of its own; it follows the
+ * same policy as a tail jump (lf_seed_at): a sized STT_FUNC entry, or a vetted
+ * mid-function boundary inside one (lf_entry_inside). The branch itself is
+ * never rewritten into an unconditional jump -- x64.lower keeps the
+ * fall-through edge and turns the taken edge into a call to the new entry, the
+ * same call+ret shape a tail jump uses.
+ *
+ * A target inside this function is an ordinary block branch: lf_mark_leaders
+ * marks its leader and x64.lower branches to that label. Anything else that is
+ * not a lifted entry is a hard error with the branch's exact address and
+ * bytes, so an unsupported conditional branch can never hide behind a runtime
+ * trap or a guessed target. */
+static void!error lf_follow_cond_branch(Prog *p, LiftMod *m, Insn *ins,
+                                         bool cand)
+{
+    u64 target = (u64)ins->dst.disp;
+    if (x64.machine.find_insn(p->l, target) >= 0)
+        return 0;
+    LiftMod *tm = lf_module_of(p, target);
+    if (tm == 0) {
+        char bytes[32] = {0};
+        lf_fmt_bytes(bytes, sizeof(bytes), ins->raw, 0);
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: conditional branch at 0x%016llx targets 0x%016llx, which "
+                 "is outside every module image [%s]", m->mod->name, ins->addr,
+                 target, bytes);
+        return err(x64.machine.TARGET, lf_msg);
+    }
+    try lf_seed_at(p, tm->id, target, "conditional branch target",
+                   x64.machine.TARGET, 1, cand);
+    return 0;
+}
+
+/* Decode one function exactly once and enqueue every direct branch target.
+ * This is also the only place statistics are counted: emission decodes the
+ * functions again, so counting there would double every instruction.
+ *
+ * Under --lift-all a function whose only lift failure is a not-yet-implemented
+ * CPU-feature encoding (VEX/EVEX/AVX/XSAVE) is recorded and skipped instead of
+ * aborting the whole survey (lf_skip_scan documents the exact rule). In the
+ * reachable lift the same record is allowed only for a candidate: a function
+ * seeded solely by an address materialisation or by an IFUNC resolver. It is
+ * never scanned for branch targets: its call graph is unknown exactly because
+ * its bytes are unknown, and a guessed edge would be worse than no edge. It is
+ * not counted in the stats either -- the counters describe the lifted module
+ * only -- and it is never the entry function. Every other error is re-raised
+ * unchanged, so the hard-error contract is intact. */
+static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    if (f->skip)
+        return 0;
+    bool cand = f->cand;
+    lf_decode_function(p, m, f) catch ex {
+        /* The decoder's message lives in a static buffer that the re-walk and
+         * lf_record_skip may overwrite, so keep a copy for the hard error. */
+        char msg[512] = {0};
+        snprintf(msg, sizeof(msg), "%s", ex.msg == 0 ? "decode failed" : ex.msg);
+        /* The CPU-feature skip is a --lift-all rule, plus the one shape the
+         * reachable lift needs it: a candidate seeded from an address
+         * materialisation or an IFUNC resolver. The entry function is never
+         * skipped, and every error that is not a CPU-feature encoding stays
+         * hard (lf_skip_scan says so). */
+        if ((!p->lift_all && !cand) || (m->id == 0 && f->addr == l->entry))
+            return err(ex.id, msg);
+        u64 where = 0;
+        u8 bytes[8] = {0};
+        u8 nbytes = 0;
+        const char *feature = lf_skip_scan(m, f, &where, bytes, &nbytes);
+        if (feature == 0)
+            return err(ex.id, msg);
+        try lf_record_skip(p, m, f, where, feature, bytes, nbytes);
+        return 0;
+    };
+    l->stats.instructions += (u64)l->ninsn;
+    u32 k = 0;
+    while (k < l->ninsn) {
+        Insn *ins = &l->insns[k];
+        if (ins->mnem == M_SYSCALL)
+            l->stats.syscalls++;
+        else if (ins->mnem == M_UD2 || ins->mnem == M_INT3 || ins->mnem == M_HLT)
+            l->stats.traps++;
+        if (ins->mnem == M_CALL || ins->mnem == M_JMP)
+            try lf_follow_branch(p, m, ins, cand);
+        /* A jcc/JRCXZ may leave the function for another lifted entry
+         * (docs/semantics.md 1). XBEGIN is not followed: in this model its
+         * only successor is its fallback target and x64.lower emits an
+         * unconditional branch, so a target outside the function stays a
+         * hard error instead of a half-supported second shape. */
+        else if (ins->mnem == M_JCC || ins->mnem == M_JRCXZ)
+            try lf_follow_cond_branch(p, m, ins, cand);
+        else {
+            /* A function pointer has no branch to follow: materialising the
+             * callee's address into a register is the only static edge. Seed
+             * the exact sized STT_FUNC it names; anything else is ignored. */
+            u64 target = 0;
+            if (lf_startup_addr(ins, &target))
+                try lf_seed_code_ref(p, target);
+        }
+        k++;
+    }
+    return 0;
+}
+
+static void!error lf_discover(Prog *p, bool lift_all)
+{
+    /* The entry's absolute address references are startup edges (a crt
+     * `_start` loads `main` into a register for __libc_start_main); seed them
+     * before the reachable walk starts. */
+    try lf_seed_startup_refs(p);
+    u32 i = 0;
+    while (i < p->nmod) {
+        try lf_resolve_init(p, &p->mods[i]);
+        try lf_seed_exports(p, &p->mods[i], lift_all);
+        /* A vtable or callback table can be the only reference to a function;
+         * seed those entries before the reachable walk so the worklist picks
+         * them up like any other entry. */
+        try lf_seed_data_refs(p, &p->mods[i]);
+        i++;
+    }
+    /* IFUNC resolvers run before the guest entry, so they are seeds just like
+     * constructors -- and the only place a slot's resolver is validated. */
+    try lf_collect_ifuncs(p);
+    /* A call found in module j can seed a function in module i that was
+     * already scanned, so this iterates until nothing new appears. It
+     * terminates because nothing is ever seeded twice and MAX_FUNCS_TOTAL
+     * bounds the total. */
+    bool more = 1;
+    while (more) {
+        more = 0;
+        i = 0;
+        while (i < p->nmod) {
+            LiftMod *m = &p->mods[i];
+            while (m->scan_next < m->nfunc) {
+                p->l->elf = m->elf;
+                p->l->mod = m->id;
+                try lf_scan_func(p, m, &m->funcs[m->scan_next]);
+                m->scan_next++;
+                more = 1;
+            }
+            i++;
+        }
+    }
+    return 0;
+}
+

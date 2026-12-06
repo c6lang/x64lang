@@ -1,0 +1,130 @@
+/* src/x64/decode/m2.c6 -- part of x64.decode: M2 indirect call/jmp, was src/x64/decode.c6:3694-3820. */
+module x64.decode;
+
+/* ---- M2 indirect call/jmp ------------------------------------------------ */
+
+test "FF /2 与 /4 的间接 call/jmp（寄存器与内存）" {
+    /* ff d0 = call *%rax: the 64-bit target needs no REX.W. */
+    u8 cbuf[2] = {0xff, 0xd0};
+    u8[:] cview = {cbuf, 2};
+    Insn cins = {0};
+    x64.decode.decode(cview, 0, 0x401000, &cins) catch ex {
+        return err(1, "ff d0 (call rax) must decode");
+    };
+    if (cins.len != 2 || cins.mnem != (int)x64.decode.M_CALL_IND)
+        return err(2, "ff /2 is a two-byte indirect call");
+    if (cins.dst.kind != (int)x64.decode.K_REG || cins.dst.reg != RAX
+        || cins.dst.size != 8)
+        return err(3, "call rax targets a 64-bit register");
+    if (cins.src.kind != (int)x64.decode.K_NONE || cins.aux.kind != (int)x64.decode.K_NONE)
+        return err(4, "an indirect call has no src/aux");
+
+    /* ff e0 = jmp *%rax */
+    u8 jbuf[2] = {0xff, 0xe0};
+    u8[:] jview = {jbuf, 2};
+    Insn jins = {0};
+    x64.decode.decode(jview, 0, 0x401002, &jins) catch ex {
+        return err(5, "ff e0 (jmp rax) must decode");
+    };
+    if (jins.len != 2 || jins.mnem != (int)x64.decode.M_JMP_IND)
+        return err(6, "ff /4 is a two-byte indirect jmp");
+    if (jins.dst.kind != (int)x64.decode.K_REG || jins.dst.reg != RAX
+        || jins.dst.size != 8)
+        return err(7, "jmp rax targets a 64-bit register");
+    if (jins.src.kind != (int)x64.decode.K_NONE || jins.aux.kind != (int)x64.decode.K_NONE)
+        return err(8, "an indirect jmp has no src/aux");
+
+    /* ff 10 = call *(%rax) */
+    u8 abuf[2] = {0xff, 0x10};
+    u8[:] aview = {abuf, 2};
+    Insn ains = {0};
+    x64.decode.decode(aview, 0, 0x401004, &ains) catch ex {
+        return err(9, "ff 10 (call [rax]) must decode");
+    };
+    if (ains.len != 2 || ains.mnem != (int)x64.decode.M_CALL_IND)
+        return err(10, "ff 10 is a two-byte indirect call");
+    if (ains.dst.kind != (int)x64.decode.K_MEM || ains.dst.reg != RAX
+        || ains.dst.size != 8)
+        return err(11, "call [rax] is a 64-bit memory operand");
+
+    /* ff 15 34 12 00 00 = call *0x1234(%rip) */
+    u8 rbuf[6] = {0xff, 0x15, 0x34, 0x12, 0x00, 0x00};
+    u8[:] rview = {rbuf, 6};
+    Insn rins = {0};
+    x64.decode.decode(rview, 0, 0x401006, &rins) catch ex {
+        return err(12, "ff 15 disp32 (call [rip+0x1234]) must decode");
+    };
+    if (rins.len != 6 || rins.mnem != (int)x64.decode.M_CALL_IND)
+        return err(13, "the RIP form is six bytes");
+    if (rins.dst.kind != (int)x64.decode.K_MEM || !rins.dst.rip || rins.dst.size != 8
+        || rins.dst.disp != 0x1234)
+        return err(14, "call [rip+0x1234] must keep the RIP displacement");
+
+    /* ff 60 08 = jmp *0x8(%rax) */
+    u8 mbuf[3] = {0xff, 0x60, 0x08};
+    u8[:] mview = {mbuf, 3};
+    Insn mins = {0};
+    x64.decode.decode(mview, 0, 0x40100c, &mins) catch ex {
+        return err(15, "ff 60 08 (jmp [rax+8]) must decode");
+    };
+    if (mins.len != 3 || mins.mnem != (int)x64.decode.M_JMP_IND)
+        return err(16, "ff /4 disp8 is three bytes");
+    if (mins.dst.kind != (int)x64.decode.K_MEM || mins.dst.reg != RAX
+        || mins.dst.size != 8 || mins.dst.disp != 8)
+        return err(17, "jmp [rax+8] keeps the disp8 and the 64-bit width");
+}
+
+/* Test helper: decode bytes that must fail, then check the diagnostic
+ * convention -- error id, guest address and consumed bytes. Returns 0 when
+ * all three match; 1/2/3 for the first mismatch, 4 if nothing failed. */
+static int expect_decode_error(u8[:] code, u64 addr, int want_id,
+                               const char *want_addr, const char *want_bytes)
+{
+    Insn ins = {0};
+    decode(code, 0, addr, &ins) catch ex {
+        if (ex.id != want_id)
+            return 1;
+        if (ex.msg == 0 || strstr(ex.msg, want_addr) == 0)
+            return 2;
+        if (strstr(ex.msg, want_bytes) == 0)
+            return 3;
+        return 0;
+    };
+    return 4;
+}
+
+test "FF /3、/5 与截断都是带地址与字节的硬错误" {
+    /* ff d8 = ff /3: the far-call form is outside the subset. */
+    u8 farcall[2] = {0xff, 0xd8};
+    u8[:] farcall_view = {farcall, 2};
+    if (expect_decode_error(farcall_view, 0x401234, (int)x64.decode.MODRM,
+                            "0x0000000000401234", "ff d8") != 0)
+        return err(1, "ff /3 must fail as MODRM with address and bytes");
+
+    /* ff e8 = ff /5: the far-jmp form is outside the subset. */
+    u8 farjmp[2] = {0xff, 0xe8};
+    u8[:] farjmp_view = {farjmp, 2};
+    if (expect_decode_error(farjmp_view, 0x401238, (int)x64.decode.MODRM,
+                            "0x0000000000401238", "ff e8") != 0)
+        return err(2, "ff /5 must fail as MODRM with address and bytes");
+
+    /* a lone ff: the ModRM byte is missing. */
+    u8 truncop[1] = {0xff};
+    u8[:] trunc_view = {truncop, 1};
+    if (expect_decode_error(trunc_view, 0x401240, (int)x64.decode.TRUNCATED,
+                            "0x0000000000401240", "[ff]") != 0)
+        return err(3, "a lone ff must fail as TRUNCATED with address and byte");
+}
+
+test "decode 不写 driver 的 Insn.fixup" {
+    u8 buf[2] = {0xff, 0xd0};
+    u8[:] view = {buf, 2};
+    Insn ins = {0};
+    ins.fixup = 0x12345678;
+    x64.decode.decode(view, 0, 0x401000, &ins) catch ex {
+        return err(1, "ff d0 must decode");
+    };
+    if (ins.fixup != 0x12345678)
+        return err(2, "decode must leave the driver-owned fixup untouched");
+}
+

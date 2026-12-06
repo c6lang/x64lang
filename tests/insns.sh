@@ -153,40 +153,241 @@ trap_check() {
     return 0
 }
 
-# --- 1. the instruction differential --------------------------------------
-say "building the M1 differential fixture"
-rm -f "$FIXTURES/insns"
-if lock "$GCC" $FIXTURE_FLAGS tests/fixtures/insns.c -o "$FIXTURES/insns"; then
-    ok "built $FIXTURES/insns"
-else
-    bad "cannot build the insns fixture"
-fi
+# model_trap_check <tag> <fixture> <cpp flag> <trap reason>
+# For the group-7 extensions the fixed CPUID model does not advertise: a host
+# CPU may implement xgetbv/xend/xtest, so the native status is recorded but not
+# asserted. The lifted run must still exit 132 through @__x64_trap with the
+# expected reason and a guest address, because for the modelled CPU the
+# encoding is #UD.
+model_trap_check() {
+    local tag=$1
+    local src=$2
+    local cpp=$3
+    local reason=$4
+    local native_rc=0
+    local lifted_rc=0
+    local line err addr_hex
+    rm -f "$FIXTURES/$tag"
+    lock "$GCC" $FIXTURE_FLAGS $cpp "$src" -o "$FIXTURES/$tag" \
+        >"$BUILD/$tag.gcc.log" 2>&1
+    if [ ! -x "$FIXTURES/$tag" ]; then
+        bad "$tag: cannot build $src $(tail -2 "$BUILD/$tag.gcc.log")"
+        return 1
+    fi
+    ( lock "$FIXTURES/$tag" >/dev/null 2>/dev/null ) 2>/dev/null || native_rc=$?
+    ok "$tag: native run exits $native_rc (the host CPU may implement the extension)"
+    lift_and_link "$FIXTURES/$tag" "$BUILD/$tag" || return 1
+    err="$BUILD/$tag.trap.err"
+    lock "$BUILD/$tag.native" >/dev/null 2>"$err" || lifted_rc=$?
+    if [ "$lifted_rc" -eq 132 ]; then
+        ok "$tag: lifted run exits 132 through @__x64_trap"
+    else
+        bad "$tag: lifted run exits $lifted_rc, want 132"
+        return 1
+    fi
+    line=$(grep -m1 'guest trap at ' "$err")
+    if printf '%s\n' "$line" | grep -q "reason $reason "; then
+        ok "$tag: $line"
+    else
+        bad "$tag: no reason $reason in the trap report: ${line:-<empty>}"
+    fi
+    addr_hex=$(printf '%s\n' "$line" | sed -n 's/.*0x\([0-9a-f]\{16\}\).*/\1/p')
+    if [ -n "$addr_hex" ] && [ "$((16#$addr_hex))" -ge 4194304 ]; then
+        ok "$tag: the trap report names the guest address 0x$addr_hex"
+    else
+        bad "$tag: the trap report does not name a plausible guest address"
+    fi
+    return 0
+}
 
-say "insns: lift -> link -> compare with the native reference"
-if lift_and_link "$FIXTURES/insns" "$BUILD/insns"; then
-    native_rc=0
-    lock "$FIXTURES/insns" >"$BUILD/insns.native.out" 2>"$BUILD/insns.native.err" \
+# differential <tag> <heading> <fixture.c>: build one fixture, lift it, link it
+# and require the lifted program to reproduce the native bytes and status. The
+# pipeline lives in one place so a new fixture cannot quietly skip the
+# verifier, the byte comparison or the exit-code comparison.
+differential() {
+    local tag=$1
+    local heading=$2
+    local src=$3
+    local native_rc=0
+    local lifted_rc=0
+    local records=0
+    say "building the $heading differential fixture"
+    rm -f "$FIXTURES/$tag"
+    if ! lock "$GCC" $FIXTURE_FLAGS "$src" -o "$FIXTURES/$tag"; then
+        bad "cannot build the $heading fixture"
+        return
+    fi
+    ok "built $FIXTURES/$tag"
+    say "$tag: lift -> link -> compare with the native reference"
+    if ! lift_and_link "$FIXTURES/$tag" "$BUILD/$tag"; then
+        return
+    fi
+    lock "$FIXTURES/$tag" >"$BUILD/$tag.native.out" 2>"$BUILD/$tag.native.err" \
         || native_rc=$?
-    lifted_rc=0
-    lock "$BUILD/insns.native" >"$BUILD/insns.lifted.out" 2>"$BUILD/insns.lifted.err" \
+    lock "$BUILD/$tag.native" >"$BUILD/$tag.lifted.out" 2>"$BUILD/$tag.lifted.err" \
         || lifted_rc=$?
-    records=$(wc -l <"$BUILD/insns.native.out")
+    records=$(wc -l <"$BUILD/$tag.native.out")
     ok "native reference: $records records, exit $native_rc"
     ok "lifted program:   $records records, exit $lifted_rc"
-    if [ "$records" -gt 0 ] && cmp -s "$BUILD/insns.native.out" "$BUILD/insns.lifted.out"; then
+    if [ "$records" -gt 0 ] && cmp -s "$BUILD/$tag.native.out" "$BUILD/$tag.lifted.out"; then
         ok "stdout is byte-for-byte identical ($records records)"
-        printf '     first record: %s\n' "$(head -1 "$BUILD/insns.native.out")"
-        printf '     last record:  %s\n' "$(tail -1 "$BUILD/insns.native.out")"
+        printf '     first record: %s\n' "$(head -1 "$BUILD/$tag.native.out")"
+        printf '     last record:  %s\n' "$(tail -1 "$BUILD/$tag.native.out")"
     else
         bad "stdout differs from the native reference"
-        diff -u "$BUILD/insns.native.out" "$BUILD/insns.lifted.out" | head -40
+        diff -u "$BUILD/$tag.native.out" "$BUILD/$tag.lifted.out" | head -40
     fi
     if [ "$lifted_rc" -eq "$native_rc" ]; then
         ok "exit codes agree: $lifted_rc"
     else
         bad "exit codes differ: lifted=$lifted_rc native=$native_rc"
     fi
-fi
+}
+
+# lifted_only <tag> <heading> <fixture.c> <want status>
+# For a fixture whose native and lifted *values* cannot agree (rdtsc is a
+# monotonic nanosecond model on the lifted side and hardware TSC natively), the
+# fixture asserts the model's own properties and reports through its exit code.
+# This is the differential's counterpart: build, lift, link, then run only the
+# lifted program and require the documented status.
+lifted_only() {
+    local tag=$1
+    local heading=$2
+    local src=$3
+    local want=$4
+    local lifted_rc=0
+    say "building the $heading property fixture"
+    rm -f "$FIXTURES/$tag"
+    if ! lock "$GCC" $FIXTURE_FLAGS "$src" -o "$FIXTURES/$tag"; then
+        bad "cannot build the $heading fixture"
+        return
+    fi
+    ok "built $FIXTURES/$tag"
+    say "$tag: lift -> link -> run the model's property check"
+    if ! lift_and_link "$FIXTURES/$tag" "$BUILD/$tag"; then
+        return
+    fi
+    lock "$BUILD/$tag.native" >"$BUILD/$tag.out" 2>"$BUILD/$tag.err" \
+        || lifted_rc=$?
+    if [ "$lifted_rc" -eq "$want" ]; then
+        ok "$tag: lifted run exits $lifted_rc (the model's properties hold)"
+    else
+        bad "$tag: lifted run exits $lifted_rc, want $want"
+        tail -20 "$BUILD/$tag.out" | sed 's/^/     /'
+        tail -3 "$BUILD/$tag.err" | sed 's/^/     /'
+    fi
+    sed 's/^/     /' "$BUILD/$tag.out" | tail -8
+}
+
+# --- 1. the instruction differential --------------------------------------
+differential insns "M1" tests/fixtures/insns.c
+
+# --- 1b. the SSE/SSE2 differential ----------------------------------------
+differential sse "M6 SSE" tests/fixtures/sse.c
+
+# --- 1b1. the SSE bitwise xor differential --------------------------------
+# 0f 57 / 66 0f 57 in both operand forms. The fixture prints all 16 result
+# bytes, so the "low" and "high" data sets prove that both 64-bit halves are
+# XORed (not just the low lane, and no "preserved" upper half), and the src
+# record proves the encoded source register is left untouched.
+differential xorpd "SSE xorps/xorpd" tests/fixtures/xorpd.c
+
+# --- 1c. the accumulator-immediate differential ---------------------------
+# 04/0c/14/1c/24/2c/34/3c/a8 and their wide forms: the whole immediate family
+# at every width, with carry-in for adc/sbb and the REX.W imm32 sign-extension.
+differential accimm "accumulator-immediate" tests/fixtures/accimm.c
+
+# --- 1c1b. the group-1 r/m, imm differential ------------------------------
+# 80/81/83 /2,/3: `adc/sbb r/m, imm` at every width, register and memory
+# destinations, imm8 sign-extension (0x7f/0x80/0xff), the REX.W imm32
+# sign-extension, and CF in *and* out at both polarities. The memory cases
+# print the whole scratch slot, so a store of the wrong width differs from the
+# native run instead of hiding in the flags.
+differential adcimm "group-1 r/m, imm" tests/fixtures/adcimm.c
+
+# --- 1c1c. the x87 differential -------------------------------------------
+# Every x87 form this subset models, against the real FPU: the tag/status/
+# control words, fldt/fstpt as an 80-bit identity (not a rounding), fxam's
+# twelve classes, fucomi/fucomip's CF/ZF/PF and their IE/DE/SF, fldcw's
+# masking rule, fnstenv/fldenv, fwait, and the fxsave/fxrstor image. The
+# fixture prints the state a guest can actually observe, so the native run is
+# the reference and a wrong model cannot be hidden in a table. It also prints
+# nothing that the model documents as untracked (fxsave FIP/FDP/FOP and the
+# XMM slots), and primes every payload slot it reads.
+differential x87 "x87 floating point" tests/fixtures/x87.c
+
+# --- 1c1d. the MXCSR differential -----------------------------------------
+# 0F AE /2 (ldmxcsr) and /3 (stmxcsr), the pair gcc emits around a call to
+# protect the caller's SSE control word (the lift stopped on `stmxcsr
+# 0x2c(%rsp)` in __unordtf2). The fixture prints the 32-bit word after every
+# move -- the reset value a fresh process sees, each defined field round-tripped
+# separately (sticky exception flags, DAZ, the six masks, both rounding-control
+# bits, FZ), save-change-restore both in one block and around a real callee
+# that changes the word -- and the mxcsr field of the fxsave/fxrstor image, so a
+# constant model or a masked word cannot pass. Only legal words are used: a
+# reserved bit makes hardware #GP and the model documents that gap instead of
+# faking the exception (docs/semantics.md 2.12.1).
+differential mxcsr "MXCSR control word" tests/fixtures/mxcsr.c
+
+# --- 1c2. the group-1 r/m, r differential ---------------------------------
+# 00/08/10/18/20/28/30/38 (8-bit) and 01/09/11/19/21/29/31/39 (16/32/64-bit):
+# all eight families, both destination forms, and CF in/out for adc/sbb. The
+# memory destination is the interesting one for `cmp` (never written) and for
+# the write width of the 8/16/32-bit forms.
+differential alu_rmr "group-1 r/m" tests/fixtures/alu_rmr.c
+
+# --- 1c3. the bit-scan differential ---------------------------------------
+# 0F BC/0F BD at 16/32/64 bits, register and memory sources, zero and nonzero
+# sources. Only ZF is architectural; the zero-source destination is the
+# implementation's documented choice, pinned here against the host CPU.
+differential bitscan "bit scan" tests/fixtures/bitscan.c
+
+# --- 1c3b. the count-scan differential ------------------------------------
+# F3 0F BC/F3 0F BD (TZCNT/LZCNT) at 16/32/64 bits, register and memory
+# sources, zero and nonzero sources, and both prefix orders (66 F3 / F3 66).
+# CF and ZF are architectural, SF/OF are cleared by the architecture; PF is the
+# implementation's documented choice (AF is not modelled and never printed), so
+# the record prints all five and the native run is the reference. A host
+# without BMI1 executes these bytes as bsf/bsr and the differential fails
+# loudly instead of skipping.
+differential tzcnt "count scan" tests/fixtures/tzcnt.c
+
+# --- 1c4. the bit-test differential ---------------------------------------
+# 0F A3/AB/B3/BB and 0F BA /4../7 at 16/32/64 bits, register and memory
+# destinations, immediate and register bit offsets, the signed memory bit
+# string, and the locked BTS/BTR/BTC forms.
+differential bitops "bit test" tests/fixtures/bitops.c
+
+# --- 1c5. the double-precision shift differential ------------------------
+# 0F A4/A5/AC/AD (SHLD/SHRD) at 16/32/64 bits, immediate and CL counts,
+# register and memory destinations. The counts include 0 (destination write
+# but no flag write), 1 (all five flags defined), W-1/W, and the raw encodings
+# that mask to 0/1; 17..31 on a 16-bit operand are architecturally undefined
+# and deliberately absent. The memory cases print 32 buffer bytes, so a store
+# of the wrong width or through the wrong address cannot hide.
+differential dblshift "double-precision shift" tests/fixtures/dblshift.c
+
+# --- 1c6. the sign-mask differential -------------------------------------
+# 0F 50 / 66 0F 50 (MOVMSKPS/MOVMSKPD) with +0/-0, -1.0/+1.0, infinities,
+# positive and negative NaNs, every lane selected, r32 and REX.W r64
+# destinations (seeded with all ones, so zero extension is visible), and the
+# REX.R/REX.B register extensions.
+differential movmsk "sign mask" tests/fixtures/movmsk.c
+
+# --- 1d. the pop r/m differential ----------------------------------------
+# 8F /0 in both destination forms and both slot widths. The memory form is the
+# interesting one: hardware computes its effective address from the *incremented*
+# RSP, so the fixture prints the whole scratch stack and RSP delta and the
+# comparison below is what pins that order against the CPU.
+differential poprm "pop r/m" tests/fixtures/poprm.c
+
+# --- 1e. the condition-code differential ----------------------------------
+# All 16 cc over one operand matrix, each read by all three consumers:
+# setcc (16 encodings packed into two words), jcc (16 real branches) and
+# cmovcc (16 selects). Equality, signed less/greater, INT64_MIN-1 and
+# INT64_MAX-(-1) overflow edges, unsigned carry/borrow and PF parity are all
+# in the matrix, so a wrong flag combination cannot hide in one cc.
+differential jcc "condition codes" tests/fixtures/jcc.c
 
 # --- 2. trap paths --------------------------------------------------------
 say "trap paths: divide error (#DE) is reason 2"
@@ -203,6 +404,85 @@ say "trap paths: undefined instruction (#UD) is reason 3"
 # lift to the same @__x64_trap reason 3 and the runtime's exit 132.
 trap_check ud2 tests/fixtures/ud2.c "" 132 3
 trap_check int3 tests/fixtures/ud2.c -DUSE_INT3 133 3
+
+say "trap paths: privileged instruction (#GP) is reason 5"
+# hlt in ring 3 raises #GP(0); Linux delivers SIGSEGV, so the native run is
+# 139 (128 + 11) -- not 132 like #UD and not 133 like #UD's int3. The lifted
+# run still exits 132 through @__x64_trap, but with reason 5 so the cause is
+# not misreported as an undefined instruction.
+if trap_check hlt tests/fixtures/hlt.c "" 139 5; then
+    if grep -q 'reason 5 (privileged instruction)' "$BUILD/hlt.trap.err"; then
+        ok "hlt: the diagnostic names the privileged-instruction reason"
+    else
+        bad "hlt: no 'privileged instruction' text in the trap report"
+    fi
+fi
+
+say "trap paths: group-7 extensions are #UD for the modelled CPU (reason 3)"
+# xgetbv/xend/xtest are present in the surveyed binary but unreachable through
+# its CPUID guard; the model advertises no XSAVE/OSXSAVE and no RTM, so these
+# encodings are #UD and lift to the deterministic reason-3 trap.
+model_trap_check xgetbv tests/fixtures/group7.c "" 3
+model_trap_check xend tests/fixtures/group7.c -DUSE_XEND 3
+model_trap_check xtest tests/fixtures/group7.c -DUSE_XTEST 3
+
+say "trap paths: misaligned packed SSE access (#GP) is reason 6"
+# movdqa on an address that is 8 mod 16 raises #GP(0), which Linux delivers as
+# SIGSEGV: the native run is 139, and the lifted run must exit 132 with reason 6
+# rather than silently copying the 16 bytes. movups/movdqu never take this path.
+if trap_check ssealign tests/fixtures/ssealign.c "" 139 6; then
+    if grep -q 'reason 6 (misaligned SSE memory operand)' "$BUILD/ssealign.trap.err"; then
+        ok "ssealign: the diagnostic names the misaligned-SSE reason"
+    else
+        bad "ssealign: no 'misaligned SSE memory operand' text in the trap report"
+    fi
+fi
+
+# The bitwise XOR's memory form is aligned like movdqa, not like movups: the
+# probe behind docs/semantics.md 2.13 raised #GP(0) for an 8 mod 16 operand.
+trap_check ssealign_xorpd tests/fixtures/ssealign.c -DMISALIGNED_XORPD 139 6
+trap_check ssealign_xorps tests/fixtures/ssealign.c -DMISALIGNED_XORPS 139 6
+
+# --- 2b. the rdtsc model ---------------------------------------------------
+# RDTSC has no right answer to compare with the host: hardware counts TSC
+# ticks since boot and the model counts monotonic nanoseconds (semantics 2.14),
+# so the differential only compares properties (monotonic, EDX/EAX split,
+# both halves written) and the value-for-value check is lifted-only.
+differential rdtsc "rdtsc" tests/fixtures/rdtsc.c
+lifted_only rdtsclink "rdtsc is the runtime clock" tests/fixtures/rdtsclink.c 0
+
+# --- 2c. the xbegin immediate-abort model ---------------------------------
+# XBEGIN is not a differential: a host with RTM may commit the transaction
+# while the model always aborts, so the fixture asserts the model's contract
+# and exits 0 only when (a) the fallback label ran, (b) the transactional
+# path marker never ran, (c) EAX is _XABORT_CONFLICT (4), a documented
+# non-zero, non-started status, and (d) the XEND byte in the transactional
+# body was never executed (it would trap).
+lifted_only xbegin "xbegin always aborts to the fallback" tests/fixtures/xbegin.c 0
+
+# --- 2d. the CET shadow-stack read model ----------------------------------
+# RDSSP (f3 [REX.W] 0f 1e /1) reads the shadow stack pointer. This model has no
+# CET shadow stack, so the architectural "shadow stack disabled" value is 0 in
+# the destination register -- the same 0 `_Unwind_Resume` tests to decide
+# whether a shadow stack is active. The fixture checks the 64-bit and 32-bit
+# forms (the 32-bit write still clears the upper half) and that CF/ZF survive
+# the read. It is lifted-only: this CPU implements no CET, so running the bytes
+# natively would #UD, and on a CET host with a shadow stack enabled the native
+# value would not be 0 either.
+lifted_only rdssp "rdssp is the shadow-stack-disabled zero model" \
+    tests/fixtures/rdssp.c 0
+
+# --- 2e. the CET shadow-stack increment model -----------------------------
+# INCSSPD/INCSSPQ (f3 [REX.W] 0f ae /5) add their count to the shadow stack
+# pointer. This model has no CET shadow stack, so the honest lowering is a
+# no-op with no IR at all: the count register (rcx or rdx, the two encodings
+# _Unwind_Resume contains) keeps its full 64-bit value -- the 32-bit form must
+# not clear the upper half either -- and CF/ZF/SF/OF survive the instruction.
+# It is lifted-only for the same reason as rdssp: this CPU implements no CET,
+# so the native behaviour is host-dependent and there is no native value to
+# compare.
+lifted_only incssp "incssp is the shadow-stack-less no-op model" \
+    tests/fixtures/incssp.c 0
 
 # --- 3. verdict -----------------------------------------------------------
 if [ "$FAILED" -ne 0 ]; then

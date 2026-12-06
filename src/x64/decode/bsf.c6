@@ -1,0 +1,140 @@
+/* src/x64/decode/bsf.c6 -- part of x64.decode: bit scan and count scan
+ * (0f bc / 0f bd), was src/x64/decode.c6:6915-6983. */
+module x64.decode;
+
+/* ---- bit scan and count scan (0f bc / 0f bd) ------------------------------ */
+
+/* bsf/bsr r, r/m: the destination is always ModRM.reg, so only the source can
+ * be memory. Widths follow the usual rule (0x66 -> 2 bytes, REX.W -> 8, 4 by
+ * default), and 0x67/FS change only the source's effective address. The two
+ * opcode bytes carry a *second* instruction pair when F3 precedes them --
+ * `f3 0f bc`/`f3 0f bd` are tzcnt/lzcnt, whose zero-source result is defined
+ * and different -- so the F3 spellings are claimed by the prefix dispatcher in
+ * decode() before this plain arm is reached (see the test below). */
+test "0f bc/0f bd 的 BSF/BSR：宽度与寄存器目的地" {
+    u8 code[26] = {
+        0x0f, 0xbc, 0xc1,                        /* bsf %ecx,%eax          */
+        0x0f, 0xbd, 0xc1,                        /* bsr %ecx,%eax          */
+        0x66, 0x0f, 0xbc, 0xc1,                  /* bsf %cx,%ax            */
+        0x48, 0x0f, 0xbd, 0xc1,                  /* bsr %rcx,%rax          */
+        0x0f, 0xbc, 0x08,                        /* bsf (%rax),%ecx        */
+        0x64, 0x0f, 0xbd, 0x08,                  /* bsr %fs:(%rax),%ecx    */
+        0x67, 0x48, 0x0f, 0xbc, 0x0b,            /* bsf (%ebx),%rcx        */
+    };
+    u8[:] view = {code, 26};
+    int want_mnem[7] = {(int)x64.decode.M_BSF, (int)x64.decode.M_BSR,
+                        (int)x64.decode.M_BSF, (int)x64.decode.M_BSR,
+                        (int)x64.decode.M_BSF, (int)x64.decode.M_BSR,
+                        (int)x64.decode.M_BSF};
+    u8 want_size[7] = {4, 4, 2, 8, 4, 4, 8};
+    u32 want_len[7] = {3, 3, 4, 4, 3, 4, 5};
+    u8 want_mem[7] = {0, 0, 0, 0, 1, 1, 1};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 7) {
+        Insn ins = {0};
+        decode(view, pos, 0x401900 + pos, &ins) catch ex {
+            return err(1, "every bsf/bsr form must decode");
+        };
+        if (ins.mnem != want_mnem[i])
+            return err(2, "0f bc is bsf and 0f bd is bsr");
+        if (ins.len != want_len[i])
+            return err(3, "the prefix bytes must be counted in the length");
+        if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.size != want_size[i])
+            return err(4, "the destination is always ModRM.reg at the operand size");
+        if (ins.src.size != want_size[i])
+            return err(5, "source and destination share one operand size");
+        if (want_mem[i]) {
+            if (ins.src.kind != (int)x64.decode.K_MEM)
+                return err(6, "mod!=3 must leave the r/m operand in memory");
+        } else if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RCX) {
+            return err(7, "mod=3 is the register source rcx");
+        }
+        if (i == 5 && ins.seg != 1)
+            return err(8, "a 0x64 bsr must record the FS override");
+        if (i == 6 && (ins.addr32 != 1 || ins.src.reg != RBX))
+            return err(9, "67 48 0f bc 0b is bsf (%ebx),%rcx");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 26)
+        return err(10, "every bsf/bsr form must consume its whole encoding");
+    /* Truncated: 0f bc needs its ModRM byte. */
+    u8 trunc[2] = {0x0f, 0xbc};
+    u8[:] tview = {trunc, 2};
+    if (expect_msg(tview, 0x401924, (int)x64.decode.TRUNCATED, "") != 0)
+        return err(11, "0f bc without a ModRM byte must be TRUNCATED");
+}
+
+/* f3 0f bc / f3 0f bd: tzcnt/lzcnt. The encoding is the bit scan's with a
+ * *mandatory* F3 prefix, so the width rule is the same (0x66 -> 16, REX.W ->
+ * 64, 4 by default) and both prefix orders are what hardware accepts: the
+ * generic prefix scan collects them in any order, and `66 f3` / `f3 66` both
+ * leave prefix66 set. What has to be pinned here is that the decoded mnemonic
+ * is the count instruction -- not bsf/bsr, which would silently change the
+ * zero-source result -- and that the mandatory F3 does not survive as
+ * `Insn.rep`, because that bit is what marks a string form to every later
+ * consumer. REX.R extends the destination register like every other
+ * ModRM.reg operand. 0xf2 is *not* a count-scan prefix, so it keeps the hard
+ * error. */
+test "f3 0f bc/0f bd 的 TZCNT/LZCNT：宽度、前缀顺序与 rep 清零" {
+    u8 code[32] = {
+        0xf3, 0x0f, 0xbc, 0xc1,                  /* tzcnt %ecx,%eax          */
+        0xf3, 0x0f, 0xbd, 0xc1,                  /* lzcnt %ecx,%eax          */
+        0xf3, 0x48, 0x0f, 0xbc, 0xc1,            /* tzcnt %rcx,%rax          */
+        0x66, 0xf3, 0x0f, 0xbd, 0xc1,            /* lzcnt %cx,%ax            */
+        0xf3, 0x66, 0x0f, 0xbc, 0xc1,            /* tzcnt %cx,%ax (66 after) */
+        0xf3, 0x0f, 0xbd, 0x08,                  /* lzcnt (%rax),%ecx        */
+        0xf3, 0x44, 0x0f, 0xbc, 0xc1,            /* tzcnt %ecx,%r8d          */
+    };
+    u8[:] view = {code, 32};
+    int want_mnem[7] = {(int)x64.decode.M_TZCNT, (int)x64.decode.M_LZCNT,
+                        (int)x64.decode.M_TZCNT, (int)x64.decode.M_LZCNT,
+                        (int)x64.decode.M_TZCNT, (int)x64.decode.M_LZCNT,
+                        (int)x64.decode.M_TZCNT};
+    u8 want_size[7] = {4, 4, 8, 2, 2, 4, 4};
+    u32 want_len[7] = {4, 4, 5, 5, 5, 4, 5};
+    u8 want_dst[7] = {RAX, RAX, RAX, RAX, RAX, RCX, R8};
+    u8 want_mem[7] = {0, 0, 0, 0, 0, 1, 0};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 7) {
+        Insn ins = {0};
+        decode(view, pos, 0x401900 + pos, &ins) catch ex {
+            return err(1, "every tzcnt/lzcnt form must decode");
+        };
+        if (ins.mnem != want_mnem[i])
+            return err(2, "f3 0f bc is tzcnt and f3 0f bd is lzcnt");
+        if (ins.rep != 0)
+            return err(3, "the mandatory F3 must not survive as a rep bit");
+        if (ins.len != want_len[i])
+            return err(4, "the prefixes and the ModRM must be counted in the length");
+        if (ins.dst.kind != (int)x64.decode.K_REG || ins.dst.size != want_size[i])
+            return err(5, "the destination is always ModRM.reg at the operand size");
+        if (ins.dst.reg != want_dst[i])
+            return err(6, "REX.R must extend the destination register");
+        if (ins.src.size != want_size[i])
+            return err(7, "source and destination share one operand size");
+        if (want_mem[i]) {
+            if (ins.src.kind != (int)x64.decode.K_MEM)
+                return err(8, "mod!=3 must leave the r/m operand in memory");
+        } else if (ins.src.kind != (int)x64.decode.K_REG || ins.src.reg != RCX) {
+            return err(9, "mod=3 is the register source rcx");
+        }
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 32)
+        return err(10, "every count-scan form must consume its whole encoding");
+    /* 0xf2 in front of 0f bc/bd is not a count scan: only F3 is the mandatory
+     * prefix, so the plain prefix hard error must stay. */
+    u8 repne[4] = {0xf2, 0x0f, 0xbc, 0xc1};
+    u8[:] nview = {repne, 4};
+    if (expect_msg(nview, 0x401940, (int)x64.decode.PREFIX, "0xf2") != 0)
+        return err(11, "f2 0f bc must stay a prefix hard error");
+    /* f3 0f bc without a ModRM byte is a truncation, not a stray prefix. */
+    u8 trunc[3] = {0xf3, 0x0f, 0xbc};
+    u8[:] ttview = {trunc, 3};
+    if (expect_msg(ttview, 0x401944, (int)x64.decode.TRUNCATED, "") != 0)
+        return err(12, "f3 0f bc without a ModRM byte must be TRUNCATED");
+}

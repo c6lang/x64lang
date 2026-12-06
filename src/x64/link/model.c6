@@ -1,0 +1,360 @@
+/* src/x64/link/model.c6 -- part of x64.link: small helpers, was src/x64/link.c6:212-568. */
+module x64.link;
+
+/* ---- small helpers ------------------------------------------------------- */
+
+static char g_msg[768];
+static char g_type[32];
+
+/* Bounded string copy: always NUL-terminates, truncates at cap - 1. */
+static void lk_copy(char *dst, u32 cap, const char *src)
+{
+    u32 i = 0;
+    if (cap == 0)
+        return;
+    if (src != 0) {
+        while (src[i] != 0 && i + 1 < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
+static const char *lk_base(const char *path)
+{
+    const char *b = path;
+    while (*path != 0) {
+        if (*path == '/')
+            b = path + 1;
+        path++;
+    }
+    return b;
+}
+
+/* Directory part of `path` ("." when there is no slash), without a trailing
+ * slash. Bounded by cap. */
+static void lk_dir(char *out, u32 cap, const char *path)
+{
+    u32 last = 0;
+    u32 i = 0;
+    bool slash = 0;
+    while (path[i] != 0) {
+        if (path[i] == '/') {
+            slash = 1;
+            last = i;
+        }
+        i++;
+    }
+    if (!slash) {
+        lk_copy(out, cap, ".");
+        return;
+    }
+    if (last == 0) {
+        lk_copy(out, cap, "/");
+        return;
+    }
+    lk_copy(out, cap, path);
+    if (last < cap)
+        out[last] = 0;
+}
+
+/* join(dir, name) with a single slash. Returns 0 when the result does not fit. */
+static bool lk_join(char *out, u32 cap, const char *dir, const char *name)
+{
+    u32 at = 0;
+    u32 i = 0;
+    u32 dn = 0;
+    while (dir[dn] != 0)
+        dn++;
+    while (dn > 1 && dir[dn - 1] == '/')
+        dn--;
+    while (i < dn) {
+        if (at + 1 >= cap)
+            return 0;
+        out[at] = dir[i];
+        at++;
+        i++;
+    }
+    if (!(at == 1 && out[0] == '/')) {
+        if (at + 1 >= cap)
+            return 0;
+        out[at] = '/';
+        at++;
+    }
+    i = 0;
+    while (name[i] != 0) {
+        if (at + 1 >= cap)
+            return 0;
+        out[at] = name[i];
+        at++;
+        i++;
+    }
+    out[at] = 0;
+    return 1;
+}
+
+/* st_other visibility of dynsym `idx`. x64.elf's Symbol does not carry the
+ * field (M2-1's shape is frozen), so read byte 5 of the raw entry through
+ * PT_LOAD. Fileless fixtures without a raw image report STV_DEFAULT. */
+static u8 lk_vis(Elf *e, u32 idx)
+{
+    if (e == 0 || e->raw == 0 || e->dyn.symtab == 0)
+        return (u8)STV_DEFAULT;
+    u64 va = e->dyn.symtab + (u64)idx * 24;
+    u64 off = x64.elf.vaddr_to_file(e, va, 24) catch ex {
+        return (u8)STV_DEFAULT;
+    };
+    return (u8)((e->raw[off + 5] >> 4) & 0x3);
+}
+
+static bool lk_fits_u32(u64 v)
+{
+    return v <= 0xffffffffull;
+}
+
+static bool lk_fits_i32(u64 v)
+{
+    i64 s = (i64)v;
+    return s >= (i64)(-2147483647 - 1) && s <= (i64)2147483647;
+}
+
+static bool lk_overlap(u64 a, u64 asz, u64 b, u64 bsz)
+{
+    if (asz == 0 || bsz == 0)
+        return 0;
+    return a < b + bsz && b < a + asz;
+}
+
+/* ---- relocation type names and placement -------------------------------- */
+
+static const char *lk_type_name(u32 type)
+{
+    switch (type) {
+    case LR_NONE: return "R_X86_64_NONE";
+    case LR_64: return "R_X86_64_64";
+    case LR_PC32: return "R_X86_64_PC32";
+    case LR_GOT32: return "R_X86_64_GOT32";
+    case LR_PLT32: return "R_X86_64_PLT32";
+    case LR_COPY: return "R_X86_64_COPY";
+    case LR_GLOB_DAT: return "R_X86_64_GLOB_DAT";
+    case LR_JUMP_SLOT: return "R_X86_64_JUMP_SLOT";
+    case LR_RELATIVE: return "R_X86_64_RELATIVE";
+    case LR_GOTPCREL: return "R_X86_64_GOTPCREL";
+    case LR_32: return "R_X86_64_32";
+    case LR_32S: return "R_X86_64_32S";
+    case LR_16: return "R_X86_64_16";
+    case LR_PC16: return "R_X86_64_PC16";
+    case LR_8: return "R_X86_64_8";
+    case LR_PC8: return "R_X86_64_PC8";
+    case LR_DTPMOD64: return "R_X86_64_DTPMOD64";
+    case LR_DTPOFF64: return "R_X86_64_DTPOFF64";
+    case LR_TPOFF64: return "R_X86_64_TPOFF64";
+    case LR_TLSGD: return "R_X86_64_TLSGD";
+    case LR_TLSLD: return "R_X86_64_TLSLD";
+    case LR_DTPOFF32: return "R_X86_64_DTPOFF32";
+    case LR_GOTTPOFF: return "R_X86_64_GOTTPOFF";
+    case LR_TPOFF32: return "R_X86_64_TPOFF32";
+    case LR_PC64: return "R_X86_64_PC64";
+    case LR_GOTOFF64: return "R_X86_64_GOTOFF64";
+    case LR_GOTPC32: return "R_X86_64_GOTPC32";
+    case LR_GOT64: return "R_X86_64_GOT64";
+    case LR_GOTPCREL64: return "R_X86_64_GOTPCREL64";
+    case LR_GOTPC64: return "R_X86_64_GOTPC64";
+    case LR_GOTPLT64: return "R_X86_64_GOTPLT64";
+    case LR_PLTOFF64: return "R_X86_64_PLTOFF64";
+    case LR_SIZE32: return "R_X86_64_SIZE32";
+    case LR_SIZE64: return "R_X86_64_SIZE64";
+    case LR_GOTPC32_TLSDESC: return "R_X86_64_GOTPC32_TLSDESC";
+    case LR_TLSDESC_CALL: return "R_X86_64_TLSDESC_CALL";
+    case LR_TLSDESC: return "R_X86_64_TLSDESC";
+    case LR_IRELATIVE: return "R_X86_64_IRELATIVE";
+    case LR_GOTPCRELX: return "R_X86_64_GOTPCRELX";
+    case LR_REX_GOTPCRELX: return "R_X86_64_REX_GOTPCRELX";
+    default:
+        snprintf(g_type, sizeof(g_type), "R_X86_64_%u", (unsigned)type);
+        return g_type;
+    }
+}
+
+/* The one 32-bit range message (5.6): module, type, offset and the value that
+ * did not fit. */
+static void lk_range_msg(Module *m, Reloc *r, u64 v)
+{
+    snprintf(g_msg, sizeof(g_msg),
+             "%s: relocation %s at 0x%016llx value 0x%llx does not fit in 32 bits",
+             m->name, lk_type_name(r->type), r->offset, v);
+}
+
+/* abs(vaddr) = base + (vaddr - image_base), with the relocation landing in
+ * [image_base, image_base + image_size) checked first (5.1: P). */
+static u64!error lk_place(Module *m, u64 offset)
+{
+    u64 off = 0;
+    if (offset < m->elf->image_base || m->elf->image_size == 0 ||
+        offset - m->elf->image_base >= m->elf->image_size) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: relocation offset 0x%016llx is outside the module image",
+                 m->name, offset);
+        return err(RELOC, g_msg);
+    }
+    off = offset - m->elf->image_base;
+    return m->base + off;
+}
+
+/* A defined symbol's absolute guest address. SHN_ABS values are already
+ * absolute; an ET_DYN ABS symbol whose value happens to fall inside the image
+ * is a link that forgot a RELATIVE relocation, which M2 refuses to guess about
+ * (docs/m2-design.md 4.2). */
+static void!error lk_abs(Module *m, Symbol *s, u64 *out)
+{
+    const char *name = s->name == 0 ? "" : s->name;
+    if (s->shndx == (u16)SHN_ABS) {
+        if (m->elf->type == (u16)ET_DYN && s->value > 0 &&
+            s->value < m->elf->image_size) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: ABS symbol '%s' has in-image value 0x%016llx",
+                     m->name, name, s->value);
+            return err(RELOC, g_msg);
+        }
+        *out = s->value;
+        return;
+    }
+    *out = m->base + (s->value - m->elf->image_base);
+}
+
+/* Is `va` inside a PF_X PT_LOAD segment? Decides RK_CODE_FIXUP vs RK_DATA for
+ * PC32/PLT32 (5.1). Fileless fixtures have no segments and stay data. */
+static bool lk_in_exec(Module *m, u64 va)
+{
+    u32 i = 0;
+    while (i < m->elf->nseg) {
+        Segment *s = &m->elf->segs[i];
+        if (s->type == (u32)PT_LOAD && (s->flags & (u32)PF_X) != 0 && s->memsz != 0) {
+            if (va >= s->vaddr && va - s->vaddr < s->memsz)
+                return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Is there a relocation at linked address `va` in this module? Used to prove a
+ * GOTPCREL displacement points at a GOT slot that some dynamic relocation
+ * fills (5.2: only validated, never rewritten). */
+static bool lk_reloc_at(Elf *e, u64 va)
+{
+    u32 i = 0;
+    while (i < e->nreloc) {
+        if (e->relocs[i].offset == va)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* ---- public API: init and inputs ----------------------------------------- */
+
+void link_init(Linker *lk)
+{
+    memset(lk, 0, sizeof(Linker));
+}
+
+/* Add one already-loaded input (docs/m2-design.md 2.2/2.4). The first call is
+ * the main program; later ET_EXEC inputs are rejected. A repeated path returns
+ * the existing id and bumps modules_dup; conflicting SONAMEs are DUPLICATE. */
+u32!error link_add_input(Linker *lk, Elf *elf, const char *path, bool preload)
+{
+    char soname[LINK_NAME_MAX] = {0};
+    u32 i = 0;
+
+    if (lk == 0 || elf == 0 || path == 0) {
+        memset(g_msg, 0, sizeof(g_msg));
+        snprintf(g_msg, sizeof(g_msg), "link_add_input: null linker, ELF or path");
+        return err(RELOC, g_msg);
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        if (strcmp(lk->mods[i].path, path) == 0) {
+            lk->modules_dup++;
+            return i;
+        }
+        i++;
+    }
+    if (lk->nmod >= (u32)MODULE_MAX) {
+        snprintf(g_msg, sizeof(g_msg), "more than %u modules (MODULE_MAX)",
+                 (unsigned)MODULE_MAX);
+        return err(TOO_MANY, g_msg);
+    }
+    if (lk->nmod != 0 && elf->type == (u16)ET_EXEC) {
+        snprintf(g_msg, sizeof(g_msg), "'%s' is ET_EXEC, not a DSO", path);
+        return err(RELOC, g_msg);
+    }
+    if (elf->has_dyn && elf->dyn.soname != 0) {
+        char *s = x64.elf.dynstr_at(elf, elf->dyn.soname) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot read DT_SONAME" : ex.msg);
+        };
+        lk_copy(soname, LINK_NAME_MAX, s);
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        if (soname[0] != 0 && lk->mods[i].soname[0] != 0 &&
+            strcmp(lk->mods[i].soname, soname) == 0) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "two inputs claim SONAME '%s': '%s' and '%s'",
+                     soname, lk->mods[i].path, path);
+            return err(DUPLICATE, g_msg);
+        }
+        i++;
+    }
+    Module *m = &lk->mods[lk->nmod];
+    memset(m, 0, sizeof(Module));
+    m->elf = elf;
+    lk_copy(m->path, LINK_PATH_MAX, path);
+    lk_copy(m->soname, LINK_NAME_MAX, soname);
+    if (soname[0] != 0)
+        lk_copy(m->name, LINK_NAME_MAX, soname);
+    else
+        lk_copy(m->name, LINK_NAME_MAX, lk_base(path));
+    m->id = lk->nmod;
+    m->base = 0;
+    m->image_size = elf->image_size;
+    m->is_main = (m->id == 0);
+    m->preload = (preload && m->id != 0);
+    m->active = m->is_main;
+    m->nneeded = 0;
+    m->nneeded_names = 0;
+    if (elf->has_dyn) {
+        u32 k = 0;
+        while (k < elf->dyn.nneeded && k < (u32)NEEDED_MAX) {
+            char *s = x64.elf.dynstr_at(elf, elf->dyn.needed[k]) catch ex {
+                return err(ex.id, ex.msg == 0 ? "cannot read DT_NEEDED" : ex.msg);
+            };
+            lk_copy(m->needed_names[k], LINK_NAME_MAX, s);
+            k++;
+        }
+        m->nneeded_names = k;
+    }
+    lk->nmod++;
+    return m->id;
+}
+
+/* Free the ELFs that link_resolve_needed loaded itself. Inputs handed in by
+ * the driver stay the driver's to release. */
+void link_release(Linker *lk)
+{
+    u32 i = 0;
+    while (i < lk->nmod) {
+        Module *m = &lk->mods[i];
+        if (m->owned && m->elf != 0) {
+            x64.elf.release(m->elf);
+            free(m->elf);
+        }
+        m->elf = 0;
+        m->owned = 0;
+        i++;
+    }
+    lk->nmod = 0;
+    lk->nscope = 0;
+}
+

@@ -1,0 +1,236 @@
+/* src/x64/lower/string_rep.c6 -- part of x64.lower: string instructions and rep, was src/x64/lower.c6:5348-5580. */
+module x64.lower;
+
+/* ---- string instructions and rep ----------------------------------------- */
+
+/* rep stos: RCX is tested before the first element, so RCX == 0 stores nothing
+ * and leaves RCX at 0. The loop body is one element, and the counter is
+ * decremented after it. */
+test "rep stos：先测 RCX 再进循环，RCX=0 不访存" {
+    u8 code[2] = {0xf3, 0xaa};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "f3 aa must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "rep stosb must lower");
+    };
+    const char *guard = strstr(b.p, "br i1");
+    const char *body_store = strstr(b.p, "store volatile i8");
+    bool guard_first = guard != 0 && body_store != 0 && guard < body_store;
+    bool two_branches = count_of(b.p, "br i1") == 2;
+    bool back_edge = strstr(b.p, "label %rep_body") != 0;
+    bool done = strstr(b.p, "rep_done") != 0;
+    bool one_element = count_of(b.p, "load volatile i8") == 0
+                       && count_of(b.p, "store volatile i8") == 1;
+    bool store_path = strstr(b.p, "call ptr @x64_store_addr(ptr %st, i64 ") != 0;
+    bool no_load_path = strstr(b.p, "@x64_addr(i64") == 0;
+    bool countdown = strstr(b.p, "= add i64 %t") != 0 && strstr(b.p, ", -1") != 0;
+    bool counter_nz = strstr(b.p, "= icmp ne i64 %t") != 0;
+    x64.ir.release(&b);
+    if (!guard_first || !two_branches || !back_edge || !done)
+        return err(3, "rep must test RCX first and loop back while the counter is non-zero");
+    if (!one_element)
+        return err(4, "one iteration must store exactly one element and load none");
+    if (!store_path || !no_load_path)
+        return err(5, "stos must write through @x64_store_addr and never read memory");
+    if (!countdown || !counter_nz)
+        return err(6, "the counter must be decremented after the element");
+    return 0;
+}
+
+test "movsb/lods/stos 的宽度、方向与累加器规则" {
+    /* movsb without rep: one iteration, no counter, both ends advance by the
+     * same DF-selected delta. */
+    u8 msb[1] = {0xa4};
+    u8[:] vmsb = {msb, 1};
+    Insn mins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(vmsb, &mins, &l, &b) != 0)
+        return err(1, "a4 must decode");
+    x64.lower.emit_insn(&l, &mins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "movsb must lower");
+    };
+    bool no_loop = count_of(b.p, "br i1") == 0 && strstr(b.p, "rep_body") == 0;
+    bool one_each = count_of(b.p, "load volatile i8") == 1
+                    && count_of(b.p, "store volatile i8") == 1;
+    bool both_ends = strstr(b.p, "call ptr @x64_addr(i64 ") != 0
+                     && strstr(b.p, "call ptr @x64_store_addr(ptr %st, i64 ") != 0;
+    bool one_delta = count_of(b.p, "= select i1") == 1;
+    bool df_read = strstr(b.p, ", 1024") != 0;
+    bool widthed = strstr(b.p, "i64 1)") != 0 && strstr(b.p, "= add i64 0, 1") != 0;
+    x64.ir.release(&b);
+    if (!no_loop || !one_each)
+        return err(3, "a4 without rep is a single element and no counter");
+    if (!both_ends)
+        return err(4, "movsb must load through @x64_addr and store through @x64_store_addr");
+    if (!one_delta || !df_read)
+        return err(5, "the advance must be one DF-selected delta");
+    if (!widthed)
+        return err(6, "the access width must be the one-byte element");
+
+    /* lodsd: the accumulator write is a 32-bit write, which zero-extends RAX. */
+    u8 lods[1] = {0xad};
+    u8[:] vlods = {lods, 1};
+    Insn ld = {0};
+    if (lower_setup(vlods, &ld, &l, &b) != 0)
+        return err(7, "ad must decode");
+    x64.lower.emit_insn(&l, &ld) catch ex {
+        x64.ir.release(&b);
+        return err(8, "lodsd must lower");
+    };
+    bool l_load = strstr(b.p, "load volatile i32") != 0;
+    bool l_rax = strstr(b.p, "4294967295") != 0;
+    bool l_nostore = strstr(b.p, "store volatile") == 0;
+    x64.ir.release(&b);
+    if (!l_load || !l_rax)
+        return err(9, "lodsd loads i32 and zero-extends the accumulator into rax");
+    if (!l_nostore)
+        return err(10, "lods never stores to guest memory");
+
+    /* lodsb: a byte accumulator write merges into the low byte of rax. */
+    u8 lodsb[1] = {0xac};
+    u8[:] vlodsb = {lodsb, 1};
+    Insn lb = {0};
+    if (lower_setup(vlodsb, &lb, &l, &b) != 0)
+        return err(11, "ac must decode");
+    x64.lower.emit_insn(&l, &lb) catch ex {
+        x64.ir.release(&b);
+        return err(12, "lodsb must lower");
+    };
+    bool lb_mask = strstr(b.p, "255") != 0 && strstr(b.p, "= or i64") != 0;
+    x64.ir.release(&b);
+    if (!lb_mask)
+        return err(13, "lodsb must read-modify-write rax's low byte");
+    return 0;
+}
+
+test "cmps/scas 的 REPE/REPNE 由 ZF 决定是否继续" {
+    /* repe cmpsb (f3 a6): the loop continues while ZF = 1 and RCX != 0. */
+    u8 repe[2] = {0xf3, 0xa6};
+    u8[:] vrepe = {repe, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(vrepe, &ins, &l, &b) != 0)
+        return err(1, "f3 a6 must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "repe cmpsb must lower");
+    };
+    bool cmp_ok = strstr(b.p, "= sub i8") != 0;
+    bool both_loaded = count_of(b.p, "load volatile i8") == 2;
+    bool flags = strstr(b.p, ", -2246") != 0;
+    bool and_zf = strstr(b.p, "= and i1 ") != 0;
+    bool no_invert = strstr(b.p, "= xor i1") == 0;
+    bool delta_sel = count_of(b.p, "i64 -1, i64 1") == 1;
+    bool rsi_adv = count_of(b.p, "i32 0, i32 0, i64 6") >= 2;
+    bool rdi_adv = count_of(b.p, "i32 0, i32 0, i64 7") >= 2;
+    bool countdown = strstr(b.p, ", -1") != 0;
+    x64.ir.release(&b);
+    if (!cmp_ok || !both_loaded)
+        return err(3, "cmps must load both elements and subtract them");
+    if (!flags)
+        return err(4, "cmps must commit the subtraction flags");
+    if (!and_zf || !no_invert)
+        return err(5, "repe must AND the counter test with ZF itself");
+    if (!delta_sel || !rsi_adv || !rdi_adv || !countdown)
+        return err(6, "cmps must advance both ends by one DF-selected delta");
+
+    /* repne scasl (f2 af): the ZF test is inverted. */
+    u8 repne[2] = {0xf2, 0xaf};
+    u8[:] vrepne = {repne, 2};
+    Insn nin = {0};
+    if (lower_setup(vrepne, &nin, &l, &b) != 0)
+        return err(7, "f2 af must decode");
+    x64.lower.emit_insn(&l, &nin) catch ex {
+        x64.ir.release(&b);
+        return err(8, "repne scasl must lower");
+    };
+    bool scas_ok = strstr(b.p, "= sub i32") != 0;
+    bool inverted = strstr(b.p, "= xor i1 ") != 0;
+    bool and_cond = strstr(b.p, "= and i1 ") != 0;
+    bool one_load = count_of(b.p, "load volatile i32") == 1;
+    x64.ir.release(&b);
+    if (!scas_ok || !one_load)
+        return err(9, "scas compares the accumulator against one element");
+    if (!inverted || !and_cond)
+        return err(10, "repne must continue while the elements differ");
+    return 0;
+}
+
+test "字符串指令的 0x67、段覆盖与 cld/std" {
+    /* 67 f3 ab: ECX/EDI are the 32-bit registers and their writes zero-extend. */
+    u8 a32[3] = {0x67, 0xf3, 0xab};
+    u8[:] va32 = {a32, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(va32, &ins, &l, &b) != 0)
+        return err(1, "67 f3 ab must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "a 32-bit-address rep stos must lower");
+    };
+    bool cnt32 = strstr(b.p, "load i32, ptr") != 0;
+    bool mask32 = strstr(b.p, "4294967295") != 0;
+    x64.ir.release(&b);
+    if (!cnt32 || !mask32)
+        return err(3, "0x67 must read ECX as i32 and zero-extend the register writes");
+
+    /* cmps with an FS override adds the FS base to the source only. */
+    u8 fs[2] = {0x64, 0xa6};
+    u8[:] vfs = {fs, 2};
+    Insn fin = {0};
+    if (lower_setup(vfs, &fin, &l, &b) != 0)
+        return err(4, "64 a6 must decode");
+    x64.lower.emit_insn(&l, &fin) catch ex {
+        x64.ir.release(&b);
+        return err(5, "fs cmps must lower");
+    };
+    bool fs_gep = strstr(b.p, "getelementptr %x64.state, ptr %st, i32 0, i32 3") != 0;
+    bool fs_add = strstr(b.p, "= add i64 ") != 0;
+    bool one_base = count_of(b.p, "getelementptr %x64.state, ptr %st, i32 0, i32 3") == 1;
+    x64.ir.release(&b);
+    if (!fs_gep || !fs_add || !one_base)
+        return err(6, "the FS base must be added to the source operand once");
+
+    /* cld clears DF (bit 10) and keeps the arithmetic flags: the mask is
+     * ~1024 = -1025, not the CF/PF/ZF/SF/OF mask. */
+    u8 cld[1] = {0xfc};
+    u8[:] vcld = {cld, 1};
+    Insn ci = {0};
+    if (lower_setup(vcld, &ci, &l, &b) != 0)
+        return err(7, "fc must decode");
+    x64.lower.emit_insn(&l, &ci) catch ex {
+        x64.ir.release(&b);
+        return err(8, "cld must lower");
+    };
+    bool cld_ok = strstr(b.p, "= and i64 %t") != 0 && strstr(b.p, ", -1025") != 0;
+    bool cld_none = strstr(b.p, "load i64, ptr") != 0 && strstr(b.p, "store i64") != 0;
+    x64.ir.release(&b);
+    if (!cld_ok || !cld_none)
+        return err(9, "cld must clear DF in the flag word and touch nothing else");
+
+    /* std sets DF. */
+    u8 std[1] = {0xfd};
+    u8[:] vstd = {std, 1};
+    Insn si = {0};
+    if (lower_setup(vstd, &si, &l, &b) != 0)
+        return err(10, "fd must decode");
+    x64.lower.emit_insn(&l, &si) catch ex {
+        x64.ir.release(&b);
+        return err(11, "std must lower");
+    };
+    bool std_ok = strstr(b.p, "= or i64 %t") != 0 && strstr(b.p, ", 1024") != 0;
+    x64.ir.release(&b);
+    if (!std_ok)
+        return err(12, "std must set DF in the flag word");
+    return 0;
+}
+

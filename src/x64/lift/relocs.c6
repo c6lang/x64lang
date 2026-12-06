@@ -1,0 +1,405 @@
+/* src/x64/lift/relocs.c6 -- part of x64.lift: image load and data relocations, was src/x64/lift.c6:2611-3007. */
+module x64.lift;
+
+/* ---- image load and data relocations ------------------------------------- */
+
+static void!error lf_emit_load_image(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; copy every module's PT_LOAD bytes into its guest window.");
+    try x64.machine.line(l, "define void @x64_load_image() {");
+    try x64.machine.line(l, "entry:");
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 idx = 0;
+        u32 i = 0;
+        while (i < e->nseg) {
+            Segment *s = &e->segs[i];
+            if (s->type == x64.elf.PT_LOAD && s->filesz != 0) {
+                u64 dst = s->vaddr - e->image_base;
+                char glob[24] = {0};
+                if (mid == 0)
+                    snprintf(glob, sizeof(glob), "x64_mem");
+                else
+                    snprintf(glob, sizeof(glob), "x64_mod_%u", (unsigned)mid);
+                u32 t = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr ");
+                try ir.put(l->out, f"[{ir.ref_u64(e->image_size)} x i8],");
+                try x64.machine.line(l, f" ptr @{glob}, i64 0, i64 {ir.ref_u64(dst)}");
+                try ir.put(l->out, f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 ");
+                try ir.put(l->out, f"{ir.ref_tmp(t)},");
+                try ir.put(l->out, f" ptr align 1 @x64_img_{mid}_{idx}, ");
+                try x64.machine.line(l, f"i64 {ir.ref_u64(s->filesz)}, i1 false)");
+                idx++;
+            }
+            i++;
+        }
+        mid++;
+    }
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* One data relocation table row, or emit = 0 for a code relocation (it was
+ * eaten by the pre-scan) and for relocations that write nothing. */
+static void!error lf_reloc_row(Prog *p, u32 mid, Reloc *r, bool *emit,
+                               u64 *addr, u64 *value, u8 *width)
+{
+    LiftMod *m = &p->mods[mid];
+    *emit = 0;
+    /* R_X86_64_IRELATIVE writes an implementation pointer that only the guest
+     * resolver can produce; @x64_apply_ifuncs owns that store, and reloc_value
+     * would (correctly) refuse to guess it. */
+    if (r->type == (u32)LF_R_IRELATIVE)
+        return 0;
+    u32 rt = 4;
+    if (r->type == (u32)LF_R_GLOB_DAT || r->type == (u32)LF_R_JUMP_SLOT)
+        try lf_runtime_sym(p, m, r, &rt);
+    if (rt < 4) {
+        p->rt_used[rt] = 1;
+        *addr = m->mod->base + (r->offset - m->elf->image_base);
+        *value = lf_rt_addr(rt);
+        *width = 8;
+        *emit = 1;
+        return 0;
+    }
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    try x64.link.reloc_value(p->lk, mid, r, &v, &w, &k, 0);
+    if (k != (u8)x64.link.RK_DATA)
+        return 0;
+    if (w != 4 && w != 8) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: relocation at 0x%016llx has width %u",
+                 m->mod->name, r->offset, (unsigned)w);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    *addr = m->mod->base + (r->offset - m->elf->image_base);
+    *value = v;
+    *width = w;
+    *emit = 1;
+    return 0;
+}
+
+static void!error lf_count_rows(Prog *p, u32 *n)
+{
+    *n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            bool emit = 0;
+            u64 addr = 0;
+            u64 value = 0;
+            u8 width = 0;
+            try lf_reloc_row(p, mid, &e->relocs[ri], &emit, &addr, &value, &width);
+            if (emit)
+                *n = *n + 1;
+            ri++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+static void!error lf_collect_rows(Prog *p, RelocRow *rows, u32 cap, u32 *n)
+{
+    *n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            bool emit = 0;
+            u64 addr = 0;
+            u64 value = 0;
+            u8 width = 0;
+            try lf_reloc_row(p, mid, &e->relocs[ri], &emit, &addr, &value, &width);
+            if (emit) {
+                if (*n >= cap) {
+                    snprintf(lf_msg, sizeof(lf_msg),
+                             "%s: more data relocations than the table can hold",
+                             p->mods[mid].mod->name);
+                    return err(x64.machine.TOO_MANY, lf_msg);
+                }
+                rows[*n].addr = addr;
+                rows[*n].value = value;
+                rows[*n].width = width;
+                *n = *n + 1;
+            }
+            ri++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+static void!error lf_emit_reloc_tables(Lifter *l, RelocRow *rows, u32 n)
+{
+    u32 i = 0;
+    try ir.put(l->out, "@x64_reloc_addr = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(rows[i].addr)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    try ir.put(l->out, "@x64_reloc_value = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(rows[i].value)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    try ir.put(l->out, "@x64_reloc_width = private constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i32] [");
+    i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i32 ");
+        try ir.put(l->out, f"{ir.ref_u64((u64)rows[i].width)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 4");
+    return 0;
+}
+
+static u32 lf_copy_count(Prog *p)
+{
+    u32 n = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            if (e->relocs[ri].type == (u32)LF_R_COPY)
+                n++;
+            ri++;
+        }
+        mid++;
+    }
+    return n;
+}
+
+/* COPY relocations are the second pass (m2-design.md 5.5): the definition
+ * module's bytes are copied into the referencing module's placeholder after
+ * every first-pass value has been applied. */
+static void!error lf_emit_copies(Prog *p, Lifter *l)
+{
+    u32 n = lf_copy_count(p);
+    if (n == 0)
+        return 0;
+    Copy *copies = calloc(n, sizeof(Copy));
+    if (copies == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the COPY plan"));
+    defer free(copies);
+    u32 got = 0;
+    try x64.link.link_copy_plan(p->lk, copies, n, &got);
+    u32 i = 0;
+    while (i < got) {
+        Copy *c = &copies[i];
+        u32 d = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(d)} = call ptr @x64_addr(i64 ");
+        try x64.machine.line(l, f"{ir.ref_u64(c->dst)}, i64 {ir.ref_u64(c->size)})");
+        u32 s = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(s)} = call ptr @x64_addr(i64 ");
+        try x64.machine.line(l, f"{ir.ref_u64(c->src)}, i64 {ir.ref_u64(c->size)})");
+        try ir.put(l->out, f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 {ir.ref_tmp(d)},");
+        try ir.put(l->out, f" ptr align 1 {ir.ref_tmp(s)}, i64 {ir.ref_u64(c->size)}, ");
+        try x64.machine.line(l, "i1 false)");
+        i++;
+    }
+    return 0;
+}
+
+static void!error lf_emit_apply_relocs(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; apply the data relocations the dynamic loader would have applied.");
+    /* The three tables are module-scope constants, so they have to be emitted
+     * before the function that indexes them: an LLVM global is not allowed
+     * inside a function body. */
+    u32 n = 0;
+    try lf_count_rows(p, &n);
+    p->nrows = n;
+    RelocRow *rows = calloc(n == 0 ? 1 : n, sizeof(RelocRow));
+    if (rows == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for relocation rows"));
+    defer free(rows);
+    u32 got = 0;
+    if (n != 0) {
+        try lf_collect_rows(p, rows, n, &got);
+        try lf_emit_reloc_tables(l, rows, got);
+    }
+    try x64.machine.line(l, "define void @x64_apply_relocs() {");
+    try x64.machine.line(l, "entry:");
+    if (got == 0) {
+        try x64.machine.line(l, "  br label %copies");
+    } else {
+        try x64.machine.line(l, "  br label %loop");
+        try x64.machine.line(l, "loop:");
+        u32 iv = x64.machine.tnew(l);
+        u32 inext = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(iv)} = phi i64 [ 0, %entry ],");
+        try x64.machine.line(l, f" [ {ir.ref_tmp(inext)}, %body ]");
+        u32 ap = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(ap)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)got)} x i64], ptr @x64_reloc_addr,");
+        try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+        u32 av = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(av)} = load i64, ptr {ir.ref_tmp(ap)}, align 8");
+        u32 vp = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(vp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)got)} x i64], ptr @x64_reloc_value,");
+        try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+        u32 vv = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(vv)} = load i64, ptr {ir.ref_tmp(vp)}, align 8");
+        u32 wp = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(wp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)got)} x i32], ptr @x64_reloc_width,");
+        try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+        u32 w32 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(w32)} = load i32, ptr {ir.ref_tmp(wp)}, align 4");
+        u32 w64 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(w64)} = zext i32 {ir.ref_tmp(w32)} to i64");
+        u32 ptr = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 {ir.ref_tmp(av)},");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(w64)})");
+        u32 is8 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(is8)} = icmp eq i32 {ir.ref_tmp(w32)}, 8");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(is8)}, label %body8, label %body4");
+        try x64.machine.line(l, "body8:");
+        try ir.put(l->out, f"  store volatile i64 {ir.ref_tmp(vv)}, ptr {ir.ref_tmp(ptr)}, ");
+        try x64.machine.line(l, "align 1");
+        try x64.machine.line(l, "  br label %body");
+        try x64.machine.line(l, "body4:");
+        u32 v4 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(v4)} = trunc i64 {ir.ref_tmp(vv)} to i32");
+        try ir.put(l->out, f"  store volatile i32 {ir.ref_tmp(v4)}, ptr {ir.ref_tmp(ptr)}, ");
+        try x64.machine.line(l, "align 1");
+        try x64.machine.line(l, "  br label %body");
+        try x64.machine.line(l, "body:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(inext)} = add i64 {ir.ref_tmp(iv)}, 1");
+        u32 done = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(done)} = icmp eq i64 {ir.ref_tmp(inext)}, ");
+        try x64.machine.line(l, f"{ir.ref_u64((u64)got)}");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(done)}, label %copies, label %loop");
+    }
+    try x64.machine.line(l, "copies:");
+    try lf_emit_copies(p, l);
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* Run every IFUNC resolver and store its result in the slot the
+ * R_X86_64_IRELATIVE relocation names. This runs after @x64_apply_relocs (a
+ * resolver may read relocated data) and before the guest entry, so no lifted
+ * PLT call can observe a slot that still holds the stale .plt trampoline. The
+ * resolver is ordinary guest code: it is dispatched through @__x64_call with
+ * the same (ptr %st) ABI every lifted function uses, and its SysV return value
+ * in rax is what the loader would have written. Resolution order is the module
+ * then file order the reader preserved, so the same input always emits the same
+ * IR. */
+static void!error lf_emit_apply_ifuncs(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    u32 n = p->nifunc;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; fill every R_X86_64_IRELATIVE GOT slot with the value its");
+    try x64.machine.line(l, "; guest resolver returns, before the guest entry runs.");
+    /* Module-scope constants come before the body: an LLVM global is not
+     * allowed inside a function. */
+    if (n != 0) {
+        try ir.put(l->out, "@x64_ifunc_slot = private constant [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+        u32 i = 0;
+        while (i < n) {
+            if (i != 0)
+                try ir.put(l->out, ", ");
+            try ir.put(l->out, "i64 ");
+            try ir.put(l->out, f"{ir.ref_u64(p->ifuncs[i].slot)}");
+            i++;
+        }
+        try x64.machine.line(l, "], align 8");
+        try ir.put(l->out, "@x64_ifunc_resolver = private constant [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+        i = 0;
+        while (i < n) {
+            if (i != 0)
+                try ir.put(l->out, ", ");
+            try ir.put(l->out, "i64 ");
+            try ir.put(l->out, f"{ir.ref_u64(p->ifuncs[i].resolver)}");
+            i++;
+        }
+        try x64.machine.line(l, "], align 8");
+    }
+    try x64.machine.line(l, "define void @x64_apply_ifuncs() {");
+    try x64.machine.line(l, "entry:");
+    try lf_emit_state_init(l);
+    if (n == 0) {
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "}");
+        return 0;
+    }
+    try x64.machine.line(l, "  br label %loop");
+    try x64.machine.line(l, "loop:");
+    u32 iv = x64.machine.tnew(l);
+    u32 inext = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(iv)} = phi i64 [ 0, %entry ],");
+    try x64.machine.line(l, f" [ {ir.ref_tmp(inext)}, %loop ]");
+    u32 rp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64], ptr @x64_ifunc_resolver,");
+    try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(rv)} = load i64, ptr {ir.ref_tmp(rp)}, align 8");
+    /* A resolver is ordinary guest code and its prologue expects the SysV
+     * call frame, exactly like a constructor. The synthetic address is a real
+     * dispatcher case in the rt window; the resolver's own `ret` consumes it,
+     * so the loop's %rsp stays balanced across every iteration. */
+    try x64.machine.emit_call_push(l, x64.machine.runtime_return_addr());
+    try ir.put(l->out, f"  call void @__x64_call(i64 {ir.ref_tmp(rv)},");
+    try x64.machine.line(l, " ptr %st)");
+    u32 rax = try x64.machine.gpr_ptr(l, 0);
+    u32 val = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(val)} = load i64, ptr {ir.ref_tmp(rax)}");
+    u32 sp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64], ptr @x64_ifunc_slot,");
+    try x64.machine.line(l, f" i64 0, i64 {ir.ref_tmp(iv)}");
+    u32 sv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(sv)} = load i64, ptr {ir.ref_tmp(sp)}, align 8");
+    u32 ptr = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 {ir.ref_tmp(sv)},");
+    try x64.machine.line(l, " i64 8)");
+    try ir.put(l->out, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(ptr)},");
+    try x64.machine.line(l, " align 1");
+    try x64.machine.line(l, f"  {ir.ref_tmp(inext)} = add i64 {ir.ref_tmp(iv)}, 1");
+    u32 done = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(done)} = icmp eq i64 {ir.ref_tmp(inext)}, ");
+    try x64.machine.line(l, f"{ir.ref_u64((u64)n)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(done)}, label %done, label %loop");
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+

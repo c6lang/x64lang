@@ -1,0 +1,783 @@
+/* src/x64/link/synth.c6 -- part of x64.link: synthetic ELF files for the dependency tests, was src/x64/link.c6:2391-3170. */
+module x64.link;
+
+/* ---- synthetic ELF files for the dependency tests ------------------------ */
+
+enum TFileOff {
+    TF_BASE = 4096,      /* p_vaddr of the only PT_LOAD, which starts at file 0 */
+    TF_TEXT = 512,
+    TF_DYNSTR = 768,
+    TF_DYNSYM = 1280,
+    TF_RELA = 1536,
+    TF_DYN = 1792,
+    TF_SHSTR = 2304,
+    TF_SHDR = 2560,
+    TF_SIZE = 4096,
+};
+
+enum TDynTag {
+    TD_NULL = 0,
+    TD_NEEDED = 1,
+    TD_STRTAB = 5,
+    TD_SYMTAB = 6,
+    TD_RELA = 7,
+    TD_RELASZ = 8,
+    TD_RELAENT = 9,
+    TD_STRSZ = 10,
+    TD_SYMENT = 11,
+    TD_SONAME = 14,
+    TD_RPATH = 15,
+    TD_RUNPATH = 29,
+};
+
+/* One entry describes a complete single-PT_LOAD ET_DYN file. */
+struct TestDso {
+    const char *path;
+    u16 type;
+    const char *soname;
+    const char *needed;
+    const char *rpath;
+    const char *runpath;
+    const char *sym_name;
+    u8 sym_bind;
+    u8 sym_type;
+    u8 sym_vis;
+    u16 sym_shndx;
+    u64 sym_value;
+    u64 sym_size;
+    bool has_reloc;
+    u64 reloc_offset;
+    u32 reloc_type;
+    u64 reloc_sym;
+    i64 reloc_addend;
+};
+
+static void t_w16(u8 *p, u32 at, u16 v)
+{
+    p[at] = (u8)v;
+    p[at + 1] = (u8)((u32)v >> 8);
+}
+
+static void t_w32(u8 *p, u32 at, u32 v)
+{
+    p[at] = (u8)v;
+    p[at + 1] = (u8)(v >> 8);
+    p[at + 2] = (u8)(v >> 16);
+    p[at + 3] = (u8)(v >> 24);
+}
+
+static void t_w64(u8 *p, u32 at, u64 v)
+{
+    u32 i = 0;
+    while (i < 8) {
+        p[at + i] = (u8)(v >> (i * 8));
+        i++;
+    }
+}
+
+static u32 t_tag(u8 *img, u32 at, u64 tag, u64 val)
+{
+    t_w64(img, at, tag);
+    t_w64(img, at + 8, val);
+    return at + 16;
+}
+
+static void t_shdr(u8 *img, u32 at, u32 name, u32 type, u64 flags, u64 addr,
+                   u64 off, u64 size, u32 link, u64 entsize)
+{
+    t_w32(img, at, name);
+    t_w32(img, at + 4, type);
+    t_w64(img, at + 8, flags);
+    t_w64(img, at + 16, addr);
+    t_w64(img, at + 24, off);
+    t_w64(img, at + 32, size);
+    t_w32(img, at + 40, link);
+    t_w32(img, at + 44, 0);
+    t_w64(img, at + 48, 16);
+    t_w64(img, at + 56, entsize);
+}
+
+/* Emit a minimal, self-consistent ET_DYN/ET_EXEC file at d->path. The layout
+ * keeps every section body in the only PT_LOAD so the elf parser validates
+ * it like a real shared object. */
+static bool t_write(TestDso *d)
+{
+    u8 img[TF_SIZE] = {0};
+    u8 str[512] = {0};
+    u8 shstr[64] = {0};
+    u32 so = 1;
+    u32 needed_at = 0;
+    u32 soname_at = 0;
+    u32 rpath_at = 0;
+    u32 runpath_at = 0;
+    u32 sym_at = 0;
+    u32 nsym = 1;
+    u32 dyn_end = 0;
+    u32 dyn_size = 0;
+    u32 shs = 1;
+    u32 n_text = 0;
+    u32 n_dynsym = 0;
+    u32 n_dynstr = 0;
+    u32 n_rela = 0;
+    u32 n_shstr = 0;
+    u32 i = 0;
+    FILE *f = 0;
+    size_t n = 0;
+
+    if (d->sym_name != 0)
+        nsym = 2;
+    if (d->needed != 0) {
+        needed_at = so;
+        so = t_str(str, so, d->needed);
+    }
+    if (d->soname != 0) {
+        soname_at = so;
+        so = t_str(str, so, d->soname);
+    }
+    if (d->rpath != 0) {
+        rpath_at = so;
+        so = t_str(str, so, d->rpath);
+    }
+    if (d->runpath != 0) {
+        runpath_at = so;
+        so = t_str(str, so, d->runpath);
+    }
+    if (d->sym_name != 0) {
+        sym_at = so;
+        so = t_str(str, so, d->sym_name);
+    }
+    if (so >= 500)
+        return 0;
+    i = 0;
+    while (i < so) {
+        img[TF_DYNSTR + i] = str[i];
+        i++;
+    }
+
+    if (nsym == 2) {
+        u32 at = TF_DYNSYM + 24;
+        t_w32(img, at, sym_at);
+        img[at + 4] = (u8)(((u32)d->sym_bind << 4) | ((u32)d->sym_type & 0xf));
+        img[at + 5] = (u8)(((u32)d->sym_vis & 3) << 4);
+        t_w16(img, at + 6, d->sym_shndx);
+        t_w64(img, at + 8, d->sym_value);
+        t_w64(img, at + 16, d->sym_size);
+    }
+    if (d->has_reloc) {
+        t_w64(img, TF_RELA, d->reloc_offset);
+        t_w64(img, TF_RELA + 8, ((u64)d->reloc_type) | (d->reloc_sym << 32));
+        t_w64(img, TF_RELA + 16, (u64)d->reloc_addend);
+    }
+
+    dyn_end = TF_DYN;
+    if (needed_at != 0)
+        dyn_end = t_tag(img, dyn_end, (u64)TD_NEEDED, (u64)needed_at);
+    if (soname_at != 0)
+        dyn_end = t_tag(img, dyn_end, (u64)TD_SONAME, (u64)soname_at);
+    if (rpath_at != 0)
+        dyn_end = t_tag(img, dyn_end, (u64)TD_RPATH, (u64)rpath_at);
+    if (runpath_at != 0)
+        dyn_end = t_tag(img, dyn_end, (u64)TD_RUNPATH, (u64)runpath_at);
+    dyn_end = t_tag(img, dyn_end, (u64)TD_STRTAB, (u64)(TF_BASE + TF_DYNSTR));
+    dyn_end = t_tag(img, dyn_end, (u64)TD_STRSZ, (u64)so);
+    if (nsym == 2) {
+        dyn_end = t_tag(img, dyn_end, (u64)TD_SYMTAB, (u64)(TF_BASE + TF_DYNSYM));
+        dyn_end = t_tag(img, dyn_end, (u64)TD_SYMENT, 24);
+    }
+    if (d->has_reloc) {
+        dyn_end = t_tag(img, dyn_end, (u64)TD_RELA, (u64)(TF_BASE + TF_RELA));
+        dyn_end = t_tag(img, dyn_end, (u64)TD_RELASZ, 24);
+        dyn_end = t_tag(img, dyn_end, (u64)TD_RELAENT, 24);
+    }
+    dyn_end = t_tag(img, dyn_end, (u64)TD_NULL, 0);
+    dyn_size = dyn_end - TF_DYN;
+
+    /* ELF header. */
+    img[0] = 0x7f;
+    img[1] = 'E';
+    img[2] = 'L';
+    img[3] = 'F';
+    img[4] = 2;
+    img[5] = 1;
+    img[6] = 1;
+    t_w16(img, 16, d->type);
+    t_w16(img, 18, 62);
+    t_w32(img, 20, 1);
+    t_w64(img, 24, (u64)(TF_BASE + TF_TEXT));
+    t_w64(img, 32, 64);
+    t_w64(img, 40, (u64)TF_SHDR);
+    t_w16(img, 48, 0);
+    t_w16(img, 52, 64);
+    t_w16(img, 54, 56);
+    t_w16(img, 56, 2);
+    t_w16(img, 58, 64);
+    t_w16(img, 60, 6);
+    t_w16(img, 62, 5);
+    img[TF_TEXT] = 0xc3;
+
+    /* Program headers: one PT_LOAD covering the file, one PT_DYNAMIC. */
+    t_w32(img, 64, 1);
+    t_w32(img, 68, 7);
+    t_w64(img, 72, 0);
+    t_w64(img, 80, (u64)TF_BASE);
+    t_w64(img, 88, (u64)TF_BASE);
+    t_w64(img, 96, (u64)TF_SIZE);
+    t_w64(img, 104, (u64)TF_SIZE);
+    t_w64(img, 112, 4096);
+    t_w32(img, 64 + 56, 2);
+    t_w32(img, 68 + 56, 6);
+    t_w64(img, 72 + 56, (u64)TF_DYN);
+    t_w64(img, 80 + 56, (u64)(TF_BASE + TF_DYN));
+    t_w64(img, 88 + 56, (u64)(TF_BASE + TF_DYN));
+    t_w64(img, 96 + 56, (u64)dyn_size);
+    t_w64(img, 104 + 56, (u64)dyn_size);
+    t_w64(img, 112 + 56, 8);
+
+    /* Section-name strings. */
+    n_text = shs;
+    shs = t_str(shstr, shs, ".text");
+    n_dynsym = shs;
+    shs = t_str(shstr, shs, ".dynsym");
+    n_dynstr = shs;
+    shs = t_str(shstr, shs, ".dynstr");
+    n_rela = shs;
+    shs = t_str(shstr, shs, ".rela.dyn");
+    n_shstr = shs;
+    shs = t_str(shstr, shs, ".shstrtab");
+    i = 0;
+    while (i < shs) {
+        img[TF_SHSTR + i] = shstr[i];
+        i++;
+    }
+
+    t_shdr(img, TF_SHDR, 0, 0, 0, 0, 0, 0, 0, 0);
+    t_shdr(img, TF_SHDR + 64, n_text, 1, 6, (u64)(TF_BASE + TF_TEXT), (u64)TF_TEXT, 1, 0, 0);
+    t_shdr(img, TF_SHDR + 128, n_dynsym, 11, 2, (u64)(TF_BASE + TF_DYNSYM),
+           (u64)TF_DYNSYM, (u64)nsym * 24, 3, 24);
+    t_shdr(img, TF_SHDR + 192, n_dynstr, 3, 2, (u64)(TF_BASE + TF_DYNSTR),
+           (u64)TF_DYNSTR, (u64)so, 0, 0);
+    t_shdr(img, TF_SHDR + 256, n_rela, 4, 2, (u64)(TF_BASE + TF_RELA),
+           (u64)TF_RELA, d->has_reloc ? 24 : 0, 2, 24);
+    t_shdr(img, TF_SHDR + 320, n_shstr, 3, 0, 0, (u64)TF_SHSTR, (u64)shs, 0, 0);
+
+    f = fopen(d->path, "wb");
+    if (f == 0)
+        return 0;
+    n = fwrite(img, 1, (size_t)TF_SIZE, f);
+    fclose(f);
+    return n == (size_t)TF_SIZE;
+}
+
+static bool t_load(Elf *e, const char *path)
+{
+    memset(e, 0, sizeof(Elf));
+    x64.elf.load(e, path) catch ex {
+        return 0;
+    };
+    return 1;
+}
+
+test "link 依赖解析：--lib 按 SONAME 命中" {
+    char dir[LINK_PATH_MAX] = {0};
+    char dep[LINK_PATH_MAX] = {0};
+    char mainp[LINK_PATH_MAX] = {0};
+    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
+    mkdir(dir, 0700);
+    snprintf(dep, LINK_PATH_MAX, "%s/libdep.so", dir);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_lib", dir);
+    remove(dep);
+    remove(mainp);
+    TestDso d = {0};
+    d.path = dep;
+    d.type = (u16)ET_DYN;
+    d.soname = "libdep.so";
+    d.sym_name = "dep_sym";
+    d.sym_bind = (u8)STB_GLOBAL;
+    d.sym_type = (u8)STT_FUNC;
+    d.sym_shndx = 1;
+    d.sym_value = 0x1200;
+    d.sym_size = 8;
+    if (!t_write(&d))
+        return err(1, "write libdep.so");
+    TestDso m = {0};
+    m.path = mainp;
+    m.type = (u16)ET_DYN;
+    m.needed = "libdep.so";
+    if (!t_write(&m))
+        return err(2, "write main_lib");
+    Elf me = {0};
+    Elf le = {0};
+    if (!t_load(&me, mainp))
+        return err(3, "load main_lib");
+    if (!t_load(&le, dep))
+        return err(4, "load libdep.so");
+    Linker lk = {0};
+    link_init(&lk);
+    u32 id = 0;
+    id = try t_add(&lk, &me, mainp, 0);
+    if (id != 0)
+        return err(5, "main_lib is module 0");
+    id = try t_add(&lk, &le, dep, 1);
+    if (id != 1)
+        return err(6, "libdep.so is module 1");
+    try link_resolve_needed(&lk);
+    if (lk.nmod != 2)
+        return err(7, "two modules after resolution");
+    if (lk.mods[0].nneeded != 1 || lk.mods[0].needed[0] != 1)
+        return err(8, "DT_NEEDED maps to the preloaded module");
+    if (!lk.mods[1].active)
+        return err(9, "the dependency is active");
+    if (lk.mods[1].preload)
+        return err(10, "the dependency is not a main module");
+    link_release(&lk);
+    x64.elf.release(&me);
+    x64.elf.release(&le);
+    remove(mainp);
+    remove(dep);
+}
+
+test "link 依赖解析：--lib-path 与模块目录" {
+    char dir[LINK_PATH_MAX] = {0};
+    char search[LINK_PATH_MAX] = {0};
+    char dep[LINK_PATH_MAX] = {0};
+    char mainp[LINK_PATH_MAX] = {0};
+    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
+    mkdir(dir, 0700);
+    snprintf(search, LINK_PATH_MAX, "%s/search", dir);
+    mkdir(search, 0700);
+    snprintf(dep, LINK_PATH_MAX, "%s/libpath.so", search);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_path", dir);
+    remove(dep);
+    remove(mainp);
+    TestDso d = {0};
+    d.path = dep;
+    d.type = (u16)ET_DYN;
+    d.soname = "libpath.so";
+    d.sym_name = "path_sym";
+    d.sym_bind = (u8)STB_GLOBAL;
+    d.sym_type = (u8)STT_FUNC;
+    d.sym_shndx = 1;
+    d.sym_value = 0x1200;
+    d.sym_size = 4;
+    if (!t_write(&d))
+        return err(1, "write libpath.so");
+    TestDso m = {0};
+    m.path = mainp;
+    m.type = (u16)ET_DYN;
+    m.needed = "libpath.so";
+    if (!t_write(&m))
+        return err(2, "write main_path");
+    Elf me = {0};
+    if (!t_load(&me, mainp))
+        return err(3, "load main_path");
+    Linker lk = {0};
+    link_init(&lk);
+    try t_add(&lk, &me, mainp, 0);
+    lk.lib_paths[0] = search;
+    lk.nlib_paths = 1;
+    try link_resolve_needed(&lk);
+    if (lk.nmod != 2)
+        return err(4, "--lib-path finds the dependency");
+    if (lk.mods[1].path[0] == 0 || strcmp(lk.mods[1].path, dep) != 0)
+        return err(5, "the dependency is loaded from --lib-path");
+    if (!lk.mods[1].owned)
+        return err(6, "a path-loaded dependency is owned");
+    link_release(&lk);
+    x64.elf.release(&me);
+
+    /* A DSO next to the referencing module is found without --lib-path. */
+    snprintf(dep, LINK_PATH_MAX, "%s/libnear.so", dir);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_near", dir);
+    remove(dep);
+    remove(mainp);
+    d.path = dep;
+    d.soname = "libnear.so";
+    d.sym_name = "near_sym";
+    if (!t_write(&d))
+        return err(7, "write libnear.so");
+    m.path = mainp;
+    m.needed = "libnear.so";
+    if (!t_write(&m))
+        return err(8, "write main_near");
+    Elf me2 = {0};
+    if (!t_load(&me2, mainp))
+        return err(9, "load main_near");
+    Linker lk2 = {0};
+    link_init(&lk2);
+    try t_add(&lk2, &me2, mainp, 0);
+    try link_resolve_needed(&lk2);
+    if (lk2.nmod != 2)
+        return err(10, "the module directory finds the dependency");
+    if (strcmp(lk2.mods[1].path, dep) != 0)
+        return err(11, "the dependency is loaded from the module directory");
+    link_release(&lk2);
+    x64.elf.release(&me2);
+    remove(mainp);
+    remove(dep);
+}
+
+test "link 依赖解析：$ORIGIN 展开" {
+    char dir[LINK_PATH_MAX] = {0};
+    char search[LINK_PATH_MAX] = {0};
+    char dep[LINK_PATH_MAX] = {0};
+    char mainp[LINK_PATH_MAX] = {0};
+    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
+    mkdir(dir, 0700);
+    snprintf(search, LINK_PATH_MAX, "%s/search", dir);
+    mkdir(search, 0700);
+    snprintf(dep, LINK_PATH_MAX, "%s/liborigin.so", search);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_origin", dir);
+    remove(dep);
+    remove(mainp);
+    TestDso d = {0};
+    d.path = dep;
+    d.type = (u16)ET_DYN;
+    d.soname = "liborigin.so";
+    d.sym_name = "origin_sym";
+    d.sym_bind = (u8)STB_GLOBAL;
+    d.sym_type = (u8)STT_FUNC;
+    d.sym_shndx = 1;
+    d.sym_value = 0x1200;
+    d.sym_size = 4;
+    if (!t_write(&d))
+        return err(1, "write liborigin.so");
+    TestDso m = {0};
+    m.path = mainp;
+    m.type = (u16)ET_DYN;
+    m.needed = "liborigin.so";
+    m.runpath = "$ORIGIN/search";
+    if (!t_write(&m))
+        return err(2, "write main_origin");
+    Elf me = {0};
+    if (!t_load(&me, mainp))
+        return err(3, "load main_origin");
+    Linker lk = {0};
+    link_init(&lk);
+    try t_add(&lk, &me, mainp, 0);
+    try link_resolve_needed(&lk);
+    if (lk.nmod != 2)
+        return err(4, "$ORIGIN finds the dependency");
+    if (strcmp(lk.mods[1].path, dep) != 0)
+        return err(5, "the dependency is loaded through $ORIGIN");
+    link_release(&lk);
+    x64.elf.release(&me);
+    remove(mainp);
+    remove(dep);
+}
+
+test "link 缺失依赖与 ET_EXEC 输入" {
+    char dir[LINK_PATH_MAX] = {0};
+    char mainp[LINK_PATH_MAX] = {0};
+    char execp[LINK_PATH_MAX] = {0};
+    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
+    mkdir(dir, 0700);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_missing", dir);
+    snprintf(execp, LINK_PATH_MAX, "%s/libexec_lib", dir);
+    remove(mainp);
+    remove(execp);
+    TestDso m = {0};
+    m.path = mainp;
+    m.type = (u16)ET_DYN;
+    m.needed = "libnope.so";
+    if (!t_write(&m))
+        return err(1, "write main_missing");
+    Elf me = {0};
+    if (!t_load(&me, mainp))
+        return err(2, "load main_missing");
+    Linker lk = {0};
+    link_init(&lk);
+    try t_add(&lk, &me, mainp, 0);
+    if (!t_fail_resolve(&lk, (int)MISSING, "libnope.so", "main_missing"))
+        return err(3, "a missing dependency is MISSING and names both sides");
+    link_release(&lk);
+    x64.elf.release(&me);
+
+    TestDso x = {0};
+    x.path = execp;
+    x.type = (u16)ET_EXEC;
+    if (!t_write(&x))
+        return err(4, "write libexec_lib");
+    Elf xe = {0};
+    if (!t_load(&xe, execp))
+        return err(5, "load libexec_lib");
+    Elf me2 = {0};
+    if (!t_load(&me2, mainp))
+        return err(6, "reload main_missing");
+    Linker lk2 = {0};
+    link_init(&lk2);
+    try t_add(&lk2, &me2, mainp, 0);
+    if (!t_fail_add(&lk2, &xe, execp, (int)RELOC, "ET_EXEC", "libexec_lib"))
+        return err(7, "an ET_EXEC input is RELOC and named");
+    link_release(&lk2);
+    x64.elf.release(&me2);
+    x64.elf.release(&xe);
+    remove(mainp);
+    remove(execp);
+}
+
+test "link SONAME 冲突与依赖环" {
+    char dir[LINK_PATH_MAX] = {0};
+    char ap[LINK_PATH_MAX] = {0};
+    char bp[LINK_PATH_MAX] = {0};
+    char cap[LINK_PATH_MAX] = {0};
+    char cbp[LINK_PATH_MAX] = {0};
+    char cmain[LINK_PATH_MAX] = {0};
+    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
+    mkdir(dir, 0700);
+    snprintf(ap, LINK_PATH_MAX, "%s/a_same.so", dir);
+    snprintf(bp, LINK_PATH_MAX, "%s/b_same.so", dir);
+    snprintf(cap, LINK_PATH_MAX, "%s/libcyc_a.so", dir);
+    snprintf(cbp, LINK_PATH_MAX, "%s/libcyc_b.so", dir);
+    snprintf(cmain, LINK_PATH_MAX, "%s/main_cyc", dir);
+    remove(ap);
+    remove(bp);
+    remove(cap);
+    remove(cbp);
+    remove(cmain);
+
+    TestDso a = {0};
+    a.path = ap;
+    a.type = (u16)ET_DYN;
+    a.soname = "libsame.so";
+    if (!t_write(&a))
+        return err(1, "write a_same.so");
+    TestDso b = {0};
+    b.path = bp;
+    b.type = (u16)ET_DYN;
+    b.soname = "libsame.so";
+    if (!t_write(&b))
+        return err(2, "write b_same.so");
+    TestDso mm = {0};
+    mm.path = cmain;
+    mm.type = (u16)ET_DYN;
+    if (!t_write(&mm))
+        return err(3, "write main_cyc");
+    Elf maine = {0};
+    Elf ae = {0};
+    Elf be = {0};
+    if (!t_load(&maine, cmain))
+        return err(4, "load main_cyc");
+    if (!t_load(&ae, ap))
+        return err(5, "load a_same.so");
+    if (!t_load(&be, bp))
+        return err(6, "load b_same.so");
+    Linker lk = {0};
+    link_init(&lk);
+    try t_add(&lk, &maine, cmain, 0);
+    try t_add(&lk, &ae, ap, 1);
+    if (!t_fail_add(&lk, &be, bp, (int)DUPLICATE, "libsame.so", "b_same"))
+        return err(7, "two inputs claiming one SONAME are DUPLICATE");
+    link_release(&lk);
+    x64.elf.release(&maine);
+    x64.elf.release(&ae);
+    x64.elf.release(&be);
+
+    TestDso ca = {0};
+    ca.path = cap;
+    ca.type = (u16)ET_DYN;
+    ca.soname = "libcyc_a.so";
+    ca.needed = "libcyc_b.so";
+    if (!t_write(&ca))
+        return err(8, "write libcyc_a.so");
+    TestDso cb = {0};
+    cb.path = cbp;
+    cb.type = (u16)ET_DYN;
+    cb.soname = "libcyc_b.so";
+    cb.needed = "libcyc_a.so";
+    if (!t_write(&cb))
+        return err(9, "write libcyc_b.so");
+    TestDso cm = {0};
+    cm.path = cmain;
+    cm.type = (u16)ET_DYN;
+    cm.needed = "libcyc_a.so";
+    if (!t_write(&cm))
+        return err(10, "rewrite main_cyc");
+    Elf me = {0};
+    if (!t_load(&me, cmain))
+        return err(11, "reload main_cyc");
+    Linker lkc = {0};
+    link_init(&lkc);
+    try t_add(&lkc, &me, cmain, 0);
+    try link_resolve_needed(&lkc);
+    if (lkc.nmod != 3)
+        return err(12, "a dependency cycle stops after three modules");
+    if (!lkc.mods[1].active || !lkc.mods[2].active)
+        return err(13, "both cycle members are active");
+    if (lkc.mods[1].needed[0] != 2 || lkc.mods[2].needed[0] != 1)
+        return err(14, "each cycle member references the other");
+    link_release(&lkc);
+    x64.elf.release(&me);
+    remove(ap);
+    remove(bp);
+    remove(cap);
+    remove(cbp);
+    remove(cmain);
+}
+
+test "link 预载模块的自绑定优先" {
+    Linker lk = {0};
+    Elf me = {0};
+    Elf le = {0};
+    Symbol ms[2] = {0};
+    Symbol ls[2] = {0};
+    Segment segs[2] = {0};
+    Reloc rels[16] = {0};
+    try t_world(&lk, &me, &le, ms, ls, segs, rels, "obj", 8);
+    /* main also defines obj, but the DSO is preloaded only: its own
+     * relocation must bind to its own definition first (4.2 edge case). */
+    ms[1].shndx = 1;
+    ms[1].value = 0x401000;
+    ms[1].size = 4;
+    ms[1].bind = (u8)STB_GLOBAL;
+    ms[1].type = (u8)STT_OBJECT;
+    lk.mods[0].nneeded = 0;
+    lk.mods[1].preload = 1;
+    lk.mods[1].active = 0;
+    try link_build_scope(&lk);
+    if (lk.nscope != 1 || lk.scope[0] != 0)
+        return err(1, "a preloaded module is outside the global scope");
+    Reloc r = {0};
+    r.sym = 1;
+    r.type = (u32)LR_GLOB_DAT;
+    r.offset = 0x1000;
+    rels[0] = r;
+    le.nreloc = 1;
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    reloc_value(&lk, 1, &r, &v, &w, &k, 0) catch ex {
+        return err(2, "a preloaded DSO resolves its own relocation");
+    };
+    if (v != 0x11000200 || w != 8 || k != (u8)RK_DATA)
+        return err(3, "the preloaded DSO binds its own definition first");
+    SymbolView g = {0};
+    bool found = 0;
+    found = find_global(&lk, "obj", &g) catch ex {
+        return err(4, "find_global must not fail here");
+    };
+    if (!found || g.addr != 0x401000)
+        return err(5, "find_global still sees main's definition");
+}
+
+test "link 重定位视图：FUNC、OBJECT 与弱未定义" {
+    Linker lk = {0};
+    Elf es[2] = {0};
+    Symbol ms[4] = {0};
+    Symbol ls[3] = {0};
+    Symbol dummy = {0};
+    link_init(&lk);
+    t_elf(&es[0], (u16)ET_EXEC, 0x400000, 0x10000);
+    t_elf(&es[1], (u16)ET_DYN, 0x1000, 0x1000);
+    ms[1].name = (char *)"fun";
+    ms[1].bind = (u8)STB_GLOBAL;
+    ms[1].type = (u8)STT_FUNC;
+    ms[1].shndx = (u16)SHN_UNDEF;
+    ms[2].name = (char *)"dat";
+    ms[2].bind = (u8)STB_GLOBAL;
+    ms[2].type = (u8)STT_OBJECT;
+    ms[2].shndx = (u16)SHN_UNDEF;
+    ms[3].name = (char *)"weakref";
+    ms[3].bind = (u8)STB_WEAK;
+    ms[3].type = (u8)STT_NOTYPE;
+    ms[3].shndx = (u16)SHN_UNDEF;
+    ls[1].name = (char *)"fun";
+    ls[1].bind = (u8)STB_GLOBAL;
+    ls[1].type = (u8)STT_FUNC;
+    ls[1].shndx = 1;
+    ls[1].value = 0x1200;
+    ls[1].size = 8;
+    ls[2].name = (char *)"dat";
+    ls[2].bind = (u8)STB_GLOBAL;
+    ls[2].type = (u8)STT_OBJECT;
+    ls[2].shndx = 1;
+    ls[2].value = 0x1300;
+    ls[2].size = 8;
+    es[0].dynsyms = ms;
+    es[0].ndynsym = 4;
+    es[1].dynsyms = ls;
+    es[1].ndynsym = 3;
+    try t_add(&lk, &es[0], "/x/main_view", 0);
+    try t_add(&lk, &es[1], "/x/libview.so", 0);
+    lk.mods[0].needed[0] = 1;
+    lk.mods[0].nneeded = 1;
+    try link_assign_bases(&lk);
+    try link_build_scope(&lk);
+    if (lk.nscope != 2)
+        return err(1, "main plus the DSO are in scope");
+
+    Reloc r = {0};
+    r.type = (u32)LR_GLOB_DAT;
+    r.offset = 0x403000;
+    r.sym = 1;
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    SymbolView fv = {0};
+    reloc_value(&lk, 0, &r, &v, &w, &k, &fv) catch ex {
+        return err(2, "a function relocation resolves");
+    };
+    if (v != 0x11000200 || w != 8 || k != (u8)RK_DATA)
+        return err(3, "the function value is S");
+    if (fv.mod != 1 || fv.sym != &ls[1] || fv.addr != 0x11000200)
+        return err(4, "the view is the DSO function definition");
+    if (fv.sym->type != (u8)STT_FUNC || fv.sym->size != 8)
+        return err(5, "the FUNC view keeps the definition's type and size");
+
+    r.sym = 2;
+    SymbolView ov = {0};
+    reloc_value(&lk, 0, &r, &v, &w, &k, &ov) catch ex {
+        return err(6, "an object relocation resolves");
+    };
+    if (v != 0x11000300 || ov.mod != 1 || ov.sym != &ls[2] || ov.addr != 0x11000300)
+        return err(7, "the view is the DSO object definition");
+    if (ov.sym->type != (u8)STT_OBJECT || ov.sym->size != 8)
+        return err(8, "the OBJECT view keeps the definition's type and size");
+
+    r.sym = 3;
+    r.type = (u32)LR_64;
+    r.offset = 0x403008;
+    r.addend = 0;
+    SymbolView wv = {0};
+    wv.mod = 99;
+    wv.sym = &dummy;
+    wv.addr = 99;
+    reloc_value(&lk, 0, &r, &v, &w, &k, &wv) catch ex {
+        return err(9, "an undefined weak reference resolves to zero");
+    };
+    if (v != 0 || w != 8 || k != (u8)RK_DATA)
+        return err(10, "an undefined weak reference has value 0");
+    if (wv.mod != 0 || wv.sym != 0 || wv.addr != 0)
+        return err(11, "an undefined weak reference has no definition view");
+
+    r.type = (u32)LR_NONE;
+    r.sym = 0;
+    wv.mod = 7;
+    wv.sym = &dummy;
+    wv.addr = 7;
+    reloc_value(&lk, 0, &r, &v, &w, &k, &wv) catch ex {
+        return err(12, "R_X86_64_NONE is ignored");
+    };
+    if (wv.mod != 0 || wv.sym != 0 || wv.addr != 0)
+        return err(13, "R_X86_64_NONE leaves the view zeroed");
+
+    r.type = (u32)LR_RELATIVE;
+    r.offset = 0x403010;
+    r.addend = 0x10;
+    wv.mod = 7;
+    wv.sym = &dummy;
+    wv.addr = 7;
+    reloc_value(&lk, 0, &r, &v, &w, &k, &wv) catch ex {
+        return err(14, "R_X86_64_RELATIVE resolves");
+    };
+    if (v != 0x400010 || w != 8 || wv.sym != 0 || wv.addr != 0)
+        return err(15, "R_X86_64_RELATIVE has no definition view");
+
+    /* NULL view keeps the pre-extension behaviour. */
+    r.type = (u32)LR_GLOB_DAT;
+    r.sym = 1;
+    reloc_value(&lk, 0, &r, &v, &w, &k, 0) catch ex {
+        return err(16, "a NULL view is accepted");
+    };
+    if (v != 0x11000200)
+        return err(17, "the value is unchanged without a view");
+}

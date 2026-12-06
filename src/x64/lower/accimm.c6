@@ -1,0 +1,144 @@
+/* src/x64/lower/accimm.c6 -- part of x64.lower: accumulator-immediate ALU: adc/sbb and the flags-only compare, was src/x64/lower.c6:6361-6501. */
+module x64.lower;
+
+/* ---- accumulator-immediate ALU: adc/sbb and the flags-only compare ------- */
+
+/* ADC is not a W+1-bit sum: it is two plain W-bit adds, with the carry out of
+ * the first and the carry out of the second ORed. That shape matters because
+ * i64 has no W+1 type here, and because the CF input has to be read from the
+ * live flag word before the commit overwrites it. */
+test "adc al, 0x40：两次 add、两个进位相或、CF 先读后写" {
+    u8 code[2] = {0x14, 0x40};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "14 01 (adc al, 1) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower adc al, 1");
+    };
+
+    u32 adds = count_of(b.p, "= add i8 ");
+    u32 carries = count_of(b.p, "= icmp ult i8 ");
+    u32 ors = count_of(b.p, "= or i1 ");
+    u32 stores = count_of(b.p, "store i64");
+    /* flag_bit's live-CF read is the body's first and-i64 line and must mask
+     * bit 1: any other mask (2, 64, 128, 2048) yields a plausible-looking add
+     * whose carry-in is the wrong flag, which no runtime test may ever notice.
+     * The OR of the two carry-outs and the commit must both come after it,
+     * because the commit is what replaces the CF value being read. */
+    char *cf_and = strstr(b.p, "= and i64 ");
+    char *cf_eol = cf_and != 0 ? strchr(cf_and, '\n') : 0;
+    bool cf_mask = cf_eol != 0 && cf_eol >= cf_and + 4 && cf_eol[-1] == '1'
+                   && cf_eol[-2] == ' ' && cf_eol[-3] == ',';
+    char *cf_read = strstr(b.p, "= icmp ne i64 ");
+    char *carry_or = strstr(b.p, "= or i1 ");
+    char *commit = strstr(b.p, "-2246");
+    bool flag_mask = strstr(b.p, "-2246") != 0;
+    bool no_keep = strstr(b.p, "-2245") == 0;
+    x64.ir.release(&b);
+    if (adds != 2)
+        return err(3, "adc must be two adds at the operand width");
+    if (carries != 2)
+        return err(4, "adc must test both carry-outs (t <u a and r <u t)");
+    if (ors != 1)
+        return err(5, "adc must OR the two carry-outs into CF");
+    if (stores != 2)
+        return err(6, "adc must store the merged byte and the committed flags");
+    if (!cf_mask)
+        return err(7, "adc must read CF: the first and-i64 must mask bit 1");
+    if (cf_read == 0 || carry_or == 0 || commit == 0
+        || cf_read >= carry_or || carry_or >= commit)
+        return err(8, "adc must read CF before the carry OR and the commit");
+    if (!flag_mask || !no_keep)
+        return err(9, "adc must commit CF itself, not keep the old one");
+}
+
+/* SBB is the mirror image: one borrow from a - b and one from d - CF, ORed.
+ * The subtract runs at i64 here, so nothing may be truncated. */
+test "sbb rax, -1：两次 sub 与借位链在 i64 上" {
+    u8 code[6] = {0x48, 0x1d, 0xff, 0xff, 0xff, 0xff};
+    u8[:] view = {code, 6};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "48 1d ff ff ff ff (sbb rax, -1) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower sbb rax, -1");
+    };
+    u32 subs = count_of(b.p, "= sub i64 ");
+    u32 borrows = count_of(b.p, "= icmp ult i64 ");
+    u32 ors = count_of(b.p, "= or i1 ");
+    u32 subs32 = count_of(b.p, "= sub i32 ");
+    /* imm32 -1 must arrive as a 64-bit all-ones constant, not 0xffffffff. */
+    bool sign_ext = strstr(b.p, "18446744073709551615") != 0;
+    x64.ir.release(&b);
+    if (subs != 2)
+        return err(3, "sbb must be two subs at the operand width");
+    if (borrows != 2)
+        return err(4, "sbb must test both borrows (a <u b and d <u CF)");
+    if (ors != 1)
+        return err(5, "sbb must OR the two borrows into CF");
+    if (subs32 != 0)
+        return err(6, "a 64-bit sbb must not compute at 32 bits");
+    if (!sign_ext)
+        return err(7, "the imm32 -1 must reach the i64 subtract sign-extended");
+}
+
+/* The instruction the uya-agent lift stopped at: cmp al, 0x5c is one i8
+ * subtract whose only write is the flag word -- a compare never writes the
+ * accumulator back. */
+test "cmp al, 0x5c 是一次 i8 减法且只写 flags" {
+    u8 code[2] = {0x3c, 0x5c};
+    u8[:] view = {code, 2};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "3c 5c (cmp al, 0x5c) must decode into a fresh buffer");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower cmp al, 0x5c");
+    };
+    u32 subs = count_of(b.p, "= sub i8 ");
+    u32 stores = count_of(b.p, "store i64");
+    bool flag_mask = strstr(b.p, "-2246") != 0;
+    x64.ir.release(&b);
+    if (subs != 1)
+        return err(3, "cmp al, 0x5c must be exactly one i8 subtract");
+    if (stores != 1)
+        return err(4, "cmp must write only the flag word, never the accumulator");
+    if (!flag_mask)
+        return err(5, "cmp must commit all five arithmetic flags");
+}
+
+/* The 0x66 form must do its arithmetic at 16 bits: widening it to 32 would
+ * pass a 16-bit fixture only by accident of the values chosen. */
+test "66 15 是 i16 上的 adc" {
+    u8 code[4] = {0x66, 0x15, 0x00, 0x00};
+    u8[:] view = {code, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(view, &ins, &l, &b) != 0)
+        return err(1, "66 15 00 00 (adc ax, 0) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "emit_insn must lower adc ax, 0");
+    };
+    u32 adds16 = count_of(b.p, "= add i16 ");
+    u32 adds32 = count_of(b.p, "= add i32 ");
+    u32 zext = count_of(b.p, "= zext i1 ");
+    x64.ir.release(&b);
+    if (adds16 != 2)
+        return err(3, "adc ax must be two i16 adds");
+    if (adds32 != 0)
+        return err(4, "adc ax must not widen to i32");
+    if (zext != 1)
+        return err(5, "adc ax must widen CF to i16 exactly once");
+}
+

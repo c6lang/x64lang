@@ -1,0 +1,130 @@
+/* src/x64/lower/group1.c6 -- part of x64.lower: group-1 r/m, r vs r, r/m, was src/x64/lower.c6:6770-6896. */
+module x64.lower;
+
+/* ---- group-1 r/m, r vs r, r/m ------------------------------------------- */
+
+/* The two directions of every group-1 family must lower to *exactly* the same
+ * IR: 0x01 c8 (add %rcx,%rax) and 0x03 c1 (add %rcx,%rax) are one instruction
+ * with two spellings, so a second, divergent flag or carry implementation
+ * would show up here as a byte difference. The check covers all eight
+ * families at all four widths, including adc/sbb, whose CF read and two-step
+ * carry chain are the part most likely to drift. */
+test "group-1 的两个方向降成逐字节相同的 IR" {
+    static char ref[4096];
+    static char got[4096];
+    u8 pfx[4] = {0x00, 0x66, 0x00, 0x48};
+    u8 wide[4] = {0, 1, 1, 1};
+    u32 f = 0;
+    while (f < 8) {
+        u32 wc = 0;
+        while (wc < 4) {
+            u8 a[4] = {0, 0, 0, 0};
+            u8 c[4] = {0, 0, 0, 0};
+            u32 alen = 0;
+            u32 clen = 0;
+            u8 base = (u8)(f * 8 + (wide[wc] ? 1 : 0));
+            if (pfx[wc] != 0) {
+                a[0] = pfx[wc];
+                a[1] = base;
+                a[2] = 0xc8;                     /* mod=3 reg=1 rcx, rm=0 rax */
+                alen = 3;
+                c[0] = pfx[wc];
+                c[1] = (u8)(base + 2);           /* the r, r/m direction */
+                c[2] = 0xc1;                     /* mod=3 reg=0 rax, rm=1 rcx */
+                clen = 3;
+            } else {
+                a[0] = base;
+                a[1] = 0xc8;
+                alen = 2;
+                c[0] = (u8)(base + 2);
+                c[1] = 0xc1;
+                clen = 2;
+            }
+            u8[:] av = {a, alen};
+            u8[:] cv = {c, clen};
+            if (lift_text(av, ref, 4096) != 0)
+                return err(1, "every r/m, r ALU form must decode and lower");
+            if (lift_text(cv, got, 4096) != 0)
+                return err(2, "every r, r/m ALU form must decode and lower");
+            if (strcmp(ref, got) != 0)
+                return err(3, "both directions must share one ALU/flag lowering");
+            wc++;
+        }
+        f++;
+    }
+}
+
+/* adc/sbb with the destination in memory: the r/m, r spelling (0x11/0x19) has
+ * to read the live CF before the commit (the same two-step carry chain as the
+ * accumulator forms) and write memory only through @x64_store_addr. */
+test "adc/sbb 的 r/m, r 形式也先读 CF，再走原子性的 store 路径" {
+    /* 48 11 08 = adc %rcx,(%rax) */
+    u8 adc[3] = {0x48, 0x11, 0x08};
+    u8[:] av = {adc, 3};
+    Insn ains = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(av, &ains, &l, &b) != 0)
+        return err(1, "48 11 08 (adc %rcx,(%rax)) must decode");
+    x64.lower.emit_insn(&l, &ains) catch ex {
+        x64.ir.release(&b);
+        return err(2, "the memory-destination adc must lower");
+    };
+    /* Two ALU adds carry SSA operands (`= add i64 %t.., %t..`); the third
+     * `add i64 0, 8` is store_ptr_addr materialising the access width for
+     * @x64_store_addr, so it is counted separately and is the memory path's
+     * own witness. */
+    u32 alu_adds = count_of(b.p, "= add i64 %t");
+    u32 width_add = count_of(b.p, "= add i64 0, 8");
+    u32 carries = count_of(b.p, "= icmp ult i64 ");
+    u32 ors = count_of(b.p, "= or i1 ");
+    u32 store_addr = count_of(b.p, "call ptr @x64_store_addr");
+    bool cf_mask = strstr(b.p, "= and i64 ") != 0
+                   && strstr(strstr(b.p, "= and i64 "), ", 1\n") != 0;
+    x64.ir.release(&b);
+    if (alu_adds != 2)
+        return err(3, "adc must be two adds at the operand width");
+    if (width_add != 1)
+        return err(7, "the memory form must materialise its access width");
+    if (carries != 2)
+        return err(4, "adc must test both carry-outs");
+    if (ors != 1)
+        return err(5, "adc must OR the two carry-outs into CF");
+    if (!cf_mask)
+        return err(6, "adc must read CF: the first and-i64 must mask bit 1");
+    if (store_addr == 0)
+        return err(24, "a memory destination must go through @x64_store_addr");
+
+    /* 4d 19 c8 = sbb %r9,%r8: the exact encoding the reachable uya-agent walk
+     * stopped at. Two i64 subs, two borrows, and a plain register write. */
+    u8 sbb[3] = {0x4d, 0x19, 0xc8};
+    u8[:] sv = {sbb, 3};
+    Insn sins = {0};
+    if (lower_setup(sv, &sins, &l, &b) != 0)
+        return err(16, "4d 19 c8 (sbb %r9,%r8) must decode");
+    x64.lower.emit_insn(&l, &sins) catch ex {
+        x64.ir.release(&b);
+        return err(17, "the register-destination sbb must lower");
+    };
+    u32 subs = count_of(b.p, "= sub i64 ");
+    u32 borrows = count_of(b.p, "= icmp ult i64 ");
+    u32 ors2 = count_of(b.p, "= or i1 ");
+    u32 stores = count_of(b.p, "store i64");
+    u32 addr_calls = count_of(b.p, "@x64_store_addr");
+    bool cf_mask2 = strstr(b.p, "= and i64 ") != 0
+                    && strstr(strstr(b.p, "= and i64 "), ", 1\n") != 0;
+    x64.ir.release(&b);
+    if (subs != 2)
+        return err(18, "sbb must be two subs at the operand width");
+    if (borrows != 2)
+        return err(19, "sbb must test both borrows");
+    if (ors2 != 1)
+        return err(20, "sbb must OR the two borrows into CF");
+    if (stores != 2)
+        return err(21, "the register destination and the flag word are the stores");
+    if (addr_calls != 0)
+        return err(22, "a register destination must never reach x64_store_addr");
+    if (!cf_mask2)
+        return err(23, "sbb must read CF: the first and-i64 must mask bit 1");
+}
+

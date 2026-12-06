@@ -81,11 +81,23 @@ enum ElfConst {
     SHF_ALLOC = 2,
     SHF_EXEC = 4,
     STT_FUNC = 2,
+    /* R_X86_64_IRELATIVE: the one relocation a static executable's own
+     * startup applies (see parse_static_irelocs below). */
+    IRELATIVE = 37,
     FILE_MAX = 64 * 1024 * 1024,
-    IMAGE_MAX = 8 * 1024 * 1024,
+    /* One image must fit one module slot (MODULE_SLOT = 16 MiB in x64.link):
+     * the slot is the unit of non-overlap, so 16 MiB is the largest value
+     * that keeps an ET_DYN image from running into the next slot. ET_EXEC
+     * main images are not slot-based but share the same parse bound. */
+    IMAGE_MAX = 16 * 1024 * 1024,
     PHDR_MAX = 32,
     SHDR_MAX = 256,
-    SYM_MAX = 8192,
+    /* Documented hard bound on .symtab/.dynsym entries, not an allocation:
+     * parse_symtab() and parse_dynsym() calloc exactly the entry count the
+     * file declares, so memory grows with the input. The bound is what keeps
+     * a hostile file from asking for unbounded memory. 65536 covers a 7.6 MiB
+     * statically linked glibc binary, whose .symtab holds 18,709 entries. */
+    SYM_MAX = 65536,
     NAME_MAX = 512,
 };
 
@@ -252,6 +264,12 @@ struct Elf {
     u64 raw_len;
     u16 type;
     u64 entry;
+    /* Program-header geometry from the ELF header. The M3 runtime exports it
+     * as AT_PHDR/AT_PHENT/AT_PHNUM, so it is stored once here instead of
+     * re-parsing the raw file in every consumer. */
+    u64 phoff;
+    u16 phentsize;
+    u16 phnum;
     Segment *segs;
     u32 nseg;
     Section *secs;
@@ -609,6 +627,9 @@ static void!error parse_phdrs(Elf *e)
     u64 phoff = try rd64(e, 32);
     u16 phentsize = try rd16(e, 54);
     u16 phnum = try rd16(e, 56);
+    e->phoff = phoff;
+    e->phentsize = phentsize;
+    e->phnum = phnum;
     if (phnum == 0)
         return err(NO_SEGMENTS, diag.plain("ELF has no program headers"));
     if (phnum > PHDR_MAX)
@@ -1161,12 +1182,89 @@ static void!error read_reloc(Elf *e, u64 at, bool plt, Reloc *out)
                    diag.at_addr("relocation symbol index past the dynsym table", out->sym));
 }
 
+/* Static executables carry no PT_DYNAMIC, but a static glibc program still
+ * keeps the IFUNC selection table that its own startup applies: an allocated
+ * SHT_RELA section (normally .rela.plt) of R_X86_64_IRELATIVE entries whose
+ * r_addend is the resolver. The M1 reader returned at "no PT_DYNAMIC", so a
+ * call through such a PLT slot had no relocation naming it and the lifter
+ * could only report "no JUMP_SLOT relocation".
+ *
+ * Only IRELATIVE is read here, because it is the one static relocation
+ * x64.lift can act on: the slot value is produced by running the guest
+ * resolver, never guessed from the file. Every other static relocation kind
+ * stays out of the table exactly as before -- a static ET_EXEC's RELATIVE/64
+ * entries are not part of the M2 support matrix, and inventing a value the
+ * real loader would compute differently is worse than keeping the old shape.
+ *
+ * The symbol index of an IRELATIVE is ignored by the ABI; a nonzero one means
+ * the file is not describing an IFUNC slot, so it is a hard error rather than
+ * a silently dropped entry. */
+static void!error parse_static_irelocs(Elf *e)
+{
+    u64 n = 0;
+    u32 si = 0;
+    while (si < e->nsec) {
+        Section *s = &e->secs[si];
+        si++;
+        if (s->type != SHT_RELA || s->size == 0 || (s->flags & SHF_ALLOC) == 0)
+            continue;
+        if (s->entsize != 24)
+            return err(RELOC, diag.at_addr("SHT_RELA entry size is not 24", s->off));
+        if (s->size % 24 != 0)
+            return err(RELOC,
+                       diag.at_addr("SHT_RELA size is not a multiple of 24", s->off));
+        u64 k = 0;
+        while (k < s->size / 24) {
+            u64 info = try rd64(e, s->off + k * 24 + 8);
+            u64 sym = info >> 32;
+            u32 type = (u32)(info & 0xffffffff);
+            u64 at = try rd64(e, s->off + k * 24);
+            k++;
+            if (type != (u32)IRELATIVE)
+                continue;
+            if (sym != 0)
+                return err(RELOC,
+                           diag.at_addr("R_X86_64_IRELATIVE must not name a symbol", at));
+            n++;
+        }
+    }
+    if (n == 0)
+        return;
+    if (n > (u64)RELOC_MAX)
+        return err(TOO_MANY, diag.at_addr("more IRELATIVE entries than RELOC_MAX", n));
+    e->relocs = calloc((usize)n, sizeof(Reloc));
+    if (e->relocs == 0)
+        return err(IO, diag.plain("out of memory for relocation entries"));
+    e->nreloc = (u32)n;
+    u64 got = 0;
+    si = 0;
+    while (si < e->nsec) {
+        Section *s = &e->secs[si];
+        si++;
+        if (s->type != SHT_RELA || s->size == 0 || (s->flags & SHF_ALLOC) == 0)
+            continue;
+        u64 k = 0;
+        while (k < s->size / 24) {
+            u64 off = s->off + k * 24;
+            k++;
+            u64 info = try rd64(e, off + 8);
+            if ((u32)(info & 0xffffffff) != (u32)IRELATIVE)
+                continue;
+            try read_reloc(e, off, 1, &e->relocs[got]);
+            got++;
+        }
+    }
+    return;
+}
+
 /* One flat table: .rela.dyn in file order, then .rela.plt (docs/m2-design.md
  * 5.4), with the `plt` flag marking JUMP_SLOT inputs. */
 static void!error parse_relocs(Elf *e)
 {
-    if (!e->has_dyn)
+    if (!e->has_dyn) {
+        try parse_static_irelocs(e);
         return;
+    }
     u64 nrela = e->dyn.relasz / 24;
     u64 njmp = e->dyn.pltrelsz / 24;
     u64 total = nrela + njmp;
@@ -1389,6 +1487,7 @@ enum FakeRel {
     FR_GLOB_DAT = 6,
     FR_JUMP_SLOT = 7,
     FR_RELATIVE = 8,
+    FR_IRELATIVE = 37,
 };
 
 /* FK_VALID is the well-formed image; FK_NO_DYNAMIC drops PT_DYNAMIC so the
@@ -1437,7 +1536,21 @@ enum FakeKnob {
     FK_NOTE_TWO = 38,
     FK_NOTE_PAD_EDGE = 39,
     FK_NOTE_NO_PAD = 40,
+    /* M2 static-IFUNC shapes: no PT_DYNAMIC, and the allocated .rela.plt is
+     * the only relocation table. FK_STATIC_IRELATIVE_SYM breaks the one
+     * invariant parse_static_irelocs() enforces (r_sym must stay zero). */
+    FK_STATIC_IRELATIVE = 41,
+    FK_STATIC_IRELATIVE_SYM = 42,
 };
+
+/* Everything that behaves like a static M1 image: no PT_DYNAMIC segment and
+ * no dynamic tags. The two IRELATIVE knobs start from the same shape so the
+ * section-header-only relocation reader is the only new code under test. */
+static bool fake_is_static(int knob)
+{
+    return knob == FK_NO_DYNAMIC || knob == FK_STATIC_IRELATIVE
+           || knob == FK_STATIC_IRELATIVE_SYM;
+}
 
 static void fake8(u8 *b, u64 off, u64 v)
 {
@@ -1589,7 +1702,7 @@ static void fake_build(u8 *b, int knob)
     fake64(b, 40, FK_SHDR_OFF);
     fake16(b, 52, 64);
     fake16(b, 54, 56);
-    if (knob == FK_NO_DYNAMIC)
+    if (fake_is_static(knob))
         fake16(b, 56, 1);
     else if (knob >= FK_NOTE_OK)
         fake16(b, 56, 3);
@@ -1601,10 +1714,10 @@ static void fake_build(u8 *b, int knob)
     /* One PT_LOAD covers the whole file, so every DT_* address the parser
      * follows has to translate through it. */
     fake_phdr(b, 0, 1, 7, 0, FK_BASE, FK_SIZE);
-    if (knob != FK_NO_DYNAMIC)
+    if (!fake_is_static(knob))
         fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
                   FK_DYN_ENTRIES * 16);
-    if (knob >= FK_NOTE_OK)
+    if (knob >= FK_NOTE_OK && !fake_is_static(knob))
         fake_phdr(b, 2, PT_NOTE, 4, FK_NOTE_OFF, FK_BASE + FK_NOTE_OFF,
                   fake_note_size(knob));
     /* .text: one `ret`, enough for text_section(). */
@@ -1650,8 +1763,17 @@ static void fake_build(u8 *b, int knob)
     fake_shdr(b, 5, SS_RELAPLT, SHT_RELA, SHF_ALLOC, FK_BASE + FK_JMPREL_OFF,
               FK_JMPREL_OFF, FK_JMPREL_N * 24, 2, 24);
     fake_shdr(b, 6, SS_SHSTR, SHT_STRTAB, 0, 0, FK_SHSTR_OFF, FK_SHSTR_SZ, 0, 0);
-    if (knob == FK_NO_DYNAMIC)
+    if (fake_is_static(knob)) {
+        /* A static image's only allocated RELA table is the IFUNC one. The
+         * file bytes above still hold the dynamic fixture's JUMP_SLOT entry,
+         * so overwrite it with the shape the reader must pick up. */
+        if (knob != FK_NO_DYNAMIC) {
+            u64 sym = knob == FK_STATIC_IRELATIVE_SYM ? 1 : 0;
+            fake_rela(b, FK_JMPREL_OFF, FK_BASE + 0x1410, sym, FR_IRELATIVE,
+                      (i64)(FK_BASE + FK_TEXT_OFF));
+        }
         return;
+    }
     fake_dyn(b, FD_NEEDED, DT_NEEDED, DS_NEEDED);
     fake_dyn(b, FD_SONAME, DT_SONAME, DS_SONAME);
     fake_dyn(b, FD_RPATH, DT_RPATH, DS_RPATH);
@@ -2215,6 +2337,34 @@ test "坏动态元数据逐条给出带地址的错误码" {
     got = fake_parse_code(FK_JMPREL_BAD_RELAENT);
     if (got != (int)x64.elf.DYN_TAG)
         return err(28, "a present DT_RELAENT != 24 must stay DYN_TAG");
+    return 0;
+}
+
+test "静态可执行文件按节头读出 IRELATIVE，且跳过其它 RELA 条目" {
+    Elf e = {0};
+    if (fake_parse_image(&e, FK_STATIC_IRELATIVE) != 0)
+        return err(1, "the static IRELATIVE image must parse");
+    if (has_dynamic(&e))
+        return err(2, "the image must stay static (has_dyn == 0)");
+    if (nreloc(&e) != 1)
+        return err(3, "only the allocated IRELATIVE entry may be kept");
+    Reloc *r = reloc_table(&e);
+    if (r == 0)
+        return err(4, "the static relocation table must exist");
+    /* .rela.dyn still holds a RELATIVE and a GLOB_DAT entry in the same
+     * image: a static ET_EXEC keeps those out of the table, because it does
+     * not know how to apply them. */
+    bool ok = r[0].type == (u32)IRELATIVE
+              && r[0].offset == (u64)(FK_BASE + 0x1410)
+              && r[0].sym == 0
+              && r[0].addend == (i64)(FK_BASE + FK_TEXT_OFF)
+              && r[0].plt == 1;
+    release(&e);
+    if (!ok)
+        return err(5, "the IRELATIVE entry must keep offset, addend and plt flag");
+    int got = fake_parse_code(FK_STATIC_IRELATIVE_SYM);
+    if (got != (int)RELOC)
+        return err(6, "an IRELATIVE that names a symbol must be a RELOC error");
     return 0;
 }
 

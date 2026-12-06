@@ -1,0 +1,346 @@
+/* src/x64/lift/driver.c6 -- part of x64.lift: driver state, was src/x64/lift.c6:47-305. */
+module x64.lift;
+
+/* ---- driver state -------------------------------------------------------- */
+
+enum LiftConst {
+    /* Program-wide bound on lifted functions (docs/m2-design.md 6.4). It is a
+     * hard limit and an emission bound, not an allocation size: each module's
+     * table is sized from the STT_FUNC symbols it actually carries, see
+     * lf_func_cap(). 65536 covers a static glibc binary with ~10k functions. */
+    LF_MAX_FUNCS_TOTAL = 65536,
+    /* Program-wide bound on recorded block-level entries (one per basic-block
+     * leader of a lifted function). An indirect branch may legitimately name
+     * any block of any lifted function, so every leader becomes a dispatcher
+     * case; the bound is a hard error instead of an unbounded allocation. A
+     * static glibc image lifts to ~11k blocks, so 1M is comfortably above the
+     * real shape while keeping the raw record list bounded (24 bytes/row). */
+    LF_MAX_BLOCK_ENTRIES = 1048576,
+    /* Bound on one data-section pointer scan, in bytes. Every parsed image is
+     * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
+     * keeps a hostile section header from making one pass unbounded. */
+    LF_MAX_DATA_SCAN = 16 * 1024 * 1024,
+    LF_RT_TRAMP_OFF = 4096,         /* 0x1000, appendix B */
+    LF_RT_TRAMP_STRIDE = 16,
+    LF_INITFN_MAX = 128,
+    LF_KIND_FUNC = 1,               /* @x64_sym_kind values */
+    LF_KIND_OBJECT = 2,
+    /* ELF64 constants x64.elf/x64.link do not export. */
+    LF_ET_EXEC = 2,
+    LF_ET_DYN = 3,
+    LF_PF_X = 1,
+    LF_SHN_UNDEF = 0,
+    LF_SHN_ABS = 65521,
+    LF_STT_OBJECT = 1,
+    LF_STT_FUNC = 2,
+    LF_STB_GLOBAL = 1,
+    LF_STB_WEAK = 2,
+    LF_STV_DEFAULT = 0,
+    LF_R_64 = 1,
+    LF_R_PC32 = 2,
+    LF_R_PLT32 = 4,
+    LF_R_COPY = 5,
+    LF_R_GLOB_DAT = 6,
+    LF_R_JUMP_SLOT = 7,
+    LF_R_RELATIVE = 8,
+    LF_R_IRELATIVE = 37,
+    LF_R_32 = 10,
+    LF_R_32S = 11,
+    LF_R_PC64 = 24,
+};
+
+/* dlopen family: canonical ABI order in the table below. The trampoline
+ * ordinal is the position in name order (dlclose, dlerror, dlopen, dlsym),
+ * so the guest addresses do not depend on reference order. */
+static const char *const LF_RT_NAMES[4] = {"dlopen", "dlsym", "dlclose", "dlerror"};
+
+struct LiftMod {
+    Module *mod;                    /* x64.link view (base/id/name/elf) */
+    Elf *elf;
+    Func *funcs;                    /* owned `cap`-slot array, grows on demand */
+    u32 cap;                        /* starts at the STT_FUNC count, see lf_func_cap */
+    u32 nfunc;
+    u32 scan_next;
+    u32 id;
+    bool has_text;
+    u64 entry_abs;
+    u64 init_target;                /* DT_INIT, 0 when absent */
+    u64 fini_target;                /* DT_FINI, 0 when absent */
+    u64 init_array[LF_INITFN_MAX];
+    u32 ninit;
+    u64 fini_array[LF_INITFN_MAX];
+    u32 nfini;
+};
+
+struct DispCase {
+    u64 addr;
+    bool rt;
+    bool block;                     /* a block-level entry, not a function entry */
+    u32 ord;                        /* ABI index for rt, else unused */
+    u64 fn_addr;                    /* containing lifted function when block */
+    char name[MAX_NAME];            /* IR callee name */
+};
+
+/* One recorded basic-block leader. The dispatcher may be asked for any
+ * instruction boundary of a lifted function (a jump table or a computed
+ * function pointer names a block that is not a symbol entry), so the fixup
+ * pre-scan records every leader while it already has the function decoded.
+ * Nested mid-function fragments repeat their containing symbol's blocks, so
+ * lf_build_dispatch keeps one case per address and prefers the entry/outermost
+ * function. Keeping this row compact matters: a large image has one per block,
+ * while only the merged DispCase carries an IR name. */
+struct BlockCase {
+    u64 addr;
+    u64 fn_addr;                    /* start of the lifted function that owns it */
+    u32 mod;
+};
+
+struct ExportSym {
+    const char *name;
+    u64 addr;
+    u32 mod;
+    u8 kind;
+};
+
+struct PltHit {
+    bool hit;
+    const char *rt;                 /* NULL: a definition, else a runtime name */
+    u32 mod;
+    u64 addr;
+    /* The slot names an R_X86_64_IRELATIVE: the caller must branch through
+     * `slot` instead of a statically known function. */
+    bool ifunc;
+    u64 slot;                       /* guest address of the IFUNC GOT slot */
+    char name[MAX_NAME];
+};
+
+struct RelocRow {
+    u64 addr;
+    u64 value;
+    u8 width;
+};
+
+/* One R_X86_64_IRELATIVE slot (docs/semantics.md 12.9): the address in the
+ * GOT is whatever the guest resolver returns, so the lifter never guesses it.
+ * @x64_apply_ifuncs runs `resolver` before the entry and stores the result in
+ * `slot`; rows are kept in module then file order, so the startup step and the
+ * same input always resolve in the same order. */
+struct Ifunc {
+    u32 mod;
+    u64 slot;                       /* guest address of the GOT slot */
+    u64 resolver;                   /* guest address of the resolver */
+};
+
+/* One .plt stub that jumps through an IRELATIVE GOT slot. A guest may
+ * materialise the stub's address instead of calling the IFUNC symbol
+ * directly (glibc's __add_to_environ passes `strcmp@plt` as a comparator to
+ * tfind); such a pointer must keep its guest identity and still reach the
+ * implementation the resolver picked. lf_collect_ifuncs records one row per
+ * stub, and lf_build_dispatch gives each a dispatcher row whose synthetic
+ * thunk loads `slot` and follows it, exactly like the PLT stub's own
+ * `jmp *slot(%rip)`. */
+struct PltAlias {
+    u32 mod;
+    u64 stub;                       /* guest address of the PLT stub */
+    u64 slot;                       /* guest address of its IRELATIVE GOT slot */
+};
+
+/* One function skipped because its code uses an instruction the decoder
+ * rejects as a not-yet-implemented CPU feature (VEX/EVEX/AVX/XSAVE): every
+ * such function of a --lift-all survey, and in reachable mode only a candidate
+ * seeded solely by an address materialisation or by an IFUNC resolver (see
+ * lf_scan_func). The rows are the deterministic report of what is NOT in the
+ * lifted module: they are sorted by (module, address) and emitted as
+ * `; skipped ...` lines in the IR header, which main.c6 prints to stderr and
+ * counts for --stats. Nothing else about them is guessed: the function has no
+ * lifted body and no dispatcher case, so a call to it is the existing reason-4
+ * trap. */
+struct SkipFunc {
+    u32 mod;
+    u64 addr;                       /* function start (st_value + load bias) */
+    u64 where;                      /* address of the first unsupported bytes */
+    char name[MAX_NAME];
+    const char *feature;            /* static string naming the encoding */
+    u8 bytes[8];                    /* first unsupported bytes, see nbytes */
+    u8 nbytes;
+};
+
+struct Prog {
+    Lifter *l;
+    Linker *lk;
+    LiftMod mods[MODULE_MAX];
+    u32 nmod;
+    u32 total_funcs;
+    u32 init_null;
+    u32 nrows;                      /* @x64_reloc_* table entries */
+    u32 nexports;
+    u32 ndisp;
+    bool rt_used[4];
+    u32 nifunc;
+    bool lift_all;                  /* the CPU-feature skip is a --lift-all rule */
+    DispCase *disp;
+    BlockCase *blocks;              /* raw leader records, merged by lf_build_dispatch */
+    u32 nblocks;
+    u32 capblocks;
+    ExportSym *exports;
+    Ifunc *ifuncs;                  /* nifunc rows, see lf_collect_ifuncs */
+    PltAlias *plt_aliases;          /* nplt rows: PLT stubs of IFUNC slots */
+    u32 nplt;
+    u32 capplt;
+    SkipFunc *skips;                /* nskips rows, sorted by (module, address) */
+    u32 nskips;
+    u32 capskips;
+    Fixup *fixups;                  /* insn_cap slots, one function's worth */
+};
+
+/* Diagnostics for errors that are not about one instruction; 512 bytes is the
+ * repo convention (x64.link uses the same size). */
+static char lf_msg[512];
+
+static const char DIGITS[16] = "0123456789abcdef";
+
+/* Defined with the rest of the decoding helpers below; declared here because
+ * reachable-set discovery (which runs earlier) needs to decode each function. */
+static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f);
+/* Defined with the leader analysis in src/x64/lift/scan.c6; the fixup pre-scan
+ * (src/x64/lift/plt.c6) also marks leaders because it already has every
+ * reachable function decoded, and the block-level dispatcher cases come from
+ * that one pass instead of a second walk. */
+static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f);
+/* Defined with the PLT/IFUNC aliases in src/x64/lift/plt.c6; discovery records
+ * the stubs and the dispatcher/emitter consume the names. */
+static void!error lf_plt_collect_slot(Prog *p, LiftMod *m, u64 slot);
+static void lf_plt_alias_name(char *out, usize cap, u64 stub);
+/* Defined in src/x64/lift/plt.c6; the address-taken pass in discover.c6 must
+ * refuse a materialised PLT stub (it is not a liftable STT_FUNC entry). */
+static Section *lf_plt_section(LiftMod *m, u64 vaddr);
+/* Defined with the init/fini hooks below; @x64_apply_ifuncs is emitted before
+ * them and needs the same scratch-state prologue. */
+static void!error lf_emit_state_init(Lifter *l);
+
+/* ---- relocation type helpers --------------------------------------------- */
+
+static const char *lf_reloc_name(u32 type)
+{
+    if (type == (u32)LF_R_64)
+        return "R_X86_64_64";
+    if (type == (u32)LF_R_PC32)
+        return "R_X86_64_PC32";
+    if (type == (u32)LF_R_PLT32)
+        return "R_X86_64_PLT32";
+    if (type == (u32)LF_R_GLOB_DAT)
+        return "R_X86_64_GLOB_DAT";
+    if (type == (u32)LF_R_JUMP_SLOT)
+        return "R_X86_64_JUMP_SLOT";
+    if (type == (u32)LF_R_RELATIVE)
+        return "R_X86_64_RELATIVE";
+    if (type == (u32)LF_R_IRELATIVE)
+        return "R_X86_64_IRELATIVE";
+    if (type == (u32)LF_R_COPY)
+        return "R_X86_64_COPY";
+    if (type == (u32)LF_R_PC64)
+        return "R_X86_64_PC64";
+    if (type == (u32)LF_R_32)
+        return "R_X86_64_32";
+    if (type == (u32)LF_R_32S)
+        return "R_X86_64_32S";
+    return "relocation";
+}
+
+/* Relocation families M2 does not implement: TLS (every TPOFF/DTPOFF/TLSDESC
+ * spelling). Reloc_value owns the canonical wording, so the driver only
+ * classifies here. R_X86_64_IRELATIVE used to be rejected with TLS; it is now
+ * consumed by the IFUNC path (lf_collect_ifuncs / @x64_apply_ifuncs), which
+ * runs the guest resolver instead of inventing a slot value. */
+static bool lf_reloc_is_unsupported(u32 type)
+{
+    switch (type) {
+    case LR_TLSGD:
+    case LR_TLSLD:
+    case LR_DTPMOD64:
+    case LR_DTPOFF64:
+    case LR_DTPOFF32:
+    case LR_TPOFF64:
+    case LR_TPOFF32:
+    case LR_GOTTPOFF:
+    case LR_GOTPC32_TLSDESC:
+    case LR_TLSDESC:
+    case LR_TLSDESC_CALL:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Discovery and decoding run before any relocation is resolved. Without this
+ * pre-scan a `%fs:`-prefixed TLS instruction against an unsupported TLS
+ * relocation type would be rejected in the decoder for whatever prefix reason
+ * the form happens to hit, which hides the documented link diagnostic.
+ * Resolving only the known-unsupported types keeps every supported M1/M2
+ * relocation on its current path and error ordering. */
+static void!error lf_reject_unsupported_relocs(Linker *lk)
+{
+    u32 mid = 0;
+    while (mid < lk->nmod) {
+        Module *m = &lk->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[ri];
+            ri++;
+            if (!lf_reloc_is_unsupported(r->type))
+                continue;
+            u64 value = 0;
+            u8 width = 0;
+            u8 kind = 0;
+            SymbolView view = {0};
+            x64.link.reloc_value(lk, m->id, r, &value, &width, &kind,
+                                 &view) catch ex {
+                return err(ex.id, ex.msg == 0 ? "unsupported relocation" : ex.msg);
+            };
+        }
+        mid++;
+    }
+    return 0;
+}
+
+/* Relocation types whose 4/8 bytes can be consumed by one decoded
+ * instruction. Everything else that lands in an execute segment is a table in
+ * a code page, which M2 refuses to guess about (m2-design.md 5.1). */
+static bool lf_code_type(u32 type)
+{
+    return type == (u32)LF_R_PC32 || type == (u32)LF_R_PLT32
+           || type == (u32)LF_R_PC64 || type == (u32)LF_R_64
+           || type == (u32)LF_R_32 || type == (u32)LF_R_32S;
+}
+
+static u32 lf_rt_index(const char *name)
+{
+    u32 i = 0;
+    while (i < 4) {
+        if (strcmp(name, LF_RT_NAMES[i]) == 0)
+            return i;
+        i++;
+    }
+    return 4;
+}
+
+/* Trampoline ordinal = sorted-by-name position (m2-design.md 6.5). The four
+ * names sort as dlclose, dlerror, dlopen, dlsym, i.e. ABI 2, 3, 0, 1. */
+static u32 lf_rt_ordinal(u32 abi)
+{
+    static const u32 SORTED[4] = {2, 3, 0, 1};
+    u32 i = 0;
+    while (i < 4) {
+        if (SORTED[i] == abi)
+            return i;
+        i++;
+    }
+    return 0;
+}
+
+static u64 lf_rt_addr(u32 abi)
+{
+    return (u64)RT_BASE + (u64)LF_RT_TRAMP_OFF
+           + (u64)LF_RT_TRAMP_STRIDE * (u64)lf_rt_ordinal(abi);
+}
+

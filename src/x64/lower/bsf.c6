@@ -1,0 +1,210 @@
+/* src/x64/lower/bsf.c6 -- part of x64.lower: bsf/bsr, was src/x64/lower.c6:6682-6769. */
+module x64.lower;
+
+/* ---- bsf/bsr ------------------------------------------------------------- */
+
+/* bsf is one cttz and bsr is 63 - ctlz, both called with is_zero_undef=false
+ * so a zero source yields 64 (a defined value) instead of poison; the select
+ * then keeps the old destination for that case. The flag commit is ZF-only:
+ * the -65 mask leaves SF/CF/OF/PF exactly as they were (Intel leaves them
+ * undefined for a bit scan), which is the documented choice rather than the
+ * generic five-flag commit. */
+test "bsf/bsr 降成 cttz/ctlz，只改 ZF 并保留零源的目的值" {
+    u8 bsf[4] = {0x48, 0x0f, 0xbc, 0xc1};
+    u8[:] bsfv = {bsf, 4};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(bsfv, &ins, &l, &b) != 0)
+        return err(1, "48 0f bc c1 (bsf %rcx,%rax) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "bsf must lower");
+    };
+    u32 cttz = count_of(b.p, "@llvm.cttz.i64");
+    u32 ctlz = count_of(b.p, "@llvm.ctlz.i64");
+    u32 undef_arg = count_of(b.p, ", i1 false)");
+    u32 zf_mask = count_of(b.p, "-65");
+    u32 full_mask = count_of(b.p, "-2246");
+    /* Two selects: the destination select (old value vs index) and the one
+     * that turns ZF into its 64-bit flag bit. Three i64 loads: the source, the
+     * *old destination* (what "leave it unchanged" costs) and the flag word. */
+    u32 sel = count_of(b.p, "= select i1 ");
+    u32 loads = count_of(b.p, "= load i64, ptr");
+    u32 stores = count_of(b.p, "store i64");
+    x64.ir.release(&b);
+    if (cttz != 1 || ctlz != 0)
+        return err(3, "bsf must be one cttz call");
+    if (undef_arg != 1)
+        return err(4, "cttz must be called with is_zero_undef=false");
+    if (zf_mask != 1 || full_mask != 0)
+        return err(5, "a bit scan must commit ZF alone, never the five ALU flags");
+    if (sel != 2)
+        return err(6, "the destination select and the ZF bit select must both be emitted");
+    if (loads != 3)
+        return err(7, "the old destination must be loaded for the zero-source select");
+    if (stores != 2)
+        return err(8, "the only stores are the destination and the flag word");
+
+    /* bsr: ctlz, then 63 - lz, at the i64 width the operand was extended to. */
+    u8 bsr[4] = {0x48, 0x0f, 0xbd, 0xc1};
+    u8[:] bsrv = {bsr, 4};
+    Insn bins = {0};
+    if (lower_setup(bsrv, &bins, &l, &b) != 0)
+        return err(9, "48 0f bd c1 (bsr %rcx,%rax) must decode");
+    x64.lower.emit_insn(&l, &bins) catch ex {
+        x64.ir.release(&b);
+        return err(10, "bsr must lower");
+    };
+    u32 cttz2 = count_of(b.p, "@llvm.cttz.i64");
+    u32 ctlz2 = count_of(b.p, "@llvm.ctlz.i64");
+    u32 sub63 = count_of(b.p, "= sub i64 63,");
+    u32 zf2 = count_of(b.p, "-65");
+    x64.ir.release(&b);
+    if (ctlz2 != 1 || cttz2 != 0)
+        return err(11, "bsr must be one ctlz call");
+    if (sub63 != 1)
+        return err(12, "bsr's index is 63 - lz");
+    if (zf2 != 1)
+        return err(13, "bsr must commit ZF alone too");
+
+    /* 66 0f bc c1 = bsf %cx,%ax: the zero test is a 16-bit compare and the
+     * destination write merges into the upper 48 bits. */
+    u8 w[4] = {0x66, 0x0f, 0xbc, 0xc1};
+    u8[:] wv = {w, 4};
+    Insn wins = {0};
+    if (lower_setup(wv, &wins, &l, &b) != 0)
+        return err(14, "66 0f bc c1 (bsf %cx,%ax) must decode");
+    x64.lower.emit_insn(&l, &wins) catch ex {
+        x64.ir.release(&b);
+        return err(15, "the 16-bit bsf must lower");
+    };
+    u32 cmp16 = count_of(b.p, "icmp eq i16 ");
+    u32 mask16 = count_of(b.p, "65535");
+    bool zx64 = strstr(b.p, "zext i16") != 0;
+    x64.ir.release(&b);
+    if (cmp16 != 1)
+        return err(16, "the zero test must run at the operand width");
+    if (mask16 != 1 || !zx64)
+        return err(17, "a 16-bit destination merges into the upper 48 bits");
+}
+
+/* tzcnt/lzcnt are the defined cousins of bsf/bsr: no destination select, the
+ * count at the *operand* width (so a zero source yields 16/32/64, not the 64
+ * of the i64 cttz/ctlz that bsf/bsr use), and a full five-bit flag commit with
+ * CF from the source and ZF from the count. The 16-bit form still merges into
+ * the upper 48 bits and the 32-bit one still zero-extends, because the store
+ * goes through the ordinary store_reg width policy. */
+test "tzcnt/lzcnt 降成按操作数宽度的 cttz/ctlz 并提交 CF+ZF" {
+    /* f3 48 0f bc c1 = tzcnt %rcx,%rax */
+    u8 tz[5] = {0xf3, 0x48, 0x0f, 0xbc, 0xc1};
+    u8[:] tzv = {tz, 5};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup(tzv, &ins, &l, &b) != 0)
+        return err(1, "f3 48 0f bc c1 (tzcnt %rcx,%rax) must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "tzcnt must lower");
+    };
+    u32 cttz = count_of(b.p, "@llvm.cttz.i64");
+    u32 ctlz = count_of(b.p, "@llvm.ctlz.i64");
+    u32 undef_arg = count_of(b.p, ", i1 false)");
+    u32 five = count_of(b.p, "-2246");
+    u32 zf_only = count_of(b.p, "-65");
+    u32 cmp64 = count_of(b.p, "icmp eq i64 ");
+    u32 loads = count_of(b.p, "= load i64, ptr");
+    u32 stores = count_of(b.p, "store i64");
+    u32 sub63 = count_of(b.p, "= sub i64 63,");
+    x64.ir.release(&b);
+    if (cttz != 1 || ctlz != 0)
+        return err(3, "tzcnt must be one cttz call");
+    if (undef_arg != 1)
+        return err(4, "cttz must be called with is_zero_undef=false");
+    if (five != 1 || zf_only != 0)
+        return err(5, "tzcnt must commit all five flags, not ZF alone");
+    /* Two compares: ZF from the count and CF from the source -- the two are
+     * different predicates, so one compare cannot serve both. */
+    if (cmp64 != 2)
+        return err(6, "the count and the source each need their own zero test");
+    /* One load is the source and one the flag word: the old destination is
+     * never read, because tzcnt always writes and has no select. */
+    if (loads != 2)
+        return err(7, "a tzcnt must not read the old destination");
+    if (stores != 2)
+        return err(8, "the only stores are the destination and the flag word");
+    if (sub63 != 0)
+        return err(9, "tzcnt is not 63 - lz; it is the trailing-zero count");
+
+    /* f3 48 0f bd c1 = lzcnt %rcx,%rax: ctlz, again with no subtraction. */
+    u8 lz[5] = {0xf3, 0x48, 0x0f, 0xbd, 0xc1};
+    u8[:] lzv = {lz, 5};
+    Insn bins = {0};
+    if (lower_setup(lzv, &bins, &l, &b) != 0)
+        return err(10, "f3 48 0f bd c1 (lzcnt %rcx,%rax) must decode");
+    x64.lower.emit_insn(&l, &bins) catch ex {
+        x64.ir.release(&b);
+        return err(11, "lzcnt must lower");
+    };
+    u32 ctlz2 = count_of(b.p, "@llvm.ctlz.i64");
+    u32 cttz2 = count_of(b.p, "@llvm.cttz.i64");
+    u32 five2 = count_of(b.p, "-2246");
+    u32 sub63b = count_of(b.p, "= sub i64 63,");
+    x64.ir.release(&b);
+    if (ctlz2 != 1 || cttz2 != 0)
+        return err(12, "lzcnt must be one ctlz call");
+    if (five2 != 1)
+        return err(13, "lzcnt must commit all five flags too");
+    if (sub63b != 0)
+        return err(14, "lzcnt's result is the count itself, never 63 - lz");
+
+    /* 66 f3 0f bc c1 = tzcnt %cx,%ax: i16 intrinsic, i16 zero tests, and the
+     * 16-bit merge into the upper 48 bits. */
+    u8 w[5] = {0x66, 0xf3, 0x0f, 0xbc, 0xc1};
+    u8[:] wv = {w, 5};
+    Insn wins = {0};
+    if (lower_setup(wv, &wins, &l, &b) != 0)
+        return err(15, "66 f3 0f bc c1 (tzcnt %cx,%ax) must decode");
+    x64.lower.emit_insn(&l, &wins) catch ex {
+        x64.ir.release(&b);
+        return err(16, "the 16-bit tzcnt must lower");
+    };
+    u32 cttz16 = count_of(b.p, "@llvm.cttz.i16");
+    u32 cmp16 = count_of(b.p, "icmp eq i16 ");
+    u32 mask16 = count_of(b.p, "65535");
+    bool zx16 = strstr(b.p, "zext i16") != 0;
+    bool no64 = strstr(b.p, "cttz.i64") == 0;
+    x64.ir.release(&b);
+    if (cttz16 != 1 || !no64)
+        return err(17, "a 16-bit tzcnt must count at i16, not at i64");
+    if (cmp16 != 2)
+        return err(18, "both zero tests must run at the operand width");
+    if (mask16 != 1 || !zx16)
+        return err(19, "a 16-bit destination merges into the upper 48 bits");
+
+    /* f3 0f bc c1 = tzcnt %ecx,%eax: i32 intrinsic and the 32-bit write that
+     * clears the upper half. */
+    u8 d[4] = {0xf3, 0x0f, 0xbc, 0xc1};
+    u8[:] dv = {d, 4};
+    Insn dins = {0};
+    if (lower_setup(dv, &dins, &l, &b) != 0)
+        return err(20, "f3 0f bc c1 (tzcnt %ecx,%eax) must decode");
+    x64.lower.emit_insn(&l, &dins) catch ex {
+        x64.ir.release(&b);
+        return err(21, "the 32-bit tzcnt must lower");
+    };
+    u32 cttz32 = count_of(b.p, "@llvm.cttz.i32");
+    u32 cmp32 = count_of(b.p, "icmp eq i32 ");
+    u32 mask32 = count_of(b.p, "4294967295");
+    bool zx32 = strstr(b.p, "zext i32") != 0;
+    x64.ir.release(&b);
+    if (cttz32 != 1)
+        return err(22, "a 32-bit tzcnt must count at i32");
+    if (cmp32 != 2)
+        return err(23, "both 32-bit zero tests must run at the operand width");
+    if (mask32 != 1 || !zx32)
+        return err(24, "a 32-bit destination write clears the upper half");
+}
+
+

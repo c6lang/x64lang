@@ -1,0 +1,237 @@
+/* src/x64/decode/accimm.c6 -- part of x64.decode: accumulator-immediate forms (0x04..0x3d, 0xa8/0xa9), was src/x64/decode.c6:6559-6792. */
+module x64.decode;
+
+/* ---- accumulator-immediate forms (0x04..0x3d, 0xa8/0xa9) ---------------- */
+
+/* Decode `[66] [REX.W] op imm` and check every field the lifter reads: the
+ * mnemonic the opcode must select, the length (so a wrong immediate width
+ * fails here instead of desynchronising the instruction stream), the implicit
+ * AL/AX/EAX/RAX destination at the operand size, and the immediate widened to
+ * its architectural value. The immediate bytes are taken from the low end of
+ * `want`, so `want` is the post-sign-extension value: passing 0xffffffff
+ * spells an imm8/imm16/imm32 of -1 at the width `size` names. The immediate
+ * length follows the decoder's own rule from `size`, so a case cannot ask for
+ * a width the encoding does not have. Returns 0 or a code the caller turns
+ * into an error id. */
+static int acc_case(u8 p66, u8 op, u8 rex, int mnem, u8 size, u64 want)
+{
+    u8 code[8] = {0};
+    u32 n = 0;
+    u8 ibytes = size == 1 ? 1 : (size == 2 ? 2 : 4);
+    if (p66 != 0)
+        code[n++] = p66;
+    if (rex != 0)
+        code[n++] = rex;
+    code[n++] = op;
+    u32 k = 0;
+    while (k < ibytes) {
+        code[n++] = (u8)((want >> (8 * k)) & 0xff);
+        k++;
+    }
+    u8[:] view = {code, n};
+    Insn ins = {0};
+    decode(view, 0, 0x401000, &ins) catch ex {
+        return 1;
+    };
+    if (ins.mnem != mnem)
+        return 2;
+    if (ins.len != n)
+        return 3;
+    if (ins.dst.kind != (u8)x64.decode.K_REG || ins.dst.reg != RAX
+        || ins.dst.size != size)
+        return 4;
+    if (ins.src.kind != (u8)x64.decode.K_IMM || ins.src.size != size)
+        return 5;
+    if (ins.src.imm != want)
+        return 6;
+    return 0;
+}
+
+/* All eighteen accumulator-immediate opcodes (nine operations, each with an
+ * AL and an eAX form) at every width the encoding has.
+ * One table, checked once per opcode and width, so a missing opcode, a wrong
+ * mnemonic or a wrong immediate width fails by row index rather than passing
+ * as its neighbour. That is not hypothetical: the first version of this arm
+ * masked the opcode with 0xfc, which matches none of the ten operation values
+ * because these forms live at base+4/base+5, and every add silently decoded
+ * as a cmp. Only a per-row mnemonic check catches that. */
+test "累加器立即数：18 个操作码的助记符、长度与符号扩展" {
+    u8 ops[18] = {0x04, 0x05, 0x0c, 0x0d, 0x14, 0x15, 0x1c, 0x1d,
+                  0x24, 0x25, 0x2c, 0x2d, 0x34, 0x35, 0x3c, 0x3d,
+                  0xa8, 0xa9};
+    int mn[9] = {(int)x64.decode.M_ADD, (int)x64.decode.M_OR,
+                 (int)x64.decode.M_ADC, (int)x64.decode.M_SBB,
+                 (int)x64.decode.M_AND, (int)x64.decode.M_SUB,
+                 (int)x64.decode.M_XOR, (int)x64.decode.M_CMP,
+                 (int)x64.decode.M_TEST};
+    u32 i = 0;
+    while (i < 9) {
+        u8 al = ops[i * 2];
+        u8 eax = ops[i * 2 + 1];
+        /* 8-bit AL form: imm8 only, at both ends of its signed range, and
+         * neither 0x66 nor REX.W may widen it. */
+        if (acc_case(0, al, 0, mn[i], 1, 0x5c) != 0)
+            return err(i + 1, "an imm8 accumulator form is wrong");
+        if (acc_case(0, al, 0, mn[i], 1, 0x7f) != 0)
+            return err(i + 81, "imm8 0x7f must stay positive");
+        if (acc_case(0, al, 0, mn[i], 1, 0xffffffffffffffff) != 0)
+            return err(i + 91, "imm8 0xff must sign-extend to 64 bits");
+        if (acc_case(0x66, al, 0, mn[i], 1, 0xffffffffffffff80) != 0)
+            return err(i + 11, "0x66 must not widen an imm8 accumulator form");
+        if (acc_case(0, al, 0x48, mn[i], 1, 0xffffffffffffff80) != 0)
+            return err(i + 21, "REX.W must not widen an imm8 accumulator form");
+        /* 16-bit: a real imm16 at both ends of its signed range. */
+        if (acc_case(0x66, eax, 0, mn[i], 2, 0x7fff) != 0)
+            return err(i + 31, "imm16 0x7fff must stay positive");
+        if (acc_case(0x66, eax, 0, mn[i], 2, 0xffffffffffff8000) != 0)
+            return err(i + 41, "imm16 0x8000 must sign-extend to 64 bits");
+        /* 32-bit default: a full imm32, sign-extended into the stored value. */
+        if (acc_case(0, eax, 0, mn[i], 4, 0x7fffffff) != 0)
+            return err(i + 51, "imm32 0x7fffffff must stay positive");
+        if (acc_case(0, eax, 0, mn[i], 4, 0xffffffff80000000) != 0)
+            return err(i + 61, "imm32 0x80000000 must sign-extend to 64 bits");
+        /* 64-bit: REX.W keeps imm32 -- the encoding has no imm64 here -- and
+         * sign-extends it, so -1 must arrive as all 64 bits set. */
+        if (acc_case(0, eax, 0x48, mn[i], 8, 0xffffffffffffffff) != 0)
+            return err(i + 71, "REX.W imm32 -1 must sign-extend to 64 bits");
+        i++;
+    }
+}
+
+/* The group-1 r/m-immediate spellings of adc and sbb (0x80/0x81/0x83 /2,/3)
+ * decode as the same two mnemonics as their accumulator forms, because the
+ * lifter models CF as an input for every encoding of the family. The decode
+ * contract is: dst is the r/m operand (register or memory) at the operand
+ * size, src is the sign-extended immediate at that same size, the length
+ * follows 0x80/0x83 (imm8) or 0x81 (imm16 under 0x66, imm32 otherwise), and
+ * the memory form walks the normal read_rm path, so 0x67 and FS/GS land on it
+ * exactly as they do on /1. */
+static int g1i_case(u8[:] code, u64 addr, int mnem, u8 size, u8 kind, u8 reg,
+                    u64 imm, u8 seg, u8 addr32)
+{
+    Insn ins = {0};
+    decode(code, 0, addr, &ins) catch ex {
+        return 1;
+    };
+    if (ins.mnem != mnem)
+        return 2;
+    if (ins.len != (u32)code.len)
+        return 3;
+    if (ins.dst.size != size || ins.src.size != size)
+        return 4;
+    if (ins.dst.kind != kind)
+        return 5;
+    if (kind == (u8)x64.decode.K_REG && ins.dst.reg != reg)
+        return 6;
+    if (ins.src.kind != (u8)x64.decode.K_IMM)
+        return 7;
+    if (ins.src.imm != imm)
+        return 8;
+    if (ins.seg != seg || ins.addr32 != addr32)
+        return 9;
+    if (ins.locked != 0)
+        return 10;
+    return 0;
+}
+
+test "group-1 /2 /3：adc/sbb r/m, imm 的宽度、立即数与操作数" {
+    /* 83 /2: adc eax, 2 -- imm8 at the 32-bit default width. */
+    u8 c1[] = {0x83, 0xd0, 0x02};
+    u8[:] v1 = {c1, 3};
+    if (g1i_case(v1, 0x401000, (int)x64.decode.M_ADC, 4, (u8)x64.decode.K_REG,
+                 RAX, 2, 0, 0) != 0)
+        return err(1, "83 /2 must decode as a 32-bit adc eax, 2");
+    /* 83 /3: sbb eax, 2 -- the same shape one digit over. */
+    u8 c2[] = {0x83, 0xd8, 0x02};
+    u8[:] v2 = {c2, 3};
+    if (g1i_case(v2, 0x401004, (int)x64.decode.M_SBB, 4, (u8)x64.decode.K_REG,
+                 RAX, 2, 0, 0) != 0)
+        return err(2, "83 /3 must decode as a 32-bit sbb eax, 2");
+    /* 66 83 /2: the operand-size override selects the 16-bit form, and the
+     * immediate stays one byte. */
+    u8 c3[] = {0x66, 0x83, 0xd2, 0x02};
+    u8[:] v3 = {c3, 4};
+    if (g1i_case(v3, 0x401008, (int)x64.decode.M_ADC, 2, (u8)x64.decode.K_REG,
+                 RDX, 2, 0, 0) != 0)
+        return err(3, "66 83 /2 must be a 16-bit adc dx, 2");
+    /* 48 83 /2: REX.W plus a sign-extended imm8, so 0xff arrives as -1. */
+    u8 c4[] = {0x48, 0x83, 0xd0, 0xff};
+    u8[:] v4 = {c4, 4};
+    if (g1i_case(v4, 0x40100c, (int)x64.decode.M_ADC, 8, (u8)x64.decode.K_REG,
+                 RAX, 0xffffffffffffffff, 0, 0) != 0)
+        return err(4, "48 83 /2 with imm8 0xff must sign-extend to -1");
+    /* 48 81 /2: imm32 on a 64-bit operand, sign-extended the same way. */
+    u8 c5[] = {0x48, 0x81, 0xd0, 0xff, 0xff, 0xff, 0xff};
+    u8[:] v5 = {c5, 7};
+    if (g1i_case(v5, 0x401010, (int)x64.decode.M_ADC, 8, (u8)x64.decode.K_REG,
+                 RAX, 0xffffffffffffffff, 0, 0) != 0)
+        return err(5, "48 81 /2 with imm32 -1 must sign-extend to 64 bits");
+    /* 81 /3: the 32-bit default imm32 form of sbb. */
+    u8 c6[] = {0x81, 0xd8, 0x01, 0x00, 0x00, 0x00};
+    u8[:] v6 = {c6, 6};
+    if (g1i_case(v6, 0x401017, (int)x64.decode.M_SBB, 4, (u8)x64.decode.K_REG,
+                 RAX, 1, 0, 0) != 0)
+        return err(6, "81 /3 must decode as sbb eax, 1");
+    /* 66 81 /2: imm16 under the operand-size override, zero-extended here
+     * because 0x7fff is positive at both widths. */
+    u8 c7[] = {0x66, 0x81, 0xd1, 0xff, 0x7f};
+    u8[:] v7 = {c7, 5};
+    if (g1i_case(v7, 0x40101d, (int)x64.decode.M_ADC, 2, (u8)x64.decode.K_REG,
+                 RCX, 0x7fff, 0, 0) != 0)
+        return err(7, "66 81 /2 must be a 16-bit adc cx, 0x7fff");
+    /* 80 /2 and 80 /3: the byte forms, and the imm8 is *not* the operand
+     * width, so 0x80 must arrive as -128 while the operand stays one byte. */
+    u8 c8[] = {0x80, 0xd0, 0x7f};
+    u8[:] v8 = {c8, 3};
+    if (g1i_case(v8, 0x401022, (int)x64.decode.M_ADC, 1, (u8)x64.decode.K_REG,
+                 RAX, 0x7f, 0, 0) != 0)
+        return err(8, "80 /2 must be adc al, 0x7f");
+    u8 c9[] = {0x80, 0xd8, 0x80};
+    u8[:] v9 = {c9, 3};
+    if (g1i_case(v9, 0x401025, (int)x64.decode.M_SBB, 1, (u8)x64.decode.K_REG,
+                 RAX, 0xffffffffffffff80, 0, 0) != 0)
+        return err(9, "80 /3 with imm8 0x80 must sign-extend to -128");
+    /* Memory destinations: mod!=3 puts the r/m operand in memory at the
+     * operand size, both digits, and the write width is what the lifter
+     * stores through store_operand. */
+    u8 ca[] = {0x83, 0x10, 0x01};
+    u8[:] va = {ca, 3};
+    if (g1i_case(va, 0x401028, (int)x64.decode.M_ADC, 4, (u8)x64.decode.K_MEM,
+                 0, 1, 0, 0) != 0)
+        return err(10, "83 /2 with mod=0 must be a memory adc");
+    u8 cb[] = {0x83, 0x18, 0x01};
+    u8[:] vb = {cb, 3};
+    if (g1i_case(vb, 0x40102b, (int)x64.decode.M_SBB, 4, (u8)x64.decode.K_MEM,
+                 0, 1, 0, 0) != 0)
+        return err(11, "83 /3 with mod=0 must be a memory sbb");
+    /* FS override and 0x67 land on the r/m operand like every other form. */
+    u8 cc[] = {0x64, 0x83, 0x50, 0x20, 0x01};
+    u8[:] vc = {cc, 5};
+    if (g1i_case(vc, 0x40102e, (int)x64.decode.M_ADC, 4, (u8)x64.decode.K_MEM,
+                 0, 1, 1, 0) != 0)
+        return err(12, "64 83 /2 must carry the FS base on the memory operand");
+    u8 cd[] = {0x67, 0x83, 0x10, 0x01};
+    u8[:] vd = {cd, 4};
+    if (g1i_case(vd, 0x401033, (int)x64.decode.M_ADC, 4, (u8)x64.decode.K_MEM,
+                 0, 1, 0, 1) != 0)
+        return err(13, "67 83 /2 must select the 32-bit effective address");
+    /* LOCK: legal on the memory form in hardware, but CF is an input and no
+     * atomicrmw can carry it, so the decoder names the atomicity gap instead
+     * of dropping the prefix. The accumulator form stays #UD-as-non-lockable. */
+    u8 ce[] = {0xf0, 0x83, 0x10, 0x01};
+    u8[:] ve = {ce, 4};
+    if (expect_msg(ve, 0x401037, (int)x64.decode.PREFIX,
+                   "cannot lower atomically") != 0)
+        return err(14, "lock adc r/m32, imm8 must name the atomicity gap");
+    u8 cf[] = {0xf0, 0x81, 0x18, 0x01, 0x00, 0x00, 0x00};
+    u8[:] vf = {cf, 7};
+    if (expect_msg(vf, 0x40103b, (int)x64.decode.PREFIX,
+                   "cannot lower atomically") != 0)
+        return err(15, "lock sbb r/m32, imm32 must name the atomicity gap");
+    u8 cg[] = {0xf0, 0x14, 0x01};
+    u8[:] vg = {cg, 3};
+    if (expect_msg(vg, 0x401042, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(16, "lock must be refused on an accumulator form");
+}
+

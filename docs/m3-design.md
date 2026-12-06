@@ -73,8 +73,9 @@ JS；缓存只认 ELF build-id + 提升选项 + 工具版本。**M3 没有运行
 - TLS（`%fs`、`R_X86_64_TLS*`、`TLSDESC`）、线程、信号、`fork`/`exec`、
   `clone`、`/proc`、`io_uring`、socket、文件打开/`stat`。
 - 真实 libc userland；M3 的“程序”仍是自包含二进制 + `--lib` 闭集。
-- IFUNC、版本化符号选择、`DT_RELR`、`DT_REL`、`DT_TEXTREL`、
-  `DT_SYMBOLIC`；这些仍是硬错误。
+- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_RELR`、`DT_REL`、
+  `DT_TEXTREL`、`DT_SYMBOLIC`；这些仍是硬错误。（`R_X86_64_IRELATIVE`
+  槽已支持：入口前运行客户机 resolver 填槽，见 `docs/semantics.md` §12.7。）
 - 完整内核保真：`mmap` 仅匿名私有，`munmap` 仅整段，地址不复用；
   `brk` 只在 4 MiB 堆内；没有 `MAP_FIXED`/文件映射。
 - 授权绕过、DRM/许可证检查规避、反调试规避、解密；`--notice` 明确
@@ -228,7 +229,7 @@ M1/M2 的 `@_start` 直接写常量：
 
 ```llvm
 %sp = getelementptr %x64.state, ptr %st, i32 0, i32 0, i64 4
-store i64 140737480032256, ptr %sp   ; stack_base + 64 KiB
+store i64 140737480032256, ptr %sp   ; 栈顶 = stack_base + stack_size
 ```
 
 M3 必须在 `_start` 里、构造器之前，把 `argc/argv/envp/auxv` 放进
@@ -276,6 +277,13 @@ entry:
 `rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15`，字段 1 是 `rip`，
 字段 2 是 `rflags`。`rsp` 的下标固定是 4。
 
+`@_start` 在调用 `@x64_init_program()` 前把 `@x64_init_stack()` 返回的
+rsp 同时写进模块全局 `@x64_boot_rsp`，返回后清零；`@x64_init_module`
+用它给构造器建立栈帧。构造器的 `call` push 因此落在初始栈块**下方**，
+不会覆盖 `argv[0]` 和 auxv；`dlopen` 期间的构造器看到 0，仍沿用原来的
+栈顶常量。这是 M3 契约的一部分：初始栈在 `_start` 交给 libc 前必须逐字节
+保持 `x64_init_stack()` 写出的内容。
+
 ### 2.3 Linux 初始栈布局
 
 `x64_init_stack()` 返回的 `rsp` 指向 `argc`；从低地址到高地址：
@@ -290,9 +298,16 @@ rsp + 0x08   u64 argv[0]
 ...
              u64 envp[envc-1]
              u64 0                  ; envp NULL
+             u64 AT_PHDR (3),    u64 image_base + e_phoff
+             u64 AT_PHENT (4),   u64 e_phentsize
+             u64 AT_PHNUM (5),   u64 e_phnum
              u64 AT_PAGESZ (6),  u64 4096
+             u64 AT_BASE (7),    u64 0   ; static ET_EXEC，无解释器
+             u64 AT_ENTRY (9),   u64 e_entry
              u64 AT_CLKTCK (17), u64 100
              u64 AT_SECURE (23), u64 0
+             u64 AT_RANDOM (25), u64 0x06002100 ; rt 窗口里 16 个可读字节
+             u64 AT_EXECFN (31), u64 argv[0]     ; argv[0] 自身
              u64 AT_NULL (0),    u64 0
              (padding 0..15 字节)
              "argv[argc-1]\0" ... "argv[0]\0"
@@ -315,14 +330,14 @@ for i = envc-1 down to 0:
     p = p - (n + 1)
     copy host_env(i) to p, then NUL
     env_addr[i] = p
-words = 1 + argc + 1 + envc + 1 + 8
+words = 1 + argc + 1 + envc + 1 + 22
 rsp   = align_down(p - words*8, 16)
 write argc at rsp
 write argv[i] at rsp + 8 + 8*i
 write 0 at rsp + 8 + 8*argc
 write envp[i] at rsp + 16 + 8*argc + 8*i
 write 0 at ... after envp
-write the four auxv pairs
+write the ten auxv value pairs and AT_NULL
 assert rsp >= x64_stack_base + 4096
 return rsp
 ```
@@ -334,7 +349,20 @@ return rsp
   相对顺序，只应依赖指针数组。
 - 指针块整体在字符串下方；`rsp` 向下对齐到 16，允许在指针块末尾
   与字符串之间留下 0..15 字节的空洞（内容为 0）。
-- 四个 auxv 对 = 8 个字。`AT_NULL` 是终止符，必须存在。
+- 十个 auxv 值对 + `AT_NULL` = 22 个字。`AT_NULL` 是终止符，必须存在，
+  永远排在最后。
+- `AT_PHDR`/`AT_PHENT`/`AT_PHNUM`/`AT_ENTRY` 不是硬编码：提升器把主镜像的
+  `e_phoff`/`e_phentsize`/`e_phnum`/`e_entry` 作为元数据全局变量发出，运行时
+  用 `image_base + e_phoff` 得到 `AT_PHDR`。`AT_BASE` 在本模型固定为 0
+  （静态 ET_EXEC、无解释器），`AT_EXECFN` 就是 `argv[0]` 的客户机指针。
+- `AT_RANDOM`（x86-64 编号 25）的 16 个字节**不在**初始栈里，而在
+  rt 窗口的 `RT_BASE + 0x2100`（`0x06002100`，紧跟 256 字节的
+  `dlerror` 缓冲）：这样 argv/env/auxv 指针块保持逐字节布局，字节本身
+  在进程整个生命周期内可读，也不会和字符串或栈数据重叠。这个用户态模型
+  没有熵源，16 个字节是**已文档化的确定值**（重复两遍的
+  `0x9e3779b97f4a7c15`），**不是密码学随机数**；glibc 的
+  `__libc_start_main` 通过 `_dl_random` 读它来初始化 stack canary 和
+  pointer guard，只需要非空、可读、稳定。
 - `rsp` 一定 16 字节对齐；`top` 是 `0x7fffff810000`，本身对齐。
 
 ### 2.4 逐字节 worked example
@@ -349,27 +377,35 @@ return rsp
 | `"prog\0"` | 5 | `0x7fffff80fff0` |
 | `"FOO=bar\0"` | 8 | `0x7fffff80ffe8` |
 
-`p = 0x7fffff80ffe8`；`words = 1 + 3 + 1 + 1 + 1 + 8 = 15`；
-`block = 120 = 0x78`；`p - block = 0x7fffff80ff70`，已 16 对齐，
-所以 `rsp = 0x7fffff80ff70`。栈内容：
+`p = 0x7fffff80ffe8`；`words = 1 + 3 + 1 + 1 + 1 + 22 = 29`；
+`block = 232 = 0xE8`；`p - block = 0x7fffff80ff00`，已 16 对齐，
+所以 `rsp = 0x7fffff80ff00`。栈内容：
 
 ```text
-0x7fffff80ff70  3                       ; argc
-0x7fffff80ff78  0x7fffff80fff0          ; argv[0] "prog"
-0x7fffff80ff80  0x7fffff80fff5          ; argv[1] "alpha"
-0x7fffff80ff88  0x7fffff80fffb          ; argv[2] "beta"
-0x7fffff80ff90  0                       ; argv NULL
-0x7fffff80ff98  0x7fffff80ffe8          ; envp[0] "FOO=bar"
-0x7fffff80ffa0  0                       ; envp NULL
-0x7fffff80ffa8  6, 4096                  ; AT_PAGESZ
-0x7fffff80ffb8  17, 100                  ; AT_CLKTCK
-0x7fffff80ffc8  23, 0                    ; AT_SECURE
+0x7fffff80ff00  3                       ; argc
+0x7fffff80ff08  0x7fffff80fff0          ; argv[0] "prog"
+0x7fffff80ff10  0x7fffff80fff5          ; argv[1] "alpha"
+0x7fffff80ff18  0x7fffff80fffb          ; argv[2] "beta"
+0x7fffff80ff20  0                       ; argv NULL
+0x7fffff80ff28  0x7fffff80ffe8          ; envp[0] "FOO=bar"
+0x7fffff80ff30  0                       ; envp NULL
+0x7fffff80ff38  3, 0x400040              ; AT_PHDR (image_base + e_phoff)
+0x7fffff80ff48  4, 56                    ; AT_PHENT (e_phentsize)
+0x7fffff80ff58  5, 10                    ; AT_PHNUM (e_phnum)
+0x7fffff80ff68  6, 4096                  ; AT_PAGESZ
+0x7fffff80ff78  7, 0                     ; AT_BASE
+0x7fffff80ff88  9, 0x401000              ; AT_ENTRY (e_entry)
+0x7fffff80ff98  17, 100                  ; AT_CLKTCK
+0x7fffff80ffa8  23, 0                    ; AT_SECURE
+0x7fffff80ffb8  25, 0x06002100           ; AT_RANDOM（rt 窗口 16 字节）
+0x7fffff80ffc8  31, 0x7fffff80fff0        ; AT_EXECFN (argv[0])
 0x7fffff80ffd8  0, 0                     ; AT_NULL
 0x7fffff80ffe8  "bar\0" 之前的 "FOO=bar\0" ; 字符串区开始
 ```
 
-`rsp + 0x78 = 0x7fffff80ffe8`，正好等于字符串区起点。若 `words`
-是奇数，`rsp` 会再向下 8 字节，留一个 8 字节空洞；客户机不读空洞。
+`rsp + 0xE8 = 0x7fffff80ffe8`，正好等于字符串区起点。若 `p - block`
+不是 16 的倍数，`rsp` 会向下对齐，在指针块末尾与字符串之间留一个
+0..15 字节的空洞（本例为 0）；客户机不读空洞。
 
 ### 2.5 四个宿主 import
 
@@ -418,12 +454,12 @@ enum ProcLimits {
     X64_ENVC_MAX       = 256,
     X64_ARG_ONE_MAX    = 8192,    /* bytes including NUL */
     X64_ARG_BYTES_MAX  = 49152,   /* all strings, including NULs */
-    X64_PROC_BLOCK_MAX = 4184,    /* (1+256+1+256+1+8) * 8 */
+    X64_PROC_BLOCK_MAX = 4296,    /* (1+256+1+256+1+22) * 8 */
 };
 ```
 
-- 字符串总字节数 ≤ 48 KiB；栈是 64 KiB，指针块最大 4184 字节，
-  合计 53336 字节，余量 12200 字节。
+- 字符串总字节数 ≤ 48 KiB；栈是 64 KiB，指针块最大 4296 字节，
+  合计 53448 字节，余量 12088 字节。
 - `rsp` 必须 ≥ `x64_stack_base + 4096`；不满足就 fail closed。
 - `argc`/`envc` 超过 256、单串超过 8192、总字节超过 49152：运行时
   写一行诊断并 `exit(1)`，**绝不截断**：
@@ -463,7 +499,11 @@ int __x64_host_env(int i, void *dst, int cap) {
 }
 ```
 
-也就是 **argc=1、argv[0]="x64lang"、env 为空**。native 总是进程模式，
+默认（无命令行参数）仍是 **argc=1、argv[0]="x64lang"、env 为空**。默认
+x86-64 native 构建的入口是 `x64_native_entry`：它先捕获真实 Linux 初始栈，
+再调用被提升的 `@_start`。无参数时输出与上表逐字节一致；有参数时
+`argv[1..]` 来自宿主，`argv[0]` 仍固定为 `"x64lang"`，env 为空，因此
+`--help` 能沿与参考相同的进程接口进入 `main`。native 总是进程模式，
 所以它的 `rsp` 会比 M2 常量低（至少 `1+1+1+0+1+8=12` 个字 + 字符串）。
 M2 的夹具没有读初始栈，因此 stdout/退出码不变；M3 的 L36 用
 `args` 夹具显式钉住 native 与 wasm 进程模式的输出，并另有一条腿
@@ -1105,7 +1145,7 @@ type ByteSink =
 | --- | --- | --- |
 | guest `exit`/`exit_group(n)` | `n & 0xff` | 运行时已做低 8 位 |
 | `_start` 正常返回 | `rax & 0xff` | 与 M1/M2 一致 |
-| `@__x64_trap` reason 1..4 | 132 | 128 + SIGILL(4) 的约定值 |
+| `@__x64_trap` reason 1..5 | 132 | 128 + SIGILL(4) 的约定值 |
 | `@__x64_smc` | 132 | 与 trap 同族 |
 | `@__x64_bad_addr` | 134 | 128 + SIGABRT(6) 的约定值 |
 | wasm `RuntimeError` | 134 | 引擎 trap，非 guest 语义 |
@@ -1186,7 +1226,7 @@ struct X64TrapRecord {
 
 | kind | `where` | `addr` | `value` | `bytes` |
 | --- | --- | --- | --- | --- |
-| 1 trap | trap 地址 | 0 | reason 1..4 | 从 `where` 读 ≤16 |
+| 1 trap | trap 地址 | 0 | reason 1..5 | 从 `where` 读 ≤16 |
 | 2 bad_addr | fault 地址 | fault 地址 | width | 空（地址可能无效） |
 | 3 smc | 发起写的指令 | 被写地址 | width | 从 `where` 读 ≤16 |
 
@@ -1231,7 +1271,8 @@ struct X64TrapRecord {
 - 查找：二分最大的 `addr[i] <= where`；若
   `where < addr[i] + size[i]` 命中；若 `where == addr[i] + size[i]`
   也命中（“掉出函数末尾”的 trap）。
-- 表上限 = `MAX_FUNCS_TOTAL = 512`，四条表总大小 < 32 KiB。
+- 表上限 = `MAX_FUNCS_TOTAL = 65536`；`addr`/`size` 各 8 字节、`name` 是 4 字节
+  指针（wasm32），加上每条名字字符串，体积随实际函数数增长而不是按上限预留。
 
 ### 6.4 JS 面板格式
 
@@ -1270,7 +1311,7 @@ X64TrapError: self-modifying code at 0x00000000004011a8
 - 字节小写、空格分隔、最多 16 个；没有时显示 `(unavailable)`。
 - 符号没有时显示 `(none)`；有模块但无函数时显示
   `<module>+0x<offset>`。
-- `reason` 文本用运行时的同一张表（§6.2 的 reason 1..4）。
+- `reason` 文本用运行时的同一张表（§6.2 的 reason 1..5）。
 - 面板是给人看的；测试断言字段，不比较整段文本的空白。
 - `error.bytes` 是 `Uint8Array`；`panel` 从字段生成，保证一致。
 
@@ -1677,7 +1718,7 @@ native 运行用 `bash -c 'exec -a prog ./args alpha beta'`，保证
 | L35 | package 字段 + LICENSE | private、零依赖、0.4.0-m3 |
 | L36 | native 与 legacy 的 rsp 兼容 | legacy == M2 常量；native argc=1 |
 
-L23/L36 的“M2 常量”是 `140737480032256`（`x64_stack_base + 64 KiB`）。
+L23/L36 的“M2 常量”是 `140737480032256`（`x64_stack_base + x64_stack_size`，即栈顶）。
 L36 通过在 `args` 里加一个 `--dump-rsp` 编译分支实现，或在测试里
 用 `gdb`/`readelf` 之外的方式？**不引入 gdb**：让 `args.c` 在
 `legacy` 下把 `rsp` 十六进制打印到 stdout，测试比对常量。该分支
@@ -1949,17 +1990,18 @@ wasm import（`env`，ABI 3 共十个）：
 
 | 名称 | 值 |
 | --- | --- |
-| `x64_stack_base` | `0x7fffff800000` |
-| `x64_stack_size` | `0x10000`（64 KiB） |
+| `x64_stack_base` | `0x7fffff010000` |
+| `x64_stack_size` | `0x800000`（8 MiB） |
 | 栈顶 | `0x7fffff810000` |
 | legacy rsp | `0x7fffff810000`（`140737480032256`） |
 | `X64_ARGV_MAX` | 256 |
 | `X64_ENVC_MAX` | 256 |
 | `X64_ARG_ONE_MAX` | 8192 字节 |
 | `X64_ARG_BYTES_MAX` | 49152 字节 |
-| `X64_PROC_BLOCK_MAX` | 4184 字节 |
-| 指针块字数（max） | `1+256+1+256+1+8 = 523` |
-| auxv 对 | 4（`AT_PAGESZ`/`AT_CLKTCK`/`AT_SECURE`/`AT_NULL`） |
+| `X64_PROC_BLOCK_MAX` | 4296 字节 |
+| 指针块字数（max） | `1+256+1+256+1+22 = 537` |
+| auxv 对 | 11（完整列表见 §2.3） |
+| `AT_RANDOM` 值 | `0x06002100`（rt 窗口，16 字节；确定性，非密码学随机） |
 | 对齐 | 16 字节 |
 
 ## 附录 C：Worker 错误 JSON

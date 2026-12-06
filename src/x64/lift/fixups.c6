@@ -1,0 +1,386 @@
+/* src/x64/lift/fixups.c6 -- part of x64.lift: fixup pre-scan (m2-design.md 5.3), was src/x64/lift.c6:1209-1538. */
+module x64.lift;
+
+/* ---- fixup pre-scan (m2-design.md 5.3) ----------------------------------- */
+
+static isize lf_cover_insn(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->ninsn) {
+        Insn *ins = &l->insns[i];
+        if (addr >= ins->addr && addr - ins->addr < (u64)ins->len)
+            return (isize)i;
+        i++;
+    }
+    return -1;
+}
+
+static bool lf_rip_data(Insn *ins)
+{
+    if (ins->mnem == M_LEA)
+        return ins->src.kind == K_MEM && ins->src.rip;
+    if (ins->mnem == M_MOV)
+        return (ins->src.kind == K_MEM && ins->src.rip)
+               || (ins->dst.kind == K_MEM && ins->dst.rip);
+    return 0;
+}
+
+/* Turn one code relocation into the Fixup x64.lower consumes. `val` is
+ * reloc_value's S + A [- P]; for a RIP-relative operand the effective address
+ * is next_instruction + val, which is what FX_ABS stores. */
+static void!error lf_build_code_fixup(Prog *p, LiftMod *m, Reloc *r, Insn *ins,
+                                      Fixup *fx)
+{
+    u32 rt = 4;
+    try lf_runtime_sym(p, m, r, &rt);
+    if (rt < 4) {
+        if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+            return err(x64.machine.FIXUP,
+                       diag.at_insn("runtime symbol relocation does not cover a call",
+                                    ins->addr, ins->raw));
+        fx->kind = x64.machine.FX_RT;
+        fx->mod = 0;
+        fx->value = (u64)lf_rt_ordinal(rt);
+        x64.machine.sanitize(fx->name, LF_RT_NAMES[rt], MAX_NAME);
+        p->rt_used[rt] = 1;
+        return 0;
+    }
+    u64 val = 0;
+    u8 width = 0;
+    u8 kind = 0;
+    SymbolView view = {0};
+    try x64.link.reloc_value(p->lk, m->id, r, &val, &width, &kind, &view);
+    bool call = (ins->mnem == M_CALL || ins->mnem == M_JMP)
+                && ins->dst.kind == K_REL;
+    bool is_func = view.sym != 0 && view.sym->type == (u8)LF_STT_FUNC;
+    if (call) {
+        if (is_func) {
+            /* --lift-all left the target out of the lifted module because its
+             * code uses a CPU-feature encoding the decoder does not implement.
+             * The branch still exists in the guest, so it gets the explicit
+             * FX_SKIP fixup: dispatch the address, whose unknown arm is the
+             * reason-4 trap, instead of naming an entry that was never
+             * emitted. */
+            Func *tf = lf_func_in(p, view.mod, view.addr);
+            if (tf != 0 && tf->skip) {
+                fx->kind = x64.machine.FX_SKIP;
+                fx->mod = 0;
+                fx->value = view.addr;
+                x64.machine.sanitize(fx->name, view.sym->name, MAX_NAME);
+                return 0;
+            }
+            fx->kind = x64.machine.FX_FUNC;
+            fx->mod = view.mod;
+            fx->value = view.addr;
+            x64.machine.sanitize(fx->name, view.sym->name, MAX_NAME);
+            return 0;
+        }
+        Symbol *ref = x64.elf.dynsym_at(m->elf, r->sym);
+        if (val == 0 && view.sym == 0 && ref != 0
+            && ref->type == (u8)LF_STT_FUNC) {
+            /* Undefined weak function: the real value is 0, so dispatch on 0. */
+            fx->kind = x64.machine.FX_FUNC;
+            return 0;
+        }
+        return err(x64.machine.CALL,
+                   diag.at_insn("call to a data address is not supported",
+                                ins->addr, ins->raw));
+    }
+    if (lf_rip_data(ins)) {
+        fx->kind = x64.machine.FX_ABS;
+        fx->mod = 0;
+        if (r->type == (u32)LF_R_64 || r->type == (u32)LF_R_32
+            || r->type == (u32)LF_R_32S)
+            fx->value = val;    /* absolute address constant */
+        else
+            fx->value = ins->addr + (u64)ins->len + val;
+        return 0;
+    }
+    /* A code relocation the decoder found inside an instruction but whose
+     * displacement/immediate x64.lower cannot rewrite: M2 refuses to guess
+     * rather than emit the file's stale value (m2-design.md 5.1). */
+    snprintf(lf_msg, sizeof(lf_msg),
+             "%s: code relocation at 0x%016llx (%s) does not fit the lifted "
+             "instruction", m->mod->name, ins->addr, lf_reloc_name(r->type));
+    return err(x64.machine.FIXUP, lf_msg);
+}
+
+/* Fill the per-instruction fixup table for one function and mark consumed
+ * relocations. A relocation whose place is inside an execute segment but that
+ * no decoded instruction covers is a hard error (m2-design.md 5.1): M2 never
+ * writes such a table into a code page at run time. */
+static void!error lf_fill_fixups(Prog *p, LiftMod *m, Func *f, bool *used)
+{
+    Lifter *l = p->l;
+    Elf *e = m->elf;
+    u32 k = 0;
+    while (k < l->ninsn) {
+        l->insns[k].fixup = x64.machine.fixup_none();
+        memset(&l->fixups[k], 0, sizeof(Fixup));
+        k++;
+    }
+    u32 ri = 0;
+    while (ri < e->nreloc) {
+        Reloc *r = &e->relocs[ri];
+        u32 idx = ri;
+        ri++;
+        if (!lf_code_type(r->type))
+            continue;
+        u64 abs = 0;
+        if (!lf_reloc_abs(m, r, &abs))
+            continue;
+        if (abs < f->addr || abs - f->addr >= f->size)
+            continue;
+        isize at = lf_cover_insn(l, abs);
+        if (at < 0)
+            continue;
+        Insn *ins = &l->insns[(u32)at];
+        if (ins->fixup != x64.machine.fixup_none()) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: two code relocations cover one instruction at 0x%016llx",
+                     m->mod->name, ins->addr);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+        try lf_build_code_fixup(p, m, r, ins, &l->fixups[(u32)at]);
+        ins->fixup = (u32)at;
+        if (used != 0)
+            used[idx] = 1;
+    }
+    /* Prefer an actual relocation; fall back to the PLT stub for a call into
+     * .plt* (the common linked-ET_DYN case). */
+    k = 0;
+    while (k < l->ninsn) {
+        Insn *ins = &l->insns[k];
+        u32 at = k;
+        k++;
+        if (ins->fixup != x64.machine.fixup_none())
+            continue;
+        if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+            continue;
+        if (ins->dst.kind != K_REL)
+            continue;
+        PltHit hit = {0};
+        try lf_plt_lookup(p, m, (u64)ins->dst.disp, &hit);
+        if (!hit.hit)
+            continue;
+        Fixup *fx = &l->fixups[at];
+        ins->fixup = at;
+        if (hit.ifunc) {
+            /* The GOT slot holds the resolver's return value by the time this
+             * call runs: dispatch through the slot instead of a direct target. */
+            fx->kind = x64.machine.FX_SLOT;
+            fx->mod = m->id;
+            fx->value = hit.slot;
+            continue;
+        }
+        if (hit.rt != 0) {
+            u32 rt = lf_rt_index(hit.rt);
+            fx->kind = x64.machine.FX_RT;
+            fx->value = (u64)lf_rt_ordinal(rt);
+            x64.machine.sanitize(fx->name, hit.rt, MAX_NAME);
+            p->rt_used[rt] = 1;
+            continue;
+        }
+        if (hit.addr == 0 && hit.name[0] == 0) {
+            /* Unresolved weak function: jump to address 0, which the
+             * dispatcher turns into the reason-4 trap the guest asked for. */
+            fx->kind = x64.machine.FX_FUNC;
+            continue;
+        }
+        /* The PLT stub names a definition; --lift-all may have skipped it as a
+         * CPU-feature miss, in which case the same reason-4 trap is the honest
+         * answer instead of a direct call to a function that was not lifted. */
+        Func *tf = lf_func_in(p, hit.mod, hit.addr);
+        if (tf != 0 && tf->skip) {
+            fx->kind = x64.machine.FX_SKIP;
+            fx->mod = 0;
+            fx->value = hit.addr;
+            x64.machine.sanitize(fx->name, hit.name, MAX_NAME);
+            continue;
+        }
+        fx->kind = x64.machine.FX_FUNC;
+        fx->mod = hit.mod;
+        fx->value = hit.addr;
+        x64.machine.sanitize(fx->name, hit.name, MAX_NAME);
+    }
+    /* A direct call/jmp to a lifted entry with no relocation at all still has
+     * to be named through func_ir_name: multi-module definitions carry the
+     * module id, which x64.lower's FX_NONE fallback does not know about. This
+     * is byte-identical to the M1 fallback in the single-module case. A
+     * --lift-all skip keeps its honest shape here too: FX_SKIP names the
+     * address instead of a lifted entry that does not exist. */
+    k = 0;
+    while (k < l->ninsn) {
+        Insn *ins = &l->insns[k];
+        u32 at = k;
+        k++;
+        if (ins->fixup != x64.machine.fixup_none())
+            continue;
+        if (ins->mnem != M_CALL && ins->mnem != M_JMP)
+            continue;
+        if (ins->dst.kind != K_REL)
+            continue;
+        u64 target = (u64)ins->dst.disp;
+        if (ins->mnem == M_JMP && x64.machine.find_insn(l, target) >= 0)
+            continue;
+        Func *tf = lf_func_in(p, m->id, target);
+        if (tf == 0)
+            continue;
+        Fixup *fx = &l->fixups[at];
+        fx->kind = tf->skip ? x64.machine.FX_SKIP : x64.machine.FX_FUNC;
+        fx->mod = tf->mod;
+        fx->value = tf->addr;
+        x64.machine.sanitize(fx->name, tf->name, MAX_NAME);
+        ins->fixup = at;
+    }
+    return 0;
+}
+
+static void!error lf_prescan_module(Prog *p, LiftMod *m)
+{
+    Elf *e = m->elf;
+    bool *used = 0;
+    if (e->nreloc != 0) {
+        used = calloc(e->nreloc, sizeof(bool));
+        if (used == 0)
+            return err(x64.machine.OOM, diag.plain("out of memory for the fixup scan"));
+        defer free(used);
+    }
+    p->l->elf = e;
+    p->l->mod = m->id;
+    p->l->nmod = p->nmod;
+    p->l->fixups = p->fixups;
+    p->l->nfixup = p->l->insn_cap;
+    p->l->funcs = m->funcs;
+    p->l->nfunc = m->nfunc;
+    u32 fi = 0;
+    while (fi < m->nfunc) {
+        Func *f = &m->funcs[fi];
+        /* A --lift-all skip has no lifted body: no decode, no fixups, no
+         * leaders and therefore no dispatcher case. The next pass would fail
+         * on the same bytes, so the decision is made once, in discovery. */
+        if (f->skip) {
+            fi++;
+            continue;
+        }
+        try lf_decode_function(p, m, f);
+        try lf_fill_fixups(p, m, f, used);
+        /* The pre-scan already has the function decoded, so the block leaders
+         * are marked here and recorded for the dispatcher. An indirect branch
+         * may name any leader of any lifted function (jump tables point inside
+         * the containing function), and the dispatcher has to be able to call
+         * it with that address in %st.rip. */
+        try lf_mark_leaders(p, m, f);
+        u32 k = 0;
+        while (k < p->l->ninsn) {
+            if (p->l->leaders[k])
+                try lf_record_block_case(p, m, f, p->l->insns[k].addr);
+            k++;
+        }
+        fi++;
+    }
+    u32 ri = 0;
+    while (ri < e->nreloc) {
+        Reloc *r = &e->relocs[ri];
+        u32 idx = ri;
+        ri++;
+        u64 abs = 0;
+        if (!lf_reloc_abs(m, r, &abs))
+            continue;
+        if (!lf_in_exec(m, r->offset))
+            continue;
+        if (used != 0 && used[idx])
+            continue;
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: code relocation at 0x%016llx (%s) is not consumed "
+                 "by a lifted instruction", m->mod->name, abs,
+                 lf_reloc_name(r->type));
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    return 0;
+}
+
+static void!error lf_prescan(Prog *p)
+{
+    u32 i = 0;
+    while (i < p->nmod) {
+        try lf_prescan_module(p, &p->mods[i]);
+        i++;
+    }
+    return 0;
+}
+
+/* An IFUNC resolver must not depend on another IFUNC: @x64_apply_ifuncs fills
+ * the slots in table order, so a resolver that branches through a slot may read
+ * a value that is not resolved yet, and a self-call is a cycle by construction.
+ * That is a hard error rather than a guessed implementation pointer. The check
+ * re-decodes each resolver and inspects the fixups the pre-scan produced
+ * (x64.machine.FX_SLOT is exactly "calls an IFUNC slot"). */
+static void!error lf_check_ifunc_deps(Prog *p)
+{
+    u32 i = 0;
+    while (i < p->nifunc) {
+        Ifunc *ic = &p->ifuncs[i];
+        LiftMod *m = &p->mods[ic->mod];
+        Func *f = lf_func_in(p, ic->mod, ic->resolver);
+        i++;
+        if (f == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "internal: IFUNC resolver 0x%016llx is not lifted", ic->resolver);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+        /* A resolver --lift-all skipped cannot run at startup: @x64_apply_ifuncs
+         * calls it through the dispatcher, whose unknown arm is the honest
+         * reason-4 trap. There is no fixup table to inspect, and a resolver
+         * that does not lift cannot be proved acyclic here either. */
+        if (f->skip)
+            continue;
+        p->l->elf = m->elf;
+        p->l->mod = m->id;
+        p->l->nmod = p->nmod;
+        p->l->fixups = p->fixups;
+        p->l->nfixup = p->l->insn_cap;
+        try lf_decode_function(p, m, f);
+        try lf_fill_fixups(p, m, f, 0);
+        u32 k = 0;
+        while (k < p->l->ninsn) {
+            Insn *ins = &p->l->insns[k];
+            k++;
+            if (ins->fixup == x64.machine.fixup_none())
+                continue;
+            Fixup *fx = x64.machine.fixup_at(p->l, ins->fixup);
+            if (fx == 0 || fx->kind != x64.machine.FX_SLOT)
+                continue;
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: IFUNC resolver 0x%016llx calls the IFUNC slot at "
+                     "0x%016llx; a resolver may not depend on another IFUNC",
+                     m->mod->name, ic->resolver, fx->value);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+    }
+    return 0;
+}
+
+/* Runtime symbols referenced from data (GLOB_DAT/JUMP_SLOT) need a trampoline
+ * even when no guest instruction calls them directly. */
+static void!error lf_mark_runtime(Prog *p)
+{
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[ri];
+            ri++;
+            if (r->type != (u32)LF_R_JUMP_SLOT && r->type != (u32)LF_R_GLOB_DAT)
+                continue;
+            u32 rt = 4;
+            try lf_runtime_sym(p, m, r, &rt);
+            if (rt < 4)
+                p->rt_used[rt] = 1;
+        }
+        mid++;
+    }
+    return 0;
+}
+

@@ -1,0 +1,440 @@
+/* src/x64/lower/sse_forms.c6 -- part of x64.lower: SSE/SSE2 lowering, was src/x64/lower.c6:6045-6360. */
+module x64.lower;
+
+/* ---- SSE/SSE2 lowering ----------------------------------------------------
+ *
+ * The decoder tests pin every accepted encoding; these check the other half of
+ * the contract, what the emitted IR says the instruction does. Temp numbers are
+ * never asserted (they are emission order); instruction shapes are, because
+ * that is where a wrong lane width, a GPR pass-through in place of an XMM
+ * write, or an integer op in place of a floating-point one would show up.
+ */
+
+/* Decode and lower `code`, then require every needle in the emitted IR. `base`
+ * is the id of the first failure so a test can keep its ids in one block. */
+static int sse_case(u8[:] code, const char *w1, const char *w2, const char *w3, int base)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 16384) != 0)
+        return base;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return base + 1;
+    };
+    bool o1 = strstr(b.p, w1) != 0;
+    bool o2 = strstr(b.p, w2) != 0;
+    bool o3 = strstr(b.p, w3) != 0;
+    x64.ir.release(&b);
+    if (!o1)
+        return base + 2;
+    if (!o2)
+        return base + 3;
+    if (!o3)
+        return base + 4;
+    return 0;
+}
+
+/* Decode and lower `code` and require that `needle` does *not* appear: the
+ * unaligned forms must carry no alignment trap, and a float op must not be an
+ * integer op. */
+static int sse_absent(u8[:] code, const char *needle, int base)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 16384) != 0)
+        return base;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return base + 1;
+    };
+    bool found = strstr(b.p, needle) != 0;
+    x64.ir.release(&b);
+    return found ? base + 2 : 0;
+}
+
+test "SSE 的 movd/movq 进 XMM 零扩展并写成员 5 的 i128 槽" {
+    u8 d[4] = {0x66, 0x0f, 0x6e, 0xc0};         /* movd %eax,%xmm0 */
+    u8[:] dv = {d, 4};
+    int rc = sse_case(dv, "= zext i64 %t", "to i128", "i32 5, i64 0", 10);
+    if (rc != 0)
+        return err(rc, "movd %eax,%xmm0 必须把 32 位零扩展进 XMM0 的高 96 位");
+    u8 q[5] = {0x66, 0x48, 0x0f, 0x6e, 0xc0};   /* movq %rax,%xmm0 */
+    u8[:] qv = {q, 5};
+    rc = sse_case(qv, "= zext i64 %t", "to i128", "= load i64, ptr %t", 20);
+    if (rc != 0)
+        return err(rc, "REX.W 的 movq %rax,%xmm0 走同一条零扩展路径");
+    return 0;
+}
+
+test "SSE 的 movd/movq 出 XMM 截断低 64 位，32 位目的按 32 位写" {
+    u8 d[4] = {0x66, 0x0f, 0x7e, 0xc0};         /* movd %xmm0,%eax */
+    u8[:] dv = {d, 4};
+    int rc = sse_case(dv, "= trunc i128 %t", "= and i64 %t", "4294967295", 10);
+    if (rc != 0)
+        return err(rc, "movd %xmm0,%eax 必须截断 i128 的低半再按 32 位写");
+    u8 q[5] = {0x66, 0x48, 0x0f, 0x7e, 0xc0};   /* movq %xmm0,%rax */
+    u8[:] qv = {q, 5};
+    rc = sse_case(qv, "= trunc i128 %t", "store i64 %t", "i32 5, i64 0", 20);
+    if (rc != 0)
+        return err(rc, "REX.W 的 movq %xmm0,%rax 是完整的 64 位寄存器写");
+    return 0;
+}
+
+test "SSE 的 movq 寄存器形式：f3 0f 7e 与 66 0f d6 都清零目标高半" {
+    u8 a[4] = {0xf3, 0x0f, 0x7e, 0xc8};         /* movq %xmm0,%xmm1 */
+    u8[:] av = {a, 4};
+    int rc = sse_case(av, "= trunc i128 %t", "= zext i64 %t", "i32 5, i64 1", 10);
+    if (rc != 0)
+        return err(rc, "f3 0f 7e 的低半复制到目标后必须清零目标高半");
+    u8 b[4] = {0x66, 0x0f, 0xd6, 0xc8};         /* movq %xmm1,%xmm0 */
+    u8[:] bv = {b, 4};
+    rc = sse_case(bv, "= zext i64 %t", "to i128", "i32 5, i64 0", 20);
+    if (rc != 0)
+        return err(rc, "66 0f d6 的寄存器形式同样清零目标高半");
+    return 0;
+}
+
+test "SSE 的对齐形式检查 16 字节，非对齐形式没有陷阱" {
+    u8 a[4] = {0x66, 0x0f, 0x6f, 0x00};         /* movdqa (%rax),%xmm0 */
+    u8[:] av = {a, 4};
+    int rc = sse_case(av, "= and i64 %t", ", 15", "i64 6)", 10);
+    if (rc != 0)
+        return err(rc, "movdqa 的内存形式必须先查对齐再 trap（reason 6）");
+    u8 s[4] = {0x66, 0x0f, 0x7f, 0x00};         /* movdqa %xmm0,(%rax) */
+    u8[:] sv = {s, 4};
+    rc = sse_case(sv, "= and i64 %t", "i64 6)", "store volatile i128", 20);
+    if (rc != 0)
+        return err(rc, "movdqa 的存储形式也查对齐，store 仍是 volatile align 1");
+    u8 u[3] = {0x0f, 0x10, 0x00};               /* movups (%rax),%xmm0 */
+    u8[:] uv = {u, 3};
+    rc = sse_absent(uv, "x64trap", 30);
+    if (rc != 0)
+        return err(rc, "movups 不能有对齐陷阱");
+    u8 wv[4] = {0xf3, 0x0f, 0x6f, 0x00};         /* movdqu (%rax),%xmm0 */
+    u8[:] w1 = {wv, 4};
+    rc = sse_absent(w1, "x64trap", 40);
+    if (rc != 0)
+        return err(rc, "movdqu 不能有对齐陷阱");
+    return 0;
+}
+
+test "SSE 的 pxor/pand/por/pandn 是 i128 位运算" {
+    u8 x[4] = {0x66, 0x0f, 0xef, 0xc1};         /* pxor %xmm1,%xmm0 */
+    u8[:] xv = {x, 4};
+    int rc = sse_case(xv, "= xor i128 %t", "i32 5, i64 1", "= load i128, ptr %t", 10);
+    if (rc != 0)
+        return err(rc, "pxor 必须是一条 i128 异或，源从成员 5 读");
+    u8 n[4] = {0x66, 0x0f, 0xdf, 0xc1};         /* pandn %xmm1,%xmm0 */
+    u8[:] nv = {n, 4};
+    rc = sse_case(nv, "= xor i128 %t", ", -1", "= and i128 %t", 20);
+    if (rc != 0)
+        return err(rc, "pandn 是 a & ~b，先取反再与");
+    return 0;
+}
+
+/* xorps/xorpd: a full 128-bit XOR -- both operands are i128, so the upper
+ * lanes are part of the result rather than "preserved" -- and the memory form
+ * is the aligned m128 one. The alignment trap (reason 6) is what hardware
+ * raises for a misaligned XORPD/XORPS operand, so the presence of the check is
+ * as much a part of the semantics as the xor itself. */
+test "SSE 的 xorps/xorpd 是整 128 位异或，内存形式查 16 字节对齐" {
+    /* 66 0f 57 c1 = xorpd %xmm1,%xmm0 */
+    u8 d[4] = {0x66, 0x0f, 0x57, 0xc1};
+    u8[:] dv = {d, 4};
+    int rc = sse_case(dv, "= xor i128 %t", "i32 5, i64 1", "= load i128, ptr %t", 10);
+    if (rc != 0)
+        return err(rc, "xorpd 的寄存器形式必须是一条整 128 位异或");
+    rc = sse_absent(dv, "x64trap", 15);
+    if (rc != 0)
+        return err(rc, "xorpd 的寄存器形式不能有对齐陷阱");
+    /* 0f 57 c1 = xorps %xmm1,%xmm0: same operation, no 0x66. */
+    u8 s[3] = {0x0f, 0x57, 0xc1};
+    u8[:] sv = {s, 3};
+    rc = sse_case(sv, "= xor i128 %t", "i32 5, i64 1", "i32 5, i64 0", 20);
+    if (rc != 0)
+        return err(rc, "xorps 与 xorpd 共用同一份整 128 位异或下降");
+    /* 66 0f 57 00 = xorpd (%rax),%xmm0: 16 字节内存源 + 对齐检查。 */
+    u8 m[4] = {0x66, 0x0f, 0x57, 0x00};
+    u8[:] mv = {m, 4};
+    rc = sse_case(mv, "= and i64 %t", ", 15", "i64 6)", 30);
+    if (rc != 0)
+        return err(rc, "xorpd 的内存形式必须先查 16 字节对齐（reason 6）");
+    rc = sse_case(mv, "= call ptr @x64_addr(i64 %t", "load volatile i128, ptr %t", "= xor i128 %t", 40);
+    if (rc != 0)
+        return err(rc, "xorpd 的内存源必须是一次 16 字节 volatile 读，再整 128 位异或");
+    /* 0f 57 00 = xorps (%rax),%xmm0: the same aligned memory rule. */
+    u8 u[3] = {0x0f, 0x57, 0x00};
+    u8[:] uv = {u, 3};
+    rc = sse_case(uv, "= and i64 %t", ", 15", "i64 6)", 50);
+    if (rc != 0)
+        return err(rc, "xorps 的内存形式同样要求 16 字节对齐");
+    return 0;
+}
+
+/* andps/andpd: a full 128-bit AND -- both operands are i128, so the upper
+ * lanes are part of the result rather than "preserved" -- and the memory form
+ * is the aligned m128 one. The alignment trap (reason 6) is what hardware
+ * raises for a misaligned ANDPD/ANDPS operand, so its presence is part of the
+ * semantics, exactly as for the xorps/xorpd pair above. */
+test "SSE 的 andps/andpd 是整 128 位与，内存形式查 16 字节对齐" {
+    /* 66 0f 54 c1 = andpd %xmm1,%xmm0 */
+    u8 d[4] = {0x66, 0x0f, 0x54, 0xc1};
+    u8[:] dv = {d, 4};
+    int rc = sse_case(dv, "= and i128 %t", "i32 5, i64 1", "= load i128, ptr %t", 10);
+    if (rc != 0)
+        return err(rc, "andpd 的寄存器形式必须是一条整 128 位与");
+    rc = sse_absent(dv, "x64trap", 15);
+    if (rc != 0)
+        return err(rc, "andpd 的寄存器形式不能有对齐陷阱");
+    /* 0f 54 c1 = andps %xmm1,%xmm0: same operation, no 0x66. */
+    u8 s[3] = {0x0f, 0x54, 0xc1};
+    u8[:] sv = {s, 3};
+    rc = sse_case(sv, "= and i128 %t", "i32 5, i64 1", "i32 5, i64 0", 20);
+    if (rc != 0)
+        return err(rc, "andps 与 andpd 共用同一份整 128 位与下降");
+    /* 66 0f 54 00 = andpd (%rax),%xmm0: 16 字节内存源 + 对齐检查。 */
+    u8 m[4] = {0x66, 0x0f, 0x54, 0x00};
+    u8[:] mv = {m, 4};
+    rc = sse_case(mv, "= and i64 %t", ", 15", "i64 6)", 30);
+    if (rc != 0)
+        return err(rc, "andpd 的内存形式必须先查 16 字节对齐（reason 6）");
+    rc = sse_case(mv, "= call ptr @x64_addr(i64 %t", "load volatile i128, ptr %t",
+                  "= and i128 %t", 40);
+    if (rc != 0)
+        return err(rc, "andpd 的内存源必须是 16 字节 volatile 读，再整 128 位与");
+    /* 0f 54 00 = andps (%rax),%xmm0: the same aligned memory rule. */
+    u8 u[3] = {0x0f, 0x54, 0x00};
+    u8[:] uv = {u, 3};
+    rc = sse_case(uv, "= and i64 %t", ", 15", "i64 6)", 50);
+    if (rc != 0)
+        return err(rc, "andps 的内存形式同样要求 16 字节对齐");
+    return 0;
+}
+
+test "SSE 的逐字节/逐双字算术、比较与 min/max 用对应宽度的向量" {
+    u8 a[4] = {0x66, 0x0f, 0xfc, 0xc1};         /* paddb %xmm1,%xmm0 */
+    u8[:] av = {a, 4};
+    int rc = sse_case(av, "= add <16 x i8> %t", "<16 x i8> %t", "= bitcast <16 x i8>", 10);
+    if (rc != 0)
+        return err(rc, "paddb 是 16 个字节的加法，不是 64 位整数加法");
+    u8 c[4] = {0x66, 0x0f, 0x74, 0xc1};         /* pcmpeqb %xmm1,%xmm0 */
+    u8[:] cv = {c, 4};
+    rc = sse_case(cv, "= icmp eq <16 x i8> %t", "= sext <16 x i1> %t", "= bitcast <16 x i8>", 20);
+    if (rc != 0)
+        return err(rc, "pcmpeqb 的掩码是逐字节的 0xff，不是 0/1");
+    u8 m[5] = {0x66, 0x0f, 0x38, 0x3b, 0xc1};   /* pminud %xmm1,%xmm0 */
+    u8[:] mv = {m, 5};
+    rc = sse_case(mv, "= icmp ult <4 x i32> %t", "= select <4 x i1> %t", "= bitcast <4 x i32>", 30);
+    if (rc != 0)
+        return err(rc, "pminud 是无符号逐双字比较再 select");
+    return 0;
+}
+
+test "SSE 的 punpck 与 pshufd/shufpd 用常量 shufflevector 掩码" {
+    u8 p[4] = {0x66, 0x0f, 0x6c, 0xc1};         /* punpcklqdq %xmm1,%xmm0 */
+    u8[:] pv = {p, 4};
+    int rc = sse_case(pv, "= shufflevector <2 x i64> %t", "<2 x i32> <i32 0, i32 2>", "= bitcast <2 x i64>", 10);
+    if (rc != 0)
+        return err(rc, "punpcklqdq 是两路低 64 位的交错");
+    u8 d[5] = {0x66, 0x0f, 0x70, 0xc1, 0x1b};   /* pshufd $0x1b,%xmm1,%xmm0 */
+    u8[:] dv = {d, 5};
+    rc = sse_case(dv, "<i32 3, i32 2, i32 1, i32 0>", "zeroinitializer", "= shufflevector <4 x i32> %t", 20);
+    if (rc != 0)
+        return err(rc, "pshufd 的四个车道都来自立即数");
+    u8 f[5] = {0x66, 0x0f, 0xc6, 0xc1, 0x03};   /* shufpd $0x3,%xmm1,%xmm0 */
+    u8[:] fv = {f, 5};
+    rc = sse_case(fv, "= shufflevector <2 x i64> %t", "<2 x i32> <i32 1, i32 3>", "= bitcast <2 x i64>", 30);
+    if (rc != 0)
+        return err(rc, "shufpd 的第二个源从车道 2 起选");
+    return 0;
+}
+
+test "SSE 的 pslldq/psrldq 是整寄存器位移动，计数越界得零" {
+    u8 l[5] = {0x66, 0x0f, 0x73, 0xf8, 0x0f};   /* pslldq $0xf,%xmm0 */
+    u8[:] lv = {l, 5};
+    int rc = sse_case(lv, "= shl i128 %t", ", 120", "store i128 %t", 10);
+    if (rc != 0)
+        return err(rc, "pslldq $0xf 左移 120 位");
+    u8 r[5] = {0x66, 0x0f, 0x73, 0xd8, 0x08};   /* psrldq $0x8,%xmm0 */
+    u8[:] rv = {r, 5};
+    rc = sse_case(rv, "= lshr i128 %t", ", 64", "store i128 %t", 20);
+    if (rc != 0)
+        return err(rc, "psrldq $0x8 右移 64 位");
+    u8 z[5] = {0x66, 0x0f, 0x73, 0xf8, 0x10};   /* pslldq $0x10,%xmm0 */
+    u8[:] zv = {z, 5};
+    rc = sse_case(zv, "= add i128 0, 0", "store i128 %t", "i32 5, i64 0", 30);
+    if (rc != 0)
+        return err(rc, "pslldq $16 把全部位挤出，结果是常量零");
+    return 0;
+}
+
+test "SSE 的 pshufb 逐字节按掩码查表，pmovmskb 取每字节的符号位" {
+    u8 s[5] = {0x66, 0x0f, 0x38, 0x00, 0xc1};   /* pshufb %xmm1,%xmm0 */
+    u8[:] sv = {s, 5};
+    int rc = sse_case(sv, "= extractelement <16 x i8> %t", "= select i1 %t", "= insertelement <16 x i8> ", 10);
+    if (rc != 0)
+        return err(rc, "pshufb 的动态掩码是 16 次查表，不是常量 shuffle");
+    u8 k[4] = {0x66, 0x0f, 0xd7, 0xc0};         /* pmovmskb %xmm0,%eax */
+    u8[:] kv = {k, 4};
+    rc = sse_case(kv, "= icmp slt <16 x i8> %t", "= bitcast <16 x i1> %t", "= zext i16 %t", 20);
+    if (rc != 0)
+        return err(rc, "pmovmskb 收集 16 个符号位成一个 16 位掩码");
+    return 0;
+}
+
+test "SSE 的标量算术是真浮点指令，不落回整数" {
+    u8 d[4] = {0xf2, 0x0f, 0x58, 0xc1};         /* addsd %xmm1,%xmm0 */
+    u8[:] dv = {d, 4};
+    int rc = sse_case(dv, "= fadd double %t", "= extractelement <2 x double> %t", "= insertelement <2 x double> %t", 10);
+    if (rc != 0)
+        return err(rc, "addsd 必须是 double 的 fadd，且只动车道 0");
+    u8 m[4] = {0xf3, 0x0f, 0x59, 0xc1};         /* mulss %xmm1,%xmm0 */
+    u8[:] mv = {m, 4};
+    rc = sse_case(mv, "= fmul float %t", "= extractelement <4 x float> %t", "= insertelement <4 x float> %t", 20);
+    if (rc != 0)
+        return err(rc, "mulss 必须是 float 的 fmul");
+    rc = sse_absent(dv, "fadd i64", 30);
+    if (rc != 0)
+        return err(rc, "浮点加法不能降成整数加法");
+    u8 v[4] = {0xf2, 0x0f, 0x5e, 0xc1};         /* divsd %xmm1,%xmm0 */
+    u8[:] vv = {v, 4};
+    rc = sse_case(vv, "= fdiv double %t", "= extractelement <2 x double> %t", "= insertelement <2 x double> %t", 40);
+    if (rc != 0)
+        return err(rc, "divsd 必须是 double 的 fdiv");
+    return 0;
+}
+
+test "SSE 的标量搬移：内存形式清高半，寄存器形式保留目标其余位" {
+    u8 m[4] = {0xf3, 0x0f, 0x10, 0x00};         /* movss (%rax),%xmm0 */
+    u8[:] mv = {m, 4};
+    int rc = sse_case(mv, "= load volatile i32", "= zext i64 %t", "to i128", 10);
+    if (rc != 0)
+        return err(rc, "movss 的内存形式清零目标的高 96 位");
+    u8 r[4] = {0xf3, 0x0f, 0x10, 0xc1};         /* movss %xmm1,%xmm0 */
+    u8[:] rv = {r, 4};
+    rc = sse_case(rv, "= insertelement <4 x i32> %t", "i32 5, i64 0", "= load i128, ptr %t", 20);
+    if (rc != 0)
+        return err(rc, "movss 的寄存器形式只写车道 0，其余位保留");
+    u8 h[3] = {0x0f, 0x16, 0x00};               /* movhps (%rax),%xmm0 */
+    u8[:] hv = {h, 3};
+    rc = sse_case(hv, "= insertelement <2 x i64> %t", "load volatile i64", "i32 1", 30);
+    if (rc != 0)
+        return err(rc, "movhps 写高 64 位，低 64 位保留");
+    return 0;
+}
+
+test "SSE 的转换是 sitofp/fpext/fptrunc，且宽度按编码取" {
+    u8 l[4] = {0xf2, 0x0f, 0x2a, 0xc0};         /* cvtsi2sd %eax,%xmm0 */
+    u8[:] lv = {l, 4};
+    int rc = sse_case(lv, "= sitofp i32 %t", "= insertelement <2 x double> %t", "to double", 10);
+    if (rc != 0)
+        return err(rc, "cvtsi2sd 的 32 位形式读 i32");
+    u8 w[5] = {0xf2, 0x48, 0x0f, 0x2a, 0xc0};   /* cvtsi2sd %rax,%xmm0 */
+    u8[:] wv = {w, 5};
+    rc = sse_case(wv, "= sitofp i64 %t", "= insertelement <2 x double> %t", "to double", 20);
+    if (rc != 0)
+        return err(rc, "REX.W 的 cvtsi2sd 读 i64");
+    u8 e[4] = {0xf3, 0x0f, 0x5a, 0xc1};         /* cvtss2sd %xmm1,%xmm0 */
+    u8[:] ev = {e, 4};
+    rc = sse_case(ev, "= fpext float %t", "= extractelement <4 x float> %t", "to double", 30);
+    if (rc != 0)
+        return err(rc, "cvtss2sd 是 fpext");
+    u8 t[4] = {0xf2, 0x0f, 0x5a, 0xc1};         /* cvtsd2ss %xmm1,%xmm0 */
+    u8[:] tv = {t, 4};
+    rc = sse_case(tv, "= fptrunc double %t", "= extractelement <2 x double> %t", "to float", 40);
+    if (rc != 0)
+        return err(rc, "cvtsd2ss 是 fptrunc");
+    return 0;
+}
+
+test "SSE 的 cvtt* 先做范围检查再 fptosi，越界与 NaN 得整数不定值" {
+    u8 a[4] = {0xf2, 0x0f, 0x2c, 0xc1};         /* cvttsd2si %xmm1,%eax */
+    u8[:] av = {a, 4};
+    int rc = sse_case(av, "= fcmp oge double %t", "= fptosi double %t", "i32 -2147483648", 10);
+    if (rc != 0)
+        return err(rc, "32 位的 cvttsd2si 用 2^31 边界并给 0x80000000");
+    u8 q[5] = {0xf2, 0x48, 0x0f, 0x2c, 0xc1};   /* cvttsd2si %xmm1,%rax */
+    u8[:] qv = {q, 5};
+    rc = sse_case(qv, "-9223372036854775808.0", "9223372036854775808.0", "= fptosi double %t", 20);
+    if (rc != 0)
+        return err(rc, "64 位形式的边界是 ±2^63");
+    return 0;
+}
+
+test "SSE 的比较只提交 ZF/PF/CF，无序时三者全置" {
+    u8 d[4] = {0x66, 0x0f, 0x2e, 0xc1};         /* ucomisd %xmm1,%xmm0 */
+    u8[:] dv = {d, 4};
+    int rc = sse_case(dv, "= fcmp uno double %t", "= fcmp oeq double %t", "= fcmp olt double %t", 10);
+    if (rc != 0)
+        return err(rc, "ucomisd 必须同时算 uno/oeq/olt 三个谓词");
+    u8 s[4] = {0x0f, 0x2f, 0xc1};               /* comiss %xmm1,%xmm0 */
+    u8[:] sv = {s, 3};
+    rc = sse_case(sv, "= fcmp uno float %t", "= fcmp oeq float %t", "store i64", 20);
+    if (rc != 0)
+        return err(rc, "comiss 走同一张标志表，宽度是 float");
+    return 0;
+}
+
+test "SSE 的 prefetch 不发射任何指令" {
+    u8 p[3] = {0x0f, 0x18, 0x08};               /* prefetcht0 (%rax) */
+    u8[:] pv = {p, 3};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(pv, &ins, &l, &b, 16384) != 0)
+        return err(1, "0f 18 08 必须解码");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(2, "prefetch 必须能降低");
+    };
+    bool empty = b.p[0] == 0;
+    x64.ir.release(&b);
+    if (!empty)
+        return err(3, "prefetch 是提示，既不访存也不发射指令");
+}
+
+
+test "SSE 的 movmskps/movmskpd 取每个浮点车道的符号位并零扩展" {
+    /* 0f 50 c0 = movmskps %xmm0,%eax: four sign-bit compares (not float
+     * compares), packed to i4, zero-extended, and the 32-bit register write
+     * masks the value to 0xffffffff. */
+    u8 ps[3] = {0x0f, 0x50, 0xc0};
+    u8[:] psv = {ps, 3};
+    int rc = sse_case(psv, "= icmp slt <4 x i32> %t", "= bitcast <4 x i1> %t",
+                      "= zext i4 %t", 10);
+    if (rc != 0)
+        return err(rc, "movmskps 必须比较 4 个 float 车道的符号位并打包成 i4");
+    rc = sse_absent(psv, "fcmp", 20);
+    if (rc != 0)
+        return err(rc, "movmskps 是位提取，不是浮点比较");
+    rc = sse_case(psv, ", 4294967295", "store i64 %t", "i32 0, i32 0, i64 0", 30);
+    if (rc != 0)
+        return err(rc, "movmskps 的 32 位目的必须按 32 位写清零高半");
+    /* 66 0f 50 c0 = movmskpd %xmm0,%eax: two double lanes instead. */
+    u8 pd[4] = {0x66, 0x0f, 0x50, 0xc0};
+    u8[:] pdv = {pd, 4};
+    rc = sse_case(pdv, "= icmp slt <2 x i64> %t", "= bitcast <2 x i1> %t",
+                  "= zext i2 %t", 40);
+    if (rc != 0)
+        return err(rc, "movmskpd 必须比较 2 个 double 车道的符号位并打包成 i2");
+    /* 48 0f 50 c0 = movmskps %xmm0,%rax: REX.W names a 64-bit destination,
+     * so the result is stored without the 32-bit mask. */
+    u8 q[4] = {0x48, 0x0f, 0x50, 0xc0};
+    u8[:] qv = {q, 4};
+    rc = sse_case(qv, "= zext i4 %t", "store i64", "i32 0, i32 0", 50);
+    if (rc != 0)
+        return err(rc, "48 0f 50 必须写 64 位 GPR");
+    rc = sse_absent(qv, "= and i64 %t, 4294967295", 60);
+    if (rc != 0)
+        return err(rc, "REX.W 目的寄存器是 64 位写，不能再做 32 位掩码");
+    /* REX.R destination (44 0f 50 c3 -> r8d) is still a GPR write. */
+    u8 r[4] = {0x44, 0x0f, 0x50, 0xc3};
+    u8[:] rv = {r, 4};
+    rc = sse_case(rv, "= icmp slt <4 x i32> %t", "= zext i4 %t", "i32 0, i32 0, i64 8", 70);
+    if (rc != 0)
+        return err(rc, "REX.R 目的必须写到 r8 的槽");
+    return 0;
+}

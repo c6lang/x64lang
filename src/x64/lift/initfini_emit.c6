@@ -1,0 +1,260 @@
+/* src/x64/lift/initfini_emit.c6 -- part of x64.lift: init/fini, was src/x64/lift.c6:3008-3217. */
+module x64.lift;
+
+/* ---- init/fini ----------------------------------------------------------- */
+
+/* The floating-point state a fresh process starts with, which
+ * `zeroinitializer` cannot express: the x87 words FNINIT leaves behind and the
+ * MXCSR reset value.
+ *
+ *   x87: the control word 0x037f (every exception masked, extended precision,
+ *   round to nearest), the tag word 0xffff (all eight registers empty) and the
+ *   status word 0x0000 (TOP = 0, no exception flags). The eight data registers
+ *   stay zero: hardware leaves them undefined, and zero is the one answer that
+ *   keeps the lift deterministic -- a guest must execute an `fld` before a
+ *   read them anyway, and the tag word says they are empty until it does.
+ *
+ *   MXCSR: 0x1f80 (every exception masked, round to nearest, FTZ and DAZ
+ *   off). Zero would be a different, wrong control word: it would unmask all
+ *   six SSE exceptions, and no SSE instruction in this model looks at the
+ *   masks, so the guest's save/restore pair must carry the architectural
+ *   value from the start rather than a fabricated one.
+ *
+ * Both are per-context: they write through %st, so a second @_start gets its
+ * own words instead of sharing a module global. */
+static void!error lf_emit_fp_reset(Lifter *l)
+{
+    u32 cw = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(cw)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, f" i32 0, i32 {(int)X87_CW_MEMBER}");
+    try x64.machine.line(l, f"  store i64 {ir.ref_u64((u64)X87_CW_RESET)}, ptr {ir.ref_tmp(cw)}");
+    u32 tw = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(tw)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, f" i32 0, i32 {(int)X87_TW_MEMBER}");
+    try x64.machine.line(l, f"  store i64 {ir.ref_u64((u64)X87_TW_RESET)}, ptr {ir.ref_tmp(tw)}");
+    u32 mx = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(mx)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, f" i32 0, i32 {(int)MXCSR_MEMBER}");
+    try x64.machine.line(l, f"  store i64 {ir.ref_u64((u64)MXCSR_RESET)}, ptr {ir.ref_tmp(mx)}");
+    return 0;
+}
+
+static void!error lf_emit_state_init(Lifter *l)
+{
+    try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
+    try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
+    try lf_emit_fp_reset(l);
+    u32 sp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 0, i64 4");
+    /* @_start publishes the initial rsp it got from @x64_init_stack in
+     * @x64_boot_rsp around @x64_init_program. Constructors must run below that
+     * block, never at the stack top: a push at the top would overwrite argv[0]
+     * and the auxv vector before the guest's own _start ever reads them. When
+     * the global is zero (M1/M2, and dlopen-time constructors after startup)
+     * the historical top constant is the answer. */
+    u64 sp0 = x64.machine.stack_base() + (u64)STACK_SIZE;
+    u32 boot = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(boot)} = load i64, ptr @x64_boot_rsp");
+    u32 use_boot = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(use_boot)} = icmp ne i64 {ir.ref_tmp(boot)}, 0");
+    u32 spv = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(spv)} = select i1 {ir.ref_tmp(use_boot)}, i64 ");
+    try x64.machine.line(l, f"{ir.ref_tmp(boot)}, i64 {ir.ref_u64(sp0)}");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(spv)}, ptr {ir.ref_tmp(sp)}");
+    u32 fl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fl)} = getelementptr %x64.state, ptr %st,");
+    try x64.machine.line(l, " i32 0, i32 2");
+    try x64.machine.line(l, f"  store i64 514, ptr {ir.ref_tmp(fl)}");
+    return 0;
+}
+
+static void!error lf_emit_call_func(Prog *p, Lifter *l, u32 mod, u64 addr)
+{
+    Func *f = lf_func_in(p, mod, addr);
+    if (f == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "internal: 0x%016llx is not a lifted function", addr);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    /* A --lift-all skip has no emitted body, so a direct call to it would name
+     * a function that does not exist. Dispatch the address instead: the
+     * dispatcher has no case for a skipped function and raises the honest
+     * reason-4 trap, which is exactly what running that constructor means in
+     * this model. */
+    if (f->skip) {
+        try x64.machine.emit_call_push(l, x64.machine.runtime_return_addr());
+        try ir.put(l->out, f"  call void @__x64_call(i64 {ir.ref_u64(addr)},");
+        try x64.machine.line(l, " ptr %st)");
+        return 0;
+    }
+    char name[MAX_NAME] = {0};
+    x64.machine.func_ir_name(name, MAX_NAME, mod, p->nmod, addr, f->name);
+    /* The runtime, not guest code, enters a constructor, but the SysV entry
+     * state is the same: the call-shaped frame (%rsp % 16 == 8 with a return
+     * address at [%rsp]) is what its compiler-generated prologue expects. The
+     * synthetic address is a real dispatcher case in the rt window and the
+     * callee's own `ret` consumes it. */
+    try x64.machine.emit_call_push(l, x64.machine.runtime_return_addr());
+    try x64.machine.emit_set_rip(l, addr);
+    try ir.put(l->out, "  call void @");
+    try ir.put(l->out, name);
+    try x64.machine.line(l, "(ptr %st)");
+    return 0;
+}
+
+static u32 lf_init_cases(Prog *p)
+{
+    u32 n = 0;
+    u32 i = 0;
+    while (i < p->nmod) {
+        if (p->mods[i].init_target != 0 || p->mods[i].ninit != 0)
+            n++;
+        i++;
+    }
+    return n;
+}
+
+static u32 lf_fini_cases(Prog *p)
+{
+    u32 n = 0;
+    u32 i = 0;
+    while (i < p->nmod) {
+        if (p->mods[i].fini_target != 0 || p->mods[i].nfini != 0)
+            n++;
+        i++;
+    }
+    return n;
+}
+
+static void!error lf_emit_init_module(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; run one module's constructors: DT_INIT, then init_array.");
+    try x64.machine.line(l, "define void @x64_init_module(i64 %mod) {");
+    try x64.machine.line(l, "entry:");
+    try lf_emit_state_init(l);
+    u32 n = lf_init_cases(p);
+    if (n == 0) {
+        try x64.machine.line(l, "  br label %done");
+    } else {
+        try x64.machine.line(l, "  switch i64 %mod, label %done [");
+        u32 i = 0;
+        while (i < p->nmod) {
+            if (p->mods[i].init_target != 0 || p->mods[i].ninit != 0)
+                try x64.machine.line(l, f"    i64 {ir.ref_u64((u64)i)}, label %init{i}");
+            i++;
+        }
+        try x64.machine.line(l, "  ]");
+        i = 0;
+        while (i < p->nmod) {
+            LiftMod *m = &p->mods[i];
+            if (m->init_target != 0 || m->ninit != 0) {
+                try x64.machine.line(l, f"init{i}:");
+                if (m->init_target != 0)
+                    try lf_emit_call_func(p, l, i, m->init_target);
+                u32 k = 0;
+                while (k < m->ninit) {
+                    try lf_emit_call_func(p, l, i, m->init_array[k]);
+                    k++;
+                }
+                try x64.machine.line(l, "  br label %done");
+            }
+            i++;
+        }
+    }
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_fini_module(Prog *p)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; run one module's destructors: fini_array reversed, then DT_FINI.");
+    try x64.machine.line(l, "define void @x64_fini_module(i64 %mod) {");
+    try x64.machine.line(l, "entry:");
+    try lf_emit_state_init(l);
+    u32 n = lf_fini_cases(p);
+    if (n == 0) {
+        try x64.machine.line(l, "  br label %done");
+    } else {
+        try x64.machine.line(l, "  switch i64 %mod, label %done [");
+        u32 i = 0;
+        while (i < p->nmod) {
+            if (p->mods[i].fini_target != 0 || p->mods[i].nfini != 0)
+                try x64.machine.line(l, f"    i64 {ir.ref_u64((u64)i)}, label %fini{i}");
+            i++;
+        }
+        try x64.machine.line(l, "  ]");
+        i = 0;
+        while (i < p->nmod) {
+            LiftMod *m = &p->mods[i];
+            if (m->fini_target != 0 || m->nfini != 0) {
+                try x64.machine.line(l, f"fini{i}:");
+                u32 k = m->nfini;
+                while (k > 0) {
+                    k--;
+                    try lf_emit_call_func(p, l, i, m->fini_array[k]);
+                }
+                if (m->fini_target != 0)
+                    try lf_emit_call_func(p, l, i, m->fini_target);
+                try x64.machine.line(l, "  br label %done");
+            }
+            i++;
+        }
+    }
+    try x64.machine.line(l, "done:");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+static void!error lf_emit_init_program(Prog *p, bool fini)
+{
+    Lifter *l = p->l;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    if (fini) {
+        try x64.machine.line(l, "; walk module init order backwards over active modules.");
+        try x64.machine.line(l, "define void @x64_fini_program() {");
+    } else {
+        try x64.machine.line(l, "; walk module init order (dependencies first).");
+        try x64.machine.line(l, "define void @x64_init_program() {");
+    }
+    try x64.machine.line(l, "entry:");
+    u32 order[MODULE_MAX] = {0};
+    u32 n = 0;
+    try x64.link.link_init_order(p->lk, order, (u32)MODULE_MAX, &n);
+    const char *callee = fini ? "x64_fini_module" : "x64_init_module";
+    if (fini) {
+        u32 k = n;
+        while (k > 0) {
+            k--;
+            u32 mid = order[k];
+            if (mid < p->nmod && p->mods[mid].mod->active) {
+                try ir.put(l->out, f"  call void @{callee}(i64 ");
+                try x64.machine.line(l, f"{ir.ref_u64((u64)mid)})");
+            }
+        }
+    } else {
+        u32 k = 0;
+        while (k < n) {
+            u32 mid = order[k];
+            if (mid < p->nmod && p->mods[mid].mod->active) {
+                try ir.put(l->out, f"  call void @{callee}(i64 ");
+                try x64.machine.line(l, f"{ir.ref_u64((u64)mid)})");
+            }
+            k++;
+        }
+    }
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
