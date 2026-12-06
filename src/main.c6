@@ -1420,8 +1420,13 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     if (plan.nfunc == 0)
         return fail_input(c->input, "cannot emit wasm directly",
                           "the program has no functions");
-    /* The plan crosses into x64.wasm.module as two plain arrays: no lifter type
-     * is visible on the other side of the backend boundary. */
+    /* The plan crosses into x64.wasm.module as plain arrays: no lifter type is
+     * visible on the other side of the backend boundary. The block table rides
+     * along because the direct backend needs the lifter's own answer to "which
+     * leader can a run-time transfer name from outside its function"
+     * (PlanBlock.named) instead of a second opinion: those are the addresses a
+     * longjmp, a stored return address or a switch-table word can reach, and the
+     * only ones a body with a single wasm entry has to be able to resume at. */
     WFunc *fns = calloc((usize)plan.nfunc, sizeof(WFunc));
     if (fns == 0)
         return cli_error("out of memory for the function plan");
@@ -1433,6 +1438,20 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         fns[i].skip = plan.funcs[i].skip ? 1u : 0u;
         i++;
     }
+    WBlk *blks = 0;
+    if (plan.nblocks != 0) {
+        blks = calloc((usize)plan.nblocks, sizeof(WBlk));
+        if (blks == 0)
+            return cli_error("out of memory for the block plan");
+        i = 0;
+        while (i < plan.nblocks) {
+            blks[i].addr = plan.blocks[i].addr;
+            blks[i].fn_addr = plan.blocks[i].fn_addr;
+            blks[i].named = plan.blocks[i].named ? 1u : 0u;
+            i++;
+        }
+    }
+    defer free(blks);
     WDirectStats st = {0};
     WBytes wasm = {0};
     /* --soft-mmu: the window table, resolved here because this is the only
@@ -1454,12 +1473,12 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
          * from the real lowering and not from a separate checker. */
         WImage img = {0};
         img.e = e;
-        wm_build_program(&img, fns, plan.nfunc, plan.nblocks,
+        wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks,
                          plan.entry, soft, 1, &st, &wasm) catch ex {
             return fail_input(c->input, "cannot survey the program", ex.msg);
         };
     } else {
-        wm_build(e, fns, plan.nfunc, plan.nblocks, plan.entry, soft, &st,
+        wm_build(e, fns, plan.nfunc, blks, plan.nblocks, plan.entry, soft, &st,
                  &wasm) catch ex {
             /* An instruction the direct backend cannot encode is the expected
              * failure mode of the default path, and it has its own one-line

@@ -211,6 +211,18 @@ struct WFunc {
     u32 skip;
 };
 
+/* One of the lifter's block-level entries (PlanBlock), as the builder consumes
+ * it: a basic-block leader, the lifted function that owns it, and whether a
+ * run-time transfer can name it from outside that function (`named`: a longjmp
+ * continuation, an absolute pointer word, a rel32 switch-table entry). The IR
+ * chain dispatches to every leader; the direct backend only has to carry the
+ * named ones, because a body's own direct branches already reach the rest. */
+struct WBlk {
+    u64 addr;
+    u64 fn_addr;
+    u32 named;
+};
+
 struct WDirectStats {
     u32 funcs;          /* wasm functions in the module (guest + helpers + start) */
     u32 blocks;         /* guest basic blocks lowered */
@@ -260,6 +272,21 @@ struct WFnState {
     u8 shape;       /* 0 = structured, 1 = dispatcher */
     u32 idx;        /* wasm function index */
     u32 nblocks;
+    /* Interior re-entry (wm_emit_fn): the block leaders the lifter marked
+     * `named` that this function owns -- a longjmp continuation, a data word, a
+     * rel32 table entry. They are the addresses a run-time transfer can name
+     * from outside this body, so they are the ones the body has to be able to
+     * resume at; every other leader is reached by a direct branch the block
+     * model already emits. Empty for almost every function, which is what keeps
+     * the cheap entry-at-the-start shape (and the direct call) for the rest. */
+    u64 *resume;
+    u32 nresume;
+    u32 capresume;
+    /* The funcref slot of this body: index into WLower.fns, i.e. the value
+     * __w_slot answers for this function's entry, which is what __w_resume has
+     * to return for one of its interior blocks. Not the wasm function index
+     * (that one is offset by the imports). */
+    u32 tab_slot;
     Insn *insn;     /* decoded once per pass, freed after the function */
     u32 ninsn;
 };
@@ -1095,10 +1122,31 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
  * function runs inside `new WebAssembly.Instance`, before the host can reach
  * `instance.exports.memory`, and the guest's own stores (the call-boundary state
  * spill alone) make writing out of the initial data image wrong. */
-static void!error wm_body_wrapper(WModule *m, u32 fn, u32 entry_fn, u64 entry_end)
+static void!error wm_body_wrapper(WModule *m, WLower *l, u32 fn, u32 entry_fn,
+                                  u64 entry_end)
 {
     try w_begin_body(m, fn, 0, 0);
     try w_op_call(m, entry_fn);
+    if (l->reentry != 0) {
+        /* The process entry is the root of the wasm frame chain, so a resume
+         * address no frame claimed is an address that is in no live frame at
+         * all -- a longjmp to a function that already returned, which native
+         * would follow into whatever the stack happens to hold. That is the
+         * reason-4 trap, with the published address as `where`, exactly as
+         * wl_dispatch_miss reports a target no lifted block starts at. */
+        try w_op_global_get(m, (u32)WG_PENDING);
+        try w_op(m, WOP_I64_EQZ);
+        try w_op(m, WOP_I32_EQZ);
+        try w_op_if(m, (u8)WT_VOID);
+        /* wl_trap takes the address from WL_RIP, which this body does not have:
+         * the trap import is called directly with the published address. */
+        try w_op_global_get(m, (u32)WG_PENDING);
+        try w_op_i64_const(m, (i64)WT_BAD_TARGET);
+        try w_op_call(m, l->trap_import);
+        l->traps++;
+        try w_op_unreachable(m);
+        try w_op_end(m);
+    }
     try w_op_i64_const(m, (i64)entry_end);
     try w_op_i64_const(m, (i64)WT_OFF_END);
     try w_op_call(m, (u32)W_FN_TRAP);
@@ -1362,9 +1410,10 @@ static u32 wm_refuse_mnem(const char *msg)
  * message is the one that names the instruction and its address, so the caller
  * must not replace it with a generic line. */
 static int wm_try_body(WModule *m, WLower *l, WInsn *views, WBlocks *wb, u64 begin,
-                       u64 end, bool dispatch, char *msg, usize nmsg)
+                       u64 end, bool dispatch, bool reenter, struct WEntry *ent,
+                       u32 nent, char *msg, usize nmsg)
 {
-    wb_emit(m, l, views, wb, begin, end, dispatch) catch ex {
+    wb_emit(m, l, views, wb, begin, end, dispatch, reenter, ent, nent) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
@@ -1388,7 +1437,22 @@ static int wm_try_decode(WImage *img, WFnState *f, char *msg, usize nmsg)
  * structured body that turns out to need an edge the structured shape cannot
  * express is abandoned (w_abort_body) and re-emitted in the dispatcher shape.
  * The analysis and the emitter are therefore two independent checks of one
- * property, and a disagreement costs bytes, never correctness. */
+ * property, and a disagreement costs bytes, never correctness.
+ *
+ * Interior re-entry is the third reason to pick the dispatcher shape. A body
+ * with at least one *accepted* re-entry point has to be enterable at a block
+ * other than the first, and only the dispatcher shape carries a pc, so it is
+ * forced here -- exactly the shape the IR chain gives every lifted function, and
+ * only for the functions that need it. The accepted points are also appended to
+ * the module's __w_resume table, in the same breath as the block ids the body's
+ * prologue chain uses, so the resolver and the chain cannot disagree.
+ *
+ * A function that is the *process entry* is never re-enterable: its prologue
+ * (wl_prologue) establishes the host frame from scratch -- zeroed GPRs, rsp at
+ * the initial stack -- and a longjmp continuation inside it would be entered
+ * with that state instead of the one the guest restored. Such a point keeps the
+ * honest reason-4 trap, and the lifter's own answer (a continuation in _start)
+ * does not occur in any image this backend is verified against. */
 static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
                              WDirectStats *st)
 {
@@ -1396,10 +1460,50 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
     try wm_views(f, &views);
     defer free(views);
     WBlocks wb = {0};
-    try wb_analyse(views, f->ninsn, f->addr, f->addr + f->size, &wb);
+    /* The candidate list is the lifter's `named` leaders for this function; the
+     * block model answers, per candidate, which block id (if any) it gave that
+     * address. Both arrays are f-sized, so no per-function allocation. */
+    u32 *xid = 0;
+    if (f->nresume != 0) {
+        xid = calloc((usize)f->nresume, sizeof(u32));
+        if (xid == 0)
+            return err(OOM, "out of memory for the interior re-entry points");
+    }
+    defer free(xid);
+    try wb_analyse(views, f->ninsn, f->addr, f->addr + f->size, f->resume,
+                   f->nresume, xid, &wb);
     defer wb_free(&wb);
     f->nblocks = wb.n;
-    bool dispatch = wb.indirect || wb.irreducible;
+    u32 nent = 0;
+    struct WEntry *ent = 0;
+    if (f->nresume != 0) {
+        ent = calloc((usize)f->nresume, sizeof(struct WEntry));
+        if (ent == 0)
+            return err(OOM, "out of memory for the interior re-entry points");
+    }
+    defer free(ent);
+    u32 xi = 0;
+    while (xi < f->nresume) {
+        /* A candidate that is not an instruction boundary of this decode is not a
+         * block start, so it is left out of the module's table too: the runtime
+         * hit on it stays the reason-4 trap instead of a wrong entry at the
+         * function's start. */
+        if (xid[xi] != (u32)WBN_NONE && !is_entry) {
+            ent[nent].addr = f->resume[xi];
+            ent[nent].block = xid[xi];
+            nent++;
+        }
+        xi++;
+    }
+    bool reenter = nent != 0;
+    if (reenter) {
+        xi = 0;
+        while (xi < nent) {
+            wl_resume_add(l, ent[xi].addr, f->tab_slot);
+            xi++;
+        }
+    }
+    bool dispatch = wb.indirect || wb.irreducible || reenter;
     /* Analysis counters, not emission buckets: a function can be irreducible
      * and still be refused later, so these are reported separately from
      * structured/dispatcher. */
@@ -1419,7 +1523,7 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
         try wl_enter(m, l, f->addr);
     char bmsg[192] = {0};
     int rc = wm_try_body(m, l, views, &wb, f->addr, f->addr + f->size, dispatch,
-                         bmsg, sizeof(bmsg));
+                         reenter, ent, nent, bmsg, sizeof(bmsg));
     if (rc != 0) {
         if (dispatch || rc != (int)UNRESOLVED)
             return err((u32)rc, bmsg[0] == 0 ? "the lowering refused a body" : bmsg);
@@ -1433,7 +1537,8 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
             try wl_prologue(m, l, f->addr);
         else
             try wl_enter(m, l, f->addr);
-        try wb_emit(m, l, views, &wb, f->addr, f->addr + f->size, 1);
+        try wb_emit(m, l, views, &wb, f->addr, f->addr + f->size, 1, reenter,
+                    ent, nent);
         dispatch = 1;
     }
     f->shape = dispatch ? 1 : 0;
@@ -1570,7 +1675,7 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
  * `unreachable` body instead of failing the build. The caller of a survey
  * throws the module away, so an incomplete body there is harmless. */
 int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
-                          u32 lifter_blocks, u64 entry, WSoft soft, bool survey,
+                          WBlk *blks, u32 nblks, u64 entry, WSoft soft, bool survey,
                           WDirectStats *st)
 {
     if (nfn == 0)
@@ -1593,7 +1698,59 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         i++;
     }
     st->nfn_total = nfn;
-    st->nblocks_lift = lifter_blocks;
+    st->nblocks_lift = nblks;
+    /* Interior re-entry points: the lifter's block records that a run-time
+     * transfer can name (`named`), grouped by the function that owns them. They
+     * are the only leaders a body cannot reach through its own branches, so they
+     * are the only ones this backend has to be able to enter mid-body; every
+     * other leader keeps the plain entry-at-the-start shape and the cheap direct
+     * call. A record whose owner is not an emitted function (a skip, or a
+     * fragment the plan left out) is dropped here: there is no body to resume
+     * in, and the runtime hit stays the honest reason-4 trap. */
+    u32 named_total = 0;
+    u32 bi = 0;
+    while (blks != 0 && bi < nblks) {
+        if (blks[bi].named != 0) {
+            u32 slot = wm_fn_slot(stt, nfn, blks[bi].fn_addr);
+            if (slot != (u32)WBN_NONE && blks[bi].addr != stt[slot].addr
+                    && blks[bi].addr > stt[slot].addr
+                    && blks[bi].addr - stt[slot].addr < stt[slot].size) {
+                stt[slot].capresume++;
+                named_total++;
+            }
+        }
+        bi++;
+    }
+    /* One flat pool for every function's candidate list, sliced by capacity:
+     * the addresses are set once and never grown, so there is one allocation and
+     * one cleanup for the whole program. */
+    u64 *respool = 0;
+    if (named_total != 0) {
+        respool = calloc((usize)named_total, sizeof(u64));
+        if (respool == 0)
+            return err(OOM, "out of memory for the interior re-entry points");
+    }
+    defer free(respool);
+    u32 roff = 0;
+    i = 0;
+    while (i < nfn) {
+        stt[i].resume = respool == 0 ? 0 : respool + roff;
+        roff += stt[i].capresume;
+        stt[i].nresume = 0;
+        i++;
+    }
+    bi = 0;
+    while (blks != 0 && bi < nblks) {
+        if (blks[bi].named != 0) {
+            u32 slot = wm_fn_slot(stt, nfn, blks[bi].fn_addr);
+            if (slot != (u32)WBN_NONE && blks[bi].addr != stt[slot].addr
+                    && blks[bi].addr > stt[slot].addr
+                    && blks[bi].addr - stt[slot].addr < stt[slot].size
+                    && stt[slot].nresume < stt[slot].capresume)
+                stt[slot].resume[stt[slot].nresume++] = blks[bi].addr;
+        }
+        bi++;
+    }
     g_unsupported = 0;
     wl_refusal_reset();
     st->coverage = wl_coverage();
@@ -1692,14 +1849,18 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     try w_memory(m, mem.pages, 0, 0);
     /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect, the
-     * direction flag, the MXCSR word, then (soft mode only) the one-entry
-     * window cache and the table address. MXCSR starts at the architectural
-     * reset value: all exceptions masked, round to nearest. */
+     * direction flag, the MXCSR word, the interior-block resume address, then
+     * (soft mode only) the one-entry window cache and the table address. MXCSR
+     * starts at the architectural reset value: all exceptions masked, round to
+     * nearest. The resume address starts at 0, which means "enter at the entry"
+     * and is what every transfer that is not an interior re-entry leaves
+     * behind. */
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0x1f80, 1);
+    try w_global_i64(m, (i64)0, 1);
     if (soft.on) {
         try w_global_i64(m, (i64)0, 1);
         try w_global_i64(m, (i64)0, 1);
@@ -1746,13 +1907,21 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
      * resolver (x64.wasm.lower's wl_emit_slot_helper). It is declared last --
      * after the wrapper and the x87 helpers -- so its index is beyond every
      * guest function and no existing index moves; the body is emitted last for
-     * the same reason (the code section follows declaration order). */
+     * the same reason (the code section follows declaration order).
+     *
+     * __w_resume(addr: i64) -> i32 is its interior-block companion
+     * (wl_emit_resume_helper), declared and emitted right after it: same type,
+     * same contract (a slot or the `nfn` sentinel), and the one difference is
+     * that a hit publishes the address in WG_PENDING for the owning body's
+     * prologue to consume. */
     u32 slot_fn = wrapper + 1 + (u32)XF_COUNT;
     {
         u8 slot_arg[1] = {WT_I64};
         u32 slot_ty = try w_type(m, slot_arg, 1, WT_I32);
         try w_func(m, slot_ty);
+        try w_func(m, slot_ty);
     }
+    u32 resume_fn = slot_fn + 1;
     WLower l = {0};
     wl_init(&l);
     l.syscall_import = (u32)W_FN_SYSCALL;
@@ -1778,6 +1947,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         if (stt[i].idx != 0) {
             tab[nt].addr = stt[i].addr;
             tab[nt].idx = stt[i].idx;
+            stt[i].tab_slot = nt;
             nt++;
         }
         i++;
@@ -1787,6 +1957,26 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.void_ty = void_ty;
     l.x87_fn = wrapper + 1;
     l.slot_helper = slot_fn;
+    l.resume_helper = resume_fn;
+    /* The module's interior re-entry table (__w_resume's answers). Sized from the
+     * named records, filled while the bodies are emitted -- only the block model
+     * knows which addresses it accepted -- and read by the helper's body, which
+     * is emitted after the last function. */
+    if (named_total != 0) {
+        l.res_addr = calloc((usize)named_total, sizeof(u64));
+        if (l.res_addr == 0)
+            return err(OOM, "out of memory for the interior re-entry table");
+        l.res_slot = calloc((usize)named_total, sizeof(u32));
+        if (l.res_slot == 0)
+            return err(OOM, "out of memory for the interior re-entry table");
+        l.capres = named_total;
+    }
+    /* The program-level switch for the post-call guard (blocks.c6): an image
+     * with no interior re-entry point can never publish one, so no call site is
+     * widened and every body keeps the shape it had before this feature. */
+    l.reentry = named_total == 0 ? 0u : 1u;
+    defer free(l.res_addr);
+    defer free(l.res_slot);
     try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
                                (u32)W_FN_XLATE);
     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
@@ -1874,7 +2064,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         f->ninsn = 0;
         i++;
     }
-    try wm_body_wrapper(m, wrapper, stt[entry_slot].idx,
+    try wm_body_wrapper(m, &l, wrapper, stt[entry_slot].idx,
                         stt[entry_slot].addr + (u64)stt[entry_slot].size);
     if (l.uses_x87) {
         try wl_x87_helpers(m, &l);
@@ -1890,6 +2080,8 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     try wl_emit_slot_helper(m, &l);
     try w_name_func(m, slot_fn, "__w_slot");
+    try wl_emit_resume_helper(m, &l);
+    try w_name_func(m, resume_fn, "__w_resume");
     if (l.uses_x87) {
         /* The x87 state's initial image: the architectural reset of the three
          * words (control 0x037f, status 0, every register empty) and zeros in
@@ -1916,14 +2108,14 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
 
 /* The program plus its artifact: build into a fresh module, finish it, and hand
  * the caller a buffer it owns. */
-int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, u32 lifter_blocks,
+int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks,
                            u64 entry, WSoft soft, bool survey, WDirectStats *st,
                            WBytes *out)
 {
     WModule m = {0};
     w_module_new(&m);
     defer w_module_free(&m);
-    try wm_program_into(&m, img, fns, nfn, lifter_blocks, entry, soft, survey, st);
+    try wm_program_into(&m, img, fns, nfn, blks, nblks, entry, soft, survey, st);
     if (survey)
         return 0;
     WBytes wasm = {0};
@@ -1944,14 +2136,14 @@ int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, u32 lifter_blocks,
 
 /* The ELF -> wasm entry point the CLI uses: one ET_EXEC image whose function
  * table the lifter already produced. */
-int!error wm_build(Elf *e, WFunc *fns, u32 nfn, u32 lifter_blocks, u64 entry,
+int!error wm_build(Elf *e, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks, u64 entry,
                    WSoft soft, WDirectStats *st, WBytes *out)
 {
     if (e->type != (u16)x64.elf.ET_EXEC)
         return err(SHAPE, "the direct backend lowers ET_EXEC images only");
     WImage img = {0};
     img.e = e;
-    return wm_build_program(&img, fns, nfn, lifter_blocks, entry, soft, 0, st, out);
+    return wm_build_program(&img, fns, nfn, blks, nblks, entry, soft, 0, st, out);
 }
 
 void wm_free(WBytes wasm)
@@ -1977,7 +2169,7 @@ static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
     f.size = code.len;
     WBytes out = {0};
     WSoft soft = {0};
-    wm_build_program(&img, &f, 1, lifter_blocks, entry, soft, 0, st, &out) catch ex {
+    wm_build_program(&img, &f, 1, 0, lifter_blocks, entry, soft, 0, st, &out) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
@@ -1998,7 +2190,7 @@ static int wm_t_build_soft(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
     f.addr = addr;
     f.size = code.len;
     WBytes out = {0};
-    wm_build_program(&img, &f, 1, lifter_blocks, entry, *soft, 0, st, &out) catch ex {
+    wm_build_program(&img, &f, 1, 0, lifter_blocks, entry, *soft, 0, st, &out) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;

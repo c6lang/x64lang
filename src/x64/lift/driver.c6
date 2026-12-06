@@ -144,6 +144,17 @@ struct BlockCase {
     u64 addr;
     u64 fn_addr;                    /* start of the lifted function that owns it */
     u32 mod;
+    /* This leader is named by a *run-time* transfer, not only by a direct
+     * branch inside its own function: a setjmp call's return site (longjmp
+     * restores %rip and jumps there), or an address the image materialises as
+     * data (an absolute pointer word, a rel32 switch-table offset). Those are
+     * exactly the block leaders an indirect branch can name from *outside* the
+     * containing function, and therefore the only ones a backend that enters a
+     * function through its single wasm entry cannot reach on its own. A leader
+     * reached by a direct branch needs nothing: the block model already emits
+     * that edge. lf_mark_leaders' two discovery rules decide this once, at the
+     * one place that knows both facts (lf_prescan_module). */
+    bool named;
 };
 
 struct ExportSym {
@@ -284,6 +295,12 @@ struct PlanFunc {
 struct PlanBlock {
     u64 addr;       /* a block leader address */
     u64 fn_addr;    /* the function that owns it */
+    /* Named by a run-time transfer (a longjmp continuation, a data word, a
+     * rel32 table entry) rather than only by a direct branch: the one flag a
+     * backend that enters a function at its single wasm entry needs, because
+     * these are the addresses it must be able to resume *inside* a body.
+     * BlockCase.named is where the lifter decides it. */
+    bool named;
 };
 
 struct Plan {
@@ -352,6 +369,13 @@ static Section *lf_plt_section(LiftMod *m, u64 vaddr);
 /* Defined with the init/fini hooks below; @x64_apply_ifuncs is emitted before
  * them and needs the same scratch-state prologue. */
 static void!error lf_emit_state_init(Lifter *l);
+/* Defined in src/x64/lift/scan.c6 (lf_mark_leaders) and src/x64/lift/discover.c6
+ * (lf_add_extra_block). The block-record pass in src/x64/lift/fixups.c6 asks both
+ * while it records a leader, because together they are the answer to "can a
+ * run-time transfer name this address from outside its function" -- a setjmp
+ * call's return site, or a label only a data table names. */
+static bool lf_is_setjmp_cont(Lifter *l, u64 addr);
+static bool lf_has_extra_block(Prog *p, u64 addr);
 
 /* ---- relocation type helpers --------------------------------------------- */
 

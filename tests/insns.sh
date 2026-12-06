@@ -483,6 +483,18 @@ differential callind "indirect call" tests/fixtures/callind.c
 # frame: the callee's `ret` must land in the original caller.
 differential jmpind "indirect jump" tests/fixtures/jmpind.c
 
+# --- 1c5e. the stored-rip label table ------------------------------------
+# A `static const void *const tab[3]` of *label* addresses inside one function,
+# read back at run time (`jmp *tab(,%rdi,8)`). Every target is a block of the
+# current function that the image names only through a data word, so the lift
+# has to record it as a re-entry point; the IR dispatcher reaches it through
+# @x64_dispatch_addr, the direct backend through the pending-pc unwind path
+# (tests/run.sh pins the same fixture there).
+differential ljtab "stored-rip label table" tests/fixtures/ljtab.c
+# A longjmp whose jmp_buf rip is null names no lifted entry: the trap has to
+# report reason 4 at exactly 0x0 rather than resume anywhere.
+trap_check ljmp_bad tests/fixtures/ljmp_bad.c "" 139 4 0
+
 # --- 1c6. the sign-mask differential -------------------------------------
 # 0F 50 / 66 0F 50 (MOVMSKPS/MOVMSKPD) with +0/-0, -1.0/+1.0, infinities,
 # positive and negative NaNs, every lane selected, r32 and REX.W r64

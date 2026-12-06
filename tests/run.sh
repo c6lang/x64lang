@@ -179,6 +179,14 @@ build_fixture hello.c hello
 # block entry, so a later longjmp can resume there (regression for the
 # evalbltin reason-4 trap).
 build_fixture setjmp.c setjmp
+# ljmp/ljtab: longjmp targets that are *interior* blocks of a live caller (a
+# direct setjmp/longjmp pair, a nested throw, sigsetjmp, and a table of label
+# addresses read back at run time). The saved rip names no function entry, so
+# the direct module has to unwind the abandoned wasm frames and re-enter the
+# block in the frame that owns it (docs/le.md).
+build_fixture ljmp.c ljmp
+build_fixture ljtab.c ljtab
+build_fixture ljmp_bad.c ljmp_bad
 build_fixture sumloop.c sumloop
 build_fixture badop.c badop
 # aluops and multi are built at -O0 on purpose: aluops must keep its wide
@@ -5745,6 +5753,12 @@ d6_case nulljmp "$FIXTURES/nulljmp"
 # so the callee's `ret` has to land in the original caller: a doubled frame is a
 # reason-8 mismatch, and a slot the module does not carry is a reason-4 trap.
 d6_case jmpind "$FIXTURES/jmpind"
+# ljmp/ljtab: the same interior-block re-entry from the setjmp/longjmp side.
+# ljmp records a direct pair, a nested throw and sigsetjmp; ljtab jumps through
+# a `static const void *const` table of label addresses, so the target is a
+# block the image names only through a data word.
+d6_case ljmp "$FIXTURES/ljmp"
+d6_case ljtab "$FIXTURES/ljtab"
 
 say "D6: cpuid answers the documented model through the direct backend"
 # cpuid never matches the host (the guest is a fixed model, docs/semantics.md
@@ -5843,6 +5857,10 @@ d6_trap nulljmp_live "$FIXTURES/nulljmp_live" 139 4 "unknown control-flow target
 # An indirect jump through a null pointer: the target names no lifted entry, so
 # the dispatcher's lookup must miss and report the address (0) as `where`.
 d6_trap jmpind_bad "$FIXTURES/jmpind_bad" 139 4 "unknown control-flow target"
+# A longjmp whose saved rip is 0 names neither a lifted entry nor a named
+# block: the pending-pc resolver must leave the address pending, unwind to the
+# root frame and report it, never resume at a stale pc.
+d6_trap ljmp_bad "$FIXTURES/ljmp_bad" 139 4 "unknown control-flow target"
 
 say "D6: a misaligned packed SSE operand traps through the direct backend"
 # The native run dies with SIGSEGV (139); the lifted module must exit 132 with

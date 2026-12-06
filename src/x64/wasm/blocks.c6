@@ -195,7 +195,8 @@ static u32 wb_find_insn(WInsn *ins, u32 n, u64 addr)
  * entry this backend then calls: a `jcc` that leaves the function is lowered as
  * the *conditional* call+ret (the taken edge calls and returns, the
  * fall-through stays here), the same shape the IR chain uses. */
-static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr)
+static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr,
+                             u64 *extra, u32 nextra, u32 *extra_block)
 {
     w->bid = calloc((usize)n, sizeof(u32));
     if (w->bid == 0)
@@ -210,6 +211,23 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
         return err(OOM, "out of memory for the block leaders");
     defer free(lead);
     lead[0] = 1;
+    /* Interior re-entry points: block leaders the *lifter* recorded because a
+     * run-time transfer names them (a longjmp continuation, a data word, a
+     * rel32 table entry) and no direct branch does. The lifter's rule
+     * (lf_mark_leaders' lf_has_extra_block and lf_is_setjmp_cont) promotes
+     * exactly these to leaders in the IR chain; this is the same rule applied to
+     * the same addresses, so the two backends split the body identically. An
+     * address that is not an instruction boundary of this decode is not a block
+     * start and is reported back as WBN_NONE: the caller then leaves it out of
+     * the module's re-entry table, so a runtime hit on it stays the honest
+     * reason-4 trap instead of a wrong entry at the function's start. */
+    u32 x = 0;
+    while (x < nextra) {
+        u32 k = wb_find_insn(ins, n, extra[x]);
+        if (k != (u32)WBN_NONE && extra[x] >= entry && extra[x] < end_addr)
+            lead[k] = 1;
+        x++;
+    }
     i = 0;
     while (i < n) {
         WInsn *in = &ins[i];
@@ -255,6 +273,19 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
         }
         w->b[cur].end = k + 1;
         k++;
+    }
+    /* Report the block id of each interior re-entry point the model accepted, so
+     * the caller can state the resume address *and* the id it lands on. The first
+     * instruction of the function is its entry block, never an interior point:
+     * the lifter skips a block record whose address is the function's own start
+     * (lf_record_block_case), so no row can resolve to block 0 by accident. */
+    x = 0;
+    while (x < nextra) {
+        u32 k2 = wb_find_insn(ins, n, extra[x]);
+        extra_block[x] = (u32)WBN_NONE;
+        if (k2 != (u32)WBN_NONE)
+            extra_block[x] = w->bid[k2];
+        x++;
     }
     return 0;
 }
@@ -632,14 +663,21 @@ static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 nord
 }
 
 /* Split, classify, and compute the loop intervals. After this, `w->indirect`
- * and `w->irreducible` say which shape the emitter must use. */
-void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr, WBlocks *w)
+ * and `w->irreducible` say which shape the emitter must use.
+ *
+ * `extra`/`nextra` are the interior re-entry points the lifter named for this
+ * function (see wb_leaders); `extra_block[i]` comes back as the block id the
+ * model gave that address, or WBN_NONE when it is not an instruction boundary of
+ * this decode. module.c6 turns the accepted ones into the function's resume
+ * chain and into the module's re-entry table, from this one answer. */
+void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
+                      u64 *extra, u32 nextra, u32 *extra_block, WBlocks *w)
 {
     wb_init(w);
     w->nin = n;
     if (n == 0)
         return err(SHAPE, "the function has no instructions");
-    try wb_leaders(ins, n, w, entry, end_addr);
+    try wb_leaders(ins, n, w, entry, end_addr, extra, nextra, extra_block);
     try wb_edges(ins, w, entry, end_addr);
     w->loop_end = calloc((usize)w->n, sizeof(u32));
     if (w->loop_end == 0)
@@ -678,6 +716,16 @@ void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr, WBlocks *w)
 
 /* ---- emission ---------------------------------------------------------- */
 
+/* One interior re-entry point: the guest address a longjmp (or a stored return
+ * address) resumes at, and the block id the model gave it. module.c6 builds one
+ * of these per accepted address and both consumers -- the module's __w_resume
+ * table and this body's prologue chain -- read it, so the address the resolver
+ * publishes and the block the body enters cannot disagree. */
+struct WEntry {
+    u64 addr;
+    u32 block;
+};
+
 struct WLab {
     u32 lands;      /* the emission position (or block id) this label lands on */
     bool is_loop;
@@ -693,6 +741,14 @@ struct WEmit {
     u64 entry;
     u64 end_addr;
     bool dispatch;
+    /* Interior re-entry: this body can be entered at a block other than the
+     * first, so its dispatcher prologue reads the pending address (WG_PENDING)
+     * and turns it into a block id. `ent`/`nent` are the accepted points, in
+     * ascending address order; empty means "enter at the entry", the shape every
+     * other function keeps. */
+    bool reenter;
+    struct WEntry *ent;
+    u32 nent;
     struct WLab *lab;
     u32 nlab;
     u32 caplab;
@@ -819,6 +875,71 @@ static void!error wb_jmp_ind(WEmit *e, WInsn *in)
     return wb_br_only(e, 0);
 }
 
+/* The post-call guard: after any call returns, the frame that resumes may no
+ * longer be the frame the guest is in.
+ *
+ * This backend's wasm frames *are* the guest frames, so a transfer that abandons
+ * guest frames (longjmp, or a `jmp` to an interior block of an ancestor) cannot
+ * be expressed by entering the target as a fresh activation: the abandoned wasm
+ * frames would resume when it returned, and would run guest code the guest has
+ * already left. Instead wl_dispatch_miss publishes the resume address in
+ * WG_PENDING and returns, dropping exactly one frame, and every frame it passes
+ * runs this guard when its call returns:
+ *
+ *   - nothing pending (every ordinary call, and every program without an
+ *     interior re-entry point): fall through, so the common case is one global
+ *     read that the branch predictor gets right;
+ *   - pending, and this body has no block at that address: this frame is stale,
+ *     so return without touching guest state and let the next frame decide. The
+ *     global stays set -- it belongs to an ancestor;
+ *   - pending, and one of *this* body's re-entry blocks starts there: this is
+ *     the frame the guest is in. Clear the global and re-enter the dispatch loop
+ *     with that block id, which is the same pc store plus `br` an indirect jump
+ *     uses.
+ *
+ * Only a body that has re-entry points has the entry chain (and is dispatcher
+ * shaped, so it has a loop to branch to); every other body only ever unwinds. */
+static void!error wb_pending_guard(WEmit *e)
+{
+    if (e->l->reentry == 0)
+        return 0;
+    try w_op_global_get(e->m, (u32)WG_PENDING);
+    try w_op(e->m, WOP_I64_EQZ);
+    try w_op(e->m, WOP_I32_EQZ);
+    try w_op_if(e->m, (u8)WT_VOID);
+    if (e->reenter) {
+        /* The same branch-free chain the dispatcher prologue uses, over the same
+         * accepted points, with the body's block count as the "not mine" id. */
+        try w_op_i64_const(e->m, (i64)e->w->n);
+        try w_op_local_set(e->m, (u32)WL_TMP3);
+        u32 i = 0;
+        while (i < e->nent) {
+            try w_op_i64_const(e->m, (i64)e->ent[i].block);
+            try w_op_local_get(e->m, (u32)WL_TMP3);
+            try w_op_global_get(e->m, (u32)WG_PENDING);
+            try w_op_i64_const(e->m, (i64)e->ent[i].addr);
+            try w_op(e->m, WOP_I64_EQ);
+            try w_op_select(e->m);
+            try w_op_local_set(e->m, (u32)WL_TMP3);
+            i++;
+        }
+        try w_op_local_get(e->m, (u32)WL_TMP3);
+        try w_op_i64_const(e->m, (i64)e->w->n);
+        try w_op(e->m, WOP_I64_NE);
+        try w_op_if(e->m, (u8)WT_VOID);
+        try w_op_i64_const(e->m, 0);
+        try w_op_global_set(e->m, (u32)WG_PENDING);
+        try w_op_local_get(e->m, (u32)WL_TMP3);
+        try w_op_local_set(e->m, (u32)WL_PC);
+        /* Two `if`s are open between here and the loop label. */
+        try wb_br_only(e, 2);
+        try w_op_end(e->m);
+    }
+    try w_op_return(e->m);
+    try w_op_end(e->m);
+    return 0;
+}
+
 /* One block body: every instruction but the last through wl_insn, then the
  * block's exit. `pos` is the block's emission position. */
 static void!error wb_plain(WEmit *e, u32 pos)
@@ -829,6 +950,8 @@ static void!error wb_plain(WEmit *e, u32 pos)
     u32 i = b->start;
     while (i < last) {
         try wl_insn(e->l, e->m, &e->ins[i]);
+        if (e->ins[i].mnem == (int)WM_CALL)
+            try wb_pending_guard(e);
         i++;
     }
     WInsn *in = &e->ins[last];
@@ -877,6 +1000,8 @@ static void!error wb_plain(WEmit *e, u32 pos)
         return wb_jmp_ind(e, in);
     default:
         try wl_insn(e->l, e->m, in);
+        if (in->mnem == (int)WM_CALL)
+            try wb_pending_guard(e);
         if (in->mnem == (int)WM_RET || in->mnem == (int)WM_RET_IMM
                 || in->mnem == (int)WM_UD2 || in->mnem == (int)WM_INT3
                 || in->mnem == (int)WM_HLT)
@@ -999,12 +1124,46 @@ static void!error wb_items(WEmit *e, u32 lo, u32 hi)
  *     end             <- body(0)
  *     <reason-4 trap> <- $trap
  *   end
+ *
+ * The pc starts at 0 (the entry block) for every function that can only be
+ * entered at its entry. A function with interior re-entry points starts
+ * differently: WG_PENDING holds the guest address __w_resume published just
+ * before the call_indirect that entered this body, and the prologue below turns
+ * it into the block id that starts there, then clears the global. The chain is
+ * branch-free (one select per re-entry point, over the same accepted list the
+ * module's resolver answers from), so an empty pending address -- every direct
+ * call, every other transfer -- falls through to pc 0 with no compare matching,
+ * and no block address is 0 because block 0 is the function's own entry.
  */
 static void!error wb_dispatch_body(WEmit *e)
 {
     u32 n = e->w->n;
-    try w_op_i64_const(e->m, 0);
-    try w_op_local_set(e->m, (u32)WL_PC);
+    if (e->reenter) {
+        /* WL_TMP3 is free here: the body has not run an instruction yet, and the
+         * only thing between this read and the loop is the chain itself. The
+         * global is cleared before the loop so a later indirect transfer out of
+         * this body cannot make a nested entry resume at *this* address. */
+        try w_op_global_get(e->m, (u32)WG_PENDING);
+        try w_op_local_set(e->m, (u32)WL_TMP3);
+        try w_op_i64_const(e->m, 0);
+        try w_op_global_set(e->m, (u32)WG_PENDING);
+        try w_op_i64_const(e->m, 0);
+        try w_op_local_set(e->m, (u32)WL_PC);
+        u32 i = 0;
+        while (i < e->nent) {
+            try w_op_i64_const(e->m, (i64)e->ent[i].block);
+            try w_op_local_get(e->m, (u32)WL_PC);
+            try w_op_local_get(e->m, (u32)WL_TMP3);
+            try w_op_i64_const(e->m, (i64)e->ent[i].addr);
+            try w_op(e->m, WOP_I64_EQ);
+            try w_op_select(e->m);
+            try w_op_local_set(e->m, (u32)WL_PC);
+            i++;
+        }
+    } else {
+        try w_op_i64_const(e->m, 0);
+        try w_op_local_set(e->m, (u32)WL_PC);
+    }
     try w_op_loop(e->m, WT_VOID);
     e->loop_pos = e->nlab;
     e->lab[e->nlab].lands = (u32)WBN_NONE;
@@ -1056,10 +1215,13 @@ static void!error wb_dispatch_body(WEmit *e)
 
 /* Emit the whole body (no w_begin_body/w_end_body, no prologue). `dispatch`
  * selects the fallback shape; `w->indirect`/`w->irreducible` are the reasons the
- * caller would pick it. A structured emission that hits an unexpressible edge
- * returns UNRESOLVED so the caller can retry. */
+ * caller would pick it, and `reenter` is the third one: a body with interior
+ * re-entry points needs the pc the dispatcher shape carries, so the caller
+ * forces that shape for it. `ent`/`nent` are those points. A structured emission
+ * that hits an unexpressible edge returns UNRESOLVED so the caller can retry. */
 void!error wb_emit(WModule *m, WLower *l, WInsn *ins, WBlocks *w, u64 entry,
-                   u64 end_addr, bool dispatch)
+                   u64 end_addr, bool dispatch, bool reenter, struct WEntry *ent,
+                   u32 nent)
 {
     u32 n = w->n == 0 ? 1 : w->n;
     WEmit e = {0};
@@ -1070,6 +1232,9 @@ void!error wb_emit(WModule *m, WLower *l, WInsn *ins, WBlocks *w, u64 entry,
     e.entry = entry;
     e.end_addr = end_addr;
     e.dispatch = dispatch;
+    e.reenter = reenter && dispatch;
+    e.ent = ent;
+    e.nent = nent;
     e.scratch = calloc((usize)n, sizeof(u32));
     if (e.scratch == 0)
         return err(OOM, "out of memory for the block chain");
@@ -1131,7 +1296,7 @@ test "基本块、后继与自然循环区间" {
     ins[3].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 4, 0x1000, 0x100d, &wb) catch ex {
+    wb_analyse(ins, 4, 0x1000, 0x100d, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     /* Two blocks, not three: 0x100c only starts one if the instruction before
@@ -1167,7 +1332,7 @@ test "块的发射顺序是逆后序，不是地址序" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x2000, 0x2011, &wb) catch ex {
+    wb_analyse(ins, 5, 0x2000, 0x2011, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (wb.n != 5)
@@ -1203,7 +1368,7 @@ test "不可归约的 CFG 被识别出来" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x3000, 0x3011, &wb) catch ex {
+    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.irreducible)
@@ -1221,7 +1386,7 @@ test "间接跳转把函数标成 dispatcher 形态" {
     ins[0].src.size = 8;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 1, 0x4000, 0x4002, &wb) catch ex {
+    wb_analyse(ins, 1, 0x4000, 0x4002, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.indirect)
@@ -1266,7 +1431,7 @@ test "结构化发射拒绝不可归约的 CFG，dispatcher 形态接受它" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x3000, 0x3011, &wb) catch ex {
+    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.irreducible)
@@ -1285,7 +1450,7 @@ test "结构化发射拒绝不可归约的 CFG，dispatcher 形态接受它" {
     w_begin_body(&m, fn, locs, nl) catch ex {
         return err(4, ex.msg);
     };
-    wb_emit(&m, &l, ins, &wb, 0x3000, 0x3011, 0) catch ex {
+    wb_emit(&m, &l, ins, &wb, 0x3000, 0x3011, 0, 0, 0, 0) catch ex {
         goto structured_refused;
     };
     return err(5, "the structured shape must refuse an irreducible CFG");
@@ -1296,7 +1461,7 @@ structured_refused:
     w_begin_body(&m, fn, locs, nl) catch ex {
         return err(6, ex.msg);
     };
-    wb_emit(&m, &l, ins, &wb, 0x3000, 0x3011, 1) catch ex {
+    wb_emit(&m, &l, ins, &wb, 0x3000, 0x3011, 1, 0, 0, 0) catch ex {
         return err(7, ex.msg);
     };
     w_end_body(&m) catch ex {

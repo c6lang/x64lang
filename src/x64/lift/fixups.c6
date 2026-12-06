@@ -312,12 +312,27 @@ static void!error lf_prescan_module(Prog *p, LiftMod *m)
          * are marked here and recorded for the dispatcher. An indirect branch
          * may name any leader of any lifted function (jump tables point inside
          * the containing function), and the dispatcher has to be able to call
-         * it with that address in %st.rip. */
+         * it with that address in %st.rip.
+         *
+         * A leader is `named` when a run-time transfer can name it from outside
+         * the function: lf_mark_leaders marked it because a data table holds
+         * its address (lf_add_extra_block: an absolute pointer word or a rel32
+         * switch-table entry), or because it is the return site of a
+         * setjmp-family call (lf_is_setjmp_cont: longjmp restores %rip to
+         * exactly that address). Every other leader is only ever reached by a
+         * direct branch inside this function, which the block model already
+         * encodes as a branch, so no backend needs a second way in. Both facts
+         * are computed here, once, because lf_mark_leaders is the only place
+         * that knows them and this is the only place that records a leader. */
         try lf_mark_leaders(p, m, f);
         u32 k = 0;
         while (k < p->l->ninsn) {
-            if (p->l->leaders[k])
-                try lf_record_block_case(p, m, f, p->l->insns[k].addr);
+            if (p->l->leaders[k]) {
+                u64 at = p->l->insns[k].addr;
+                bool named = lf_has_extra_block(p, at)
+                             || lf_is_setjmp_cont(p->l, at);
+                try lf_record_block_case(p, m, f, at, named);
+            }
             k++;
         }
         fi++;
