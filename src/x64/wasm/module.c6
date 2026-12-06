@@ -304,10 +304,12 @@ static void wm_win_add(WMem *mem, u64 base, u64 size, u64 host, u32 kind)
  * offset, plus the memory size they need.
  *
  * The image row is added here (only this module holds the ELF), the scratch row
- * is always first (host offset 0: the state block at 0x100 and the argv strings
- * at 0x200 are already linear-memory offsets in both shapes), and the process
- * windows come from the CLI in WSoft.rows. An overlap is a refused build, never
- * a silently shadowed row. */
+ * is always first (host offset 0: the state block at 0x100, the argv strings at
+ * 0x200 and the XMM file at 0x800 are linear-memory offsets, not guest bases, so
+ * a zero host offset is what makes them land where the lowerings write them; a
+ * guest pointer into that block is the linear offset plus the row's base, see
+ * wm_initial_stack), and the process windows come from the CLI in WSoft.rows. An
+ * overlap is a refused build, never a silently shadowed row. */
 static void!error wm_layout(Elf *e, WSoft *soft, WMem *mem)
 {
     mem->soft = soft->on;
@@ -609,6 +611,7 @@ static const struct WSysPtr WM_SYS_PTR[] = {
      * the window lookup as if it were a one-byte pointer). */
     {16, 3, 0},     /* ioctl(fd, request, arg) */
     {21, 1, 0},     /* access(path, mode) */
+    {63, 1, 0},     /* uname(buf): the utsname buffer */
     {79, 1, 0},     /* getcwd(buf, size) */
     {82, 1, 0},     /* rename(old, new) */
     {82, 2, 0},
@@ -1150,13 +1153,23 @@ static u64 wm_put_str(u8[:] text, u64 at, const char *s)
 static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft, Elf *e)
 {
     u64 top = mem->soft ? mem->stack_top : wm_stack_top();
+    /* Where the backend's low block sits in the *guest's* address space. The
+     * block's own constants (W_ARGV_BASE, W_XMM_BASE, W_STATE_BASE) are
+     * linear-memory offsets, which is what the lowerings that own the block
+     * write to; the scratch row maps that block at host offset 0, so in
+     * --soft-mmu the guest address of a byte in it is the offset plus the row's
+     * base. Handing the guest the raw offset would point it at the GPR spill
+     * block instead of the strings -- the process's argv[0] would be a word of
+     * spilled %rax -- so every pointer below goes through this. In the 1:1 shape
+     * the two are the same number and it is zero. */
+    u64 gvis = mem->soft ? (u64)W_WIN_SCRATCH_BASE : 0;
     u8 text[(usize)W_PROC_TEXT_MAX] = {0};
     u64 av[(usize)W_PROC_MAX] = {0};
     u64 ev[(usize)W_PROC_MAX] = {0};
     u64 at = 0;
     u32 i = 0;
     while (i < wm_argc) {
-        av[i] = (u64)W_ARGV_BASE + at;
+        av[i] = gvis + (u64)W_ARGV_BASE + at;
         at = wm_put_str(text, at, wm_argv[i]);
         if (at + (u64)W_AT_RANDOM_LEN >= (u64)W_PROC_TEXT_MAX)
             return err(SHAPE, "--argv's strings do not fit the process image");
@@ -1166,14 +1179,15 @@ static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft, Elf *e)
         return err(SHAPE, "the environment does not fit the process image");
     i = 0;
     while (i < wm_envc) {
-        ev[i] = (u64)W_ARGV_BASE + at;
+        ev[i] = gvis + (u64)W_ARGV_BASE + at;
         at = wm_put_str(text, at, wm_envp_default[i]);
         if (at + (u64)W_AT_RANDOM_LEN >= (u64)W_PROC_TEXT_MAX)
             return err(SHAPE, "the environment does not fit the process image");
         i++;
     }
     /* AT_RANDOM's bytes live after the strings, in the same window. */
-    u64 rnd = (u64)W_ARGV_BASE + at;
+    u64 rnd_off = (u64)W_ARGV_BASE + at;
+    u64 rnd = gvis + rnd_off;
     u8 seed[(usize)W_AT_RANDOM_LEN] = {0};
     u64 k = 0;
     while (k < 8) {
@@ -1242,7 +1256,7 @@ static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft, Elf *e)
     u8[:] sbytes = {text, at};
     try w_data(m, (u64)W_ARGV_BASE, sbytes);
     u8[:] rbytes = {seed, (u64)W_AT_RANDOM_LEN};
-    return w_data(m, rnd, rbytes);
+    return w_data(m, rnd_off, rbytes);
 }
 
 /* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
@@ -1718,6 +1732,17 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
             k++;
         }
     }
+    /* __w_slot(addr: i64) -> i32, the one guest-address -> funcref-slot
+     * resolver (x64.wasm.lower's wl_emit_slot_helper). It is declared last --
+     * after the wrapper and the x87 helpers -- so its index is beyond every
+     * guest function and no existing index moves; the body is emitted last for
+     * the same reason (the code section follows declaration order). */
+    u32 slot_fn = wrapper + 1 + (u32)XF_COUNT;
+    {
+        u8 slot_arg[1] = {WT_I64};
+        u32 slot_ty = try w_type(m, slot_arg, 1, WT_I32);
+        try w_func(m, slot_ty);
+    }
     WLower l = {0};
     wl_init(&l);
     l.syscall_import = (u32)W_FN_SYSCALL;
@@ -1751,6 +1776,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.nfn = nt;
     l.void_ty = void_ty;
     l.x87_fn = wrapper + 1;
+    l.slot_helper = slot_fn;
     try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
                                (u32)W_FN_XLATE);
     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
@@ -1852,6 +1878,8 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
             k++;
         }
     }
+    try wl_emit_slot_helper(m, &l);
+    try w_name_func(m, slot_fn, "__w_slot");
     if (l.uses_x87) {
         /* The x87 state's initial image: the architectural reset of the three
          * words (control 0x037f, status 0, every register empty) and zeros in
@@ -1869,7 +1897,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     try wm_initial_stack(m, &mem, &soft, img->e);
     st->insns = l.insns;
     st->syscalls = l.syscalls;
-    st->funcs = nemit + 3 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
+    st->funcs = nemit + 4 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
     st->soft_mmu = soft.on ? 1 : 0;
     st->windows = mem.nwin;
     st->mem_pages = mem.pages;
@@ -1979,8 +2007,8 @@ test "整程序发射：合成的 syscall 函数成为一个完整模块" {
     int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &st);
     if (rc != 0)
         return err(1, msg[0] == 0 ? "the synthetic program did not build" : msg);
-    if (st.funcs != 4)
-        return err(2, "one guest function plus two helpers plus the entry wrapper");
+    if (st.funcs != 5)
+        return err(2, "one guest function plus three helpers plus the entry wrapper");
     if (st.insns != 2 || st.syscalls != 1)
         return err(3, "two instructions, exactly one of them a syscall");
     if (st.nfn_reachable != 1 || st.nfn_structured != 1 || st.nfn_dispatcher != 0)

@@ -98,16 +98,21 @@ lift_and_link() {
     return 0
 }
 
-# trap_check <tag> <fixture> <cpp flag> <native status> <trap reason>
+# trap_check <tag> <fixture> <cpp flag> <native status> <trap reason> [min addr]
 # Builds the fixture twice (native and lifted), checks the native signal
 # mapping, then requires the lifted run to exit 132 through @__x64_trap with
-# the expected reason and a guest address.
+# the expected reason and a guest address. The optional sixth argument is the
+# floor the reported address has to clear; it defaults to the image's first
+# mapped page, so a report whose address was lost to a truncation bug cannot
+# pass. An indirect jump whose target is the null pointer reports exactly that
+# target, so its leg states the floor it means.
 trap_check() {
     local tag=$1
     local src=$2
     local cpp=$3
     local want_native=$4
     local reason=$5
+    local min_addr=${6:-4194304}
     local native_rc=0
     local lifted_rc=0
     local line err addr_hex
@@ -145,7 +150,7 @@ trap_check() {
         bad "$tag: no reason $reason in the trap report: ${line:-<empty>}"
     fi
     addr_hex=$(printf '%s\n' "$line" | sed -n 's/.*0x\([0-9a-f]\{16\}\).*/\1/p')
-    if [ -n "$addr_hex" ] && [ "$((16#$addr_hex))" -ge 4194304 ]; then
+    if [ -n "$addr_hex" ] && [ "$((16#$addr_hex))" -ge "$min_addr" ]; then
         ok "$tag: the trap report names the guest address 0x$addr_hex"
     else
         bad "$tag: the trap report does not name a plausible guest address"
@@ -457,6 +462,15 @@ differential widen "sign and zero extension" tests/fixtures/widen.c
 # must trap with reason 4 rather than fall through, which the trap legs pin.
 differential callind "indirect call" tests/fixtures/callind.c
 
+# --- 1c5d. the indirect jump differential --------------------------------
+# FF /4 in the four shapes that reach another function's *entry*: an absolute
+# function-pointer table in .data (`jmp *tab(,%rdi,8)`), an address that is only
+# ever taken (`lea t(%rip),%rax; jmp *%rax`), a slot written at run time (so its
+# value is not in the image at all), and the same address through `call *%rax`.
+# A tail transfer pushes no return address, so every record also pins the guest
+# frame: the callee's `ret` must land in the original caller.
+differential jmpind "indirect jump" tests/fixtures/jmpind.c
+
 # --- 1c6. the sign-mask differential -------------------------------------
 # 0F 50 / 66 0F 50 (MOVMSKPS/MOVMSKPD) with +0/-0, -1.0/+1.0, infinities,
 # positive and negative NaNs, every lane selected, r32 and REX.W r64
@@ -532,6 +546,12 @@ say "trap paths: a taken null jump is reason 4 (bad target)"
 # dispatcher's reason-4 trap. The same reason covers the "address matches no
 # block" case of an indirect jump (jumptable_bad).
 trap_check nulljmp_live tests/fixtures/nulljmp.c -DTAKEN 139 4
+# The indirect form of the same rule: `jmp *%rax` with rax = 0 names no entry in
+# the program's function table, so the lookup misses and the trap names the
+# address it tried -- zero, exactly what the IR dispatcher reports for an
+# unknown indirect target, so this leg states a floor of zero rather than the
+# image's first page.
+trap_check jmpind_bad tests/fixtures/jmpind_bad.c "" 139 4 0
 
 say "trap paths: privileged instruction (#GP) is reason 5"
 # hlt in ring 3 raises #GP(0); Linux delivers SIGSEGV, so the native run is

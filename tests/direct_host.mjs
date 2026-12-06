@@ -246,6 +246,12 @@ class X64Diag extends Error {
 
 const outChunks = [];
 const errChunks = [];
+/* The descriptor table. A guest may redirect one stream onto another -- busybox
+ * does exactly that for `--list` (`dup2(1, 2)` and then every byte goes to fd 2)
+ * -- so a descriptor is modelled as the *sink* it names, not as a number the
+ * shim compares against 1 and 2. dup/dup2 then mean what the kernel means by
+ * them, and two descriptors that name one sink interleave in call order. */
+const fds = new Map([[0, 'in'], [1, 'out'], [2, 'err']]);
 let memory = null;
 let stdinAt = 0;
 
@@ -291,13 +297,44 @@ function read(addr, len) {
     return image.subarray(addr, addr + len);
 }
 
+/* A guest buffer the module does *not* translate for us. The module's
+ * __w_syscall rewrites the pointer arguments of the numbers in its WM_SYS_PTR
+ * table (read/write/mmap/brk/fstat/uname/...), and for those the shim receives a
+ * linear-memory offset. The remaining numbers -- a signal mask, a tid slot, the
+ * rseq area -- arrive as guest addresses, so this host maps one through the
+ * published window rows before touching memory. In the 1:1 shape the guest
+ * address *is* the offset, so there is nothing to do. */
+function buffer(addr, len) {
+    const va = Number(addr);
+    if (memory === null)
+        return image.subarray(va, va + len);
+    let at = va;
+    if (wins !== null) {
+        let hit = null;
+        for (const row of wins.rows) {
+            if (BigInt(va) >= row.base && BigInt(va + len) <= row.base + row.size) {
+                hit = Number(row.host) + (va - Number(row.base));
+                break;
+            }
+        }
+        if (hit === null)
+            throw new X64Diag(134,
+                `x64lang: bad guest address ${hex64(va)} width ${len}\n`);
+        at = hit;
+    }
+    if (at + len > memory.buffer.byteLength)
+        throw new X64Diag(134,
+            `x64lang: bad guest address ${hex64(va)} width ${len}\n`);
+    return Buffer.from(memory.buffer, at, len);
+}
+
 function syscall(nr, a1, a2, a3, a4, a5, a6) {
     void a4; void a5; void a6;
     const number = Number(nr);
     switch (number) {
     case 0: { /* read */
         const fd = Number(a1);
-        if (fd !== 0)
+        if (fds.get(fd) !== 'in')
             throw new Error(`unsupported read fd ${fd}`);
         const want = Number(a3);
         const take = Math.max(0, Math.min(want, stdinBytes.length - stdinAt));
@@ -313,10 +350,11 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
     case 1: { /* write */
         const fd = Number(a1);
         const bytesOut = read(Number(a2), Number(a3));
-        const sink = fd === 1 ? outChunks : fd === 2 ? errChunks : null;
-        if (sink === null)
+        const sink = fds.get(fd);
+        const chunks = sink === 'out' ? outChunks : sink === 'err' ? errChunks : null;
+        if (chunks === null)
             throw new Error(`unsupported write fd ${fd}`);
-        sink.push(Buffer.from(bytesOut));
+        chunks.push(Buffer.from(bytesOut));
         return BigInt(bytesOut.length);
     }
     case 9: { /* mmap: a bump allocation out of the mmap window */
@@ -357,6 +395,19 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         }
         return row.base + wins.brk.used;
     }
+    case 13: /* rt_sigaction: the model has no signals to deliver, so a
+                handler is recorded by nobody and never runs. Answering 0 is
+                the honest "installed and cannot fire" instead of an error a
+                program would treat as fatal. */
+        return 0n;
+    case 14: { /* rt_sigprocmask: same. musl asks for the old mask on the way
+                  into a critical section, so the caller's buffer has to be
+                  filled -- an untouched mask would be a value nobody computed. */
+        const oldset = Number(a3);
+        if (oldset !== 0)
+            buffer(oldset, 8).fill(0);
+        return 0n;
+    }
     case 16: /* ioctl: this host has no terminal, no interface table and no
                 other device behind a descriptor, and the honest answer for that
                 is -ENOTTY. A program that probes its stdin (busybox does, with
@@ -368,6 +419,80 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         throw new X64Exit(Number(a1));
     case 158: /* arch_prctl: the module answers SET_FS/SET_GS itself */
         return -22n;
+    /* ---- the identity and start-up numbers a real program asks for first ----
+     *
+     * The fixtures never ask: they are freestanding. A libc-linked static binary
+     * (busybox) opens with set_tid_address/set_robust_list/rseq and a getuid
+     * family, all before the first line of its own code. This host models one
+     * process: uid/gid 0, pid/tid 1, one CPU. The values are fixed so two runs
+     * of the same module produce the same bytes, which is what makes the
+     * native-vs-direct comparison meaningful; nothing here is derived from the
+     * host the test happens to run on. */
+    case 39:  /* getpid */
+    case 110: /* getppid */
+    case 186: /* gettid */
+        return 1n;
+    case 32: { /* dup: the lowest free descriptor naming the same sink */
+        const sink = fds.get(Number(a1));
+        if (sink === undefined)
+            return -9n;                         /* -EBADF */
+        let fd = 3;
+        while (fds.has(fd))
+            fd++;
+        fds.set(fd, sink);
+        return BigInt(fd);
+    }
+    case 33: { /* dup2: `new` starts naming what `old` names */
+        const sink = fds.get(Number(a1));
+        if (sink === undefined)
+            return -9n;
+        fds.set(Number(a2), sink);
+        return a2;
+    }
+    case 3: /* close: a descriptor the model has not handed out is EBADF */
+        if (!fds.has(Number(a1)) || Number(a1) < 3)
+            return fds.has(Number(a1)) ? 0n : -9n;
+        fds.delete(Number(a1));
+        return 0n;
+    case 63: { /* uname: the fixed utsname the model advertises. The module's
+                  WM_SYS_PTR row translated the buffer to a linear-memory
+                  offset already, so this writes straight into the view. */
+        const out = read(Number(a1), 390);
+        out.fill(0);
+        const put64 = (at, text) => out.write(text, at, 65, 'utf8');
+        put64(0, 'Linux');
+        put64(65, 'x64lang');
+        put64(130, '6.1.0');
+        put64(195, '#1');
+        put64(260, 'x86_64');
+        put64(325, '');
+        return 0n;
+    }
+    case 102: /* getuid */
+    case 107: /* geteuid */
+        return 0n;
+    case 104: /* getgid */
+    case 108: /* getegid */
+        return 0n;
+    case 131: /* sigaltstack: accepted, never used (no signal can arrive) */
+        return 0n;
+    case 218: { /* set_tid_address: the kernel stores the tid at the pointer;
+                   the model's single tid is 1, and a caller that reads the slot
+                   back must find that value. */
+        const at = Number(a1);
+        if (at !== 0)
+            buffer(at, 4).writeInt32LE(1, 0);
+        return 1n;
+    }
+    case 273: /* set_robust_list: no futex is ever contended here */
+        return 0n;
+    case 302: /* prlimit64: the rlimit table is not modelled, so report the
+                 unlimited defaults without writing them. */
+        return 0n;
+    case 334: /* rseq: -ENOSYS is the kernel's answer on a machine without the
+                  registration, and musl's start-up takes the fallback for it
+                  (a registered rseq area is not needed to run single-threaded). */
+        return -38n;
     default:
         throw new Error(`unsupported syscall ${number}`);
     }

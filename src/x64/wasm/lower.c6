@@ -406,6 +406,11 @@ struct WLower {
     u32 trap_import;      /* function index of env.__x64_trap */
     u32 syscall_helper;   /* in-module arch_prctl-aware syscall wrapper */
     u32 flags_helper;     /* in-module __w_flags */
+    /* in-module __w_slot: a runtime guest address -> a funcref-table slot.
+     * Every indirect transfer (call *r/m, a constant `call rel32` target, an
+     * indirect jump's fallback) resolves itself here, so the address->slot rule
+     * exists once in the module instead of once per call site. */
+    u32 slot_helper;
     u64 mem_limit;        /* linear memory size, the bad-address bound */
     u64 stack_top;        /* guest rsp for the process entry frame */
     u64 state_base;       /* guest address of the 16-GPR spill block */
@@ -447,6 +452,7 @@ void wl_init(WLower *l)
     l->trap_import = 0;
     l->syscall_helper = 0;
     l->flags_helper = 0;
+    l->slot_helper = 0;
     l->mem_limit = 0;
     l->stack_top = 0;
     l->state_base = 0;
@@ -1182,6 +1188,42 @@ void!error wl_emit_xlate(WModule *m, WLower *l)
     try w_op_return(m);
     try w_op_end(m);
     try wl_emit_xfail(m, l);
+    return w_end_body(m);
+}
+
+/* __w_slot(addr: i64) -> i32: the module's one guest-address -> funcref-slot
+ * resolver. The result is the table slot of the lifted function whose entry is
+ * exactly `addr`, or `nfn` -- the sentinel one past the last lifted function --
+ * when no entry matches; module.c6 declares the matching type and
+ * assigns the index, and every caller tests `>= nfn` for a miss.
+ *
+ * It is a function, not an inline chain, because it has one copy per module
+ * instead of one per indirect transfer: a busybox-sized image resolves 3 932
+ * entries and has well over a thousand call sites, and inlining the chain is
+ * what turns a 56 MB module into a 138 MB one. Only WL_IDX/WL_TMP2 are touched
+ * by the callers, so the helper has no locals of its own beyond the slot it
+ * accumulates, and it needs no prologue: it reads no guest state. */
+void!error wl_emit_slot_helper(WModule *m, WLower *l)
+{
+    /* Param 0 is the address; local 1 is the slot being accumulated. */
+    WLocal locs[1] = {0};
+    locs[0].count = 1;
+    locs[0].type = WT_I32;
+    try w_begin_body(m, l->slot_helper, locs, 1);
+    try w_op_i32_const(m, (i32)l->nfn);
+    try w_op_local_set(m, 1);
+    u32 j = 0;
+    while (j < l->nfn) {
+        try w_op_i32_const(m, (i32)j);
+        try w_op_local_get(m, 1);
+        try w_op_local_get(m, 0);
+        try w_op_i64_const(m, (i64)l->fns[j].addr);
+        try w_op(m, WOP_I64_EQ);
+        try w_op_select(m);
+        try w_op_local_set(m, 1);
+        j++;
+    }
+    try w_op_local_get(m, 1);
     return w_end_body(m);
 }
 
@@ -3770,6 +3812,25 @@ static void!error wl_call(WModule *m, WLower *l, WInsn *ins, u32 callee)
     return wl_reload(m, l);
 }
 
+/* Resolve the guest address parked in WL_TMP2 to a funcref-table slot.
+ *
+ * The module's __w_slot helper does the matching: it answers the slot of the
+ * lifted function whose entry is exactly that address, or the sentinel one past
+ * the last lifted function, which the caller tests as `WL_IDX >= nfn`. Only
+ * WL_TMP2 is read and only WL_IDX is written: the target has to survive the
+ * call, and the slot has to survive the flag materialisation and the spill,
+ * which own WL_TMP/WL_TMP2/WL_TMP3. This is the one place a runtime guest
+ * address becomes a table slot, so `call *r/m`, `call rel32` with a constant
+ * target and an indirect jump's dispatch fallback all resolve the same way and
+ * none of them can disagree. */
+static void!error wl_slot_of_target(WModule *m, WLower *l)
+{
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try w_op_call(m, l->slot_helper);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    return w_op_local_set(m, (u32)WL_IDX);
+}
+
 /* call *r/m (and a direct call to an address the plan does not lift): the
  * target is a runtime guest address, so the wasm `call` it becomes needs a
  * runtime function index. Every lifted function
@@ -3807,21 +3868,7 @@ static void!error wl_call_table(WModule *m, WLower *l, WInsn *ins, bool indirect
     /* Resolve the slot now, before the call frame is pushed: the chain only
      * reads WL_TMP2, and the result has to live in WL_IDX because the flag
      * materialisation and the spill own WL_TMP/WL_TMP2/WL_TMP3. */
-    try w_op_i64_const(m, (i64)l->nfn);
-    try w_op_local_set(m, (u32)WL_IDX);
-    u32 j = 0;
-    while (j < l->nfn) {
-        try w_op_i32_const(m, (i32)j);
-        try w_op_local_get(m, (u32)WL_IDX);
-        try w_op(m, WOP_I32_WRAP_I64);
-        try w_op_local_get(m, (u32)WL_TMP2);
-        try w_op_i64_const(m, (i64)l->fns[j].addr);
-        try w_op(m, WOP_I64_EQ);
-        try w_op_select(m);
-        try w_op(m, WOP_I64_EXTEND_I32_U);
-        try w_op_local_set(m, (u32)WL_IDX);
-        j++;
-    }
+    try wl_slot_of_target(m, l);
     try wl_push_ret(m, l, ins);
     try wl_flags_materialise(m, l);
     try wl_spill(m, l);
@@ -3870,6 +3917,57 @@ void!error wl_tailcall(WModule *m, WLower *l, u32 callee)
     try wl_spill(m, l);
     try w_op_call(m, callee);
     return w_op_return(m);
+}
+
+/* The dispatcher shape's unknown-target landing, i.e. an indirect jump whose
+ * target matched no block of the function it was in (blocks.c6 keeps the target
+ * in WL_TMP2 and enters here).
+ *
+ * Such a jump is a *tail transfer*, not only a switch over the function's own
+ * blocks: a stripped static image tail-jumps through a function pointer
+ * (`jmp *%rax` out of a `{fn, arg}` thunk, a computed-goto dispatch, a
+ * PLT-shaped stub) straight into another lifted function's entry. The IR chain
+ * covers those targets because its dispatcher looks the target up in the
+ * program's whole function table and re-enters the matching function with
+ * %st.rip set (src/x64/lift/dispatch.c6). The direct backend's per-function
+ * select chain cannot express that edge by itself, and before this it trapped
+ * reason 4 on a target it had lifted all along -- busybox's `{fn, arg}` thunk at
+ * 0x4d4492 (`jmp *%rax`) is the first one the boot path reaches.
+ *
+ * So the landing resolves the same target in the same funcref table
+ * `call *r/m` uses (wl_slot_of_target / module.c6's element segment) and, on a
+ * hit, performs a real tail transfer: no return address is pushed, the frame
+ * expectation is restored from the guest stack (wl_sync_expect), the state is
+ * spilled and the callee is entered through `call_indirect`, exactly the shape
+ * wl_tailcall gives a `jmp rel32`. Nothing is guessed: a miss keeps the honest
+ * reason-4 trap with the target as `where`, the address the IR dispatcher
+ * reports too.
+ *
+ * A target that is an interior block of *another* function is the one case a
+ * wasm function cannot enter (its only entry is its body's first instruction).
+ * Those addresses are still discovered -- the lifter marks the block leaders a
+ * data table or a longjmp names -- but as block labels, not entries, so they
+ * keep the reason-4 trap rather than a wrong re-entry at the function's entry. */
+void!error wl_dispatch_miss(WModule *m, WLower *l)
+{
+    if (l->nfn != 0) {
+        try wl_slot_of_target(m, l);
+        try w_op_local_get(m, (u32)WL_IDX);
+        try w_op_i64_const(m, (i64)l->nfn);
+        try w_op(m, WOP_I64_LT_U);
+        try w_op_if(m, (u8)WT_VOID);
+        try wl_sync_expect(m, l);
+        try wl_flags_materialise(m, l);
+        try wl_spill(m, l);
+        try w_op_local_get(m, (u32)WL_IDX);
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op_call_indirect(m, l->void_ty, 0);
+        try w_op_return(m);
+        try w_op_end(m);
+    }
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try w_op_local_set(m, (u32)WL_RIP);
+    return wl_trap(m, l, (u32)WT_BAD_TARGET);
 }
 
 /* ret / ret imm16: pop the return address and return from the wasm function,

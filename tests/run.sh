@@ -319,6 +319,13 @@ build_fixture midjcc_bad.c midjcc_bad
 # instruction is never a leader and must stay a reason-4 trap.
 build_fixture midind.c midind
 build_fixture midind_bad.c midind_bad
+# jmpind / jmpind_bad: an indirect *jump* that leaves the function. The target is
+# another lifted function's entry, reached through an absolute .data table, a
+# `lea`-taken address and a slot written at run time, so the block plan, the
+# funcref table and the dispatcher's unknown-target fallback all have to agree;
+# a jump through a null pointer matches no entry and stays the reason-4 trap.
+build_fixture jmpind.c jmpind
+build_fixture jmpind_bad.c jmpind_bad
 # lockskip / lockskip_bad: a jcc that lands just past a LOCK prefix (uya-agent's
 # `74 01` at 0x8b6602, inside _dl_mcount). The target is not an instruction
 # boundary of the containing symbol's own decode, but it is the first byte after
@@ -5702,6 +5709,12 @@ d6_case cmpxchg "$FIXTURES/cmpxchg"
 # nulljmp: a guarded direct `jmp 0` (an undefined weak function resolved to
 # null), which must lift as the reason-4 trap, not refuse the function.
 d6_case nulljmp "$FIXTURES/nulljmp"
+# jmpind: `jmp *r/m64` whose target is another lifted function's entry -- an
+# absolute .data table, a `lea`-taken address, a slot written at run time and the
+# same address through `call *%rax`. The tail transfer pushes no return address,
+# so the callee's `ret` has to land in the original caller: a doubled frame is a
+# reason-8 mismatch, and a slot the module does not carry is a reason-4 trap.
+d6_case jmpind "$FIXTURES/jmpind"
 
 say "D6: cpuid answers the documented model through the direct backend"
 # cpuid never matches the host (the guest is a fixed model, docs/semantics.md
@@ -5783,6 +5796,9 @@ d6_trap divzero "$FIXTURES/divzero" 136 2 "divide error"
 d6_trap idivovf "$FIXTURES/idivovf" 136 2 "divide error"
 # A taken `jmp 0` has no callee: SIGSEGV natively (139), reason 4 here.
 d6_trap nulljmp_live "$FIXTURES/nulljmp_live" 139 4 "unknown control-flow target"
+# An indirect jump through a null pointer: the target names no lifted entry, so
+# the dispatcher's lookup must miss and report the address (0) as `where`.
+d6_trap jmpind_bad "$FIXTURES/jmpind_bad" 139 4 "unknown control-flow target"
 
 say "D6: a misaligned packed SSE operand traps through the direct backend"
 # The native run dies with SIGSEGV (139); the lifted module must exit 132 with
