@@ -270,8 +270,20 @@ static void!error lf_ifunc_candidate(Prog *p, u64 addr)
     if (tm == 0)
         return 0;
     Symbol *s = lf_sized_func(tm, addr);
-    if (s == 0 || s->size == 0)
+    if (s == 0 || s->size == 0) {
+        /* A stripped image has no symbol for the implementation, but the
+         * resolver does name its address: synthesise the entry like any other
+         * stripped seed. It stays a candidate (a return value, not a call), and
+         * a body this model cannot bound is left out instead of failing the
+         * lift -- the dispatcher's reason-4 trap is then the honest answer if
+         * the guest selects it. */
+        if (lf_symtab_stripped(tm)) {
+            lf_synth_seed(p, tm->id, addr, 1) catch ex {
+                return 0;
+            };
+        }
         return 0;
+    }
     try lf_seed_at(p, tm->id, addr, "IFUNC candidate", x64.machine.FIXUP, 0, 1);
     return 0;
 }
@@ -280,22 +292,27 @@ static void!error lf_ifunc_candidate(Prog *p, u64 addr)
  * in its own encoding contributes a candidate. The walk stops at the first
  * instruction this decoder cannot decode; the resolver itself is lifted by the
  * normal reachable walk, which raises the authoritative diagnostic (or records
- * its own CPU-feature skip), so this pass adds nothing that would change it. */
+ * its own CPU-feature skip), so this pass adds nothing that would change it.
+ *
+ * The body is the lifted function's own size, not the symbol's: for a stripped
+ * module that is the size lf_synth_bounds decoded from the resolver's entry,
+ * so the same walk runs on both shapes without a second size rule. */
 static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver)
 {
-    Symbol *rs = lf_sized_func(m, resolver);
-    if (rs == 0 || rs->size == 0)
+    Func *rf = lf_func_in(p, m->id, resolver);
+    if (rf == 0 || rf->size == 0)
         return 0;
+    u64 rsize = rf->size;
     u64 vaddr = m->elf->image_base + (resolver - m->mod->base);
     Section *sec = lf_exec_section_at(m, vaddr);
     if (sec == 0)
         return 0;
     u8[:] code = x64.elf.bytes_of(m->elf, sec);
     u64 off = vaddr - sec->addr;
-    if (off + rs->size > code.len || rs->size > sec->size - off)
+    if (off + rsize > code.len || rsize > sec->size - off)
         return 0;
     u64 pos = 0;
-    while (pos < rs->size) {
+    while (pos < rsize) {
         Insn ins = {0};
         ins.fixup = x64.machine.fixup_none();
         decode(code, off + pos, resolver + pos, &ins) catch ex {
@@ -381,7 +398,11 @@ static void!error lf_collect_ifuncs(Prog *p)
                 }
                 k++;
             }
-            if (lf_sized_func(m, resolver) == 0) {
+            /* A stripped resolver has no sized symbol to check: lf_seed_at
+             * synthesises its entry from the code at the addend, and
+             * lf_synth_bounds is what decides whether its bytes can be bounded
+             * at all (a hard error naming the address when they cannot). */
+            if (lf_sized_func(m, resolver) == 0 && !lf_symtab_stripped(m)) {
                 snprintf(lf_msg, sizeof(lf_msg),
                          "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
                          "0x%016llx, which is not a sized function symbol",

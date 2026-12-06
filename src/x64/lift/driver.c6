@@ -20,6 +20,43 @@ enum LiftConst {
      * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
      * keeps a hostile section header from making one pass unbounded. */
     LF_MAX_DATA_SCAN = 16 * 1024 * 1024,
+    /* Hard bound on one synthesised function. Such a function has no st_size,
+     * so lf_synth_bounds walks its bytes from the seed to the first
+     * architectural terminator (the same walk the zero-sized symbol rule uses,
+     * see lf_bound_linear), bounded by the nearest symbol above it, its section
+     * end, LF_SEED_CAP_BYTES and LF_SEED_CAP_INSNS. The two caps bound how far
+     * a seed that never reaches a terminator (a noreturn call at the end of a
+     * body, say) can run into the next function or into data, and how long one
+     * speculative decode may be. 8 KiB / 2048 instructions are far above the
+     * largest real function in a musl/busybox image and far below MAX_INSNS, so
+     * a runaway walk is an error instead of an allocation. */
+    LF_SEED_CAP_BYTES = 8192,
+    LF_SEED_CAP_INSNS = 2048,
+    /* The decode arrays are sized from the largest symbol body, and a stripped
+     * module has no sized body at all (lf_insn_cap); this floor reserves enough
+     * entries for any body the caps above can accept, so a synthesised walk can
+     * never outrun them. 16 KiB is LF_SEED_CAP_BYTES worth of one-byte
+     * instructions, rounded up, and is applied only when the module has no
+     * .symtab, so an unstripped image allocates exactly what it did before. */
+    LF_SYNTH_MAX_BYTES = 16 * 1024,
+    /* How far a direct branch may name a cold block of a synthesised entry. A
+     * symbol gives the exact extent of a function without one; the closest
+     * honest substitute is the layout convention every compiler follows: a
+     * block that a conditional branch reaches behind its function's main `ret`
+     * (a cold error path, a shared return) sits immediately after the jmp that
+     * jumps over it, while a branch into a *different* function crosses at
+     * least that function's whole body. 4 KiB covers the largest cold-block
+     * gap in musl and BusyBox (a `jcc` deep inside dash's 3.5 KiB readtoken1)
+     * and is small enough that a tail `jcc other_function` (musl's fgetc ends
+     * with `je __uflow`, 4.9 KiB away) is never mistaken for an in-function
+     * edge: treating it as one starts a walk through every function after it.
+     * A branch beyond this distance is a tail transfer, so its target is a
+     * synthesised entry of its own -- the same rule the symbol-bounded path
+     * applies to a `jmp` outside the symbol. The cost of guessing wrong here is
+     * bounded and diagnosable: the far cold block becomes a separate entry, and
+     * entering it mid-frame is the reason-8 trap named in lf_bound_linear,
+     * never silent code. */
+    LF_SYNTH_NEAR_MAX = 4096,
     LF_RT_TRAMP_OFF = 4096,         /* 0x1000, appendix B */
     LF_RT_TRAMP_STRIDE = 16,
     LF_INITFN_MAX = 128,

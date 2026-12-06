@@ -3,9 +3,52 @@ module x64.link;
 
 /* ---- dependency search (2.3) --------------------------------------------- */
 
+/* ---- names that denote one library ---------------------------------------
+ *
+ * DT_NEEDED records the name a library was linked as, which is not always the
+ * name of the file the caller can supply: a zig-musl binary asks for `libc.so`
+ * while the only libc on the box is alpine's libc.musl-x86_64.so.1, whose
+ * DT_SONAME is that same versioned spelling. A dynamic loader resolves that
+ * through a symlink or the ld.so cache; M2 has neither, so it accepts the one
+ * alias shape that is unambiguous: one side is the library's *unversioned*
+ * name `<stem>.so` and the other is a versioned spelling of the same stem,
+ * where the stem is everything before the first '.' of the name. So `libc.so`
+ * matches `libc.so.6` and `libc.musl-x86_64.so.1`, while `libfoo.so.1` does not
+ * match `libfoo.so.2` -- neither side is the unversioned `<stem>.so`. */
+
+/* `name` up to its first '.': every version spelling of one library shares it.
+ * A name with no '.' is its own stem; the result is always terminated. */
+static void lk_lib_stem(char *out, u32 cap, const char *name)
+{
+    u32 i = 0;
+    if (cap == 0)
+        return;
+    while (name[i] != 0 && name[i] != '.' && i + 1 < cap) {
+        out[i] = name[i];
+        i++;
+    }
+    out[i] = 0;
+}
+
+/* True when `a` and `b` are two names of one library (see above). */
+static bool lk_same_lib(const char *a, const char *b)
+{
+    char sa[LINK_NAME_MAX] = {0};
+    char sb[LINK_NAME_MAX] = {0};
+    char root[LINK_NAME_MAX] = {0};
+    lk_lib_stem(sa, (u32)LINK_NAME_MAX, a);
+    lk_lib_stem(sb, (u32)LINK_NAME_MAX, b);
+    if (sa[0] == 0 || strcmp(sa, sb) != 0)
+        return 0;
+    snprintf(root, sizeof(root), "%s.so", sa);
+    return strcmp(a, root) == 0 || strcmp(b, root) == 0;
+}
+
 /* An already-loaded module whose path, SONAME or basename matches `want`, in
  * that priority and module-id order. This is also what keeps two DT_NEEDED
- * strings pointing at one module a single module. */
+ * strings pointing at one module a single module. The last two passes are the
+ * unversioned-name alias (lk_same_lib), applied to the SONAME first and then to
+ * the file basename, so an alias can never shadow an exact match. */
 static bool lk_find_loaded(Linker *lk, const char *want, u32 *out)
 {
     u32 i = 0;
@@ -27,6 +70,22 @@ static bool lk_find_loaded(Linker *lk, const char *want, u32 *out)
     i = 0;
     while (i < lk->nmod) {
         if (strcmp(lk_base(lk->mods[i].path), want) == 0) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        if (lk->mods[i].soname[0] != 0 && lk_same_lib(lk->mods[i].soname, want)) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        if (lk_same_lib(lk_base(lk->mods[i].path), want)) {
             *out = i;
             return 1;
         }

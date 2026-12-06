@@ -781,3 +781,112 @@ test "link 重定位视图：FUNC、OBJECT 与弱未定义" {
     if (v != 0x11000200)
         return err(17, "the value is unchanged without a view");
 }
+
+/* DT_NEEDED is a link-time name, not a file name: a zig-musl binary asks for
+ * `libc.so` while the only libc available is alpine's libc.musl-x86_64.so.1,
+ * whose DT_SONAME is that versioned spelling (lk_same_lib). The alias must
+ * resolve through the *SONAME*, so `--lib <path>` works even though neither the
+ * path nor the basename ends in `libc.so`; two different versioned spellings
+ * (`libfoo.so.1` vs `libfoo.so.2`) must still be missing, because neither side
+ * is the unversioned `<stem>.so` and guessing a major version would bind the
+ * wrong library. */
+test "link 依赖解析：无版本别名按 SONAME 命中一个库" {
+    char dir[LINK_PATH_MAX] = {0};
+    char dep[LINK_PATH_MAX] = {0};
+    char mainp[LINK_PATH_MAX] = {0};
+    snprintf(dir, LINK_PATH_MAX, "/tmp/x64lang-link-%u", (unsigned)getpid());
+    mkdir(dir, 0700);
+
+    /* NEEDED libc.so -> the module whose SONAME is libc.musl-x86_64.so.1. */
+    snprintf(dep, LINK_PATH_MAX, "%s/libc.musl-x86_64.so.1", dir);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_alias", dir);
+    remove(dep);
+    remove(mainp);
+    TestDso d = {0};
+    d.path = dep;
+    d.type = (u16)ET_DYN;
+    d.soname = "libc.musl-x86_64.so.1";
+    d.sym_name = "alias_sym";
+    d.sym_bind = (u8)STB_GLOBAL;
+    d.sym_type = (u8)STT_FUNC;
+    d.sym_shndx = 1;
+    d.sym_value = 0x1200;
+    d.sym_size = 8;
+    if (!t_write(&d))
+        return err(1, "write libc.musl-x86_64.so.1");
+    TestDso m = {0};
+    m.path = mainp;
+    m.type = (u16)ET_DYN;
+    m.needed = "libc.so";
+    if (!t_write(&m))
+        return err(2, "write main_alias");
+    Elf me = {0};
+    Elf le = {0};
+    if (!t_load(&me, mainp))
+        return err(3, "load main_alias");
+    if (!t_load(&le, dep))
+        return err(4, "load libc.musl-x86_64.so.1");
+    Linker lk = {0};
+    link_init(&lk);
+    u32 id = 0;
+    id = try t_add(&lk, &me, mainp, 0);
+    if (id != 0)
+        return err(5, "main_alias is module 0");
+    id = try t_add(&lk, &le, dep, 1);
+    if (id != 1)
+        return err(6, "libc.musl-x86_64.so.1 is module 1");
+    try link_resolve_needed(&lk);
+    if (lk.nmod != 2)
+        return err(7, "the unversioned alias must not load a second module");
+    if (lk.mods[0].nneeded != 1 || lk.mods[0].needed[0] != 1)
+        return err(8, "NEEDED libc.so must bind the libc.musl-x86_64.so.1 module");
+    if (!lk.mods[1].active)
+        return err(9, "the alias-resolved dependency is active");
+    link_release(&lk);
+    x64.elf.release(&me);
+    x64.elf.release(&le);
+    remove(mainp);
+    remove(dep);
+
+    /* The negative sibling: libfoo.so.2 is not the library `libfoo.so.1`
+     * names, because neither spelling is the unversioned `libfoo.so`. */
+    snprintf(dep, LINK_PATH_MAX, "%s/libfoo.so.2", dir);
+    snprintf(mainp, LINK_PATH_MAX, "%s/main_alias_bad", dir);
+    remove(dep);
+    remove(mainp);
+    d.path = dep;
+    d.soname = "libfoo.so.2";
+    d.sym_name = "alias_bad_sym";
+    if (!t_write(&d))
+        return err(10, "write libfoo.so.2");
+    m.path = mainp;
+    m.needed = "libfoo.so.1";
+    if (!t_write(&m))
+        return err(11, "write main_alias_bad");
+    Elf me2 = {0};
+    Elf le2 = {0};
+    if (!t_load(&me2, mainp))
+        return err(12, "load main_alias_bad");
+    if (!t_load(&le2, dep))
+        return err(13, "load libfoo.so.2");
+    Linker lk2 = {0};
+    link_init(&lk2);
+    try t_add(&lk2, &me2, mainp, 0);
+    try t_add(&lk2, &le2, dep, 1);
+    link_resolve_needed(&lk2) catch ex {
+        link_release(&lk2);
+        x64.elf.release(&me2);
+        x64.elf.release(&le2);
+        remove(mainp);
+        remove(dep);
+        if (ex.id != (int)MISSING)
+            return err(14, "a two-versioned alias mismatch must be MISSING");
+        return 0;
+    };
+    link_release(&lk2);
+    x64.elf.release(&me2);
+    x64.elf.release(&le2);
+    remove(mainp);
+    remove(dep);
+    return err(15, "libfoo.so.1 must not bind libfoo.so.2");
+}

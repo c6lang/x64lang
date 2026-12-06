@@ -330,6 +330,35 @@ build_fixture lockskip_bad.c lockskip_bad
 # entry block gives that block a predecessor, which every LLVM consumer
 # rejects; the emitter must put a synthetic, predecessor-free block in front.
 build_fixture backedge.c backedge
+# callseed / callseed_stripped: a direct call target with no symbol at all
+# (musl's __syscall_ret in a stripped libc, `call libc+0x4229a`). The fixture
+# calls its static helper twice, so the seeded address must be lifted exactly
+# once and serve both call sites. callseed_stripped is the same binary with
+# that one symbol removed: the named spelling must lift unchanged (no
+# synthesized entry, same function count as before), and the stripped spelling
+# must synthesize the address it no longer names. See section 8q.
+build_fixture callseed.c callseed
+# callseed_cap: the same shape with a body no symbol and no terminator bounds
+# (a long straight line of arithmetic), so the seed must stop at its cap with a
+# clear error instead of decoding into the next function. See section 8q.
+build_fixture callseed_cap.c callseed_cap
+if command -v objcopy >/dev/null; then
+    lock cp "$FIXTURES/callseed" "$FIXTURES/callseed_stripped"
+    if lock objcopy --strip-symbol=callseed_inner "$FIXTURES/callseed_stripped"; then
+        ok "built $FIXTURES/callseed_stripped (without callseed_inner)"
+    else
+        bad "cannot strip callseed_inner from the callseed fixture"
+    fi
+    lock cp "$FIXTURES/callseed_cap" "$FIXTURES/callseed_cap_stripped"
+    if lock objcopy --strip-symbol=callseed_cap_blob \
+            "$FIXTURES/callseed_cap_stripped"; then
+        ok "built $FIXTURES/callseed_cap_stripped (without callseed_cap_blob)"
+    else
+        bad "cannot strip callseed_cap_blob from the callseed_cap fixture"
+    fi
+else
+    bad "objcopy is missing: cannot build the stripped callseed fixtures"
+fi
 # cpuid: the fixed guest CPUID model (docs/semantics.md 2.10). The native run
 # prints the host's leaves on purpose; only the lifted run is compared, and it
 # is compared against the model in tests/expected/cpuid.out, never against
@@ -3323,6 +3352,153 @@ if lock ./tests/mprotect_sw.sh >"$BUILD/mprotect_sw.log" 2>&1; then
 else
     cat "$BUILD/mprotect_sw.log"
     bad "tests/mprotect_sw.sh failed"
+fi
+
+# --- 8q. callseed: a symbol-less direct call target gets a bounded seed ----
+# A stripped shared object keeps only .dynsym, so its internal helpers have no
+# symbol at all: real musl libc has no row for __syscall_ret, yet every syscall
+# wrapper calls it directly (`call libc+0x4229a`). Nothing says where that body
+# ends, so the lift synthesizes a bounded entry from the target address and
+# registers it as sub_<addr>. The fixture is that shape twice: callseed keeps
+# callseed_inner's .symtab row (the symbol path must stay untouched: same
+# function count, no synthesized entry), callseed_stripped is the same binary
+# with that one symbol removed, so its two direct calls must reach exactly one
+# synthesized entry.
+say "callseed: a symbol-less direct call target is synthesized once per address"
+callseed_ok=1
+callseed_named_syms=$(readelf -sW "$FIXTURES/callseed" 2>/dev/null)
+callseed_stripped_syms=$(readelf -sW "$FIXTURES/callseed_stripped" 2>/dev/null)
+case "$callseed_named_syms" in
+*callseed_inner*)
+    ;;
+*)
+    bad "the callseed fixture lost its callseed_inner symbol"
+    callseed_ok=0
+    ;;
+esac
+case "$callseed_stripped_syms" in
+*callseed_inner*)
+    bad "callseed_stripped still carries the callseed_inner symbol"
+    callseed_ok=0
+    ;;
+*)
+    ;;
+esac
+callseed_addr=$(readelf -sW "$FIXTURES/callseed" 2>/dev/null \
+    | awk '$4=="FUNC" && $8=="callseed_inner" {print $2; exit}')
+if [ -z "${callseed_addr:-}" ]; then
+    bad "cannot read callseed_inner's address from the callseed fixture"
+    callseed_ok=0
+fi
+if [ "$callseed_ok" -eq 1 ]; then
+    callseed_hex=$(printf '%016x' "0x$callseed_addr")
+    callseed_def="define internal void @x64_${callseed_hex}_sub_${callseed_hex}(ptr %st)"
+    callseed_call="call void @x64_${callseed_hex}_sub_${callseed_hex}(ptr %st)"
+    callseed_named="define internal void @x64_${callseed_hex}_callseed_inner(ptr %st)"
+
+    if lock ./"$BUILD/x64lang" "$FIXTURES/callseed" -o "$BUILD/callseed.ll" --stats \
+            2>"$BUILD/callseed.stats"; then
+        if grep -qF "$callseed_named" "$BUILD/callseed.ll" \
+                && ! grep -q "_sub_" "$BUILD/callseed.ll"; then
+            ok "the named target keeps its symbol entry and nothing is synthesized"
+        else
+            bad "callseed (named) did not keep its symbol path"
+        fi
+    else
+        bad "x64lang failed on the unstripped callseed: $(tail -1 "$BUILD/callseed.stats")"
+    fi
+
+    if lock ./"$BUILD/x64lang" "$FIXTURES/callseed_stripped" -o "$BUILD/callseed_stripped.ll" \
+            --stats 2>"$BUILD/callseed_stripped.stats"; then
+        ok "the symbol-less direct call target lifted"
+    else
+        bad "the symbol-less direct call target did not lift: \
+$(tail -1 "$BUILD/callseed_stripped.stats")"
+    fi
+    callseed_defs=$(grep -cF "$callseed_def" "$BUILD/callseed_stripped.ll" 2>/dev/null || true)
+    callseed_calls=$(grep -cF "$callseed_call" "$BUILD/callseed_stripped.ll" 2>/dev/null || true)
+    if [ "${callseed_defs:-0}" -eq 1 ]; then
+        ok "one synthesized entry at 0x$callseed_hex serves both call sites"
+    else
+        bad "expected exactly one '$callseed_def', found ${callseed_defs:-0}"
+    fi
+    if [ "${callseed_calls:-0}" -eq 2 ]; then
+        ok "both direct calls reach the synthesized entry"
+    else
+        bad "expected two calls to the synthesized entry, found ${callseed_calls:-0}"
+    fi
+    callseed_named_functions=$(sed -n 's/.* functions=\([0-9]*\).*/\1/p' \
+        "$BUILD/callseed.stats" | tail -1)
+    callseed_anon_functions=$(sed -n 's/.* functions=\([0-9]*\).*/\1/p' \
+        "$BUILD/callseed_stripped.stats" | tail -1)
+    if [ "${callseed_named_functions:-0}" -eq 2 ] \
+            && [ "${callseed_anon_functions:-0}" -eq "${callseed_named_functions:-1}" ]; then
+        ok "the seed replaces the missing symbol one-for-one (functions=\
+$callseed_anon_functions)"
+    else
+        bad "callseed function counts differ or are not 2: named=\
+${callseed_named_functions:-0} stripped=${callseed_anon_functions:-0}"
+    fi
+    if command -v opt >/dev/null; then
+        if lock opt -passes=verify -disable-output "$BUILD/callseed_stripped.ll" \
+                2>"$BUILD/callseed.verify"; then
+            ok "opt -passes=verify accepts the synthesized entry"
+        else
+            cat "$BUILD/callseed.verify"
+            bad "the callseed_stripped.ll does not verify"
+        fi
+    fi
+
+    callseed_native_rc=0
+    "$FIXTURES/callseed" || callseed_native_rc=$?
+    if lock ./scripts/build-wasm.sh --native "$BUILD/callseed_stripped.ll" \
+            "$BUILD/callseed.native" >"$BUILD/callseed-link.log" 2>&1; then
+        callseed_lifted_rc=0
+        lock "$BUILD/callseed.native" || callseed_lifted_rc=$?
+        if [ "$callseed_native_rc" -eq "$callseed_lifted_rc" ] \
+                && [ "$callseed_lifted_rc" -eq 46 ]; then
+            ok "the lifted seed returns the same result: native and lifted both exit 46"
+        else
+            bad "callseed exit codes differ or are not 46: native=$callseed_native_rc \
+lifted=$callseed_lifted_rc"
+        fi
+    else
+        cat "$BUILD/callseed-link.log"
+        bad "build-wasm.sh --native failed on callseed_stripped"
+    fi
+    if lock ./scripts/build-wasm.sh "$BUILD/callseed_stripped.ll" \
+            "$BUILD/callseed.wasm" >"$BUILD/callseed-wasm.log" 2>&1; then
+        if lock "$NODE" tests/run_host.mjs "$BUILD/callseed.wasm" \
+                --expect-exit 46 --save-out "$BUILD/callseed.out" \
+                --save-err "$BUILD/callseed.err" >"$BUILD/callseed.host.log" 2>&1; then
+            ok "wasm32 reaches the synthesized entry and exits 46"
+        else
+            cat "$BUILD/callseed.host.log"
+            bad "wasm32 callseed_stripped did not exit 46"
+        fi
+    else
+        cat "$BUILD/callseed-wasm.log"
+        bad "build-wasm.sh could not build callseed.wasm"
+    fi
+
+    # A symbol-less target whose body carries no terminator cannot be bounded
+    # from the input at all: the seed must stop at its cap with a diagnostic
+    # that names the seed and the cap, never guess a size and never decode on
+    # into whatever follows.
+    if [ -f "$FIXTURES/callseed_cap_stripped" ]; then
+        if lock ./"$BUILD/x64lang" "$FIXTURES/callseed_cap_stripped" \
+                -o "$BUILD/callseed_cap.ll" 2>"$BUILD/callseed_cap.err"; then
+            bad "a terminator-less synthesized seed must be a hard error"
+        elif grep -q 'synthesized seed sub_' "$BUILD/callseed_cap.err" \
+                && grep -q 'cap' "$BUILD/callseed_cap.err"; then
+            ok "a terminator-less synthesized seed stops at its cap"
+        else
+            cat "$BUILD/callseed_cap.err"
+            bad "the cap diagnostic does not name the synthesized seed and its cap"
+        fi
+    else
+        bad "the callseed_cap_stripped fixture is missing"
+    fi
 fi
 
 # --- 9. unsupported input is refused, with an address ---------------------

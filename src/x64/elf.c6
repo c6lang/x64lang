@@ -282,6 +282,14 @@ struct Elf {
      * exactly the shape it saw before. */
     Dynamic dyn;
     bool has_dyn;
+    /* True when `syms` came from SHT_SYMTAB, i.e. the image is not stripped.
+     * A stripped image (SHT_DYNSYM only, or no symbol table at all) carries no
+     * name and no size for the local functions a whole-program lift seeds, so
+     * x64.lift synthesises those entries instead of requiring a sized STT_FUNC
+     * (see lf_symtab_stripped). This flag is the only thing that gates the
+     * synthesis: an unstripped image keeps every existing path byte for
+     * byte. */
+    bool has_symtab;
     Symbol *dynsyms;
     u32 ndynsym;
     Reloc *relocs;
@@ -744,9 +752,18 @@ static int cmp_symbol(const void *pa, const void *pb)
     return 0;
 }
 
+/* The symbol table a whole-program lift reads. SHT_SYMTAB when it exists
+ * (has_symtab = 1: a normal, unstripped image), otherwise SHT_DYNSYM (a
+ * stripped image, dynsym only). An image with neither -- a statically linked
+ * stripped executable -- is not an error: it has zero symbols, every seed is
+ * synthesised from the code itself (see lf_symtab_stripped in x64.lift), and
+ * the same section/branch checks that bound a synthesised entry still apply.
+ * Nothing is guessed about a symbol that is not there: the parser only stops
+ * rejecting the file. */
 static void!error parse_syms(Elf *e)
 {
     Section *tab = 0;
+    bool full = 1;
     u32 i = 0;
     while (i < e->nsec) {
         if (e->secs[i].type == SHT_SYMTAB) {
@@ -756,6 +773,7 @@ static void!error parse_syms(Elf *e)
         i++;
     }
     if (tab == 0) {
+        full = 0;
         i = 0;
         while (i < e->nsec) {
             if (e->secs[i].type == SHT_DYNSYM) {
@@ -765,8 +783,14 @@ static void!error parse_syms(Elf *e)
             i++;
         }
     }
-    if (tab == 0)
-        return err(SYMTAB, diag.plain("ELF has neither .symtab nor .dynsym"));
+    if (tab == 0) {
+        /* Stripped static image: no symbol table at all. */
+        e->syms = 0;
+        e->nsym = 0;
+        e->has_symtab = 0;
+        return 0;
+    }
+    e->has_symtab = full;
     if (tab->entsize != 24)
         return err(SYMTAB, diag.at_addr("symbol entry size is not 24", tab->entsize));
     if (tab->size % 24 != 0)
@@ -1321,6 +1345,7 @@ void release(Elf *e)
     e->ndynsym = 0;
     e->nreloc = 0;
     e->has_dyn = 0;
+    e->has_symtab = 0;
     e->image_base = 0;
     e->image_size = 0;
     e->build_id_len = 0;
@@ -2247,6 +2272,63 @@ test "合成 ET_DYN 解析动态段、dynsym、dynstr 与重定位表" {
         jr[0].type != (u32)FR_JUMP_SLOT || !jr[0].plt)
         return err(51, "the DT_JMPREL entry must come out with plt = true");
     release(&jo);
+    return 0;
+}
+
+/* A whole-program lift needs to know whether the image still has a symbol
+ * table, because that is what decides between "a seed must be a sized
+ * STT_FUNC" and "a seed may be synthesised from the code". has_symtab is that
+ * answer: SHT_SYMTAB is the unstripped shape, SHT_DYNSYM alone is a stripped
+ * shared object, and neither is a statically linked, stripped executable --
+ * which is *not* an error, since the lift synthesises every entry it needs. */
+test "has_symtab 区分 .symtab、仅 .dynsym 与完全没有符号表" {
+    u8 *raw = calloc(FK_SIZE, 1);
+    if (raw == 0)
+        return err(1, "out of memory for the symbol-table fixtures");
+
+    /* The well-formed fixture carries SHT_DYNSYM only: stripped, but parsed. */
+    fake_build(raw, FK_VALID);
+    Elf e = {0};
+    u8[:] img = {raw, FK_SIZE};
+    x64.elf.parse_into(&e, img) catch ex {
+        return err(2, "a dynsym-only image must parse");
+    };
+    if (e.has_symtab)
+        return err(3, "a dynsym-only image is stripped: has_symtab must be 0");
+    if (e.nsym != 1 || find_symbol(&e, "add") == 0)
+        return err(4, "the dynsym fallback still fills the symbol table");
+    release(&e);
+
+    /* The same bytes typed as SHT_SYMTAB are the unstripped shape: the full
+     * table wins, and it is the one has_symtab reports. */
+    fake_shdr(raw, 2, SS_DYNSYM, SHT_SYMTAB, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+              FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
+    Elf full = {0};
+    x64.elf.parse_into(&full, img) catch ex {
+        return err(5, "an image with SHT_SYMTAB must parse");
+    };
+    if (!full.has_symtab)
+        return err(6, "SHT_SYMTAB present means the image is not stripped");
+    if (full.nsym != 1 || find_symbol(&full, "add") == 0)
+        return err(7, "the full table keeps the same entry as the dynsym fallback");
+    release(&full);
+
+    /* Neither table: a static, fully stripped executable. It must parse with
+     * zero symbols instead of failing the file. */
+    fake_build(raw, FK_VALID);
+    fake_shdr(raw, 2, SS_DYNSYM, 1, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+              FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
+    Elf none = {0};
+    x64.elf.parse_into(&none, img) catch ex {
+        return err(8, "an image with no symbol table must parse");
+    };
+    if (none.has_symtab)
+        return err(9, "no symbol table at all is not an unstripped image");
+    if (none.nsym != 0 || none.syms != 0)
+        return err(10, "no symbol table at all leaves zero symbols");
+    if (find_symbol(&none, "add") != 0)
+        return err(11, "a stripped image finds no symbols by name");
+    release(&none);
     return 0;
 }
 

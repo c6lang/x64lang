@@ -76,10 +76,24 @@ static void!error lf_collect_entry(Prog *p)
     /* Use the same zero-sized-entry rule as other seeds: a relink can drop
      * _start's STT_FUNC size to zero even though the next symbol bounds it. */
     Symbol *s = try lf_entry_at(m, abs, &size);
-    if (s == 0)
+    if (s == 0) {
+        /* A stripped image has no symbol for e_entry at all (a Docker image's
+         * /bin/busybox is the normal case), so the seed is synthesised from the
+         * bytes at the entry point (see lf_synth_seed): the ordinary
+         * reachable-set walk then decodes it, and a direct branch or a
+         * relocation onto the exact address finds it in the table. An
+         * unstripped image keeps the diagnostic below byte for byte. */
+        if (lf_symtab_stripped(m)) {
+            bool made = try lf_synth_seed(p, m->id, abs, 0);
+            if (made) {
+                p->l->entry = abs;
+                return 0;
+            }
+        }
         return err(x64.machine.ENTRY,
                    diag.at_addr("entry point is not the start of a sized function",
                                 m->elf->entry));
+    }
     p->l->entry = abs;
     try lf_add_func_sized(p, m, s, abs, size);
     return 0;

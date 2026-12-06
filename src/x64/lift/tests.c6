@@ -1600,3 +1600,102 @@ test "setjmp：调用后的续点进入调度器，普通调用不进入" {
         return err(7, "a plain call continuation must not become a dispatcher case");
     return 0;
 }
+
+/* A stripped shared object keeps only .dynsym, so its internal functions have
+ * no symbol at all: real musl libc has no row for __syscall_ret, yet every
+ * syscall wrapper calls it directly (`call libc+0x4229a`), and a closed-set
+ * lifter has nothing to seed. The fixture pins both halves of the rule:
+ *
+ *   callseed           callseed_inner is a sized STT_FUNC: the symbol path
+ *                      must lift it under its own name and synthesize nothing.
+ *   callseed_stripped  that one symbol is gone: the two direct calls still
+ *                      name the same address, so exactly one bounded seed must
+ *                      be created there and both call sites must reach it.
+ *
+ * The equal function counts are the sharpest available check that the seed
+ * replaced the missing symbol one-for-one instead of adding a fragment. */
+test "无符号直接调用目标：合成有界函数种子且逐地址唯一" {
+    Elf named = {0};
+    x64.elf.load(&named, "build/fixtures/callseed") catch ex {
+        return err(1, "cannot load build/fixtures/callseed (run tests/run.sh first)");
+    };
+    Elf stripped = {0};
+    x64.elf.load(&stripped, "build/fixtures/callseed_stripped") catch ex {
+        x64.elf.release(&named);
+        return err(2, "cannot load build/fixtures/callseed_stripped (run tests/run.sh first)");
+    };
+    Symbol *inner = lf_test_symbol(&named, "callseed_inner");
+    if (inner == 0) {
+        x64.elf.release(&named);
+        x64.elf.release(&stripped);
+        return err(3, "the callseed fixture lost its callseed_inner symbol");
+    }
+    /* callseed is a static non-PIE, so the module is based at 0 and the
+     * absolute seed address is the symbol value. */
+    u64 addr = inner->value;
+    ir.Buf bn = {0};
+    ir.Buf bs = {0};
+    x64.ir.init(&bn, 65536) catch ex {
+        x64.elf.release(&named);
+        x64.elf.release(&stripped);
+        return err(4, "out of memory");
+    };
+    x64.ir.init(&bs, 65536) catch ex {
+        x64.ir.release(&bn);
+        x64.elf.release(&named);
+        x64.elf.release(&stripped);
+        return err(5, "out of memory");
+    };
+    Stats stn = {0};
+    Stats sts = {0};
+    x64.lift.lift(&named, &bn, "build/fixtures/callseed", &stn) catch ex {
+        x64.ir.release(&bs);
+        x64.ir.release(&bn);
+        x64.elf.release(&named);
+        x64.elf.release(&stripped);
+        return err(6, "the named callseed fixture must lift");
+    };
+    x64.lift.lift(&stripped, &bs, "build/fixtures/callseed_stripped", &sts) catch ex {
+        x64.ir.release(&bs);
+        x64.ir.release(&bn);
+        x64.elf.release(&named);
+        x64.elf.release(&stripped);
+        return err(7, "a symbol-less direct call target must lift");
+    };
+    /* The synthesized entry's name is its address in the same sub_<16hex>
+     * spelling the diagnostic table uses for an anonymous function. */
+    char synth_sym[MAX_NAME] = {0};
+    char named_fn[MAX_NAME] = {0};
+    char synth_fn[MAX_NAME] = {0};
+    char named_def[192] = {0};
+    char synth_def[192] = {0};
+    char synth_call[192] = {0};
+    snprintf(synth_sym, sizeof(synth_sym), "sub_%016llx", (unsigned long long)addr);
+    x64.machine.func_ir_name(named_fn, MAX_NAME, 0, 1, addr, "callseed_inner");
+    x64.machine.func_ir_name(synth_fn, MAX_NAME, 0, 1, addr, synth_sym);
+    snprintf(named_def, sizeof(named_def), "define internal void @%s(ptr %%st)", named_fn);
+    snprintf(synth_def, sizeof(synth_def), "define internal void @%s(ptr %%st)", synth_fn);
+    snprintf(synth_call, sizeof(synth_call), "call void @%s(ptr %%st)", synth_fn);
+    bool named_kept = strstr(bn.p, named_def) != 0;
+    bool named_no_synth = strstr(bn.p, "_sub_") == 0;
+    char *seed_at = strstr(bs.p, synth_def);
+    char *call1 = strstr(bs.p, synth_call);
+    bool one_seed = seed_at != 0 && strstr(seed_at + 1, synth_def) == 0;
+    bool both_calls = call1 != 0 && strstr(call1 + 1, synth_call) != 0;
+    bool same_count = stn.functions == sts.functions;
+    x64.ir.release(&bs);
+    x64.ir.release(&bn);
+    x64.elf.release(&named);
+    x64.elf.release(&stripped);
+    if (!named_kept)
+        return err(8, "a named call target must keep its symbol entry");
+    if (!named_no_synth)
+        return err(9, "an unstripped image must not synthesize a seed");
+    if (!one_seed)
+        return err(10, "a symbol-less target must become exactly one seeded entry");
+    if (!both_calls)
+        return err(11, "both call sites must reach the one seeded entry");
+    if (!same_count)
+        return err(12, "the seed must replace the missing symbol one-for-one");
+    return 0;
+}

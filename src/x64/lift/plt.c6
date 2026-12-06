@@ -324,8 +324,13 @@ static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
     bool cand = f->cand;
     lf_decode_function(p, m, f) catch ex {
         /* The decoder's message lives in a static buffer that the re-walk and
-         * lf_record_skip may overwrite, so keep a copy for the hard error. */
-        char msg[512] = {0};
+         * lf_record_skip may overwrite, so keep a copy for the hard error. The
+         * copy is static because err() keeps the pointer it is given (it does
+         * not copy the text), and this frame is gone by the time the CLI
+         * prints it: a stack buffer here would print whatever the unwinding
+         * left in its place instead of the guest address. */
+        static char msg[512];
+        msg[0] = 0;
         snprintf(msg, sizeof(msg), "%s", ex.msg == 0 ? "decode failed" : ex.msg);
         /* The CPU-feature skip is a --lift-all rule, plus the one shape the
          * reachable lift needs it: a candidate seeded from an address
@@ -395,9 +400,17 @@ static void!error lf_discover(Prog *p, bool lift_all)
     /* A call found in module j can seed a function in module i that was
      * already scanned, so this iterates until nothing new appears. It
      * terminates because nothing is ever seeded twice and MAX_FUNCS_TOTAL
-     * bounds the total. */
+     * bounds the total.
+     *
+     * A stripped module gets one extra word: the data-table pointer scan for
+     * images whose table entries have no symbol to vouch for them (see
+     * lf_seed_stripped_pointers). It runs only once the reachable set is known,
+     * because that is what tells a function nobody called from a switch-table
+     * case label inside a lifted function, and its seeds are drained by the
+     * next pass of the same loop. */
     bool more = 1;
-    while (more) {
+    bool pointers = 1;
+    while (more || pointers) {
         more = 0;
         i = 0;
         while (i < p->nmod) {
@@ -410,6 +423,20 @@ static void!error lf_discover(Prog *p, bool lift_all)
                 more = 1;
             }
             i++;
+        }
+        if (pointers) {
+            pointers = 0;
+            i = 0;
+            while (i < p->nmod) {
+                LiftMod *m = &p->mods[i];
+                if (lf_symtab_stripped(m))
+                    try lf_seed_stripped_pointers(p, m);
+                i++;
+            }
+            /* One more drain, whether or not a pointer seeded anything: the
+             * pass may only have added block labels, and the loop must end with
+             * an empty worklist. */
+            more = 1;
         }
     }
     return 0;
