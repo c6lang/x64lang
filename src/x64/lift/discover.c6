@@ -842,6 +842,45 @@ static void!error lf_record_block_case(Prog *p, LiftMod *m, Func *f, u64 addr)
     return 0;
 }
 
+/* Record a block label that only a data table names (a compiler switch table
+ * in .rodata holds the address of a case label inside the containing
+ * function). Such a label is not a direct-branch destination, so the decode
+ * walk never marks it as a leader. lf_mark_leaders consults this small list
+ * and promotes the matching instruction to a block leader; lf_prescan_module
+ * then records it as a dispatcher case like every other leader. */
+static void!error lf_add_extra_block(Prog *p, u64 addr)
+{
+    u32 i = 0;
+    while (i < p->nxblocks) {
+        if (p->xblocks[i] == addr)
+            return 0;
+        i++;
+    }
+    if (p->nxblocks >= p->capxblocks) {
+        u32 cap = p->capxblocks == 0 ? 64 : p->capxblocks * 2;
+        u64 *grown = realloc(p->xblocks, (usize)cap * sizeof(u64));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for data-table block labels"));
+        p->xblocks = grown;
+        p->capxblocks = cap;
+    }
+    p->xblocks[p->nxblocks] = addr;
+    p->nxblocks++;
+    return 0;
+}
+
+static bool lf_has_extra_block(Prog *p, u64 addr)
+{
+    u32 i = 0;
+    while (i < p->nxblocks) {
+        if (p->xblocks[i] == addr)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
 /* The per-module function tables are owned by x64.lift and grow during
  * discovery, so lift_program frees them at the end through this helper: a
  * `defer free(m->funcs)` would capture the pointer before the first growth and
@@ -975,25 +1014,30 @@ static void!error lf_seed_code_ref(Prog *p, u64 abs)
  * table traps reason 4. Scan the allocated non-executable data sections for
  * aligned 8-byte words that are exactly the virtual address of a sized
  * STT_FUNC entry lying wholly in an executable section of the same module.
+ * .rodata is scanned too: a compiler switch table lives there and its entries
+ * point at case labels inside the containing function, not only at function
+ * starts. Those mid-function labels are recorded as extra block labels, see
+ * lf_add_extra_block.
  *
  * Only ET_EXEC is scanned: a dynamic image's pointer slots are relocation
  * addends, not runtime values, and reading the raw file would guess. A word
- * that is not exactly a function entry (a data symbol, a mid-symbol address,
- * an unmapped value) is ignored -- never rounded, never typed as code. The
- * section size is bounded by LF_MAX_DATA_SCAN; the seed count is bounded by
- * LF_MAX_FUNCS_TOTAL inside lf_add_func_sized, and address de-duplication
- * makes repeated words and repeated scans harmless. */
+ * that is not exactly a function entry (a data symbol, an unmapped value) is
+ * ignored -- never rounded, never typed as code. The section size is bounded
+ * by LF_MAX_DATA_SCAN; the seed count is bounded by LF_MAX_FUNCS_TOTAL inside
+ * lf_add_func_sized, and address de-duplication makes repeated words and
+ * repeated scans harmless. */
 static bool lf_data_pointer_section(Section *s)
 {
     if (s == 0 || s->name == 0)
         return 0;
     /* .data, .data.rel.ro and their .local variants hold writable-once or
-     * relocated pointer tables; .got and .got.plt are pointer arrays too.
-     * Exclude .rodata: it is mostly strings/constants, and nothing in the
-     * supported shape needs read-only data scanned. */
+     * relocated pointer tables; .got and .got.plt are pointer arrays too;
+     * .rodata holds compiler switch tables. */
     if (strncmp(s->name, ".data", 5) == 0)
         return 1;
     if (strncmp(s->name, ".got", 4) == 0)
+        return 1;
+    if (strncmp(s->name, ".rodata", 7) == 0)
         return 1;
     return 0;
 }
@@ -1032,6 +1076,20 @@ static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
                 Symbol *s = lf_code_func_at(m, abs);
                 if (s != 0)
                     try lf_add_func_sized(p, m, s, abs, s->size);
+                else {
+                    /* A switch-table entry names a case label inside a
+                     * lifted function. Record it so the leader pass can
+                     * promote the instruction to a dispatcher-visible block. */
+                    u32 fi = 0;
+                    while (fi < m->nfunc) {
+                        Func *f = &m->funcs[fi];
+                        if (abs > f->addr && abs - f->addr < f->size) {
+                            try lf_add_extra_block(p, abs);
+                            break;
+                        }
+                        fi++;
+                    }
+                }
             }
             wi++;
         }

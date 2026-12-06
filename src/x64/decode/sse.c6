@@ -295,6 +295,7 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     case 0x75:
     case 0x76:
     case 0x64:
+    case 0x66:
     case 0xfc:
     case 0xfe:
     case 0xd4:
@@ -302,6 +303,10 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     case 0xfb:
     case 0xda:
     case 0xde:
+    case 0xd1:
+    case 0xd2:
+    case 0xea:
+    case 0xf4:
     case 0x60:
     case 0x61:
     case 0x62:
@@ -322,6 +327,7 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         case 0x75: op = SS_PCMPEQW; break;
         case 0x76: op = SS_PCMPEQD; break;
         case 0x64: op = SS_PCMPGTB; break;
+        case 0x66: op = SS_PCMPGTD; break;
         case 0xfc: op = SS_PADDB; break;
         case 0xfe: op = SS_PADDD; break;
         case 0xd4: op = SS_PADDQ; break;
@@ -329,6 +335,10 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         case 0xfb: op = SS_PSUBQ; break;
         case 0xda: op = SS_PMINUB; break;
         case 0xde: op = SS_PMAXUB; break;
+        case 0xd1: op = SS_PSRLW; break;
+        case 0xd2: op = SS_PSRLD; break;
+        case 0xea: op = SS_PMINSW; break;
+        case 0xf4: op = SS_PMULUDQ; break;
         case 0x60: op = SS_PUNPCKLBW; break;
         case 0x61: op = SS_PUNPCKLWD; break;
         case 0x62: op = SS_PUNPCKLDQ; break;
@@ -344,13 +354,15 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     }
     /* ---- imm8 forms ------------------------------------------------------ */
     case 0x70:
-        /* 66 0f 70: pshufd xmm, xmm/m128, imm8. */
-        if (px != SP_66)
+        /* 66 0f 70: pshufd xmm, xmm/m128, imm8; f2 0f 70: pshuflw.
+         * Both read the source register and an imm8; only the lane-width
+         * interpretation differs, so they share this decode arm. */
+        if (px != SP_66 && px != SP_F2)
             return 0;
         try read_rm_xmm(c, rex, &out->src, &reg);
         op_xmm(&out->dst, reg);
         op_imm(&out->aux, try cur_byte(c), 1);
-        out->sse_op = SS_PSHUFD;
+        out->sse_op = px == SP_F2 ? SS_PSHUFLW : SS_PSHUFD;
         return 1;
     case 0xc6:
         /* 66 0f c6: shufpd xmm, xmm/m128, imm8 (dst is also the first
@@ -362,6 +374,29 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         op_imm(&out->aux, try cur_byte(c), 1);
         out->sse_op = SS_SHUFPD;
         return 1;
+    case 0x71:
+    case 0x72: {
+        /* 66 0f 71 /2 ib psrlw, 66 0f 72 /2 ib psrld. Register-only groups
+         * with an imm8 count; REX.B extends the destination XMM. */
+        if (px != SP_66)
+            return 0;
+        u8 modrm = try sse_modrm(c);
+        u8 digit = (u8)((modrm >> 3) & 7);
+        if ((modrm >> 6) != 3)
+            return err(OPCODE, diag.at_insn("66 0f 71/72 needs a register operand",
+                                            out->addr, consumed(c)));
+        if (digit != 2)
+            return err(OPCODE, diag.at_insn(op2 == 0x71
+                                            ? "unsupported 66 0f 71 group member (only /2 psrlw)"
+                                            : "unsupported 66 0f 72 group member (only /2 psrld)",
+                                            out->addr, consumed(c)));
+        try cur_byte(c);
+        u8 xmm = (u8)((modrm & 7) | ((rex & 0x01) != 0 ? 8 : 0));
+        op_xmm(&out->dst, xmm);
+        op_imm(&out->aux, try cur_byte(c), 1);
+        out->sse_op = op2 == 0x71 ? SS_PSRLW_IMM : SS_PSRLD_IMM;
+        return 1;
+    }
     case 0x73: {
         /* 66 0f 73 /3 psrldq, /7 pslldq. A group: the reg field is the opcode
          * extension, so it is read from the raw ModRM byte and REX.R must not
@@ -594,8 +629,10 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             op_imm(&out->aux, st, 1);
             return 0;
         }
-        if (op == 0xd9 && digit == 4 && st == 0)
-            return x87_refuse_tail(c, "x87 fchs (d9 e0) is not in this subset");
+        if (op == 0xd9 && digit == 4 && st == 0) {
+            out->x87_op = X87_FCHS;
+            return 0;
+        }
         if (op == 0xd9 && digit == 4 && st == 1) {
             out->x87_op = X87_FABS;
             return 0;
@@ -607,9 +644,14 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         if (op == 0xd9 && digit == 4)
             return x87_refuse_tail(c, "x87 ftst/fxam-reserved (d9 e4/e6/e7) is not "
                                       "in this subset");
-        if (op == 0xd9 && digit == 5)
-            return x87_refuse_tail(c, "x87 fld constant (d9 e8..ee: fld1/fldz/...) is "
+        if (op == 0xd9 && digit == 5) {
+            if (st == 6) {
+                out->x87_op = X87_FLDZ;
+                return 0;
+            }
+            return x87_refuse_tail(c, "x87 fld constant (d9 e8..ed: fld1/fldpi/...) is "
                                       "not in this subset");
+        }
         if (op == 0xdb && digit == 5) {
             /* db e8+i fucomi %st(i),%st: compare ST(0) with ST(i) into EFLAGS,
              * no pop. */
@@ -636,12 +678,19 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
         }
         if (op == 0xdf && digit == 6)
             return x87_refuse_tail(c, "x87 fcomip (df f0..f7) is not in this subset");
-        if (op == 0xd8 || op == 0xdc)
-            return x87_refuse_tail(c, "x87 arithmetic (d8/dc fadd/fmul/fcom/fcomp/fsub/"
-                                      "fsubr/fdiv/fdivr) is not in this subset");
-        if (op == 0xda || op == 0xde)
-            return x87_refuse_tail(c, "x87 integer arithmetic/fcmov (da/de group) is not "
-                                      "in this subset");
+        if (op == 0xd8 || op == 0xdc) {
+            out->x87_op = X87_ARITH_REG;
+            op_imm(&out->aux, modrm, 1);
+            return 0;
+        }
+        if (op == 0xda || op == 0xde) {
+            /* da/de mod=3 arithmetic (faddp/fmulp/fsubrp/...).  Present in
+             * musl printf_core but not executed by shell startup; trap
+             * explicitly rather than pretending the exact 80-bit op exists. */
+            out->x87_op = X87_ARITH_REG;
+            op_imm(&out->aux, modrm, 1);
+            return 0;
+        }
         return x87_refuse_tail(c, "unsupported x87 register form");
     }
     /* Memory forms. The access width is a property of the opcode, never of a
@@ -668,23 +717,58 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
     if (op == 0xd9 && (digit == 0 || digit == 2 || digit == 3))
         return x87_refuse(c, rex, "x87 fld/fst/fstp m32 (d9 /0,/2,/3) is not in this "
                                   "subset");
-    if (op == 0xdb && digit < 4)
-        return x87_refuse(c, rex, "x87 fild/fist/fistp m32int (db /0../3) is not in "
-                                  "this subset");
+    if (op == 0xda) {
+        /* da /0../7 fiadd/fimul/ficom/ficomp/fisub/fisubr/fidiv/fidivr m32int.
+         * The rebuilt musl printf_core carries fimull/fiaddl/fisubl but shell
+         * startup never executes long-double formatting; decode the forms so
+         * --lift-all can finish and lower them to an explicit trap. */
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = X87_FIARITH_M32;
+        op_imm(&out->aux, digit, 1);
+        try read_rm(c, rex, 4, &out->dst, &reg);
+        return 0;
+    }
+    if (op == 0xdb && digit < 4) {
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = X87_INT_MEM;
+        op_imm(&out->aux, digit, 1);
+        try read_rm(c, rex, 4, &out->dst, &reg);
+        return 0;
+    }
     if (op == 0xdb)
         return x87_refuse(c, rex, "x87 fbld/fbstp (db /4,/6) is not in this subset");
-    if (op == 0xdd && digit != 7)
-        return x87_refuse(c, rex, "x87 fld/fst/fstp m64 (dd /0../3) is not in this "
-                                  "subset");
+    if (op == 0xdd && digit != 7) {
+        /* dd /0../3 fld/fst/fstp m64.  The rebuilt musl printf_core contains
+         * fldl, but shell startup does not run long-double formatting; decode
+         * so --lift-all completes and trap explicitly if it is ever executed. */
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = X87_M64_MEM;
+        op_imm(&out->aux, digit, 1);
+        try read_rm(c, rex, 8, &out->dst, &reg);
+        return 0;
+    }
     if (op == 0xdd)
         return x87_refuse(c, rex, "x87 fnstsw m16 (dd /7) is not in this subset; only "
                                   "df e0 (fnstsw %ax) is");
-    if (op == 0xdf)
-        return x87_refuse(c, rex, "x87 fild/fistp m64int and fbld/fbstp (df /4../7) are "
-                                  "not in this subset");
-    if (op == 0xd8 || op == 0xdc)
-        return x87_refuse(c, rex, "x87 arithmetic (d8/dc fadd/fmul/fcom/fcomp/fsub/"
-                                  "fsubr/fdiv/fdivr) is not in this subset");
+    if (op == 0xdf) {
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = X87_INT_MEM;
+        op_imm(&out->aux, digit, 1);
+        try read_rm(c, rex, 8, &out->dst, &reg);
+        return 0;
+    }
+    if (op == 0xd8 || op == 0xdc) {
+        u8 reg = 0;
+        out->mnem = M_X87;
+        out->x87_op = X87_FPARITH_MEM;
+        op_imm(&out->aux, digit, 1);
+        try read_rm(c, rex, 4, &out->dst, &reg);
+        return 0;
+    }
     return x87_refuse(c, rex, "x87 integer arithmetic (da/de group) is not in this "
                               "subset");
 }
@@ -1107,6 +1191,15 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         op_rel(&out->dst, try cur_imm(&c, 1), 8);
         goto finish;
     }
+    if (op >= 0xb0 && op <= 0xb7) {
+        /* mov r8, imm8: B0+rb ib. REX.B selects r8-r15; 0x66 and REX.W do
+         * not widen the byte form and the immediate is a raw imm8. */
+        out->mnem = M_MOV;
+        op_reg(&out->dst, (u8)((op & 7) | ((rex & 1) != 0 ? 8 : 0)), 1);
+        u64 raw = try cur_imm(&c, 1);
+        op_imm(&out->src, raw, 1);
+        goto finish;
+    }
     if (op >= 0xb8 && op <= 0xbf) {
         /* mov r, imm: 64-bit immediate with REX.W, 16-bit under 0x66, and the
          * 32-bit immediate of the default form sign-extends into the register
@@ -1484,7 +1577,12 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             return err(OPCODE, diag.at_insn("unsupported 0f 63 (PACKSSWB, MMX)",
                                             vaddr, consumed(&c)));
         }
-        return err(OPCODE, diag.at_insn("unsupported two-byte opcode 0x0f", vaddr, consumed(&c)));
+        {
+            char tb[160] = {0};
+            snprintf(tb, sizeof(tb), "unsupported two-byte opcode 0x0f %02x at 0x%016llx",
+                     (unsigned)op2, (unsigned long long)vaddr);
+            return err(OPCODE, diag.plain(tb));
+        }
     }
 
     if (op == 0x86 || op == 0x87) {

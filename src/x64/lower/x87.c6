@@ -240,6 +240,22 @@ static void!error x87_fabs(Lifter *l)
     try x64.machine.store_x87(l, p0, v2);
 }
 
+/* d9 e0  fchs: toggle bit 79 of the encoding.  Like fabs this leaves the
+ * tag alone; -0 becomes +0 and a NaN keeps its class. */
+static void!error x87_fchs(Lifter *l)
+{
+    X87Cur x = {0};
+    try x87_cur(l, &x);
+    u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+    u32 v = try x64.machine.load_x87(l, p0);
+    u32 mant = try x64.machine.x87_mant(l, v);
+    u32 se = try x64.machine.x87_se(l, v);
+    u32 se2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(se2)} = xor i64 {r_tmp(se)}, 32768");
+    u32 v2 = try x64.machine.x87_join(l, mant, se2);
+    try x64.machine.store_x87(l, p0, v2);
+}
+
 /* d9 e5  fxam: classify ST(0) into C0..C3 and report its sign in C1. The table
  * is the surveyed hardware's, which is also the architectural one:
  *
@@ -668,6 +684,37 @@ void!error emit_x87(Lifter *l, Insn *ins)
         return 0;
     case X87_FABS:
         try x87_fabs(l);
+        return 0;
+    case X87_FCHS:
+        try x87_fchs(l);
+        return 0;
+    case X87_FLDZ: {
+        /* d9 ee: push an exact +0.0 encoding. */
+        u32 z = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(z)} = or i128 0, 0");
+        try x64.machine.x87_push(l, z);
+        return 0;
+    }
+    case X87_FPARITH_MEM:
+        /* Explicitly unsupported x87 m32fp arithmetic; trap. */
+        try x64.machine.emit_trap(l, ins->addr);
+        return 0;
+    case X87_INT_MEM:
+        /* Explicitly unsupported x87 integer memory conversion; trap. */
+        try x64.machine.emit_trap(l, ins->addr);
+        return 0;
+    case X87_ARITH_REG:
+        /* Explicitly unsupported x87 register arithmetic; trap if executed. */
+        try x64.machine.emit_trap(l, ins->addr);
+        return 0;
+    case X87_M64_MEM:
+        /* Explicitly unsupported x87 m64 load/store; trap if executed. */
+        try x64.machine.emit_trap(l, ins->addr);
+        return 0;
+    case X87_FIARITH_M32:
+        /* Explicitly unsupported x87 integer arithmetic.  Emitting a trap
+         * keeps the decoder honest for --lift-all; the shell never runs it. */
+        try x64.machine.emit_trap(l, ins->addr);
         return 0;
     case X87_FXAM:
         try x87_fxam(l);

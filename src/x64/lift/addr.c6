@@ -3,6 +3,18 @@ module x64.lift;
 
 /* ---- @x64_addr and @x64_store_addr --------------------------------------- */
 
+/* Readable padding above the initial stack top.  The kernel's argv/envp
+ * strings end exactly at the top of the stack window, and libc string
+ * routines legitimately read a 16-byte chunk that starts a few bytes below
+ * the NUL and extends past it.  A real Linux stack has the same slack inside
+ * the top page; without it an aligned SSE strlen/strcmp load at the last
+ * bytes of the initial stack traps as a bad guest address.  The pad is
+ * addressable through @x64_addr only; @x64_stack_size still names the
+ * architecturally visible 8 MiB stack and x64_init_stack still places the
+ * strings at the same top.  The constant is defined in ../lift.c6 (owner),
+ * which emits @x64_stack and the software-MMU window row before including
+ * this file. */
+
 /* One window of @x64_addr: `off = addr - base` wraps on purpose, so the
  * unsigned bounds test below is exactly "the whole access fits in the window".
  * `ok` is the in-window block and `next` is where a miss continues.
@@ -58,7 +70,7 @@ static void lf_window_row(Prog *p, u32 k, char *glob, usize cap, u64 *base, u64 
     } else if (k == p->nmod) {
         snprintf(glob, cap, "x64_stack");
         *base = x64.machine.stack_base();
-        *size = (u64)STACK_SIZE;
+        *size = (u64)STACK_SIZE + LF_STACK_PAD;
     } else if (k == p->nmod + 1) {
         snprintf(glob, cap, "x64_heap");
         *base = (u64)HEAP_BASE;
@@ -79,6 +91,25 @@ static void!error lf_emit_addr(Prog *p)
     Lifter *l = p->l;
     l->fr.tmp = 0;
     try x64.machine.line(l, "");
+    if (lf_soft_mmu_mode) {
+        /* X2d: guest VA -> private physical-arena pointer.  The helper checks
+         * the page-table PTE and returns an arena offset, so no raw guest
+         * window pointer ever reaches the lowered load/store.
+         *
+         * X2w: the inline TLB probe runs first.  It is the same translation the
+         * helper performs for the pages it has already resolved, without a
+         * call; a miss falls through to the helper, which does the walk, the
+         * permission check and COW, and refills the probe.  Syscall buffers,
+         * the loader and dlsym fixups come through here, so the helper stays
+         * the authority and this function keeps its exact signature. */
+        try x64.machine.line(l, "; software MMU: guest VA -> private arena pointer + PTE check.");
+        try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
+        try x64.machine.line(l, "entry:");
+        u32 mp = try x64.machine.mmu_fast_ptr_dyn(l, "%addr", "%width", 0);
+        try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(mp)}");
+        try x64.machine.line(l, "}");
+        return 0;
+    }
     try x64.machine.line(l, "; guest address -> host pointer, or a diagnosed trap.");
     try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt.");
     try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
@@ -123,6 +154,17 @@ static void!error lf_emit_probe(Prog *p)
     Lifter *l = p->l;
     l->fr.tmp = 0;
     try x64.machine.line(l, "");
+    if (lf_soft_mmu_mode) {
+        try x64.machine.line(l, "; software MMU: non-trapping mapped/readable test.");
+        try x64.machine.line(l, "define i64 @x64_probe(i64 %addr, i64 %width) {");
+        try x64.machine.line(l, "entry:");
+        u32 pr = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(pr)} = call i64 @x64_mmu_probe(i64 %addr,");
+        try x64.machine.line(l, f" i64 %width)");
+        try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(pr)}");
+        try x64.machine.line(l, "}");
+        return 0;
+    }
     try x64.machine.line(l, "; non-trapping window test for runtime out-parameters:");
     try x64.machine.line(l, "; 1 when the whole [addr, addr+width) lies in one window, else 0.");
     try x64.machine.line(l, "define i64 @x64_probe(i64 %addr, i64 %width) {");
@@ -314,6 +356,16 @@ static void!error lf_emit_store_addr(Prog *p)
         mid++;
     }
     try x64.machine.line(l, "via:");
+    if (lf_soft_mmu_mode) {
+        /* X2d: the store resolves through the page table and performs COW
+         * before the lowered store writes through the returned arena pointer.
+         * X2w: inline TLB probe first, exactly like @x64_addr; the width is a
+         * run-time argument here, so the probe tests it too. */
+        u32 mp = try x64.machine.mmu_fast_ptr_dyn(l, "%addr", "%width", 1);
+        try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(mp)}");
+        try x64.machine.line(l, "}");
+        return 0;
+    }
     u32 ptr = x64.machine.tnew(l);
     try x64.machine.line(l,
                          f"  {ir.ref_tmp(ptr)} = call ptr @x64_addr(i64 %addr, i64 %width)");
@@ -327,6 +379,24 @@ static void!error lf_emit_check_range(Prog *p)
     Lifter *l = p->l;
     l->fr.tmp = 0;
     try x64.machine.line(l, "");
+    if (lf_soft_mmu_mode) {
+        /* X2d: syscall buffer probes go through the page table.  The write
+         * variant is used for read(2)'s destination so a PROT_NONE/read-only
+         * page is rejected before the host writes into the arena. */
+        try x64.machine.line(l, "; software MMU: validate a syscall buffer range.");
+        try x64.machine.line(l, "define void @x64_check_range(i64 %addr, i64 %len) {");
+        try x64.machine.line(l, "entry:");
+        try x64.machine.line(l, "  call void @x64_mmu_check_read(i64 %addr, i64 %len)");
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "}");
+        try x64.machine.line(l, "");
+        try x64.machine.line(l, "define void @x64_check_range_write(i64 %addr, i64 %len) {");
+        try x64.machine.line(l, "entry:");
+        try x64.machine.line(l, "  call void @x64_mmu_check_write(i64 %addr, i64 %len)");
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "}");
+        return 0;
+    }
     try x64.machine.line(l, "; validate a whole guest range (syscall buffers) in one call.");
     try x64.machine.line(l, "define void @x64_check_range(i64 %addr, i64 %len) {");
     try x64.machine.line(l, "entry:");

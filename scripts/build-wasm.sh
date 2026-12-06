@@ -9,6 +9,7 @@
 #                         [--lib <path>]... [--lib-path <dir>]...
 #                         [extra cc flags...]
 #   scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm> [extra cc flags...]
+#   scripts/build-wasm.sh --soft-mmu <input.elf> <output> [extra cc flags...]
 #
 # The first form lifts the ELF with build/x64lang, then links the emitted IR
 # with wasm/x64_runtime.c for wasm32 and records the SHA-256 of the artifact in
@@ -25,6 +26,11 @@
 # riscv64 references. It is refused without --native, and never silently
 # ignored or repeated. Without it the native link is exactly the host x86-64
 # command it has always been.
+#
+# --soft-mmu is the X2d opt-in software-MMU build: it lifts with
+# `x64lang --soft-mmu` and links wasm/x64_mmu.c with -DX64_SOFT_MMU=1, so
+# guest loads/stores resolve through a per-process page table. The default
+# build never sees either the flag or the extra source file.
 #
 # --linux-abi is the opt-in wasm32 variant of docs/x64lang-c6os-contract.md:
 # it only appends -DX64_LINUX_ABI=1 to the wasm32 compile bucket, which turns
@@ -47,6 +53,7 @@ CLANG=${CLANG:-clang}
 X64_WASM_OPT=${X64_WASM_OPT:--Oz}
 NATIVE=0
 LINUX_ABI=0
+SOFT_MMU=0
 TARGET=
 TARGET_SET=
 INPUT=
@@ -56,6 +63,7 @@ NPOS=0
 # only a newline, so one argument per line keeps its spaces in one word.
 LIFT_ARGS=
 CC_ARGS=
+EXTRA_C=
 
 usage() {
     cat >&2 <<'USAGE'
@@ -66,11 +74,13 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
                              [extra cc flags...]
        scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm>
                              [extra cc flags...]
+       scripts/build-wasm.sh --soft-mmu <input.elf> <output> [extra cc flags...]
 
   <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file
   <output>      wasm32 module (default) or native executable (--native)
   --linux-abi   wasm32-only variant with one import: linux.syscall
                 (replaces the ten env.__x64_host_* services; needs no host)
+  --soft-mmu    opt-in software-MMU build (page tables, mprotect, COW)
   --target <triple>
                 cross-link the native reference (needs --native), e.g.
                 aarch64-linux-gnu or riscv64-linux-gnu
@@ -121,7 +131,7 @@ run_lift() {
 run_clang() {
     split_bucket
     # shellcheck disable=SC2086
-    "$CLANG" "$@" $CC_ARGS "$LL" "$ROOT/wasm/x64_runtime.c" -o "$OUTPUT"
+    "$CLANG" "$@" $CC_ARGS "$LL" "$ROOT/wasm/x64_runtime.c" $EXTRA_C -o "$OUTPUT"
     join_bucket
 }
 
@@ -133,6 +143,10 @@ while [ $# -gt 0 ]; do
         ;;
     --linux-abi)
         LINUX_ABI=1
+        shift
+        ;;
+    --soft-mmu)
+        SOFT_MMU=1
         shift
         ;;
     --target)
@@ -200,6 +214,13 @@ if [ "$LINUX_ABI" -eq 1 ] && [ "$NATIVE" -eq 1 ]; then
 fi
 if [ "$LINUX_ABI" -eq 1 ]; then
     add_cc -DX64_LINUX_ABI=1
+fi
+if [ "$SOFT_MMU" -eq 1 ]; then
+    add_cc -DX64_SOFT_MMU=1
+    EXTRA_C="$ROOT/wasm/x64_mmu.c
+"
+    LIFT_ARGS="$LIFT_ARGS--soft-mmu
+"
 fi
 
 if [ "$NPOS" -lt 2 ]; then

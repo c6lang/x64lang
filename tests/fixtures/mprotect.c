@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: MIT */
-/* mprotect.c — x86-64 syscall 10 (mprotect): validation and the documented
- * no-op.
+/* mprotect.c — x86-64 syscall 10 (mprotect): argument validation and the
+ * non-faulting permission transitions.
  *
- * This user-mode model has no MMU: guest windows are host buffers, so a
- * protection change cannot be enforced. The runtime therefore validates the
- * arguments and returns 0, and docs/semantics.md §7 says exactly that. The
- * fixture pins both halves:
+ * This user-mode model has no MMU: the runtime keeps a software page-permission
+ * table and enforces read/write access at every guest load/store. This fixture
+ * deliberately exercises only the non-faulting half (the faulting half lives in
+ * tests/fixtures/mprotect_sw.c); it pins the syscall's validation contract and
+ * the PROT_READ -> PROT_READ|PROT_WRITE round trip.
  *
  *   1. mmap(PROT_READ|PROT_WRITE), store, mprotect(PROT_READ), load succeeds
- *      (on the real kernel because the page really is readable; in the model
- *      because no protection is enforced);
+ *      (the page is readable on both the real kernel and the model);
  *   2. mprotect(PROT_READ|PROT_WRITE) again, store and load succeed;
  *   3. mprotect(len == 0) returns 0;
  *   4. a misaligned addr returns -EINVAL;

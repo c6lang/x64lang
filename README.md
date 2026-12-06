@@ -115,9 +115,11 @@ per-card evidence.
   `%x64.state`/ZF/SF/CF/OF/PF, four guest windows, the 12-syscall runtime
   (`read`, `write`, `writev`, `close`, `brk`, `mmap`, `mprotect`, `munmap`,
   `clock_gettime`, `getpid`, `exit`, `exit_group`), deterministic IR, and
-  native/wasm32 differential tests. `mprotect` validates its arguments and
-  returns 0 as a documented no-op: there is no MMU, so protection is not
-  enforced (`docs/semantics.md` §7).
+  native/wasm32 differential tests. `mprotect` is a software page-permission
+  table: PROT_NONE/read/write faults are deterministic (exit 134), and
+  `PROT_READ|PROT_WRITE` restores access; `PROT_EXEC` is accepted but not
+  enforced because lifted code never fetches from guest bytes
+  (`docs/semantics.md` §6/§7).
 
 ## What M3 does not do
 
@@ -131,8 +133,9 @@ Each limit is an error or a trap, never a silent guess:
   is no lazy binding or PLT lifting.
 - **No TLS, `STT_GNU_IFUNC` symbol lookup, `DT_RELR`, `DT_REL`, `TEXTREL`,
   `DT_SYMBOLIC`, symbol versions, RELRO page protection, threads, signals,
-  `fork`/`exec`, guest signals or guest `errno`.** `mprotect` exists but is a
-  validation-only no-op (no MMU), so it does not enforce protection.
+  `fork`/`exec`, guest signals or guest `errno`.** `mprotect` enforces
+  read/write permissions through its software page table but does not
+  implement PROT_EXEC fetch protection (lifted code is Wasm code).
   `R_X86_64_IRELATIVE` slots
   are supported: the guest resolver runs before `_start` and its return value
   fills the GOT slot (`docs/semantics.md` §12.7). `AbortSignal`/`timeoutMs` are host cancellation, not

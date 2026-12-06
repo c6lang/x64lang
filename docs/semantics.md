@@ -1232,11 +1232,23 @@ cc=15（`g`/`nle`）算成了 `!(ZF & (SF==OF)) = !ZF || (SF!=OF)`（负差值�
 - 小端：与宿主一致，`iW` 的 load/store 天然小端；大端后端上需要显式字节序
   处理，这是 M4 的验收项之一。
 
-`mmap` 用一个固定 64 项表记录活映射（`wasm/x64_runtime.c`）：只支持
+`mmap` 用一个固定表记录活映射（`wasm/x64_runtime.c`）：只支持
 `MAP_PRIVATE|MAP_ANONYMOUS`，按 4 KiB 向上取整，从 `x64_mmap_base` 起 bump
 分配；返回地址页对齐。`munmap` 只接受与表中某项**起始地址和长度都相等**的
 整段释放，释放后地址空间**不复用**（表项可复用）。这些数字来自
 `docs/m1-design.md` §2 与 `src/x64/lift.c6`，运行时不重复写死布局。
+
+**软件页权限。** 本模型没有 MMU，`mprotect` 用一张 4 KiB 页粒度的软件页表
+实现（`wasm/x64_runtime.c`）。每个 guest load/store 在 `@x64_addr` /
+`@x64_store_addr` 之后由提升代码调用 `__x64_perm_read` /
+`__x64_perm_write`；检查失败时写
+`x64lang: guest protection fault at 0x... width N` 到 fd 2 并以 134
+退出，绝不是一个静默的成功读/写。表项只在权限与窗口默认值不同时存在；
+module/stack/heap/rt 的默认权限是读|写，mmap 窗口内没有活映射的页默认
+`PROT_NONE`（因此 `munmap` 后访问会 fault），活映射的默认权限来自 `mmap`
+的 `prot`。`mprotect` 只接受完整落在一个 modeled window 或一个活 mmap
+映射内的范围；否则 `-ENOMEM`。`PROT_EXEC` 被接受但不执行：提升后的代码是
+Wasm 代码，没有从 guest 字节取指的通路，本模型只约束读/写。
 
 ## 7. 系统调用
 
@@ -1250,7 +1262,7 @@ cc=15（`g`/`nle`）算成了 `!(ZF & (SF==OF)) = !ZF || (SF!=OF)`（负差值�
 | 1 | `write` | `fd, buf, count` | 同 `read` |
 | 3 | `close` | `fd` | `0..0xffff` 交给宿主；Node/Worker 只实现 0/1/2，重复 close 为 `-EBADF` |
 | 9 | `mmap` | `addr, len, prot, flags, fd, off` | 仅私有匿名映射，见 §6 |
-| 10 | `mprotect` | `addr, len, prot` | 只校验参数；合法调用返回 0，是**文档化的 no-op**（本模型没有 MMU，不实施页保护），见下 |
+| 10 | `mprotect` | `addr, len, prot` | 软件页权限表：校验参数与范围，成功后更新页权限；读/写按 §6 生效（`PROT_EXEC` 不执行） |
 | 11 | `munmap` | `addr, len` | 仅整段释放，见 §6 |
 | 12 | `brk` | `addr` | break 从 `heap_base` 起；`brk(0)` 返回当前值；越界返回旧值 |
 | 20 | `writev` | `fd, iov, count` | 每项 16 字节 `{base,len}`，`count <= 1024`；零长度项跳过 |
@@ -1277,19 +1289,24 @@ cc=15（`g`/`nle`）算成了 `!(ZF & (SF==OF)) = !ZF || (SF!=OF)`（负差值�
   `x64_heap_base`；
 - **mmap**：`len <= 0`、`prot` 含 `0x7` 之外的位、缺 `MAP_PRIVATE`、带
   `MAP_SHARED`/`MAP_FIXED` 等其它位、`fd != -1`、`offset != 0` → `-EINVAL`；
-  缺 `MAP_ANONYMOUS` → `-ENODEV`；窗口或 64 项表耗尽 → `-ENOMEM`。`addr` 仅
+  缺 `MAP_ANONYMOUS` → `-ENODEV`；窗口或固定映射表（1024 项）耗尽 → `-ENOMEM`。`addr` 仅
   当 hint，运行时忽略它；
 - **munmap**：`addr` 非 4 KiB 对齐、`len <= 0`、地址不是表中某项起点、或长度
   与登记长度不等 → `-EINVAL`；成功返回 0，地址空间不回收；
 - **mprotect**：`addr` 非 4 KiB 对齐、`len < 0`、`addr + len` 回绕 64 位、
   `prot` 含 `0x03000007`（`PROT_READ|PROT_WRITE|PROT_EXEC|PROT_GROWSDOWN|
   PROT_GROWSUP`）之外的位（包括任意高 32 位非零）→ `-EINVAL`；`len == 0`
-  返回 0。合法调用返回 0，但**保护不生效**：guest 窗口只是宿主缓冲区，运行时
-  没有 MMU/页表，不调用宿主 `mprotect(2)`，读/写/执行权限仍由窗口模型决定。
-  `PROT_SEM`(0x8) 也不接受（本模型没有信号量）。Linux 6.12 对 `addr + len`
-  回绕的同一区间可能先报 `-ENOMEM`；本模型按上面的契约返回 `-EINVAL`，
-  native 参考夹具对该条记录使用文档值并在 `tests/run.sh` §8n 中保留原始
-  内核结果作为对照；
+  返回 0。范围必须完整落在一个 modeled window（module 映像、stack、heap、
+  rt）或一个活 mmap 映射内，否则 `-ENOMEM`。合法调用更新 §6 的软件页权限表：
+  `PROT_NONE` 的读/写、`PROT_READ` 页的写都会以
+  `x64lang: guest protection fault at 0x... width N` 退出 134；`mprotect`
+  恢复 `PROT_READ|PROT_WRITE` 后同一访问成功。`PROT_EXEC` 接受但不执行
+  （提升后的代码不从 guest 字节取指）。不调用宿主 `mprotect(2)`，不依赖宿主
+  MMU。`PROT_SEM`(0x8) 也不接受（本模型没有信号量）。Linux 6.12 对
+  `addr + len` 回绕的同一区间可能先报 `-ENOMEM`；本模型按上面的契约返回
+  `-EINVAL`，native 参考夹具对该条记录使用文档值并在 `tests/run.sh` §8n 中
+  保留原始内核结果作为对照；同理，Linux 对完全未映射的 `mprotect` 范围可能
+  返回 0，而本模型要求活映射并返回 `-ENOMEM`；
 - **clock_gettime**：只支持 `CLOCK_REALTIME`(0) 与 `CLOCK_MONOTONIC`(1)，其它
   时钟返回 `-EINVAL`（两个宿主实现一致，避免 native/wasm 差分漂移）；
 - **arch_prctl**：只实现 FS/GS 基址，`code` 是 `ARCH_SET_GS`(0x1001)、
@@ -1633,9 +1650,9 @@ x64lang: two inputs claim SONAME 'libadd.so': 'a/libadd.so' and 'b/libadd.so'
 ```
 
 这些都是**提升期**错误：退出 1，不写 `.ll`。运行期的 `self-modifying code` 与
-`reason 4` 是 trap，退出 132；地址越界退出 134。`mprotect` 只校验参数并返回 0
-（文档化的 no-op，见 §7；没有 MMU，保护不生效），`PT_GNU_RELRO` 页保护不实现
-（GOT 始终是可写客户机内存）。
+`reason 4` 是 trap，退出 132；地址越界退出 134。`mprotect` 现在是软件页权限
+表（§6/§7）：读/写保护会以 protection fault 退出 134；`PROT_EXEC` 不执行，
+`PT_GNU_RELRO` 的页保护仍不实现（GOT 始终是可写客户机内存）。
 
 ### 12.8 M2 明确不做
 
@@ -1646,4 +1663,4 @@ x64lang: two inputs claim SONAME 'libadd.so': 'a/libadd.so' and 'b/libadd.so'
   `DT_SYMBOLIC`、`DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
 - 惰性绑定、非 IFUNC 的 `foo@plt` 作为函数指针（IFUNC 桩地址见 §12.3）、
   `jmp` 进入另一个函数中间；
-- `mprotect` 的实际页保护/RELRO 页保护；真实 libc 的完整符号面。
+- `PROT_EXEC` 的取指执行保护、RELRO 页保护；真实 libc 的完整符号面。

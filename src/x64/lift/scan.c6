@@ -72,13 +72,16 @@ static void!error lf_collect_entry(Prog *p)
         return err(x64.machine.NO_TEXT,
                    diag.plain("ELF has no executable section to lift"));
     u64 abs = lf_abs(m, m->elf->entry);
-    Symbol *s = lf_sized_func(m, abs);
+    u64 size = 0;
+    /* Use the same zero-sized-entry rule as other seeds: a relink can drop
+     * _start's STT_FUNC size to zero even though the next symbol bounds it. */
+    Symbol *s = try lf_entry_at(m, abs, &size);
     if (s == 0)
         return err(x64.machine.ENTRY,
                    diag.at_addr("entry point is not the start of a sized function",
                                 m->elf->entry));
     p->l->entry = abs;
-    try lf_add_func(p, m, s, abs);
+    try lf_add_func_sized(p, m, s, abs, size);
     return 0;
 }
 
@@ -198,6 +201,62 @@ static u64 lf_padding_entry(LiftMod *m, u64 addr)
     return 0;
 }
 
+/* A setjmp-family call returns twice: the ordinary path falls through, and a
+ * later longjmp restores the guest stack and jumps back to the instruction
+ * right after the call. The second arrival is not an edge the decoder can see,
+ * because a call normally falls through inside its basic block. Without a
+ * block leader at the return site, @__x64_call cannot resolve the longjmp
+ * target and traps reason 4 (unknown control-flow target). Marking only the
+ * continuation of an identified setjmp call keeps every other unknown target a
+ * hard error: the set of names below is exactly the entry points a longjmp can
+ * name. The fixup carries the sanitized target symbol, so no address is
+ * guessed and no unrelated call is widened. */
+static bool lf_setjmp_name(const char *name)
+{
+    if (name == 0)
+        return 0;
+    return strcmp(name, "setjmp") == 0
+        || strcmp(name, "_setjmp") == 0
+        || strcmp(name, "__setjmp") == 0
+        || strcmp(name, "sigsetjmp") == 0
+        || strcmp(name, "__sigsetjmp") == 0;
+}
+
+static void lf_note_setjmp_cont(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->nsetjmp_cont) {
+        if (l->setjmp_cont[i] == addr)
+            return;
+        i++;
+    }
+    if (l->nsetjmp_cont < LF_MAX_SETJMP)
+        l->setjmp_cont[l->nsetjmp_cont++] = addr;
+}
+
+static bool lf_is_setjmp_cont(Lifter *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->nsetjmp_cont) {
+        if (l->setjmp_cont[i] == addr)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+static bool lf_setjmp_call(Lifter *l, Insn *ins)
+{
+    if (ins->mnem != M_CALL || ins->dst.kind != K_REL)
+        return 0;
+    if (ins->fixup == x64.machine.fixup_none())
+        return 0;
+    Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
+    if (fx == 0 || fx->kind != x64.machine.FX_FUNC)
+        return 0;
+    return lf_setjmp_name(fx->name);
+}
+
 static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
 {
     Lifter *l = p->l;
@@ -209,6 +268,11 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
     u32 i = 0;
     while (i < l->ninsn) {
         Insn *ins = &l->insns[i];
+        /* A switch-table entry in .rodata can name this case label while no
+         * direct branch does. lf_seed_data_refs recorded it; promote it here
+         * so lf_prescan_module emits a dispatcher case and a block label. */
+        if (lf_has_extra_block(p, ins->addr))
+            l->leaders[i] = 1;
         /* A jcc/jrcxz has two successors, and the fall-through is the next
          * decoded instruction. When it is the function's last instruction
          * there is no such block: `br i1` would name a label that is never
@@ -257,6 +321,14 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
         if ((x64.lower.is_term(ins->mnem) || x64.lower.is_null_direct_branch(ins))
             && i + 1 < l->ninsn)
             l->leaders[i + 1] = 1;
+        /* The call to a setjmp-family function is the one place a later
+         * longjmp can re-enter this function: the continuation after the call
+         * becomes a dispatcher-visible block entry so the restored guest %rip
+         * resolves instead of trapping. Ordinary calls are unchanged. */
+        if (lf_setjmp_call(l, ins) && i + 1 < l->ninsn) {
+            l->leaders[i + 1] = 1;
+            lf_note_setjmp_cont(l, ins->addr + (u64)ins->len);
+        }
         /* Every relative branch that stays inside the lifted function marks
          * its target as a block leader. JRCXZ and XBEGIN are conditional
          * branches here: JRCXZ is the usual jcc shape, and XBEGIN's only

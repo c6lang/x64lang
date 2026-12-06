@@ -183,6 +183,11 @@ struct Stats {
     u64 ifuncs;
 };
 
+/* Setjmp/longjmp continuation addresses recorded while marking block
+ * leaders.  The count is tiny in real images (BusyBox ash has nine call
+ * sites), so a fixed table avoids another parallel allocation. */
+#define LF_MAX_SETJMP 32
+
 struct Lifter {
     Elf *elf;
     ir.Buf *out;
@@ -191,6 +196,9 @@ struct Lifter {
     Insn *insns;
     bool *leaders;
     u32 ninsn;
+    /* Return sites of direct setjmp-family calls, ascending in practice. */
+    u64 setjmp_cont[LF_MAX_SETJMP];
+    u32 nsetjmp_cont;
     /* Capacity of insns/leaders/fixups for the program being lifted: the
      * largest STT_FUNC st_size (x64.lift's lf_insn_cap), hard-bounded by
      * MAX_INSNS. One function is decoded at a time, so this is the only size
@@ -1182,14 +1190,481 @@ u32!error mem_addr_seg(Lifter *l, Insn *ins, Operand *op)
     return t;
 }
 
+/* Software page-permission checks. The model has no MMU, so every guest
+ * load/store is paired with a runtime check right after its pointer
+ * translation. The check is a separate call on purpose: @x64_addr stays a
+ * pure translator for the loader and for syscall buffers, while the two
+ * lowering choke points below own the guest-access policy. The runtime traps
+ * with a deterministic diagnostic when the page table denies the access. */
+void!error emit_perm_read(Lifter *l, u32 addr, u64 width)
+{
+    try ir.put(l->out, f"  call void @__x64_perm_read(i64 {ir.ref_tmp(addr)},");
+    try line(l, f" i64 {ir.ref_u64(width)})");
+}
+
+void!error emit_perm_read_imm(Lifter *l, u64 addr, u64 width)
+{
+    try ir.put(l->out, f"  call void @__x64_perm_read(i64 {ir.ref_u64(addr)},");
+    try line(l, f" i64 {ir.ref_u64(width)})");
+}
+
+void!error emit_perm_write(Lifter *l, u32 addr, u32 width)
+{
+    try ir.put(l->out, f"  call void @__x64_perm_write(i64 {ir.ref_tmp(addr)},");
+    try line(l, f" i64 {ir.ref_tmp(width)})");
+}
+
+/* ---- inline software-MMU fast path (X2w) ---------------------------------
+ *
+ * In --soft-mmu mode a guest load/store used to resolve its address with a
+ * call to @x64_mmu_read/@x64_mmu_write, which walks the page table (or the C
+ * TLB), fills a fault record, bumps statistics and returns an arena pointer.
+ * All of that is correct and none of it is needed when the translation is
+ * already known, so the lifted code now performs the one thing a TLB does --
+ * compare a tag and return a host pointer -- inline, and calls the C helper
+ * only when the inline lookup misses. The miss path still owns every check:
+ * the page walk, the permission test, COW and the deterministic fault.
+ *
+ * Contract with wasm/x64_mmu.c (a mismatch is a silently wrong pointer, not a
+ * compile error, so the numbers live in exactly one place per side):
+ *
+ *   x64_ftlb_rtag[256]  read  tag   = vpn + 1        (0 means empty)
+ *   x64_ftlb_rent[256]  read  entry = page base | PTE permission bits
+ *   x64_ftlb_wtag[256]  write tag
+ *   x64_ftlb_went[256]  write entry
+ *
+ * `vpn` is addr >> 12 and the set index is vpn & 255, so a hit costs one tag
+ * load, one add, one icmp and one entry load. Read and write entries are
+ * separate arrays, which is what keeps a permission test off the hit path: an
+ * entry only exists in the array whose access the page table currently allows,
+ * and every state change that could revoke it (mprotect, unmap, fork, COW,
+ * context switch, page compaction) invalidates it in x64_mmu.c before the
+ * guest can run again.
+ *
+ * The entry carries the absolute linear-memory address of the page with the
+ * PTE bits in the low 12 bits (the arena is 4 KiB aligned, so they are free);
+ * the hit path masks them off and adds the page offset.
+ *
+ * Two forms keep the C helper:
+ *   - width > 8 (the i128/SSE forms) and any access that crosses a page
+ *     boundary: they need the compaction/bounce path the inline form cannot
+ *     express;
+ *   - anything the caller reaches through @x64_addr directly (syscall buffers,
+ *     the loader, dlsym fixups) still goes through the same probe, just with a
+ *     run-time width.
+ * Both are the same PTE check as before, and the helper refills the inline
+ * arrays, so the next access to the page takes the fast path.
+ */
+enum MmuFast {
+    /* Must match X64_MMU_FTLB_SETS in wasm/x64_mmu.c.  4096 sets make a 16 MiB
+     * (4096-page) working set fit exactly, so an 8 MiB loop stays in L1 instead
+     * of paying the 2 MiB block probe on every access. */
+    MMU_FTLB_SETS = 4096,
+    MMU_FTLB_MASK = 4095,
+    /* Bits 52..63 of an L1 tag are the flush epoch (X64_MMU_FTLB_EPOCH_SHIFT
+     * in wasm/x64_mmu.c).  The guest VA limit is 2^48, so a vpn never reaches
+     * bit 52 and `etag | vpn` cannot collide.  The epoch is what makes a
+     * whole-array flush O(1) instead of a 64 KiB clear: a tag compares equal
+     * only at the epoch it was written at. */
+    MMU_FTLB_EPOCH_SHIFT = 52,
+    /* Inline level-2 block TLB (W2c).  Must match X64_MMU_IBTLB_SETS in
+     * wasm/x64_mmu.c: direct-mapped, one entry per 2 MiB chunk. */
+    MMU_IBTLB_SETS = 64,
+    MMU_IBTLB_MASK = 63,
+    MMU_PAGE_SHIFT = 12,
+    MMU_PAGE_MASK = 4095,
+    MMU_L2_SHIFT = 21,           /* 2 MiB chunk */
+    MMU_L2_SIZE = 2097152,
+    MMU_L2_PAGES_MASK = 511,     /* page index inside a chunk */
+    /* PTE bits the inline permission test needs (X64_PTE_* in x64_mmu.c). */
+    MMU_PTE_WRITABLE = 1 << 1,
+    MMU_PTE_READ = 1 << 2,
+    MMU_PTE_COW = 1 << 9,
+    /* X64_PTE_PERM_MASK in x64_mmu.c: the bits an inline entry carries. */
+    MMU_PTE_PERM_MASK = 527,
+    /* The widest access the inline form can serve: i128 (16 bytes) can cross a
+     * page and needs the C compaction path. */
+    MMU_INLINE_MAX = 8,
+};
+
+/* Set by x64.lift's set_soft_mmu(); the emitter helpers have no Prog. */
+static bool mmu_fast_mode;
+
+void set_mmu_fast(bool enabled)
+{
+    mmu_fast_mode = enabled ? 1 : 0;
+}
+
+bool mmu_fast_enabled(void)
+{
+    return mmu_fast_mode;
+}
+
+/* Item 1: the plain window.  src/x64/lift.c6 sets it from the emitted window
+ * table in --soft-mmu mode -- row 0, the main module's image, whose data range
+ * is `[base, base + len)`.  The runtime publishes the arena base of that
+ * window's frame run in `@x64_mmu_plain_frame` (0 means the current pid is on
+ * the checked path), and the probe below turns an L1 miss inside the range into
+ * `frame + (addr - base)`: one range compare, no page-table probe.
+ *
+ * `len == 0` means "this module has no plain window" (a hand-written module, a
+ * native test, or a build without the table) and emits the pre-item-1 shape
+ * unchanged, so nothing outside --soft-mmu can move. */
+static u64 mmu_plain_base;
+static u64 mmu_plain_len;
+
+void set_mmu_plain_window(u64 base, u64 len)
+{
+    mmu_plain_base = base;
+    mmu_plain_len = len;
+}
+
+bool mmu_plain_enabled(void)
+{
+    return mmu_plain_len != 0;
+}
+
+/* Emit the inline multi-level probe and return the tmp holding the host
+ * pointer.
+ *
+ * `addr_op`/`width_op` are IR operand *strings* ("%t21", "%addr", "8") because
+ * the two callers hold the address differently: the lowering has a tmp, while
+ * @x64_addr and @x64_store_addr have their arguments. They are copied into
+ * local buffers first -- the ir.ref_* ring is only 16 slots deep and this
+ * emitter formats a dozen fragments. `dyn` says the width is a run-time i64 and
+ * the page-fit guard therefore has to test it as well as the offset.
+ *
+ * The shape is:
+ *
+ *   entry block:  %off = addr & 4095 ; %ok = fits-in-page (and width <= 8)
+ *                 br %ok ? l1 : slow
+ *   l1:           %etag = @x64_ftlb_etag (one load, folded into the compare)
+ *                 tag load, compare against (vpn | etag), br hit ? l1hit : l2
+ *   l1hit:        entry load, %ptr = (entry & ~4095) + %off, br join
+ *   l2:           %chunk = addr & ~2MiB ; %pid = @x64_mmu_cur_pid
+ *                 tag = chunk | (pid+1), set = (chunk>>21)+pid
+ *                 tag load, compare, br hit ? l2gen : slow
+ *   l2gen:        generation load+compare, br hit ? l2hit : slow
+ *   l2hit:        entry load, permission test, br ok ? l2ok : slow
+ *   l2ok:         pfn = (entry>>12) + ((addr>>12)&511)
+ *                 host = frame_tab[pfn] + %off ; br join
+ *   slow:         call @x64_mmu_read/@x64_mmu_write, br join
+ *   join:         %p = phi [ %ptr, l1hit ], [ %ptr2, l2ok ], [ %slow, slow ]
+ *
+ * so both hit paths are straight-line code with no call, and a miss is exactly
+ * the pre-X2w helper call.  The L2 probe only runs after an L1 miss, so the
+ * small-hot-set cost is unchanged; the block arrays are direct-mapped and
+ * pid+generation tagged, so a working set larger than the 4096 L1 entries
+ * stays inline instead of paying a helper call per access.  The L1 tag carries
+ * the flush epoch rather than being cleared wholesale: `vpn | etag` costs the
+ * same one `or` the old `vpn + 1` cost, so a fork or context switch retires
+ * the 4096-set array without touching 64 KiB of linear memory. */
+static u32!error mmu_fast_probe(Lifter *l, const char *addr_op,
+                                const char *width_op, u64 width, bool dyn,
+                                bool write)
+{
+    char a[40] = {0};
+    char w[40] = {0};
+    const char *tag_arr = "x64_ftlb_rtag";
+    const char *ent_arr = "x64_ftlb_rent";
+    const char *l2tag_arr = "x64_btlb_rtag";
+    const char *l2ent_arr = "x64_btlb_rent";
+    const char *slow_fn = "x64_mmu_read";
+    const char *etag_g = "@x64_ftlb_etag";
+    snprintf(a, sizeof(a), "%s", addr_op);
+    snprintf(w, sizeof(w), "%s", width_op);
+    if (write) {
+        tag_arr = "x64_ftlb_wtag";
+        ent_arr = "x64_ftlb_went";
+        l2tag_arr = "x64_btlb_wtag";
+        l2ent_arr = "x64_btlb_went";
+        slow_fn = "x64_mmu_write";
+        /* Separate epoch field per array: a fork revokes every write entry
+         * (COW arming) but no read entry, so it bumps only this one -- O(1),
+         * and the read tags survive the fork. */
+        etag_g = "@x64_ftlb_wetag";
+    }
+    u32 off = tnew(l);
+    try line(l, f"  {ir.ref_tmp(off)} = and i64 {a}, {(int)MMU_PAGE_MASK}");
+    u32 ok = 0;
+    if (dyn) {
+        u32 lim = tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(lim)} = sub i64 {(int)(MMU_PAGE_MASK + 1)},");
+        try line(l, f" {w}");
+        u32 offok = tnew(l);
+        try line(l, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)}, {ir.ref_tmp(lim)}");
+        u32 wok = tnew(l);
+        try line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 {w}, {(int)MMU_INLINE_MAX}");
+        ok = tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(ok)} = and i1 {ir.ref_tmp(offok)},");
+        try line(l, f" {ir.ref_tmp(wok)}");
+    } else {
+        ok = tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(ok)} = icmp ule i64 {ir.ref_tmp(off)},");
+        try line(l, f" {(int)((u32)(MMU_PAGE_MASK + 1) - (u32)width)}");
+    }
+    u32 id = tnew(l);
+    try line(l, f"  br i1 {ir.ref_tmp(ok)}, label %x64mf{id}, label %x64ms{id}");
+    /* ---- level 1: 4 KiB, direct-mapped, read/write split ---- */
+    try line(l, f"x64mf{id}:");
+    u32 vpn = tnew(l);
+    try line(l, f"  {ir.ref_tmp(vpn)} = lshr i64 {a}, {(int)MMU_PAGE_SHIFT}");
+    /* The flush epoch.  One non-volatile load: it is the same address for every
+     * access in a basic block, so the compiler keeps it in a register, and it
+     * can only change through a call (which is opaque here).  Folding it into
+     * the tag compare with `or` replaces the `add vpn, 1` the tag used to need,
+     * so the hit path's ALU work is unchanged and a whole-array flush is one
+     * store in x64_mmu.c instead of a 64 KiB clear.  Read and write entries
+     * have separate epochs (`@x64_ftlb_etag` / `@x64_ftlb_wetag`) so a fork
+     * can retire the write tags alone and keep the read tags. */
+    u32 etag = tnew(l);
+    try line(l, f"  {ir.ref_tmp(etag)} = load i64, ptr {etag_g}");
+    u32 idx = tnew(l);
+    try line(l, f"  {ir.ref_tmp(idx)} = and i64 {ir.ref_tmp(vpn)}, {(int)MMU_FTLB_MASK}");
+    u32 tp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(tp)} = getelementptr [{(int)MMU_FTLB_SETS} x i64],");
+    try line(l, f" ptr @{tag_arr}, i64 0, i64 {ir.ref_tmp(idx)}");
+    u32 tag = tnew(l);
+    try line(l, f"  {ir.ref_tmp(tag)} = load volatile i64, ptr {ir.ref_tmp(tp)}");
+    u32 want = tnew(l);
+    try line(l, f"  {ir.ref_tmp(want)} = or i64 {ir.ref_tmp(vpn)}, {ir.ref_tmp(etag)}");
+    u32 hit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(hit)} = icmp eq i64 {ir.ref_tmp(tag)}, {ir.ref_tmp(want)}");
+    /* Item 1: an L1 miss goes through the plain-window compare.  That is the
+     * only place it is worth paying for: in front of the L1 probe it would tax
+     * every access that is not in the window (the hot/cold/wide benchmark rows
+     * are heap and mmap window loops), while here an L1 hit never sees it and
+     * an L1 miss inside the window skips the level-2 probe, its two generation
+     * loads and any helper call. */
+    try line(l, f"  br i1 {ir.ref_tmp(hit)}, label %x64mh{id}, label %x64mp{id}");
+    try line(l, f"x64mh{id}:");
+    u32 ep = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ep)} = getelementptr [{(int)MMU_FTLB_SETS} x i64],");
+    try line(l, f" ptr @{ent_arr}, i64 0, i64 {ir.ref_tmp(idx)}");
+    u32 ent = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ent)} = load volatile i64, ptr {ir.ref_tmp(ep)}");
+    u32 pg = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pg)} = and i64 {ir.ref_tmp(ent)}, -4096");
+    u32 pa = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pa)} = add i64 {ir.ref_tmp(pg)}, {ir.ref_tmp(off)}");
+    u32 ptr = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ptr)} = inttoptr i64 {ir.ref_tmp(pa)} to ptr");
+    try line(l, f"  br label %x64mj{id}");
+    /* ---- item 1: the plain window, one range compare ---- */
+    /* Emitted only for the compile-time-width form: the wide/dynamic form
+     * (@x64_addr, instruction fetch, syscall buffers) keeps the checked path,
+     * so a page without PROT_EXEC can never be reached through a plain
+     * shortcut.  `len` is page aligned and the page-fit guard above already
+     * rejected a page-crossing access, so `off <= len - 1` bounds the whole
+     * access -- no width arithmetic is needed here. */
+    u32 plain_ptr = 0;
+    u32 plain_bb = 0;
+    if (!dyn && mmu_plain_len != 0) {
+        try line(l, f"x64mp{id}:");
+        u32 pf = tnew(l);
+        try line(l, f"  {ir.ref_tmp(pf)} = load i64, ptr @x64_mmu_plain_frame");
+        u32 pfz = tnew(l);
+        try line(l, f"  {ir.ref_tmp(pfz)} = icmp ne i64 {ir.ref_tmp(pf)}, 0");
+        u32 woff = tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(woff)} = sub i64 {a},");
+        try line(l, f" {ir.ref_u64(mmu_plain_base)}");
+        u32 win = tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(win)} = icmp ule i64 {ir.ref_tmp(woff)},");
+        try line(l, f" {ir.ref_u64(mmu_plain_len - 1u)}");
+        u32 phit = tnew(l);
+        try line(l, f"  {ir.ref_tmp(phit)} = and i1 {ir.ref_tmp(pfz)}, {ir.ref_tmp(win)}");
+        try line(l, f"  br i1 {ir.ref_tmp(phit)}, label %x64mpk{id}, label %x64m2{id}");
+        try line(l, f"x64mpk{id}:");
+        /* The only inline write on this path: a diagnostic counter, so the host
+         * test can prove the path was taken (and not taken once the flag is
+         * off).  It is in the plain block, never on the L1 hit path. */
+        u32 ph0 = tnew(l);
+        try line(l, f"  {ir.ref_tmp(ph0)} = load volatile i64, ptr @x64_mmu_plain_hits");
+        u32 ph1 = tnew(l);
+        try line(l, f"  {ir.ref_tmp(ph1)} = add i64 {ir.ref_tmp(ph0)}, 1");
+        try line(l, f"  store volatile i64 {ir.ref_tmp(ph1)}, ptr @x64_mmu_plain_hits");
+        u32 pp = tnew(l);
+        try line(l, f"  {ir.ref_tmp(pp)} = add i64 {ir.ref_tmp(pf)}, {ir.ref_tmp(woff)}");
+        plain_ptr = tnew(l);
+        try line(l, f"  {ir.ref_tmp(plain_ptr)} = inttoptr i64 {ir.ref_tmp(pp)} to ptr");
+        try line(l, f"  br label %x64mj{id}");
+        plain_bb = 1;
+    } else {
+        /* No plain window (or the run-time-width form): an L1 miss still goes
+         * straight to the level-2 probe. */
+        try line(l, f"x64mp{id}:");
+        try line(l, f"  br label %x64m2{id}");
+    }
+    /* ---- level 2: 2 MiB blocks, direct-mapped, (chunk,pid,gen) tagged ---- */
+    try line(l, f"x64m2{id}:");
+    u32 chunk = tnew(l);
+    try line(l, f"  {ir.ref_tmp(chunk)} = and i64 {a}, {(int)(0 - MMU_L2_SIZE)}");
+    u32 pid = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pid)} = load volatile i64, ptr @x64_mmu_cur_pid");
+    u32 want2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(want2)} = add i64 {ir.ref_tmp(pid)}, 1");
+    u32 tag2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(tag2)} = or i64 {ir.ref_tmp(chunk)}, {ir.ref_tmp(want2)}");
+    u32 cidx = tnew(l);
+    try line(l, f"  {ir.ref_tmp(cidx)} = lshr i64 {ir.ref_tmp(chunk)}, {(int)MMU_L2_SHIFT}");
+    u32 sidx = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sidx)} = add i64 {ir.ref_tmp(cidx)}, {ir.ref_tmp(pid)}");
+    u32 sidxm = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sidxm)} = and i64 {ir.ref_tmp(sidx)}, {(int)MMU_IBTLB_MASK}");
+    u32 ltp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ltp)} = getelementptr [{(int)MMU_IBTLB_SETS} x i64],");
+    try line(l, f" ptr @{l2tag_arr}, i64 0, i64 {ir.ref_tmp(sidxm)}");
+    u32 ltag = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ltag)} = load volatile i64, ptr {ir.ref_tmp(ltp)}");
+    u32 lhit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lhit)} = icmp eq i64 {ir.ref_tmp(ltag)}, {ir.ref_tmp(tag2)}");
+    try line(l, f"  br i1 {ir.ref_tmp(lhit)}, label %x64m2g{id}, label %x64ms{id}");
+    try line(l, f"x64m2g{id}:");
+    u32 lgp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(lgp)} = getelementptr [{(int)MMU_IBTLB_SETS} x i64],");
+    try line(l, f" ptr @x64_btlb_gen, i64 0, i64 {ir.ref_tmp(sidxm)}");
+    u32 lgen = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lgen)} = load volatile i64, ptr {ir.ref_tmp(lgp)}");
+    u32 cgen = tnew(l);
+    try line(l, f"  {ir.ref_tmp(cgen)} = load volatile i64, ptr @x64_mmu_cur_gen");
+    u32 ghit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ghit)} = icmp eq i64 {ir.ref_tmp(lgen)}, {ir.ref_tmp(cgen)}");
+    try line(l, f"  br i1 {ir.ref_tmp(ghit)}, label %x64m2h{id}, label %x64ms{id}");
+    try line(l, f"x64m2h{id}:");
+    u32 lep = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(lep)} = getelementptr [{(int)MMU_IBTLB_SETS} x i64],");
+    try line(l, f" ptr @{l2ent_arr}, i64 0, i64 {ir.ref_tmp(sidxm)}");
+    u32 lent = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lent)} = load volatile i64, ptr {ir.ref_tmp(lep)}");
+    u32 pok = 0;
+    if (write) {
+        u32 wbit = tnew(l);
+        try line(l, f"  {ir.ref_tmp(wbit)} = and i64 {ir.ref_tmp(lent)}, {(int)MMU_PTE_WRITABLE}");
+        u32 wok2 = tnew(l);
+        try line(l, f"  {ir.ref_tmp(wok2)} = icmp ne i64 {ir.ref_tmp(wbit)}, 0");
+        u32 cbit = tnew(l);
+        try line(l, f"  {ir.ref_tmp(cbit)} = and i64 {ir.ref_tmp(lent)}, {(int)MMU_PTE_COW}");
+        u32 cok = tnew(l);
+        try line(l, f"  {ir.ref_tmp(cok)} = icmp eq i64 {ir.ref_tmp(cbit)}, 0");
+        pok = tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(pok)} = and i1 {ir.ref_tmp(wok2)},");
+        try line(l, f" {ir.ref_tmp(cok)}");
+    } else {
+        u32 rbit = tnew(l);
+        try line(l, f"  {ir.ref_tmp(rbit)} = and i64 {ir.ref_tmp(lent)}, {(int)MMU_PTE_READ}");
+        pok = tnew(l);
+        try line(l, f"  {ir.ref_tmp(pok)} = icmp ne i64 {ir.ref_tmp(rbit)}, 0");
+    }
+    try line(l, f"  br i1 {ir.ref_tmp(pok)}, label %x64m2k{id}, label %x64ms{id}");
+    try line(l, f"x64m2k{id}:");
+    /* The only inline write on the hit path: a diagnostic counter.  Misses
+     * need no counter -- an inline miss is exactly a helper call, which the C
+     * side already counts. */
+    u32 ih0 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ih0)} = load volatile i64, ptr @x64_btlb_ihits");
+    u32 ih1 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ih1)} = add i64 {ir.ref_tmp(ih0)}, 1");
+    try line(l, f"  store volatile i64 {ir.ref_tmp(ih1)}, ptr @x64_btlb_ihits");
+    u32 pfnb = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pfnb)} = lshr i64 {ir.ref_tmp(lent)}, {(int)MMU_PAGE_SHIFT}");
+    u32 pagei = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pagei)} = and i64 {ir.ref_tmp(vpn)}, {(int)MMU_L2_PAGES_MASK}");
+    u32 pfn = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pfn)} = add i64 {ir.ref_tmp(pfnb)}, {ir.ref_tmp(pagei)}");
+    u32 ftab = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ftab)} = load volatile i64, ptr @x64_mmu_frame_tab");
+    u32 boff = tnew(l);
+    try line(l, f"  {ir.ref_tmp(boff)} = shl i64 {ir.ref_tmp(pfn)}, 2");
+    u32 baddr = tnew(l);
+    try line(l, f"  {ir.ref_tmp(baddr)} = add i64 {ir.ref_tmp(ftab)}, {ir.ref_tmp(boff)}");
+    u32 bptr = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bptr)} = inttoptr i64 {ir.ref_tmp(baddr)} to ptr");
+    u32 fa32 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fa32)} = load volatile i32, ptr {ir.ref_tmp(bptr)}");
+    u32 fa = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fa)} = zext i32 {ir.ref_tmp(fa32)} to i64");
+    u32 pa2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pa2)} = add i64 {ir.ref_tmp(fa)}, {ir.ref_tmp(off)}");
+    u32 ptr2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ptr2)} = inttoptr i64 {ir.ref_tmp(pa2)} to ptr");
+    /* Populate L1 from an L2 hit, but only when the set holds nothing live in
+     * the current epoch.  A hot 8-page loop and every stack page the bootstrap
+     * maps as 2 MiB blocks become L1-resident after their first touch, while a
+     * working set that already overflows L1 does not thrash: its live-but-
+     * other-page sets are left alone and the access stays a cheap L2 hit.  The
+     * test is "the tag's epoch field is not the live one", which covers both an
+     * untouched (zero) slot and one retired by a flush, and it is what keeps
+     * the L1 refilling normally after a fork or a context switch even though a
+     * flush no longer clears the array. */
+    u32 fte = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fte)} = and i64 {ir.ref_tmp(tag)}, -4503599627370496");
+    u32 empty = tnew(l);
+    try line(l, f"  {ir.ref_tmp(empty)} = icmp ne i64 {ir.ref_tmp(fte)}, {ir.ref_tmp(etag)}");
+    try line(l, f"  br i1 {ir.ref_tmp(empty)}, label %x64m2f{id}, label %x64mj{id}");
+    try line(l, f"x64m2f{id}:");
+    u32 fpg = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fpg)} = and i64 {ir.ref_tmp(fa)}, -4096");
+    u32 ffl = tnew(l);
+    try line(l, f"  {ir.ref_tmp(ffl)} = and i64 {ir.ref_tmp(lent)}, {(int)MMU_PTE_PERM_MASK}");
+    u32 fent = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fent)} = or i64 {ir.ref_tmp(fpg)}, {ir.ref_tmp(ffl)}");
+    u32 fep = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fep)} = getelementptr [{(int)MMU_FTLB_SETS} x i64],");
+    try line(l, f" ptr @{ent_arr}, i64 0, i64 {ir.ref_tmp(idx)}");
+    try line(l, f"  store volatile i64 {ir.ref_tmp(fent)}, ptr {ir.ref_tmp(fep)}");
+    u32 ftp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ftp)} = getelementptr [{(int)MMU_FTLB_SETS} x i64],");
+    try line(l, f" ptr @{tag_arr}, i64 0, i64 {ir.ref_tmp(idx)}");
+    try line(l, f"  store volatile i64 {ir.ref_tmp(want)}, ptr {ir.ref_tmp(ftp)}");
+    try line(l, f"  br label %x64mj{id}");
+    /* ---- helper fallback ---- */
+    try line(l, f"x64ms{id}:");
+    u32 slow = tnew(l);
+    try line(l, f"  {ir.ref_tmp(slow)} = call ptr @{slow_fn}(i64 {a}, i64 {w})");
+    try line(l, f"  br label %x64mj{id}");
+    try line(l, f"x64mj{id}:");
+    u32 res = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(res)} = phi ptr [ {ir.ref_tmp(ptr)}, %x64mh{id} ],");
+    if (plain_bb != 0)
+        try ir.put(l->out, f" [ {ir.ref_tmp(plain_ptr)}, %x64mpk{id} ],");
+    try ir.put(l->out, f" [ {ir.ref_tmp(ptr2)}, %x64m2k{id} ],");
+    try ir.put(l->out, f" [ {ir.ref_tmp(ptr2)}, %x64m2f{id} ],");
+    try line(l, f" [ {ir.ref_tmp(slow)}, %x64ms{id} ]");
+    return res;
+}
+
+/* Inline probe for one guest access of a compile-time width. */
+u32!error mmu_fast_ptr(Lifter *l, u32 addr, u64 width, bool write)
+{
+    return mmu_fast_probe(l, ir.ref_tmp(addr), ir.ref_u64(width), width, 0,
+                          write);
+}
+
+/* Inline probe for @x64_addr/@x64_store_addr, whose width is an i64 argument. */
+u32!error mmu_fast_ptr_dyn(Lifter *l, const char *addr_op,
+                           const char *width_op, bool write)
+{
+    return mmu_fast_probe(l, addr_op, width_op, 0, 1, write);
+}
+
 /* Guest address -> host pointer through @x64_addr at a real access width.
  * Validation needs the width as well as the base address: a 4-byte access at
  * window_size - 1 is valid while an 8-byte access there is not. */
 u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
 {
+    /* X2w: in the software-MMU build the inline TLB probe replaces the whole
+     * @x64_addr call for the widths it can serve. */
+    if (mmu_fast_mode && width <= (u64)MMU_INLINE_MAX)
+        return mmu_fast_ptr(l, addr, width, 0);
     u32 t = tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)},");
     try line(l, f" i64 {ir.ref_u64(width)})");
+    /* In the software-MMU build the page table is the authority and the call
+     * above already trapped on a page it denies; the window-based permission
+     * table behind __x64_perm_read is only populated by the non-MMU mprotect
+     * path, so re-checking it here would be a second, strictly weaker gate. */
+    if (!mmu_fast_mode)
+        try emit_perm_read(l, addr, width);
     return t;
 }
 
@@ -1529,6 +2004,10 @@ u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp)
     u32 t = tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_store_addr(ptr %st,");
     try line(l, f" i64 {ir.ref_tmp(addr_tmp)}, i64 {ir.ref_tmp(width_tmp)})");
+    /* See checked_ptr: in the software-MMU build @x64_store_addr performs the
+     * authoritative page-table check (and COW) itself. */
+    if (!mmu_fast_mode)
+        try emit_perm_write(l, addr_tmp, width_tmp);
     return t;
 }
 
@@ -1571,6 +2050,17 @@ enum RetState {
     TRAP_BAD_ENTRY_RSP = 7,
     TRAP_BAD_RETADDR = 8,
 };
+
+/* A longjmp resumes at a setjmp call's return site with the guest %rsp
+ * restored, but the runtime's RET_EXPECTED_MEMBER still describes the frame
+ * that called longjmp.  When the dispatcher enters a recorded setjmp
+ * continuation it writes this sentinel there; emit_guest_ret then accepts the
+ * real [%rsp] return address for exactly that one resumed frame and pops it
+ * normally.  No ordinary call sees the sentinel: the call-site lowering
+ * restores the caller's saved member immediately after the setjmp call
+ * returns and the continuation block is only reached through the switch when
+ * %st.rip was written by longjmp.  -1 is not a valid guest address. */
+#define RET_EXPECTED_LONGJMP ((u64)0xffffffffffffffffull)
 
 /* Mirrors x64.link's RT_BASE + LF_RT_TRAMP_OFF (0x06001000), the first
  * dlopen-family trampoline. A constructor or IFUNC resolver is entered by the
@@ -1675,8 +2165,12 @@ static void!error call_pop_impl(Lifter *l, bool dyn, u64 where, u32 where_val)
     u32 ra = tnew(l);
     try line(l, f"  {ir.ref_tmp(ra)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
     u32 exp = try load_expected(l);
+    u32 eq = tnew(l);
+    try line(l, f"  {ir.ref_tmp(eq)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    u32 lj = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lj)} = icmp eq i64 {ir.ref_tmp(exp)}, -1");
     u32 ok = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ok)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    try line(l, f"  {ir.ref_tmp(ok)} = or i1 {ir.ref_tmp(eq)}, {ir.ref_tmp(lj)}");
     if (dyn) {
         try emit_cond_trap_at(l, ok, where_val, (u32)TRAP_BAD_RETADDR);
     } else {
@@ -1731,8 +2225,12 @@ void!error emit_guest_ret(Lifter *l, u64 where, u16 imm)
     u32 p = try checked_ptr(l, sp, 8);
     u32 ra = tnew(l);
     try line(l, f"  {ir.ref_tmp(ra)} = load volatile i64, ptr {ir.ref_tmp(p)}, align 1");
+    u32 eq = tnew(l);
+    try line(l, f"  {ir.ref_tmp(eq)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    u32 lj = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lj)} = icmp eq i64 {ir.ref_tmp(exp)}, -1");
     u32 ok = tnew(l);
-    try line(l, f"  {ir.ref_tmp(ok)} = icmp eq i64 {ir.ref_tmp(ra)}, {ir.ref_tmp(exp)}");
+    try line(l, f"  {ir.ref_tmp(ok)} = or i1 {ir.ref_tmp(eq)}, {ir.ref_tmp(lj)}");
     try emit_cond_trap(l, ok, where, (u32)TRAP_BAD_RETADDR);
     u32 ns = tnew(l);
     try line(l, f"  {ir.ref_tmp(ns)} = add i64 {ir.ref_tmp(sp)}, {(int)(8 + (u32)imm)}");
@@ -1903,7 +2401,8 @@ test "错误码段与 dispatcher/SMC 辅助契约" {
         return err(9, "emit_store_addr_call must not fail on a live buffer");
     };
     bool store_ok = strcmp(b.p, "  %t1 = call ptr @x64_store_addr(ptr %st, i64 %t3,"
-                                 " i64 %t8)\n") == 0;
+                                 " i64 %t8)\n"
+                                 "  call void @__x64_perm_write(i64 %t3, i64 %t8)\n") == 0;
     x64.ir.release(&b);
     if (!dispatch_ok)
         return err(10, "the dispatcher call must pass the target tmp then %st");

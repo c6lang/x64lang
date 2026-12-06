@@ -48,7 +48,7 @@ test "hello 夹具 lift 出的 IR 具备入口、函数与系统调用边界" {
         && strstr(b.p, "x64_0000000000401000__start(ptr %st)") != 0;
     bool has_sys = strstr(b.p, "call i64 @__x64_syscall") != 0;
     bool has_mem = strstr(b.p, "@x64_mem = global [") != 0
-        && strstr(b.p, "@x64_stack = global [8388608 x i8]") != 0
+        && strstr(b.p, "@x64_stack = global [8392704 x i8]") != 0
         && strstr(b.p, "@x64_heap = global [4194304 x i8]") != 0
         && strstr(b.p, "@x64_mmap = global [16777216 x i8]") != 0;
     bool has_consts = strstr(b.p, "@x64_image_base = global i64 ") != 0
@@ -1546,5 +1546,57 @@ test "jcc 落进 LOCK 指令的位移：不是指令起点，仍是硬错误" {
         return err(5, "the error must say the target is not an instruction boundary");
     if (strstr(msg, "[00 00 00 00 b8 01") == 0)
         return err(6, "the error must carry the exact bytes at the target");
+    return 0;
+}
+
+/* A setjmp-family call returns twice: the ordinary path falls through and a
+ * later longjmp restores the guest stack and jumps to the instruction right
+ * after the call. That second arrival is invisible to the decoder, so the
+ * continuation must be a block leader and a dispatcher case or the runtime
+ * traps reason 4. tests/fixtures/setjmp.c names both continuations with global
+ * labels: setjmp_cont after `call __setjmp`, plain_cont after a plain call.
+ * The rule must be narrow: only the setjmp continuation becomes a block entry. */
+test "setjmp：调用后的续点进入调度器，普通调用不进入" {
+    Elf e = {0};
+    x64.elf.load(&e, "build/fixtures/setjmp") catch ex {
+        return err(1, "cannot load build/fixtures/setjmp (run tests/run.sh first)");
+    };
+    ir.Buf b = {0};
+    x64.ir.init(&b, 65536) catch ex {
+        x64.elf.release(&e);
+        return err(2, "out of memory");
+    };
+    x64.lift.lift(&e, &b, "build/fixtures/setjmp", 0) catch ex {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(3, "a direct __setjmp call must lift");
+    };
+    Symbol *cont = lf_test_symbol(&e, "setjmp_cont");
+    Symbol *plain = lf_test_symbol(&e, "plain_cont");
+    if (cont == 0 || plain == 0) {
+        x64.ir.release(&b);
+        x64.elf.release(&e);
+        return err(4, "the fixture lost its setjmp_cont/plain_cont labels");
+    }
+    char cont_label[64] = {0};
+    char cont_row[64] = {0};
+    char plain_row[64] = {0};
+    snprintf(cont_label, sizeof(cont_label), "label %%L%llu",
+             (unsigned long long)cont->value);
+    snprintf(cont_row, sizeof(cont_row), "\n    i64 %llu,\n",
+             (unsigned long long)cont->value);
+    snprintf(plain_row, sizeof(plain_row), "\n    i64 %llu,\n",
+             (unsigned long long)plain->value);
+    bool cont_is_block = strstr(b.p, cont_label) != 0;
+    bool cont_is_case = strstr(b.p, cont_row) != 0;
+    bool plain_is_case = strstr(b.p, plain_row) != 0;
+    x64.ir.release(&b);
+    x64.elf.release(&e);
+    if (!cont_is_block)
+        return err(5, "the setjmp continuation must be a block label");
+    if (!cont_is_case)
+        return err(6, "the setjmp continuation must be a dispatcher case");
+    if (plain_is_case)
+        return err(7, "a plain call continuation must not become a dispatcher case");
     return 0;
 }

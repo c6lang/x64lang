@@ -44,6 +44,8 @@ struct Cli {
     bool dump_ir;
     bool stats;
     bool lift_all;
+    /* X2d opt-in: emit the software-MMU access path. */
+    bool soft_mmu;
     bool no_cache;
     bool done;      /* --version, --help or --notice already produced output */
 };
@@ -62,6 +64,8 @@ static void usage(void)
     printf("  --lib <path>     add a DSO to the program model (repeatable, 16 modules total)\n");
     printf("  --lib-path <dir> add a DT_NEEDED search directory (repeatable, in order)\n");
     printf("  --lift-all       lift every symbol-table function, not only the reachable ones\n");
+    printf("  --soft-mmu       emit the opt-in software-MMU access path (requires a\n");
+    printf("                   runtime built with -DX64_SOFT_MMU=1)\n");
     printf("  --dump-ir        print the lifted LLVM IR to stdout in addition to -o\n");
     printf("  --stats          print one lift-statistics line to stderr\n");
     printf("  --dump-symbols   print each module's header, sections and symbols\n");
@@ -318,6 +322,11 @@ static int parse_args(int argc, char **argv, Cli *c)
             i++;
             continue;
         }
+        if (strcmp(arg, "--soft-mmu") == 0) {
+            c->soft_mmu = 1;
+            i++;
+            continue;
+        }
         if (strcmp(arg, "-o") == 0) {
             int rc = need_arg(argc, i, "-o", "a path");
             if (rc != 0)
@@ -525,7 +534,7 @@ static bool cache_join(char *out, usize cap, const char *dir, const char *leaf)
 /* Build the lift key and the fixed entry paths. No user input ever becomes a
  * file name: only cc->key (64 lowercase hex digits) does. */
 static bool cache_prepare(struct Cache *cc, const char *dir, Linker *lk,
-                          bool lift_all)
+                          bool lift_all, bool soft_mmu)
 {
     usize dlen = strlen(dir);
     if (dlen == 0 || dlen >= sizeof(cc->dir))
@@ -558,7 +567,8 @@ static bool cache_prepare(struct Cache *cc, const char *dir, Linker *lk,
         i++;
     }
     char opt[CACHE_LINE_MAX] = {0};
-    snprintf(opt, sizeof(opt), "opt=lift_all=%d\n", lift_all ? 1 : 0);
+    snprintf(opt, sizeof(opt), "opt=lift_all=%d soft_mmu=%d\n",
+             lift_all ? 1 : 0, soft_mmu ? 1 : 0);
     if (!cache_add(text, sizeof(text), &at, opt))
         return 0;
 
@@ -721,7 +731,7 @@ static bool cache_stats_line(const char *line, u32 row, u64 *out)
 
 /* Validate the whole manifest against this run: key, tool, ABI, lift_all,
  * one input line per module in id order, then the two stats lines. */
-static bool cache_parse_manifest(struct Cache *cc, bool lift_all,
+static bool cache_parse_manifest(struct Cache *cc, bool lift_all, bool soft_mmu,
                                  char ir_hex[CACHE_HEX + 1], u64 *ir_size)
 {
     u8 *raw = 0;
@@ -751,6 +761,9 @@ static bool cache_parse_manifest(struct Cache *cc, bool lift_all,
     if (!cache_line(&l, &line) || !cache_value(line, "lift_all", &value)
             || strcmp(value, lift_all ? "1" : "0") != 0)
         return 0;
+    if (!cache_line(&l, &line) || !cache_value(line, "soft_mmu", &value)
+            || strcmp(value, soft_mmu ? "1" : "0") != 0)
+        return 0;
     u32 i = 0;
     while (i < cc->nmod) {
         char want[CACHE_LINE_MAX] = {0};
@@ -771,7 +784,7 @@ static bool cache_parse_manifest(struct Cache *cc, bool lift_all,
 
 /* Miss / hit / corrupt. An entry with neither file is a plain miss; any
  * half-entry, unreadable file, wrong size or wrong SHA is corrupt. */
-static int cache_lookup(struct Cache *cc, bool lift_all)
+static int cache_lookup(struct Cache *cc, bool lift_all, bool soft_mmu)
 {
     struct stat st = {0};
     bool have_ll = lstat(cc->ll_path, &st) == 0;
@@ -782,7 +795,7 @@ static int cache_lookup(struct Cache *cc, bool lift_all)
         return CACHE_CORRUPT;
     char ir_hex[CACHE_HEX + 1] = {0};
     u64 ir_size = 0;
-    if (!cache_parse_manifest(cc, lift_all, ir_hex, &ir_size))
+    if (!cache_parse_manifest(cc, lift_all, soft_mmu, ir_hex, &ir_size))
         return CACHE_CORRUPT;
     u8 *ll = 0;
     u64 ll_size = 0;
@@ -839,7 +852,7 @@ static bool cache_write_bytes(const char *path, const char *p, u64 n)
 
 static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
                                 u64 ir_size, u64 *stats, bool lift_all,
-                                char *out, usize cap)
+                                bool soft_mmu, char *out, usize cap)
 {
     usize at = 0;
     if (!cache_add(out, cap, &at, "x64lang-lift-cache 1\n"))
@@ -859,6 +872,9 @@ static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
     if (!cache_add(out, cap, &at, line))
         return 0;
     snprintf(line, sizeof(line), "lift_all %d\n", lift_all ? 1 : 0);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    snprintf(line, sizeof(line), "soft_mmu %d\n", soft_mmu ? 1 : 0);
     if (!cache_add(out, cap, &at, line))
         return 0;
     u32 i = 0;
@@ -886,7 +902,7 @@ static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
  * temporary and rename. Any failure removes the temporary and returns false;
  * the caller warns once and keeps the in-memory IR. */
 static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
-                        Stats *st, bool lift_all)
+                        Stats *st, bool lift_all, bool soft_mmu)
 {
     char ir_hex[CACHE_HEX + 1] = {0};
     u8[:] view = {(u8 *)ir, ir_len};
@@ -901,7 +917,8 @@ static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
     stats[6] = st->exports;
     stats[7] = st->dispatcher;
     char man[CACHE_TEXT_MAX] = {0};
-    if (!cache_manifest_text(cc, ir_hex, ir_len, stats, lift_all, man, sizeof(man)))
+    if (!cache_manifest_text(cc, ir_hex, ir_len, stats, lift_all, soft_mmu,
+                             man, sizeof(man)))
         return 0;
     char ll_tmp[CACHE_PATH_MAX] = {0};
     char man_tmp[CACHE_PATH_MAX] = {0};
@@ -1076,14 +1093,15 @@ static int run(Cli *c)
     defer cache_release(&cc);
     bool cache_on = c->cache_dir != 0 && !c->no_cache;
     int state = CACHE_OFF;
-    if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all)) {
+    if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all,
+                                   c->soft_mmu)) {
         fprintf(stderr,
                 "x64lang: cache: cannot prepare a cache directory under %s; "
                 "continuing without it\n", c->cache_dir);
         cache_on = 0;
     }
     if (cache_on) {
-        state = cache_lookup(&cc, c->lift_all);
+        state = cache_lookup(&cc, c->lift_all, c->soft_mmu);
         if (state == CACHE_CORRUPT)
             cache_discard(&cc);
     }
@@ -1094,6 +1112,7 @@ static int run(Cli *c)
         ir_text = (const char *)cc.ll;
         ir_len = cc.ll_size;
     } else {
+        x64.lift.set_soft_mmu(c->soft_mmu);
         x64.lift.lift_program(&lk, &buf, c->input, c->lift_all, &st) catch ex {
             return fail_input(c->input, "cannot lift", ex.msg);
         };
@@ -1117,7 +1136,7 @@ static int run(Cli *c)
                 c->output, ir_len);
     }
     if (cache_on && state != CACHE_HIT) {
-        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all))
+        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all, c->soft_mmu))
             fprintf(stderr,
                     "x64lang: cache: cannot write an entry under %s; "
                     "continuing without it\n", cc.dir);

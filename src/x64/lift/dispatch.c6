@@ -242,10 +242,7 @@ static void!error lf_emit_plt_aliases(Prog *p)
         snprintf(stmt, sizeof(stmt), "  %s = add i64 0, %s",
                  ir.ref_tmp(a), ir.ref_u64(p->plt_aliases[i].slot));
         try x64.machine.line(l, stmt);
-        u32 pa = x64.machine.tnew(l);
-        snprintf(stmt, sizeof(stmt), "  %s = call ptr @x64_addr(i64 %s, i64 8)",
-                 ir.ref_tmp(pa), ir.ref_tmp(a));
-        try x64.machine.line(l, stmt);
+        u32 pa = try x64.machine.checked_ptr(l, a, 8);
         u32 v = x64.machine.tnew(l);
         snprintf(stmt, sizeof(stmt), "  %s = load volatile i64, ptr %s, align 1",
                  ir.ref_tmp(v), ir.ref_tmp(pa));
@@ -324,6 +321,18 @@ static void!error lf_emit_start(Prog *p)
     try x64.machine.line(l, "  %st = alloca %x64.state, align 8");
     try x64.machine.line(l, "  store %x64.state zeroinitializer, ptr %st");
     try x64.machine.line(l, "  call void @x64_load_image()");
+    if (soft_mmu_enabled()) {
+        /* X4d: the image bytes now live in @x64_mem; map them into the
+         * software-MMU address space before any guest store goes through
+         * x64_addr(). Hosts must not call x64_mmu_bootstrap() earlier. */
+        try x64.machine.line(l, "  %mmu_boot = call i64 @x64_mmu_bootstrap()");
+        try x64.machine.line(l, "  %mmu_boot_ok = icmp eq i64 %mmu_boot, 0");
+        try x64.machine.line(l, "  br i1 %mmu_boot_ok, label %mmu_boot_done, label %mmu_boot_fail");
+        try x64.machine.line(l, "mmu_boot_fail:");
+        try x64.machine.line(l, "  call void @__x64_trap(i64 0, i64 3)");
+        try x64.machine.line(l, "  unreachable");
+        try x64.machine.line(l, "mmu_boot_done:");
+    }
     try x64.machine.line(l, "  call void @x64_apply_relocs()");
     /* IFUNC slots are filled from the guest resolvers right after the data
      * relocations, because a resolver may read relocated data and nothing may
@@ -484,7 +493,13 @@ static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
          * row for it would only repeat the default. */
         if (l->leaders[li] && l->insns[li].addr != l->insns[0].addr) {
             try ir.put(l->out, f"    i64 {ir.ref_u64(l->insns[li].addr)}, label %");
-            try x64.machine.line(l, f"{ir.ref_label(l->insns[li].addr)}");
+            if (lf_is_setjmp_cont(l, l->insns[li].addr)) {
+                /* longjmp enters here with a stale frame member: use the
+                 * sentinel block, not the normal fall-through label. */
+                try x64.machine.line(l, f"x64lj{ir.ref_hex(l->insns[li].addr, 16)}");
+            } else {
+                try x64.machine.line(l, f"{ir.ref_label(l->insns[li].addr)}");
+            }
         }
         li++;
     }
@@ -496,6 +511,12 @@ static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
         if (l->leaders[i]) {
             if (open)
                 try x64.machine.branch_to(l, ins->addr);
+            if (lf_is_setjmp_cont(l, ins->addr)) {
+                try x64.machine.line(l, f"x64lj{ir.ref_hex(ins->addr, 16)}:");
+                u32 ep = x64.machine.expected_ptr(l);
+                try x64.machine.line(l, f"  store i64 -1, ptr {ir.ref_tmp(ep)}");
+                try x64.machine.line(l, f"  br label %{ir.ref_label(ins->addr)}");
+            }
             try x64.machine.line(l, f"{ir.ref_label(ins->addr)}:");
             try ir.put(l->out, f"  store i64 {ir.ref_u64(ins->addr)},");
             try x64.machine.line(l, f" ptr {ir.ref_tmp(l->fr.rip_p)}");

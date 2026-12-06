@@ -44,6 +44,16 @@ import x64.link;
 import x64.machine;
 import x64.lower;
 
+/* Readable padding above the initial stack top (owner: this file, used by
+ * lift/addr.c6 through the #include below).  The kernel's argv/envp strings
+ * end exactly at the top of the stack window and libc string routines
+ * legitimately read a 16-byte chunk that starts a few bytes below the NUL
+ * and extends past it.  The @x64_stack global, the software-MMU window row
+ * and @x64_addr must all agree on it: the window table is emitted here,
+ * before lift/addr.c6 is included, so the constant lives here and the
+ * window row uses STACK_SIZE + LF_STACK_PAD exactly like @x64_addr does. */
+#define LF_STACK_PAD 4096ull
+
 /* Split layout: the driver, discovery, relocation, init/fini, dispatcher and
  * test blocks are the same lines, in the same order, that used to be inline
  * here. They live in src/x64/lift/*.c6 and are pulled in by `#include` so the
@@ -104,6 +114,79 @@ static void lf_skip_bytes(char *out, usize cap, SkipFunc *s)
         i++;
     }
     out[at] = 0;
+}
+
+/* ---- software-MMU window geometry (item 3) -------------------------------
+ *
+ * The default @x64_addr window table (src/x64/lift/addr.c6) is pinned: the
+ * default-artifact manifest (tests/expected/default-artifacts.sha256) hashes
+ * every default-mode .wasm and .ll, so the guest layout below may not move.
+ * In --soft-mmu mode @x64_addr does not use the window table at all (the page
+ * table decides), so that table is free to describe the same memory in a
+ * stronger shape.  It is the one place where a layout change is allowed.
+ *
+ * Every emitted window is
+ *
+ *     [wbase, wbase + wsize)  with  wbase = base & ~(wsize - 1)
+ *
+ * and has these properties, which x64_mmu.c re-validates at bootstrap
+ * (`x64_mmu_window_check`):
+ *
+ *   - wsize is a power of two, so one `addr & ~(wsize - 1) == wbase` compare
+ *     validates a whole window (the shape item 1's plain path needs);
+ *   - `data` bytes are mapped from `base`, and wsize >= mapped + 4096, so the
+ *     top of every window keeps at least one unmapped guard page *inside* it;
+ *   - whatever lies between wbase and `base` (the stack's base is 64 KiB above
+ *     its 16 MiB window base) is unmapped too.
+ *
+ * That turns a window overrun into a trap.  It matters for the mmap window in
+ * particular: MMAP_BASE + MMAP_SIZE is exactly RT_BASE, so before this change
+ * the byte past the mmap window was the runtime window -- a bump-allocator
+ * overflow would have aliased it instead of faulting.
+ *
+ * The stack keeps its base and the STACK_SIZE + LF_STACK_PAD mapped span: the
+ * top (0x7fffff810000) is pinned by the M2 legacy rsp and the pad above it is
+ * the readable slack libc string routines need, so the pad stays *inside* the
+ * mapped part and only the bytes past it are the guard.
+ *
+ * Returns 0 and the window span in *size, or -1 when the window cannot be
+ * described inside the 48-bit guest address space (in practice: a module
+ * image larger than the space below its base). */
+
+/* One page.  Kept next to LF_STACK_PAD because both are 4 KiB by different
+ * contracts: the pad is readable slack, this is the granularity of the guard. */
+#define LF_WIN_PAGE 4096ull
+
+static int lf_mmu_win_size(u64 base, u64 len, u64 *size)
+{
+    u64 mapped = 0;
+    u64 s = 0;
+    u64 at = 0;
+    if (len == 0 || base >= (1ull << 48))
+        return -1;
+    mapped = (len + LF_WIN_PAGE - 1) & ~(LF_WIN_PAGE - 1);
+    if (mapped < len || base + mapped + LF_WIN_PAGE < base)
+        return -1;
+    /* Smallest power-of-two span that holds the mapped bytes plus one guard
+     * page, then grow it until the aligned base covers base + mapped + guard.
+     * The loop always terminates: once s > base the aligned base is 0, and a
+     * span of base + mapped + page is enough. */
+    s = LF_WIN_PAGE;
+    while (s < mapped + LF_WIN_PAGE) {
+        s = s + s;
+        if (s == 0 || s > (1ull << 48))
+            return -1;
+    }
+    for (;;) {
+        at = base & ~(s - 1);
+        if (at + s >= base + mapped + LF_WIN_PAGE)
+            break;
+        s = s + s;
+        if (s == 0 || s > (1ull << 48))
+            return -1;
+    }
+    *size = s;
+    return 0;
 }
 
 static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
@@ -205,7 +288,10 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
         try x64.machine.line(l, " zeroinitializer, align 16");
         i++;
     }
-    try ir.put(l->out, f"@x64_stack = global [{(int)STACK_SIZE} x i8]");
+    /* c6c does not macro-expand inside an f-string interpolation, so the
+     * padded size is computed here and the f-string only formats it. */
+    u64 stack_glob_size = (u64)STACK_SIZE + LF_STACK_PAD;
+    try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
     try x64.machine.line(l, " zeroinitializer, align 16");
     try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
     try x64.machine.line(l, " zeroinitializer, align 16");
@@ -237,6 +323,114 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
     try x64.machine.line(l, f"@x64_mmap_size = global i64 {(int)MMAP_SIZE}, align 8");
     try x64.machine.line(l, f"@x64_rt_base = global i64 {(int)RT_BASE}, align 8");
     try x64.machine.line(l, f"@x64_rt_size = global i64 {(int)RT_SIZE}, align 8");
+    if (lf_soft_mmu_mode) {
+        /* X2d: the runtime's bootstrap maps these windows for process 0.  The
+         * table carries the global's address so the MMU never repeats a name
+         * or a layout number; kind 1 copies image bytes, kind 2 is zeroed RAM,
+         * kind 3 (the mmap window) is left unmapped for sys_mmap.
+         *
+         * Item 3: wb/wl are the window's *data* (what the runtime maps) and
+         * ws is the power-of-two span that contains it, computed by
+         * lf_mmu_win_size() above.  ws is what a single mask compare tests;
+         * wl is what may be touched.  Every window therefore ends in at least
+         * one unmapped guard page, and the mmap window reserves its guard up
+         * front (MMAP_SIZE - 4096 usable) instead of ending exactly at
+         * RT_BASE. */
+        u64 wb[32] = {0};   /* first mapped guest address of the window */
+        u64 wl[32] = {0};   /* bytes mapped from wb[] (the usable data) */
+        u64 ws[32] = {0};   /* aligned power-of-two span holding wb..wb+wl */
+        u64 wk[32] = {0};
+        u32 wn = 0;
+        u32 m = 0;
+        while (m < p->nmod) {
+            wb[wn] = p->mods[m].mod->base;
+            wl[wn] = p->mods[m].elf->image_size;
+            wk[wn] = 1;
+            wn++;
+            m++;
+        }
+        wb[wn] = x64.machine.stack_base();
+        wl[wn] = (u64)STACK_SIZE + LF_STACK_PAD;
+        wk[wn] = 2;
+        wn++;
+        wb[wn] = (u64)HEAP_BASE;
+        wl[wn] = (u64)HEAP_SIZE;
+        wk[wn] = 2;
+        wn++;
+        wb[wn] = (u64)MMAP_BASE;
+        wl[wn] = (u64)MMAP_SIZE - LF_WIN_PAGE; /* top page: guard, never mapped */
+        wk[wn] = 3;
+        wn++;
+        wb[wn] = (u64)RT_BASE;
+        wl[wn] = (u64)RT_SIZE;
+        wk[wn] = 2;
+        wn++;
+        m = 0;
+        while (m < wn) {
+            if (lf_mmu_win_size(wb[m], wl[m], &ws[m]) != 0)
+                return err(x64.machine.TOO_BIG,
+                           diag.plain("soft-MMU window does not fit the guest address space"));
+            m++;
+        }
+        try x64.machine.line(l, "");
+        try x64.machine.line(l, "; software-MMU window table: data base, power-of-two span,");
+        try x64.machine.line(l, "; mapped bytes, kind, backing global.  The span is");
+        try x64.machine.line(l, "; [base & ~(span-1), +span); everything past the mapped bytes is");
+        try x64.machine.line(l, "; an unmapped guard page inside it.");
+        try x64.machine.line(l, f"@x64_mmu_win_count = global i64 {(int)wn}, align 8");
+        try lf_emit_u64_array(l, "@x64_mmu_win_base", wb, wn);
+        try lf_emit_u64_array(l, "@x64_mmu_win_span", ws, wn);
+        try lf_emit_u64_array(l, "@x64_mmu_win_data", wl, wn);
+        try ir.put(l->out, "@x64_mmu_win_kind = global [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)wn)} x i8] [");
+        m = 0;
+        while (m < wn) {
+            if (m != 0)
+                try ir.put(l->out, ", ");
+            try ir.put(l->out, f"i8 {(int)wk[m]}");
+            m++;
+        }
+        try x64.machine.line(l, "], align 8");
+        try ir.put(l->out, "@x64_mmu_win_ptr = global [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)wn)} x ptr] [");
+        m = 0;
+        while (m < wn) {
+            if (m != 0)
+                try ir.put(l->out, ", ");
+            if (m < p->nmod) {
+                if (m == 0)
+                    try ir.put(l->out, "ptr @x64_mem");
+                else
+                    try ir.put(l->out, f"ptr @x64_mod_{m}");
+            } else if (m == p->nmod) {
+                try ir.put(l->out, "ptr @x64_stack");
+            } else if (m == p->nmod + 1) {
+                try ir.put(l->out, "ptr @x64_heap");
+            } else if (m == p->nmod + 2) {
+                try ir.put(l->out, "ptr @x64_mmap");
+            } else {
+                try ir.put(l->out, "ptr @x64_rt");
+            }
+            m++;
+        }
+        try x64.machine.line(l, "], align 8");
+        /* Item 1: hand the probe the plain window.  It is window row 0 -- the
+         * main module's image -- because that is the one window whose whole
+         * frame run the runtime materializes at once (the plain path is
+         * `run + (addr - base)`), and its size is bounded by the module itself
+         * rather than by STACK_SIZE/HEAP_SIZE.  The bound is the *mapped* length
+         * (page rounded), i.e. exactly what the runtime copies, and the compare
+         * is on the data range rather than the power-of-two span: a module
+         * placed just below a large boundary widens its span over the stack
+         * window, and matching that would hand a stack address the image run.
+         * `nmod == 0` (a hand-written module) or a first row that is not kind 1
+         * leaves the probe without a plain path. */
+        if (p->nmod > 0 && wk[0] == 1 && wl[0] != 0) {
+            u64 mapped = (wl[0] + LF_WIN_PAGE - 1) & ~(LF_WIN_PAGE - 1);
+            if (mapped >= wl[0] && wb[0] + mapped > wb[0])
+                x64.machine.set_mmu_plain_window(wb[0], mapped);
+        }
+    }
     return 0;
 }
 
@@ -495,6 +689,56 @@ static void!error lf_emit_declares(Prog *p)
     try x64.machine.line(l, "declare void @__x64_bad_addr(i64, i64)");
     try x64.machine.line(l, "declare void @__x64_trap(i64, i64)");
     try x64.machine.line(l, "declare void @__x64_smc(i64, i64, i64)");
+    /* Software page permissions: the lowering pairs every guest load/store
+     * with these two runtime checks (the model has no hardware MMU). */
+    try x64.machine.line(l, "declare void @__x64_perm_read(i64, i64)");
+    try x64.machine.line(l, "declare void @__x64_perm_write(i64, i64)");
+    if (lf_soft_mmu_mode) {
+        /* X2d: the opt-in access path resolves through the software MMU. */
+        try x64.machine.line(l, "declare ptr @x64_mmu_read(i64, i64)");
+        try x64.machine.line(l, "declare ptr @x64_mmu_write(i64, i64)");
+        try x64.machine.line(l, "declare i64 @x64_mmu_probe(i64, i64)");
+        try x64.machine.line(l, "declare void @x64_mmu_check_read(i64, i64)");
+        try x64.machine.line(l, "declare void @x64_mmu_check_write(i64, i64)");
+        /* X4d: @_start maps the loaded image into the initial address space
+         * right after @x64_load_image, before @x64_init_stack touches guest
+         * memory. Declared here so the call type-checks. */
+        try x64.machine.line(l, "declare i64 @x64_mmu_bootstrap()");
+        /* X2w: the inline fast TLB. These four arrays live in wasm/x64_mmu.c
+         * and are probed directly by the emitted load/store path; the set
+         * count here must match X64_MMU_FTLB_SETS there (x64.machine.MmuFast
+         * carries the same number as the index mask).  `@x64_ftlb_etag` is the
+         * flush epoch the tag compare folds in (bits 52..63 of a tag), so a
+         * whole-array flush is one store instead of a 64 KiB clear. */
+        try x64.machine.line(l, "@x64_ftlb_rtag = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_rent = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_wtag = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_went = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_etag = external global i64");
+        /* The write arrays carry their own epoch: a fork retires only the write
+         * tags (item 6), so the write probe compares against this one. */
+        try x64.machine.line(l, "@x64_ftlb_wetag = external global i64");
+        /* W2c: the inline level-2 block TLB and the two scalars the probe
+         * needs.  The 64 sets are X64_MMU_IBTLB_SETS in wasm/x64_mmu.c (a
+         * MmuFast constant on this side). */
+        try x64.machine.line(l, "@x64_btlb_rtag = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_rent = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_wtag = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_went = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_gen = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_mmu_cur_pid = external global i64");
+        try x64.machine.line(l, "@x64_mmu_cur_gen = external global i64");
+        try x64.machine.line(l, "@x64_mmu_frame_tab = external global i64");
+        try x64.machine.line(l, "@x64_btlb_ihits = external global i64");
+        /* Item 1: the plain fast path.  `@x64_mmu_plain_frame` is the arena
+         * base of the current pid's plain-window run (0 = checked path) and
+         * `@x64_mmu_plain_hits` the diagnostic counter the plain block bumps;
+         * both live in wasm/x64_mmu.c.  The window geometry itself (the range
+         * the compare tests) is a compile-time constant in the probe, emitted
+         * from the table below by set_mmu_plain_window(). */
+        try x64.machine.line(l, "@x64_mmu_plain_frame = external global i64");
+        try x64.machine.line(l, "@x64_mmu_plain_hits = external global i64");
+    }
     try x64.machine.line(l, "declare i64 @__x64_dlopen(i64, i64)");
     try x64.machine.line(l, "declare i64 @__x64_dlsym(i64, i64)");
     try x64.machine.line(l, "declare i64 @__x64_dlclose(i64)");

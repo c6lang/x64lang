@@ -265,7 +265,7 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
 | 1 | `write` | `fd, buf, count` | 同上 |
 | 3 | `close` | `fd` | fd 交给宿主；Node/Worker 只维护 0/1/2 的开关状态，重复 close 为 `-EBADF` |
 | 9 | `mmap` | `addr, len, prot, flags, fd, off` | 仅 `MAP_PRIVATE|MAP_ANONYMOUS`，见 §4 |
-| 10 | `mprotect` | `addr, len, prot` | 只校验参数；合法调用是文档化的 no-op（没有 MMU），见下 |
+| 10 | `mprotect` | `addr, len, prot` | 软件页权限表：校验参数与范围，更新读/写权限，见 §4 |
 | 11 | `munmap` | `addr, len` | 仅整段释放，见 §4 |
 | 12 | `brk` | `addr` | 当前 break 从 `x64_heap_base` 起；`brk(0)` 返回当前值；区间外返回旧值 |
 | 20 | `writev` | `fd, iov, count` | 每项 16 字节 `{ u64 base, u64 len }`，`count <= 1024`；零长度项跳过 |
@@ -305,11 +305,11 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
   - 未带 `MAP_ANONYMOUS` → `-ENODEV`（没有文件/设备后端）；
   - 带 `MAP_SHARED`、`MAP_FIXED` 或其它位 → `-EINVAL`；
 - `len <= 0` → `-EINVAL`；`len` 向上取整到 4 KiB；
-- `prot` 只接受 `0x7` 以内的位，其它位 → `-EINVAL`
-  （prot 只校验，不真正做页保护：每个窗口本来就是同一块线性内存）；
+- `prot` 只接受 `0x7` 以内的位，其它位 → `-EINVAL`；映射的 `prot` 作为该段
+  软件页权限的默认值（`PROT_NONE` 的映射不可读/写，`PROT_READ` 的映射不可写）；
 - `fd` 必须是 `-1`，`offset` 必须是 0，否则 `-EINVAL`；
 - `addr` 仅当作 hint，运行时忽略它，从 `x64_mmap_base` 起 bump 分配；
-- 窗口装不下、或固定表（64 项）耗尽 → `-ENOMEM`；
+- 窗口装不下、或固定表（1024 项）耗尽 → `-ENOMEM`；
 - 返回的地址 4 KiB 对齐；窗口初值为 0 且 **从不复用**，所以新映射天然是零页。
 
 `munmap` 只释放 **整段** 映射：
@@ -317,10 +317,199 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
 - `addr` 必须 4 KiB 对齐、`len > 0`；
 - 必须命中表中某项的起始地址且 `len` 等于登记长度，否则 `-EINVAL`；
 - 释放后地址空间 **不回收复用**（`used` 只增不减），表项可以给后续映射复用；
+- 释放时同时清除该段的软件页权限表项；之后访问该段按 mmap 窗口的默认
+  `PROT_NONE` 处理，读/写触发 protection fault（exit 134）；
 - 对已释放或越界的地址调用 `munmap` 返回 `-EINVAL`，不假装成功。
+
+## 4a. 软件页保护（mprotect）
+
+本模型没有 MMU。`mprotect(addr, len, prot)` 更新运行时里一张 4 KiB 页粒度的
+软件页权限表，并由 `__x64_perm_read` / `__x64_perm_write` 在每次 guest
+load/store 后检查：
+
+- 范围必须完整落在一个 modeled window（module 映像、stack、heap、rt）或一个
+  活 mmap 映射内，否则 `-ENOMEM`；参数/对齐/`prot` 位校验同 §3；
+- `PROT_NONE` 页的读和写、`PROT_READ` 页的写都会输出
+  `x64lang: guest protection fault at 0x... width N` 并退出 134；
+- `mprotect(PROT_READ|PROT_WRITE)` 恢复访问，同一指令随后成功；
+- `PROT_EXEC` 被接受并记入权限位，但**不约束执行**（见下）；
+- 不调用宿主 `mprotect(2)`，不依赖宿主 MMU；开销见 `docs/semantics.md` §6。
+
+`--soft-mmu`（X2d）把这张表换成真正的页表：4 KiB 页、48 位 guest 虚拟地址、
+每进程一棵四级页表，权限位与 COW 都由页表判定，`mprotect` 走
+`x64_mmu_protect`。两种模式的 guest 可见语义一致（同样的 fault 文本、同样的
+exit 134、同样的 `-EFAULT`），差别只在实现。**容量**：软件 MMU 的物理页框表、
+页表池、进程表和 TLB 都没有编译期上限，全部按需 `memory.grow`，所以一个 guest
+只受 wasm32 地址空间（4 GiB）限制；唯一的固定结构是内联快速 TLB 的 4096 项
+（`X64_MMU_FTLB_SETS`，见 §4a.1）。
+
+**窗口表（item 3）**：`--soft-mmu` 模式提升器发出 `@x64_mmu_win_base/_span/
+_data/_kind/_ptr` 五行表，`mmu_bootstrap` 只映射 `data` 字节，`sys_mmap` 用
+kind 3 那一行的 `data` 作为 bump 上限。每行描述一个窗口
+`[base & ~(span-1), +span)`：`span` 是 2 的幂，`data` 是从 `base` 映射的字节数，
+且 `span >= round_up(data, 4K) + 4K`——窗口顶部至少一页是**未映射的 guard PTE**，
+`base` 未对齐时 `base` 以下的 slack 同样不映射。所以一个
+`addr & ~(span-1) == base & ~(span-1)` 比较就能判定「落在哪个窗口」，而越过
+`data` 一个字节必然因为 PTE 不存在而 fault，不会落进下一个窗口。
+
+由此得到的布局（数据量不变，只有 `span` 和 guard 变了）：stack 是 16 MiB 窗口
+（数据仍是 `STACK_SIZE + 4 KiB`，`0x7fffff810000` 的栈顶不动，pad 仍在映射区内，
+只有 `STACK_SIZE + 4096 + 16` 才进 guard）；heap 用 8 MiB 窗口映射 4 MiB 数据；
+rt 用 128 KiB 窗口映射 64 KiB 数据；mmap 保持 16 MiB 窗口但让出最后一页，bump
+上限变成 `MMAP_SIZE - 4 KiB`——因为 `MMAP_BASE + MMAP_SIZE` 正好是 `RT_BASE`，
+没有这页 guard 时记账溢出会静默别名进 rt 窗口。默认（非 soft-MMU）模式的
+`@x64_addr` 窗口表一个字节都没动，`tests/expected/default-artifacts.sha256`
+是这条约束的门禁。
+
+### 4a.1 多级 TLB
+
+四级翻译缓存，粒度与代价各不相同：
+
+| 级 | 粒度 | 位置 | 命中代价 | 容量 |
+|----|------|------|----------|------|
+| L0a | 4 KiB | 提升后的 load/store 内联探测（无函数调用） | 1 次 tag 比较 | 4096 项直接映射（编译期常量，16 MiB 工作集） |
+| L0b | 2 MiB | 同一段内联探测，L0a 缺失后 | (chunk,pid,gen) 标签 + 权限位比较 | 64 项直接映射（编译期常量） |
+| L1 | 4 KiB | 辅助函数里的 4 路组相联表 | 一次调用 + 1 次散列 + ≤4 次比较 | 按需翻倍，无上限 |
+| L2 | 2 MiB | 辅助函数里的块表（只收"整块同权限且页框连续"的块） | 一次调用 + 1 次散列 | 16 组 × 4 路 |
+| — | 页表 | 四级遍历 | 4 次相关加载 | — |
+
+L1 在"一次填充就要淘汰一个有效项"累计超过表的容量时把组数翻倍，因此工作集
+变大时它跟着变大，而不是变成抖动。L2 让大映射的**首次触碰**不必走页表（32 MiB
+映射的 8192 个页首次访问零次页表遍历）。另有一张"页遍历缓存"记住每个进程上次
+走过的 2 MiB 叶表，页表项只增不删，所以它永远不需要失效。
+
+L0a/L0b 的数组是**唯一**的编译期几何参数，由提升器直接下标寻址
+（`src/x64/machine.c6` 的 `MmuFast`、`src/x64/lift.c6` 的
+`external global [4096 x i64]` / `[64 x i64]` 声明必须与 `wasm/x64_mmu.c` 的
+`X64_MMU_FTLB_SETS` / `X64_MMU_IBTLB_SETS` 一致；不一致是静默的错指针）。
+L0a 的 4096 个 tag 不是"清空"而是**带 epoch 字段**：tag = `vpn | (epoch &
+0xfff) << 52`，命中路径用 `or` 把两者折进同一次比较（替代原来的 `vpn + 1`，
+ALU 数不变），所以整表失效是往 `x64_ftlb_etag` 写一个值，O(1)。字段只有 4096
+个取值，因此每第 4096 次 bump 真的清一次 tag 数组（摊到每次 8 字节）。读、写两
+个数组各有一个 epoch（`x64_ftlb_etag` / `x64_ftlb_wetag`）：`fork` 只是把每个可
+写叶子改成 `COW|!WRITABLE` 并 `COW` 掉写权限，所以它只 bump 写 epoch——写条目全
+部退休，而读条目仍然指向同一个页框、同一个读权限，因此**跨 fork 继续有效**；
+上下文切换/地址空间变化则两个都 bump。一次 COW 复制只换掉一个页框，它不 bump
+任何 epoch，而是由 `ftlb_inval_page` + `btlb_inval_chunk` 精确摘掉那一页和那个
+2 MiB 块（见下段），不会把同进程别的条目一起作废。
+
+L0b 的标签是 `chunk | (pid + 1)`，集合下标是 `(chunk >> 21) + pid`，条目还带
+`g_blk_gen[pid]` 的拷贝；当前 pid/gen 由 `x64_mmu_cur_pid`/`x64_mmu_cur_gen`
+镜像给内联代码，所以两个进程映射同一 VA 时不会串命。让旧条目失效有两条路：
+**跨多个块的变化**（mprotect、unmap、fork、拍平）把 `g_blk_gen[pid]` 加一，
+一次 O(1) 就退休该进程全部块条目；**只影响一个块的变化**（一次 COW 复制只换掉
+一个页框，块从此不再均匀）由 `btlb_inval_chunk` 把该块的 C 条目和内联槽位按
+`(chunk,pid)` 精确摘掉，不碰 generation——否则同进程别的块条目会跟着失效，
+下一次访问它们就要重走页表。块条目只收"512 个
+PTE 同权限且页框连续"的 2 MiB 块，由 `btlb_fill` 同时发布给 C 块表和内联数组，
+`btlb_try_fill` 在缺页遍历发现一个均匀块时补发。
+
+L0b 命中时如果 L0a 的目标集合为空，会顺手把该页填进 L0a（空集合回填）；这
+让 8 页热循环和 bootstrap 的 stack/heap 大页第一次触碰后就回到 1 次 tag 比较，
+而工作集本来就超过 1024 页时不会"填一项淘汰一项"地抖动——冲突的页留在 L0b。
+工作集超过 4 MiB 不再需要辅助函数调用：8 MiB（4 个块）全部由 L0b 服务；只有
+L0b 也缺失（>128 MiB 的短时突发或非均匀块）才走无上限的 L1/L2 辅助路径。
+
+### 4a.2 `PROT_EXEC` 与 `PT_GNU_RELRO` 的诚实边界
+
+- **`PROT_EXEC` 被记录但不强制**。权限位进页表，`x64_mmu_fetch`（API 级取指）
+  按它判定，所以 `x64_mmu_fetch` 对一个 `PROT_READ` 页会返回
+  `X64_MMU_FAULT_PROT`。但**提升后的 guest 代码没有取指路径**：x86-64 指令在
+  构建期被翻译成 Wasm，运行时不存在"从 guest 地址读指令并执行"的步骤，因此
+  一个 `PROT_NONE` 页里的字节被当作代码执行时不会触发任何检查。要强制 NX，
+  提升器必须在每个基本块入口发出一次 `x64_mmu_check_exec(pc)`（每块一次调用），
+  这是可以做的，但会改变提升代码的形状并给每个基本块加一次调用；本阶段选择
+  明确记录这个缺口，而不是假装 `PROT_EXEC` 已经生效。
+- **`PT_GNU_RELRO` 不适用**。x64lang 只接受**静态、非 PIE** 的 x86-64 ELF
+  （`docs/m1-design.md`），没有动态链接器、没有惰性绑定、没有运行期重定位
+  阶段，所以"重定位完成后把 `.data.rel.ro` 改成只读"没有对应的时刻可以挂接。
+  同一原因下，映像整体按可读可写映射（不按段做 W^X），这与"静态非 PIE"的
+  既有契约一致，但和真实内核的段级保护不同；若要按段保护，先要让提升器把
+  `PT_LOAD` 的 flags 带进窗口表，再让 `mmu_bootstrap` 按段设权限。
+- 这两条都是**已知缺口**，不是"已实现"。guest 可观察到的行为：读/写保护是
+  真的（fault + exit 134），执行保护不是。
 
 这些限制是 M1/M2/M3 的显式契约；M3 没有新增 `MAP_FIXED`、文件映射或部分
 释放，若后续需要就先改本文与 `docs/m1-design.md`，再改实现。
+
+### 4a.3 懒需求窗口、平坦快路、巨块与权限位图
+
+这一小节记录 X2d 之上的四项优化（item 1、item 4、item 5）与它们的交互；它们的
+门禁都在 `tests/mmu_sw.sh` / `tests/mmu_host.mjs`，默认（非 soft-MMU）后端一个
+字节都没变（`tests/expected/default-artifacts.sha256`）。
+
+**懒需求窗口（item 1）**。`mmu_bootstrap` 不再分配页框：它给每个窗口页写一个
+"present + 窗口权限 + `X64_PTE_DEMAND`（bit 10）+ pfn 0" 的 marker PTE，页框在
+首次触碰时由 `mmu_resolve` 分配。kind 1（映像）一次申请**整窗连续 run** 并把
+窗口后备字节拷进去（这是下面平坦快路的前提），kind 2（stack/heap/rt）逐页分配
+并保留 PTE 已经携带的权限（`mprotect` 过一个未触碰页时，新权限跟着 marker 走，
+首次触碰时才生效）。marker 是 present 的，所以范围引擎的预检/套用、`map` 的重叠
+检查和 `fork` 的行为与"提前映射"完全一致；`munmap` 对 marker 不调 `frame_put`
+（页本来就是空的），之后访问按"未映射"fault，而不是又变回需求零页。bit 10 在
+`X64_PTE_PERM_MASK` 之外，因此永远不会漏进内联 TLB 条目。hello 进程的页框数从
+3092（12.66 MB）降到 bootstrap 时 0、跑完 3。
+
+**平坦快路（item 1）**。当 pid 的窗口 0（映像）**全页 present、权限恰好是
+bootstrap 的 RWX、且页框连续**时，`g_plain[pid]` 发布该 run 的 arena 基址，内联
+探测在 L1 缺失之后、L2 之前用 `sub/icmp` 判定 `addr` 落在窗口数据内，直接
+`run + (addr - base)`——不查页表、不查 TLB、不调辅助函数。只对编译期宽度的数据
+访问发射这个块；运行期宽度（`x64_addr`、取指、系统调用缓冲）仍走检查路径，所以
+一个非 `PROT_EXEC` 页永远不能被"抄近路"读到。标志是从页表**重算**的
+（`plain_refresh`），`mprotect`/`munmap`/`map`/`fork`/COW/拍平/上下文切换都会
+重算：因此它既会在 `mprotect` 之后立刻关闭，也会在权限恢复之后自动回来。代价是
+每个 lowered load/store 约 10 条 IR（只加在软 MMU 构建里）。
+
+**巨块（item 4）**。一个 2 MiB 对齐、整块覆盖的 `map` 在 PD 槽里装**一个**
+`X64_PTE_HUGE` 条目（`pfn_base << 12 | perms | bit 8`），描述 512 个连续页框：
+32 MiB 只要 16 个条目、3 张池表（页粒度要 19 张），`mprotect`/`unmap`/`fork`
+都是 O(chunks)。`X64_PTE_HUGE` 在权限掩码之外，所以由它推出的 L0b 条目与由
+512 个同权限 PTE 推出的逐位相同，内联探测不需要任何改动。写一个 COW 巨块先把
+整块 `chunk_demote` 成叶表，再只复制被写的那**一**页，其余 511 页继续共享；
+`frame_ref_add_run` 让 fork 一次给 512 个页框各加一个属主，引用计数仍然精确。
+
+**权限位图（item 5）**。每张叶表带 4×8 个 u64（`present`/`writable`/`cow`/
+`demand`，见下段），是 512 个 PTE 的**精确镜像**：每个写 PTE 的地方（map、
+demote、COW、范围套用、fork）都在同一处调用 `bits_apply` 更新。于是"这 64 页
+全都存在吗"是一次字测试（2 MiB 预检从 512 次 PTE 读降到 8 次字读），fork 能整
+字跳过空字、整字拷贝"全存在且不可写"的字。`x64_mmu_bits_agree(pid)` 把两个
+视图与 PTE 逐位比对，测试在每个写操作之后调用它——一位错的 present 会让 unmap
+放过预检并 `frame_put` 一个它从未映射的页框，所以这条断言是安全性门禁，不是
+性能诊断。
+
+**合并后的四条交互**（每一项都有专门的断言，见 `== merge:` 小节）：
+
+1. **marker 与位图的第四个视图**。marker 是 present+writable 但没有页框，如果
+   fork 的 64 页字逻辑把它当普通页，就会给页框 0 加引用计数并在没有帧的页上
+   arm COW。位图因此多了 `demand` 视图：整字 marker 走一条"整字拷贝、零计数"
+   的快路（未触碰窗口的形状，也是每次 fork 的固定成本），部分覆盖的字按**字基址**
+   处理（窗口数据从 chunk 内 64 KiB 处开始，所以它的第一个字是 16 个缺失页 +
+   48 个 marker）。
+2. **marker 与巨块**。巨块只由 `map()` 安装，而窗口页永远是 present marker，所
+   以 `map` 会拒绝覆盖窗口（`-ENOMEM`），窗口块永远是叶表（`chunk_kind == 1`），
+   永远不会变成巨块条目。
+3. **平坦快路与巨块**。别处安装巨块不影响 `g_plain`；反过来窗口块不可能是巨块，
+   而 `walk_pte` 对一个巨块返回 0，所以万一真的出现，平坦快路自动保持关闭。
+4. **64 KiB 摘要与 marker**。`X64_PTE_DEMAND` 是元数据、不是权限：一个"半
+   materialize"的块（部分页有帧、部分还是 marker）仍然只有一种权限，摘要依旧
+   有效，比较时屏蔽这一位。
+
+诊断面：`x64_mmu_stat` 36–44 是巨块与位图计数，45–48 是需求页/平坦快路/发布
+次数，49–50 是内联 L1 的组数与 epoch 位移（边界测试用它们按结构定位内联数组，
+而不是硬编码编码格式）。
+
+**边界套件**（`== runtime state:` / `== guest mmap:` / `== lifted guest
+load/store at a runtime linear address` / `== bootstrap window:`）。MMU 自己的
+状态（内联 TLB 数组、页框表、叶页表、scratch 与 fault 记录）就在模块的线性内存
+里，而这些线性地址同时也是合法的 64 位 guest VA 数值。套件按**内容**把它们从
+线性内存里找出来（tag = `epoch << 52 | vpn`、条目 = `frame | perms`、页框表是
+u32 数组、PTE 是 `pfn << 12 | flags`），然后在六个阶段（初始、guest mmap 之后、
+guest mprotect 之后、fork 之后、COW 写之后）断言：`translate`/`load`/`store`/
+`probe_range` 对这些地址一律失败且 fault 记录里是**guest VA**；`[stateLo, brk)`
+里没有一页作为 guest VA 映射；扫描 `[0, brk)` 的所有线性地址，没有恒等映射、
+没有一个 guest 帧落在放 MMU 状态的页上；guest 的 `mmap`/`mprotect`/hint 都无法
+把状态页别名进来；真实的 lifted load/store 打到这些地址时 trap 成
+`x64lang: bad guest address 0x...`；映像窗口是**拷贝**（guest 写它自己的帧，模块
+里的窗口后备字节不变）。威胁模型是"敌意 guest、可信宿主"，不覆盖敌意宿主。
 
 ## 5. 宿主 ABI（十个 import，ABI 3）
 
@@ -731,8 +920,8 @@ done
   空间，窗口总量约 276 MiB（16 × 16 MiB 模块 + stack/heap/mmap/rt）。
 - Node 侧 stdin 用同步 `readSync`，输出不处理背压（写入即视为接受）；
   `maxOutputBytes` 是唯一硬闸。Worker 侧 stdin 必须预注入，不能在运行中追加。
-- mmap 是纯 bump 分配器，`prot` 只校验不执行，`munmap` 只释放整段且空间不复用；
-  `mprotect` 同样只校验参数并返回 0（文档化的 no-op，保护不生效）。
+- mmap 是纯 bump 分配器，`munmap` 只释放整段且空间不复用；`mprotect` 通过
+  软件页权限表执行读/写保护（`PROT_EXEC` 不执行），见 §4a。
 - 时区/单调时钟精度取决于宿主（`Date.now` 毫秒、`performance.now` 微秒级）。
 - **浏览器 Cache API 未实现**：Node 的 `cacheDir` 是显式、Node-only 的 wasm
   产物缓存；浏览器只有进程内 `Map`，字节/`Module` 输入永远 `cache='off'`。

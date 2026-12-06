@@ -174,6 +174,11 @@ build_fixture() {
 }
 
 build_fixture hello.c hello
+# setjmp: a direct call to a sized __setjmp symbol plus a global label at the
+# continuation. The lifter must mark only that return site as a dispatcher
+# block entry, so a later longjmp can resume there (regression for the
+# evalbltin reason-4 trap).
+build_fixture setjmp.c setjmp
 build_fixture sumloop.c sumloop
 build_fixture badop.c badop
 # aluops and multi are built at -O0 on purpose: aluops must keep its wide
@@ -340,16 +345,17 @@ build_fixture i128.c i128
 # reload after it. Section 8m requires the native, lifted-native and wasm32
 # runs to agree byte-for-byte and to keep the fixed exit status.
 build_fixture fences.c fences
-# mprotect: x86-64 syscall 10. The runtime validates the arguments and, when
-# they are valid, returns 0 as a documented no-op: this user-mode model has no
-# MMU, so protection is never enforced (docs/semantics.md §7). The fixture
-# stores through an mmap'd page, switches it to PROT_READ and reloads it,
-# restores PROT_READ|PROT_WRITE, and pins len==0, misaligned addr, an unknown
-# prot bit and a 64-bit addr+len overflow. Section 8n compares the native,
-# lifted-native and wasm32 bytes. mprotect_oracle is the native reference:
-# Linux 6.12 answers the overflowing range with -ENOMEM before the wrap check,
-# while the model's documented contract is -EINVAL, so only that reference
-# substitutes the documented value. The lifted fixture never sees the macro.
+# mprotect: x86-64 syscall 10. The runtime validates the arguments and keeps a
+# software page-permission table; read/write access is checked at every guest
+# load/store (docs/semantics.md §6/§7). This non-faulting fixture stores
+# through an mmap'd page, switches it to PROT_READ and reloads it, restores
+# PROT_READ|PROT_WRITE, and pins len==0, misaligned addr, an unknown prot bit
+# and a 64-bit addr+len overflow. Section 8n compares the native, lifted-native
+# and wasm32 bytes; mprotect_sw.c covers the faulting half. mprotect_oracle is
+# the native reference: Linux 6.12 answers the overflowing range with -ENOMEM
+# before the wrap check, while the model's documented contract is -EINVAL, so
+# only that reference substitutes the documented value. The lifted fixture
+# never sees the macro.
 build_fixture mprotect.c mprotect
 build_fixture mprotect.c mprotect_oracle -DMPROTECT_NATIVE_ORACLE=1
 
@@ -3216,20 +3222,21 @@ else
     bad "build-wasm.sh could not build fences.wasm"
 fi
 
-# --- 8n. mprotect: validation and the documented no-op ---------------------
-# x86-64 syscall 10. The model has no MMU, so an accepted call returns 0 and
-# changes no protection; the fixture still requires the two calls that a real
-# kernel accepts (PROT_READ on a writable page, then PROT_READ|PROT_WRITE
-# again) to succeed and the reloads to see the stored bytes. The four rejected
-# cases are -EINVAL: nonzero prot bits (0x10 and a bit above 32), a misaligned
-# addr, and addr+len wrapping 64 bits; len==0 is 0.
+# --- 8n. mprotect: validation and the non-faulting transitions -------------
+# x86-64 syscall 10. The model keeps a software page-permission table (no MMU);
+# this fixture requires the two calls that a real kernel accepts (PROT_READ on
+# a writable page, then PROT_READ|PROT_WRITE again) to succeed and the reloads
+# to see the stored bytes. The four rejected cases are -EINVAL: nonzero prot
+# bits (0x10 and a bit above 32), a misaligned addr, and addr+len wrapping
+# 64 bits; len==0 is 0. The faulting half (PROT_NONE read/write, PROT_READ
+# write, syscall -EFAULT, unmap fault) is covered by §8o.
 #
 # The native reference is mprotect_oracle because Linux 6.12 answers the
 # overflowing range with -ENOMEM before it diagnoses the wrap, while this
 # model's documented contract is -EINVAL. The oracle substitutes exactly that
 # one documented value; the raw kernel run below is kept as its own check so
 # the divergence is visible rather than papered over.
-say "mprotect: validation and the documented no-op agree on native, lifted native and wasm32"
+say "mprotect: validation and non-faulting transitions agree on native, lifted native and wasm32"
 mprotect_raw_rc=0
 lock "$FIXTURES/mprotect" >"$BUILD/mprotect.kernel.out" \
     2>"$BUILD/mprotect.kernel.err" || mprotect_raw_rc=$?
@@ -3299,6 +3306,23 @@ if lock ./scripts/build-wasm.sh "$FIXTURES/mprotect" "$BUILD/mprotect.wasm" \
 else
     cat "$BUILD/mprotect-wasm.log"
     bad "build-wasm.sh could not build mprotect.wasm"
+fi
+
+# --- 8o. mprotect: software page-permission faults -------------------------
+# The faulting half of the software page table: PROT_NONE read/write,
+# PROT_READ write, write(2) into a PROT_NONE buffer (-EFAULT), munmap ->
+# PROT_NONE, and mprotect on image and stack pages. Native Linux dies with
+# SIGSEGV; lifted native and wasm32 must exit 134 with the deterministic
+# `x64lang: guest protection fault ...` diagnostic and identical pre-fault
+# stdout. The unmapped/freed-range cases are model-only: Linux accepts a
+# wholly unmapped mprotect range, while this model requires a live mapping
+# and returns -ENOMEM (documented in docs/semantics.md §7).
+say "mprotect_sw: software page permissions fault deterministically"
+if lock ./tests/mprotect_sw.sh >"$BUILD/mprotect_sw.log" 2>&1; then
+    ok "$(tail -1 "$BUILD/mprotect_sw.log")"
+else
+    cat "$BUILD/mprotect_sw.log"
+    bad "tests/mprotect_sw.sh failed"
 fi
 
 # --- 9. unsupported input is refused, with an address ---------------------
