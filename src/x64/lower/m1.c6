@@ -260,9 +260,13 @@ static void!error emit_bitop(Lifter *l, Insn *ins, int mnem)
  *
  *   - baseline x86-64: SSE and SSE2 reported, so glibc takes its SSE2 string
  *     and math paths (the lifter lowers the whole SSE/SSE2 subset they use);
- *   - no SSE3/SSSE3/SSE4/FMA/POPCNT/AES in leaf 1 ECX, no AVX/AVX2/XSAVE/F16C
- *     in leaf 7 and no XSAVE state in leaf 0xd, so no ifunc variant that needs
- *     a VEX encoding can ever be selected;
+ *   - no SSE3/SSSE3/SSE4/FMA/POPCNT/AES in leaf 1 ECX, no AVX/AVX2/F16C in
+ *     leaf 7 and no XSAVE state leaf in 0xd, so no ifunc variant that needs a
+ *     VEX encoding can ever be selected;
+ *   - XSAVE (ECX 26) and OSXSAVE (ECX 27) *are* reported, and xgetbv answers
+ *     XCR0 = x87|SSE (see emit_xgetbv): the instruction is defined because the
+ *     state it would ask for is the state this model keeps, and the answer is a
+ *     constant -- not the host's XCR0;
  *   - no TSC, no CX8, no MMX, no CLFSH: rdtsc/cmpxchg8b/MMX/clflush are not in
  *     the lifted subset, so a guest must not be told they exist (if some code
  *     uses one anyway, the decoder reports it as a hard error instead of the
@@ -300,7 +304,13 @@ static u64 cpuid_value(u32 leaf, u8 reg)
         if (reg == RBX)
             return 0;               /* no brand string, no CLFLUSH line */
         if (reg == RCX)
-            return 0;               /* no SSE3/SSSE3/SSE4/AVX/XSAVE/FMA */
+            /* XSAVE (26) | OSXSAVE (27): the two bits that make xgetbv a
+             * defined instruction on this model CPU. They promise only the
+             * state the runtime keeps (x87 and SSE), which is exactly what
+             * emit_xgetbv's XCR0 reports. AVX (28), FMA, SSE3/SSSE3/SSE4 stay
+             * clear: the lifter lowers no AVX encoding, so a library's IFUNC
+             * resolver selects its SSE path. */
+            return 0x0c000000;
         /* FPU | DE | CMOV | FXSR | SSE | SSE2. FPU/FXSR are architectural on
          * x86-64; CMOV is baseline; SSE/SSE2 are the only vector instructions
          * the lifter models. PE/PAE/MSR/MCE/APIC/SEP/MTRR/PGE/PAT/CLFSH/MMX/

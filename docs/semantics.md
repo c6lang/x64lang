@@ -319,7 +319,7 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
 `test r/m, r` 的标准编码）、`0x67`
 与仍不支持的隐式地址形式（moffs/ins/outs，见 §2.5）、x87/SSE/AVX/MMX
 （含 `0f 63` PACKSSWB）、
-`loop`、`int`（`cd`）/`lahf`/`sahf`/`pushf`/`popf`、`0f 01` 里除 `xgetbv`/`xend`/`xtest` 之外的成员（`sgdt`/`sidt`/`lgdt`/`lidt`/`smsw`/`lmsw`/`invlpg` 等，见 §2.10）、未知操作码、
+`loop`、`int`（`cd`）/`lahf`/`sahf`/`pushf`/`popf`、`0f 01` 里除已建模的 `xgetbv` 与 trap 化的 `xend`/`xtest` 之外的成员（`sgdt`/`sidt`/`lgdt`/`lidt`/`smsw`/`lmsw`/`invlpg` 等，见 §2.10）、未知操作码、
 两个 REX 前缀、冲突的 `f2`/`f3` rep 前缀、
 `lock` 用在非 RMW 形式或寄存器目的地上、
 `lock neg/not/adc/sbb`（见 §2.7）、
@@ -509,14 +509,15 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
 32 位寄存器（各自清零高 32 位，§2 开头的写宽规则）。**提升器就是虚拟 CPU**：
 答案来自下面这张固定表，与运行提升程序的主机无关，也与真实 CPU 无关，所以
 同一份输入在任何宿主上提升出**字节相同**的 IR。`ECX` 子叶被忽略（所有叶都只
-回答子叶 0），未列出的叶返回四个 0。基线是 `SSE2`：`AVX`/`AVX2`/`XSAVE` 一律
+回答子叶 0），未列出的叶返回四个 0。基线是 `SSE2`：`AVX`/`AVX2` 一律
 **不声明** —— 提升器没有实现它们，声明了就是谎报能力，库代码会走进提升不了的
-路径。
+路径。`XSAVE`/`OSXSAVE` 是唯一的例外：`xgetbv` 已经建模（本节的 `xgetbv` 条目），
+所以叶 1 把这两位置上，按 `cpuid` 分支的静态 glibc 因此确定地走 SSE 路径。
 
 | 叶 | EAX | EBX | ECX | EDX |
 | --- | --- | --- | --- | --- |
 | 0 | `0x00000001`（最大基本叶） | `0x756e6547` | `0x6c65746e` | `0x49656e69` |
-| 1 | `0x000006f0`（family 6 / model 0xf / stepping 0） | 0 | 0 | `0x07008005` |
+| 1 | `0x000006f0`（family 6 / model 0xf / stepping 0） | 0 | `0x0c000000` | `0x07008005` |
 | 7 | 0 | 0 | 0 | 0 |
 | `0x80000000` | `0x80000001`（最大扩展叶） | 0 | 0 | 0 |
 | `0x80000001` | 0 | 0 | 0 | `0x20000800` |
@@ -526,8 +527,9 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
   真实厂商：它只是让按厂商分支的库代码走进这条 SSE2 基线路径；
 - 叶 1 `EDX = 0x07008005`：`FPU`(0) | `DE`(2) | `CMOV`(15) | `FXSR`(24) |
   `SSE`(25) | `SSE2`(26)；`TSC`(4)、`MSR`(5)、`CX8`(8)、`CLFSH`(19)、`MMX`(23)
-  都不置位。`ECX` 全 0，包括 `SSE3`/`SSSE3`/`SSE4.1`/`SSE4.2`/`XSAVE`/
-  `OSXSAVE`/`AVX`/`FMA`。`TSC` 不置位并不表示 `rdtsc` 无法执行：模型解码并
+  都不置位。`ECX = 0x0c000000`：只有 `XSAVE`(26) 与 `OSXSAVE`(27) 置位；
+  `SSE3`/`SSSE3`/`SSE4.1`/`SSE4.2`/`AVX`/`FMA`/`PCLMUL`/`POPCNT` 全 0，`AVX`(28)
+  不置位保证 IFUNC 解析器不会去找 YMM 版本。`TSC` 不置位并不表示 `rdtsc` 无法执行：模型解码并
   下降 `rdtsc`（§2.14），但它返回的是 1 GHz 构造的单调纳秒计数器而不是硬件
   TSC，所以模型不对外宣称 `TSC` 特性；按该位分支的代码走"没有 TSC"的路径，
   那也在模型语义内；
@@ -539,14 +541,28 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
   （包括 `AVX` 叶的 `XCR0`）。写回 `ECX` 之后它才变成叶号本身，与硬件一致；
 - **前缀**：`0x66` 被消费（`66 0f a2` 仍是 `cpuid`），`f2`/`f3`/LOCK 仍是带
   地址与字节的硬错误（与 §2.4 的 `syscall` 同规则）；
-- **不做的事**：`cpuid` 的答案**不**让任何未支持指令变成支持。`xgetbv`
-  （`0f 01 d0`）、`xend`（d5）与 `xtest`（d6）现在**解码**（扫描到的二进制里
-  只有这三个 `0f 01` 成员），但模型不置 `XSAVE`/`OSXSAVE`/`RTM`，所以它们对
-  模型 CPU 仍是 `#UD`：提升器发射 reason 3 的确定性 trap，既不读宿主 `XCR0`，
-  也不读写宿主的事务状态。按 `cpuid` 分支的库代码（glibc 的 `update_active`
-  在 `xgetbv` 前先测试从 `cpuid` 得到的特性字）在模型下不会走到 `xgetbv`；
-  `tests/fixtures/group7.c` 钉住这条 trap 路径。`0f 01` 的其余成员
-  （`sgdt`/`sidt` 等）仍是带组名的硬错误，不猜操作数编码。
+- **`xgetbv`（`0f 01 d0`）是建模的**，`xend`（d5）与 `xtest`（d6）不是：
+  扫描到的二进制里只有这三个 `0f 01` 成员。模型置 `XSAVE`/`OSXSAVE`，所以
+  `xgetbv` 是合法指令，读 `ECX` 选选择子；`XCR0` 的答案是常量 **`0x3`** ——
+  bit 0（x87 状态）| bit 1（SSE 状态），高半 `EDX` 恒 0，bit 2（AVX/YMM 状态）
+  不置，与叶 1 不声明 `AVX` 一致。这个值是提升器写进代码的常量，**不读宿主的
+  `XCR0`**，所以同一份输入在任何宿主上提升出字节相同的 IR、运行出相同的值。
+  `ECX != 0` 的选择子硬件报 `#GP(0)`，模型报 reason 5（与 ring 3 的 `hlt`
+  同一个 reason），不返回任何状态。**为什么要建模**：静态 glibc 的 IFUNC
+  解析器（`update_active`）在测到 `OSXSAVE` 之后调 `xgetbv` 读状态字，用它
+  选择 SSE 还是 AVX 版本的 `memcpy`/`strlen`；不声明 `XSAVE` 它走不到这条路径，
+  声明了却不实现 `xgetbv` 就会在启动时撞上未支持指令，而"声明 + 恒定
+  `x87|SSE`"让解析器确定地选 SSE —— 正是模型真正实现的那条路径。
+  `tests/fixtures/xgetbv.c` 打印宿主义宿主与模型都同意的三个字段
+  （`XSAVE|OSXSAVE`、`XCR0 & 3`、高半），并在内部断言 AVX 状态位与 IFUNC 门控
+  （AVX 未声明时必选 SSE 路径），所以这条差分不依赖宿主的 CPU 特性；
+  `tests/fixtures/xgetbv_bad.c` 钉住 `ECX != 0` 的 reason 5。
+- **`xend`/`xtest` 仍是 `#UD`**：模型不置 `RTM`，所以它们对模型 CPU 仍是
+  reason 3 的确定性 trap，既不读宿主事务状态也不伪造"不在事务中"的返回值；
+  `tests/fixtures/group7.c` 钉住这条 trap 路径。
+- **不做的事**：`cpuid` 的答案只让 `xgetbv` 这一条指令从"未支持"变成"支持"，
+  其它未支持指令不变。`0f 01` 的其余成员（`sgdt`/`sidt`/`lgdt`/`lidt`/`smsw`/
+  `lmsw`/`invlpg` 等）仍是带组名的硬错误，不猜操作数编码。
 - **`xbegin` 是唯一的例外**：它**解码并执行**（`c7 f8`，§2.4），但按
   「没有事务内存」实现成确定性立即 abort——`EAX = 4`，控制流只去 fallback
   目标，从不进入事务体。这不等于在 `cpuid` 里声明 `RTM`：模型仍然不提供
@@ -618,7 +634,7 @@ CF-only 提交与 `atomicrmw` 形状。
   `dd` 的 m64、`d9 /0,/2,/3` 的 m32 `fld`/`fst`/`fstp`、`d9 f0..ff` 的超越函数组，
   以及 `d8`/`dc`/`da`/`de` 里仍未实现的那部分 mod=3 寄存器组——会被**解码并
   命名**成各自的 `X87Op`，但下降成一条**确定性 trap**：`reason 3`（模型 CPU 的
-  `#UD`，与 `xgetbv`/`xend`/`xtest` 同一个 reason），地址是这条指令自己的客户机
+  `#UD`，与 `xend`/`xtest` 同一个 reason），地址是这条指令自己的客户机
   地址，trap 上方还有一行 IR 注释点出指令名与编码。解码它们是为了让 `--lift-all`
   不因为 `printf_core` 里存在、而启动路径不执行的 `fild`/`fimul` 丢掉整个函数；
   真执行到它时给精确诊断，而不是静默跳过、近似或截断。
@@ -1549,9 +1565,9 @@ Wasm 代码，没有从 guest 字节取指的通路，本模型只约束读/写�
 | --- | --- | --- | --- |
 | 1 | 走出已提升函数末尾 | `fell off the end of a lifted function` | 132 |
 | 2 | #DE：除数为 0 或商溢出 | `divide error` | 132 |
-| 3 | `ud2`/`int3`、模型 CPU 不支持的 `xgetbv`/`xend`/`xtest` 等未定义指令 | `undefined instruction` | 132 |
+| 3 | `ud2`/`int3`、模型 CPU 不支持的 `xend`/`xtest` 等未定义指令 | `undefined instruction` | 132 |
 | 4 | 未知控制流目标 | `unknown control-flow target` | 132 |
-| 5 | ring 3 的 `hlt`（`#GP`，Linux 投递 SIGSEGV） | `privileged instruction` | 132 |
+| 5 | ring 3 的 `hlt`、`xgetbv` 的非 0 选择子（`#GP`，Linux 投递 SIGSEGV） | `privileged instruction` | 132 |
 | 6 | `movaps`/`movdqa` 等的内存操作数未 16 字节对齐（`#GP`） | `misaligned SSE memory operand` | 132 |
 | 7 | 客户机调用帧的 `%rsp` 未按 8 字节对齐 | `misaligned guest call stack` | 132 |
 | 8 | `ret` 弹出的值与调用点记录的返回地址不一致 | `guest return address mismatch` | 132 |

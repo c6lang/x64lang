@@ -192,6 +192,14 @@ build_fixture wide16.c wide16 -O0
 # encoding intact; the fixture is about the 0x98/0x99 write widths, not about
 # what the optimiser folds.
 build_fixture cdqo.c cdqo -O0
+# divunits: the div/idiv value differential (every width, divisor 1/-1, high
+# halves, inexact negatives). insns.sh builds it too; this line keeps the direct
+# leg runnable on its own.
+build_fixture divunits.c divunits
+# xgetbv: the model XCR0 (advertised XSAVE|OSXSAVE, no AVX) and its #GP form for
+# a selector other than 0. insns.sh builds them too.
+build_fixture xgetbv.c xgetbv
+build_fixture xgetbv_bad.c xgetbv_gp
 build_fixture multi.c multi -O0
 build_fixture fsgs.c fsgs
 # segpfx: the legacy CS/DS/ES/SS prefixes and the FS/GS combinations. It is
@@ -5689,6 +5697,10 @@ say "D6: the multiply/divide, bit, scan, shift, cmpxchg and flag families"
 d6_case i128 "$FIXTURES/i128"
 # cdqo: cdq/cqo + idiv, the sign extension that feeds the signed divide.
 d6_case cdqo "$FIXTURES/cdqo"
+# divunits: div/idiv values at every width (8/16/32/64), unsigned and signed,
+# divisor 1 and -1, a non-zero high half, inexact negative divisions and INT_MIN
+# by a constant, with the five flags read after each divide.
+d6_case divunits "$FIXTURES/divunits"
 # bitops: bt/bts/btr/btc at every width, register and memory destinations, the
 # register-offset bit string (including a negative offset), imm8 masking and the
 # LOCK forms.
@@ -5745,6 +5757,11 @@ else
     cat "$D2OUT/cpuid.host.log"
     bad "cpuid: the direct module did not exit 0"
 fi
+# xgetbv: the model advertises XSAVE|OSXSAVE (the cpuid leg above pins the word)
+# and answers XCR0 = x87|SSE. The fixture prints only the fields a real host
+# agrees on and asserts the AVX-state bit and the IFUNC-shaped gate inside
+# itself, so native and direct stdout are comparable on any XSAVE-capable host.
+d6_case xgetbv "$FIXTURES/xgetbv"
 
 # d6_trap <tag> <fixture> <native status> <reason> <reason text>
 # The direct backend's trap paths, mirroring tests/insns.sh's `trap_check`: the
@@ -5794,6 +5811,15 @@ say "D6: the divide error and the null branch trap through the direct backend"
 # loop), so both are run.
 d6_trap divzero "$FIXTURES/divzero" 136 2 "divide error"
 d6_trap idivovf "$FIXTURES/idivovf" 136 2 "divide error"
+# The narrow forms of the same overflow: INT16_MIN / -1 and INT8_MIN / -1 take
+# the 1/2-byte signed path, where the divisor has to be sign-extended out of its
+# register before the quotient-fits test. Both fixtures are built by insns.sh's
+# trap_check legs (the same $FIXTURES directory), like divzero and idivovf.
+d6_trap idivovf16 "$FIXTURES/idivovf16" 136 2 "divide error"
+d6_trap idivovf8 "$FIXTURES/idivovf8" 136 2 "divide error"
+# xgetbv with a selector other than 0 is #GP(0): SIGSEGV (139) natively, reason 5
+# through the direct module, and no state is read.
+d6_trap xgetbv_gp "$FIXTURES/xgetbv_gp" 139 5 "privileged instruction"
 # A taken `jmp 0` has no callee: SIGSEGV natively (139), reason 4 here.
 d6_trap nulljmp_live "$FIXTURES/nulljmp_live" 139 4 "unknown control-flow target"
 # An indirect jump through a null pointer: the target names no lifted entry, so

@@ -763,8 +763,8 @@ static void!error x87_stmxcsr(Lifter *l, Insn *ins)
  * trap is deterministic: the guest address of the instruction plus a comment
  * naming the form.
  *
- * reason 3 is the model CPU's #UD, the same reason xgetbv/xend/xtest use for
- * an instruction this CPU does not implement. reason 1 would print "fell off
+ * reason 3 is the model CPU's #UD, the same reason xend/xtest use for an
+ * instruction this CPU does not implement. reason 1 would print "fell off
  * the end of a lifted function" and blame a control-flow mistake that did not
  * happen. The frozen @__x64_trap(i64, i64) ABI carries only the address and
  * the reason, so the form's own name goes into the IR comment above the trap
@@ -1293,16 +1293,17 @@ void!error emit_insn(Lifter *l, Insn *ins)
         try trap_always(l, ins->addr, 5);
         return 0;
     case M_XGETBV:
+        /* Defined now that the model CPU advertises XSAVE|OSXSAVE: EDX:EAX is
+         * the model's XCR0 (docs/semantics.md 2.10), never the host's. */
+        try emit_xgetbv(l, ins);
+        return 0;
     case M_XEND:
     case M_XTEST:
-        /* The fixed CPUID model (docs/semantics.md 2.10) advertises neither
-         * XSAVE/OSXSAVE nor RTM. For a guest that follows the CPUID contract
-         * these three encodings are unreachable, and the guest's own feature
-         * bits (glibc's update_active tests OSXSAVE before xgetbv) keep it
-         * that way. If the guest ignores the contract anyway, the accurate
-         * model is #UD -- the exception the advertised CPU raises -- not a
-         * fake XCR0 or a fabricated "not in transaction" answer and never the
-         * host's state. Reason 3 is that #UD. */
+        /* The fixed CPUID model (docs/semantics.md 2.10) advertises no RTM. For
+         * a guest that follows the CPUID contract these two encodings are
+         * unreachable, and a guest that ignores the contract gets the accurate
+         * #UD -- not a fabricated "not in transaction" answer and never the
+         * host's transaction state. Reason 3 is that #UD. */
         try trap_always(l, ins->addr, 3);
         return 0;
     case M_SYSCALL:

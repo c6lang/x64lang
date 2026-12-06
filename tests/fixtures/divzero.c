@@ -54,6 +54,34 @@ void _start(void)
         : [q]"=r"(q)
         :
         : "rax", "rdx", "rcx", "cc", "memory");
+#elif defined(IDIVOVF16)
+    /* dx:ax = INT16_MIN, then idivw by -1: the quotient 32768 does not fit in
+     * 16 bits. The narrow signed divide is a separate path in both backends
+     * (the operand has to be sign-extended out of the 16-bit register), so the
+     * overflow has to be shown there too. */
+    unsigned int q = 0;
+    __asm__ volatile (
+        "movw $0x8000, %%ax\n\t"
+        "movw $0xffff, %%dx\n\t"
+        "movw $-1, %%cx\n\t"
+        "idivw %%cx\n\t"
+        "movzwl %%ax, %[q]\n\t"
+        : [q]"=r"(q)
+        :
+        : "rax", "rdx", "rcx", "cc", "memory");
+#elif defined(IDIVOVF8)
+    /* ax = INT8_MIN (-128), then idivb by -1: the quotient 128 does not fit in
+     * al. */
+    unsigned int q = 0;
+    __asm__ volatile (
+        "movb $0x80, %%al\n\t"
+        "movb $0xff, %%ah\n\t"
+        "movb $-1, %%cl\n\t"
+        "idivb %%cl\n\t"
+        "movzbl %%al, %[q]\n\t"
+        : [q]"=r"(q)
+        :
+        : "rax", "rcx", "cc", "memory");
 #elif defined(DIVZERO32)
     unsigned int q = 0;
     __asm__ volatile (

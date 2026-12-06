@@ -63,8 +63,18 @@ test "cpuid 按固定模型写入四个寄存器，而不是读宿主 CPU" {
     /* Leaf 1: family 6, model 0xf, stepping 0. */
     if (cpuid_value(1, RAX) != 0x000006f0)
         return err(3, "leaf 1 EAX must be family 6/model 0xf/stepping 0");
-    if (cpuid_value(1, RBX) != 0 || cpuid_value(1, RCX) != 0)
-        return err(4, "leaf 1 EBX/ECX must advertise no extra features");
+    if (cpuid_value(1, RBX) != 0)
+        return err(4, "leaf 1 EBX must advertise no brand/CLFLUSH line");
+    /* Leaf 1 ECX: XSAVE (26) and OSXSAVE (27) only. Those two bits are what
+     * makes xgetbv a defined instruction, and they promise nothing beyond the
+     * state the runtime keeps (x87 + SSE, which is what emit_xgetbv's XCR0
+     * reports). AVX (28) must stay clear so an IFUNC resolver takes its SSE
+     * path; SSE3/SSSE3/SSE4/FMA/POPCNT stay clear for the same reason. */
+    u64 ecx = cpuid_value(1, RCX);
+    if ((ecx & ((u64)1 << 26)) == 0 || (ecx & ((u64)1 << 27)) == 0)
+        return err(17, "leaf 1 ECX must advertise XSAVE and OSXSAVE");
+    if (ecx != 0x0c000000)
+        return err(18, "leaf 1 ECX must be XSAVE|OSXSAVE and nothing else");
     /* The single feature word: SSE2 (bit 26) and SSE (bit 25) are set, and
      * *nothing* outside the documented FPU|DE|CMOV|FXSR|SSE|SSE2 allow-list
      * is. AVX (ECX bit 28), XSAVE (ECX bit 26) and TSC (EDX bit 4) are the
@@ -116,6 +126,7 @@ test "cpuid 按固定模型写入四个寄存器，而不是读宿主 CPU" {
                 && strstr(b.p, ", 1231384169") != 0      /* 0x49656e69 */
                 && strstr(b.p, ", 1776\n") != 0           /* 0x6f0 */
                 && strstr(b.p, ", 117473285") != 0       /* 0x07008005 */
+                && strstr(b.p, ", 201326592") != 0       /* 0x0c000000 */
                 && strstr(b.p, ", 2147483649") != 0      /* 0x80000001 */
                 && strstr(b.p, ", 536872960") != 0;      /* 0x20000800 */
     /* ... and writes all four GPR slots (RAX=0, RCX=1, RDX=2, RBX=3). */
@@ -1117,7 +1128,7 @@ test "ldmxcsr/stmxcsr 只搬 %x64.state 成员 10 的 32 位字" {
  * comment naming the form. Nothing else may be emitted -- in particular no
  * @x64_addr for the memory operand and no %x64.state access -- because the
  * model does not execute the operation at all. reason 3 is the model CPU's
- * #UD, the same reason xgetbv/xend/xtest use, so a decoded instruction this
+ * #UD, the same reason xend/xtest use, so a decoded instruction this
  * model cannot run is never reported as reason 1 ("fell off the end of a
  * lifted function"), which would blame a control-flow bug that did not happen.
  *

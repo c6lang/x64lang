@@ -773,6 +773,36 @@ void!error emit_rdtsc(Lifter *l)
     try x64.machine.store_reg(l, RDX, 4, hi);
 }
 
+/* xgetbv (0f 01 d0): EDX:EAX = the model's XCR0, selected by ECX.
+ *
+ * The model CPU advertises XSAVE|OSXSAVE in cpuid leaf 1 (cpuid_value), so this
+ * instruction is defined rather than #UD -- but only for the state the runtime
+ * keeps. XCR0 = x87(0) | SSE(1) = 3: the x87 stack and the sixteen XMM slots
+ * are the two register files this model has, in the architectural bit layout.
+ * AVX state (bit 2) stays clear because cpuid advertises no AVX, so a library
+ * that branches on the XCR0 bits takes its SSE path; nothing above bit 2 exists
+ * in this model (no AVX-512, no MPX, no AMX), so the answer is a constant that
+ * cannot drift with the host.
+ *
+ * The selector is ECX; hardware raises #GP(0) for any value other than 0, which
+ * this model reports as the reason-5 trap at this instruction's own address --
+ * the same #GP reason hlt uses. Both destinations are written with the 32-bit
+ * register-write policy (upper half cleared) and no flag is touched. */
+void!error emit_xgetbv(Lifter *l, Insn *ins)
+{
+    u32 sel = try x64.machine.load_reg(l, RCX, 4);
+    u32 zero = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(zero)} = icmp eq i64 {ir.ref_tmp(sel)}, 0");
+    try x64.machine.emit_cond_trap(l, zero, ins->addr, 5);
+    /* XCR0: x87 state | SSE state. */
+    u32 lo = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(lo)} = add i64 0, 3");
+    try x64.machine.store_reg(l, RAX, 4, lo);
+    u32 hi = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(hi)} = add i64 0, 0");
+    try x64.machine.store_reg(l, RDX, 4, hi);
+}
+
 /* Materialise the @x64_store_addr width argument as an i64 SSA value. The
  * frozen helper signature takes a temp rather than a literal, so every store
  * path passes its real access width (8 for a 64-bit push, the operand size for

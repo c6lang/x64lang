@@ -3,30 +3,56 @@ module x64.lower;
 
 /* ---- group 7 ------------------------------------------------------------- */
 
-/* xgetbv/xend/xtest are #UD for the CPUID model this lifter reports. The
- * lowering must be the deterministic reason-3 trap: no XCR read, no host
- * state, no fabricated "not in transaction" result, and no guest register or
- * flag writes. */
-test "xgetbv/xend/xtest 对模型 CPU 是 #UD：确定性 trap，不读宿主状态" {
-    u8 code[9] = {
-        0x0f, 0x01, 0xd0,                        /* xgetbv */
+/* xgetbv is defined on this model CPU -- cpuid leaf 1 reports XSAVE|OSXSAVE --
+ * and answers the model's XCR0 (x87|SSE = 3) into EDX:EAX, with a reason-5 #GP
+ * for a selector other than 0. xend/xtest stay #UD (reason 3): the model
+ * advertises no RTM. None of the three may read or write host state, and none
+ * may touch a flag. */
+test "xgetbv 返回模型 XCR0，xend/xtest 仍是 #UD：都不读宿主状态" {
+    /* --- xgetbv --- */
+    u8 xc[3] = {0x0f, 0x01, 0xd0};
+    u8[:] xv = {xc, 3};
+    {
+        Insn ins = {0};
+        Lifter l = {0};
+        ir.Buf b = {0};
+        if (lower_setup_cap(xv, &ins, &l, &b, 8192) != 0)
+            return err(1, "xgetbv must decode");
+        x64.lower.emit_insn(&l, &ins) catch ex {
+            x64.ir.release(&b);
+            return err(2, "xgetbv must lower");
+        };
+        u32 r5 = count_of(b.p, "i64 5)");            /* the #GP selector check */
+        u32 traps = count_of(b.p, "@__x64_trap");
+        u32 xcr0 = count_of(b.p, "add i64 0, 3");    /* the model's XCR0 */
+        u32 rax = count_of(b.p, "i32 0, i32 0, i64 0");   /* GPR slot RAX */
+        u32 rdx = count_of(b.p, "i32 0, i32 0, i64 2");   /* GPR slot RDX */
+        x64.ir.release(&b);
+        /* Exactly one conditional trap (selector != 0 -> reason 5) and the
+         * model's constant XCR0 written to both destination slots. */
+        if (r5 != 1 || traps != 1)
+            return err(3, "a non-zero selector must be one reason-5 trap");
+        if (xcr0 != 1 || rax < 1 || rdx < 1)
+            return err(9, "EDX:EAX must be the model XCR0, not host state");
+    }
+    /* --- xend / xtest: still reason-3 #UD, no load, no store --- */
+    u8 code[6] = {
         0x0f, 0x01, 0xd5,                        /* xend   */
         0x0f, 0x01, 0xd6,                        /* xtest  */
     };
-    u8[:] view = {code, 9};
-    u32 sizes[3] = {3, 3, 3};
-    u64 pos = 0;
+    u32 sizes[2] = {3, 3};
+    u32 pos = 0;
     u32 i = 0;
-    while (i < 3) {
+    while (i < 2) {
         u8[:] one = {code + pos, sizes[i]};
         Insn ins = {0};
         Lifter l = {0};
         ir.Buf b = {0};
         if (lower_setup_cap(one, &ins, &l, &b, 8192) != 0)
-            return err(1, "0f 01 d0/d5/d6 must decode");
+            return err(4, "0f 01 d5/d6 must decode");
         x64.lower.emit_insn(&l, &ins) catch ex {
             x64.ir.release(&b);
-            return err(2, "the group-7 form must lower to a trap");
+            return err(5, "the group-7 form must lower to a trap");
         };
         u32 traps = count_of(b.p, "@__x64_trap");
         u32 reason3 = count_of(b.p, "i64 3)");
@@ -35,14 +61,14 @@ test "xgetbv/xend/xtest 对模型 CPU 是 #UD：确定性 trap，不读宿主状
         u32 stores = count_of(b.p, "store ");
         x64.ir.release(&b);
         if (traps != 1 || reason3 != 1 || unreach != 1)
-            return err(3, "the only lowering is one reason-3 trap and unreachable");
+            return err(6, "the only lowering is one reason-3 trap and unreachable");
         if (loads != 0 || stores != 0)
-            return err(4, "no host or guest state may be read or written");
-        pos += (u64)sizes[i];
+            return err(7, "no host or guest state may be read or written");
+        pos += sizes[i];
         i++;
     }
-    if (pos != 9)
-        return err(5, "every group-7 form must be consumed");
+    if (pos != 6)
+        return err(8, "every group-7 form must be consumed");
 }
 
 /* AH/CH/DH/BH are bits 8..15 of the legacy slots RAX..RBX, so the lowering

@@ -523,6 +523,15 @@ differential cmpxchg "unlocked cmpxchg" tests/fixtures/cmpxchg.c
 # A guarded direct `jmp 0`: an undefined weak function resolved to null, which
 # is a reason-4 trap at run time, never a lift-time refusal.
 differential nulljmp "the guarded null tail jump" tests/fixtures/nulljmp.c
+# div/idiv values, not just the faults: every width (8/16/32/64), unsigned and
+# signed, divisor 1 and -1, a non-zero high half, inexact negative divisions
+# (where the remainder takes the dividend's sign and |r| < |d|) and INT_MIN by a
+# positive and a negative constant. Each record carries the quotient, the
+# remainder and the five flags read after the divide, so a wrong quotient, a
+# remainder computed after the quotient's sign flip, a divisor that was never
+# sign-extended out of its narrow register, or a clobbered lazy flag state is a
+# visible diff instead of a wild pointer later.
+differential divunits "div/idiv unit values at every width" tests/fixtures/divunits.c
 
 # --- 2. trap paths --------------------------------------------------------
 say "trap paths: divide error (#DE) is reason 2"
@@ -533,6 +542,11 @@ trap_check divzero tests/fixtures/divzero.c "" 136 2
 trap_check divzero32 tests/fixtures/divzero.c -DDIVZERO32 136 2
 trap_check idivovf tests/fixtures/divzero.c -DIDIVOVF 136 2
 trap_check idivovf32 tests/fixtures/divzero.c -DIDIVOVF32 136 2
+# The 8- and 16-bit overflow forms take the narrow path, where the operand has
+# to be sign-extended out of its register before the quotient-fits test: the
+# same INT_MIN / -1 #DE has to be reported there, not just at 32/64 bits.
+trap_check idivovf16 tests/fixtures/divzero.c -DIDIVOVF16 136 2
+trap_check idivovf8 tests/fixtures/divzero.c -DIDIVOVF8 136 2
 
 say "trap paths: undefined instruction (#UD) is reason 3"
 # ud2 natives die with SIGILL (132) and int3 natives with SIGTRAP (133); both
@@ -567,12 +581,24 @@ if trap_check hlt tests/fixtures/hlt.c "" 139 5; then
 fi
 
 say "trap paths: group-7 extensions are #UD for the modelled CPU (reason 3)"
-# xgetbv/xend/xtest are present in the surveyed binary but unreachable through
-# its CPUID guard; the model advertises no XSAVE/OSXSAVE and no RTM, so these
-# encodings are #UD and lift to the deterministic reason-3 trap.
-model_trap_check xgetbv tests/fixtures/group7.c "" 3
+# xend/xtest are present in the surveyed binary but unreachable through its CPUID
+# guard; the model advertises no RTM, so these encodings are #UD and lift to the
+# deterministic reason-3 trap.
 model_trap_check xend tests/fixtures/group7.c -DUSE_XEND 3
 model_trap_check xtest tests/fixtures/group7.c -DUSE_XTEST 3
+
+say "semantics: xgetbv answers the model XCR0 (x87|SSE), not host state"
+# docs/semantics.md 2.10: the model advertises XSAVE|OSXSAVE and no AVX, so
+# xgetbv reads XCR0 = 0x3. The fixture prints only the fields a real Linux host
+# agrees on ("xsave", "xcr0 & 3", "hi") and asserts the AVX state bit and the
+# IFUNC-shaped gate inside itself, so the comparison does not depend on the
+# host's own CPU flags.
+differential xgetbv "the model XCR0" tests/fixtures/xgetbv.c
+# Any selector other than 0 is #GP(0): the model's reason-5 trap, the same reason
+# hlt uses. The host dies with SIGSEGV if it has XSAVE, so model_trap_check is
+# the right comparison. Its tag is xgetbv_gp, not xgetbv, so this fixture and
+# the value fixture above never build over each other in $FIXTURES.
+model_trap_check xgetbv_gp tests/fixtures/xgetbv_bad.c "" 5
 
 say "trap paths: misaligned packed SSE access (#GP) is reason 6"
 # movdqa on an address that is 8 mod 16 raises #GP(0), which Linux delivers as

@@ -486,6 +486,15 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
     }
     case 273: /* set_robust_list: no futex is ever contended here */
         return 0n;
+    case 79: { /* getcwd: the model's working directory is always "/" -- a
+                  fixed value, so the answer cannot drift with the host the
+                  test runs on. Returns the length including the NUL. */
+        const cwd = Buffer.from('/\0', 'utf8');
+        if (Number(a2) < cwd.length)
+            return -34n;                        /* -ERANGE */
+        cwd.copy(Buffer.from(memory.buffer), Number(a1));
+        return BigInt(cwd.length);
+    }
     case 302: /* prlimit64: the rlimit table is not modelled, so report the
                  unlimited defaults without writing them. */
         return 0n;

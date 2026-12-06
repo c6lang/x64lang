@@ -1005,11 +1005,21 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     /* Everything else: CF is inherited (0 for AND/OR/XOR/TEST, which the
      * lowering passes as FK_LOGIC with prev_cf = 0, and the preserved CF for
      * inc/dec). AND/OR/XOR/TEST clear OF architecturally; inc/dec set it when
-     * the result/operand reaches the sign bit alone. */
+     * the result/operand reaches the sign bit alone.
+     *
+     * OF's operand is local 11, not the result: inc overflows when the
+     * *result* is the sign bit, dec when the *input* was. Local 2 stays the
+     * result for the ZF/SF/PF pack below, so deriving OF cannot corrupt the
+     * three derived flags -- the bug this scratch slot exists to prevent
+     * (`dec` used to overwrite the result with the operand, making ZF read
+     * the input: `decl %ecx; jne` ran one iteration too many and the next
+     * divide by the exhausted count raised a spurious #DE). */
     try w_op_local_get(m, 4);
     try w_op_local_set(m, 7);
     try w_op_i64_const(m, 0);
     try w_op_local_set(m, 8);
+    try w_op_local_get(m, 2);
+    try w_op_local_set(m, 11);
     try w_op_local_get(m, 9);
     try w_op_i64_const(m, (i64)FK_LOGIC);
     try w_op(m, WOP_I64_NE);
@@ -1019,9 +1029,9 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     try w_op(m, WOP_I64_EQ);
     try w_op_if(m, WT_VOID);
     try w_op_local_get(m, 0);
-    try w_op_local_set(m, 2);
+    try w_op_local_set(m, 11);
     try w_op_end(m);
-    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 11);
     try w_op_local_get(m, 5);
     try w_op(m, WOP_I64_AND);
     try w_op_local_get(m, 6);

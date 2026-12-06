@@ -254,6 +254,10 @@ enum WMnem {
      * The model never raises an unmasked x87 exception, so there is nothing to
      * wait for: this is the no-op the IR chain's emit_insn also makes it. */
     WM_FWAIT = 92,
+    /* xgetbv (x64.decode.M_XGETBV): EDX:EAX = the model's XCR0. The row exists
+     * because the model advertises XSAVE/OSXSAVE in cpuid leaf 1, so the
+     * instruction is part of the subset rather than a #UD. */
+    WM_XGETBV = 88,
 };
 
 struct WOperand {
@@ -2911,6 +2915,19 @@ static void!error wl_div(WModule *m, WLower *l, WInsn *ins, bool is_signed)
         return err(SHAPE, "div/idiv needs an operand width of 1, 2, 4 or 8");
     try wl_operand_into(m, l, ins, src, (u32)WL_TMP3);
     try wl_div_zero(m, l, (u32)WL_TMP3, ins->addr);
+    /* A signed divide of a narrow width must see the divisor at its
+     * architectural sign: the operand read zero-extends the 1/2/4-byte value
+     * into the i64, so `idivl %ecx` with ecx = 0xffffffff would otherwise be
+     * divided by 4294967295 instead of by -1. Sign-extend it once, here, so the
+     * sign bit and the magnitude step below agree with the CPU. The 64-bit form
+     * needs nothing (wl_extend_top(8) emits no op) and the unsigned forms keep
+     * the zero-extended value, which is the dividend an unsigned divide
+     * defines. */
+    if (is_signed) {
+        try w_op_local_get(m, (u32)WL_TMP3);
+        try wl_extend_top(m, size);
+        try w_op_local_set(m, (u32)WL_TMP3);
+    }
     if (size == 8) {
         try wl_push_masked(m, (u8)WK_RDX, 0, 8);
         try w_op_local_set(m, (u32)WL_TMP2);
@@ -3007,7 +3024,21 @@ static void!error wl_div(WModule *m, WLower *l, WInsn *ins, bool is_signed)
             try wl_set_rip(m, ins->addr);
             try wl_trap(m, l, (u32)WT_DIV);
             try w_op_end(m);
-            /* q = negq ? -q : q */
+            /* ra = |lo| - qa*|d| (mod 2^64), from the *unsigned magnitude*
+             * quotient and before the sign flip. WL_TMP still holds |lo| and
+             * WL_TMP3 |d|, and WL_SSE the quotient with the dividend's and
+             * divisor's signs XORed out. The product must not see the signed
+             * quotient: q's sign belongs to the quotient, not the remainder,
+             * and using the flipped q makes an inexact negative division
+             * report off-by-one-divisor remainders (INT64_MIN / 7 -> -1
+             * instead of ...3db7's 1). */
+            try w_op_local_get(m, (u32)WL_TMP);
+            try w_op_local_get(m, (u32)WL_SSE);
+            try w_op_local_get(m, (u32)WL_TMP3);
+            try w_op(m, WOP_I64_MUL);
+            try w_op(m, WOP_I64_SUB);
+            try w_op_local_set(m, (u32)WL_TMP2);
+            /* q = negq ? -qa : qa */
             try w_op_i64_const(m, 0);
             try w_op_local_get(m, (u32)WL_SSE);
             try w_op(m, WOP_I64_SUB);
@@ -3017,13 +3048,7 @@ static void!error wl_div(WModule *m, WLower *l, WInsn *ins, bool is_signed)
             try w_op(m, WOP_I64_NE);
             try w_op_select(m);
             try w_op_local_set(m, (u32)WL_SSE);
-            /* r = signu ? -ra : ra, with ra = |lo| - qa*|d| (mod 2^64) */
-            try w_op_local_get(m, (u32)WL_TMP);
-            try w_op_local_get(m, (u32)WL_SSE);
-            try w_op_local_get(m, (u32)WL_TMP3);
-            try w_op(m, WOP_I64_MUL);
-            try w_op(m, WOP_I64_SUB);
-            try w_op_local_set(m, (u32)WL_TMP2);
+            /* r = signu ? -ra : ra */
             try w_op_i64_const(m, 0);
             try w_op_local_get(m, (u32)WL_TMP2);
             try w_op(m, WOP_I64_SUB);
@@ -3713,7 +3738,12 @@ static u64 wl_cpuid_value(u32 leaf, u32 reg)
         if (reg == (u32)WK_RBX)
             return 0;
         if (reg == (u32)WK_RCX)
-            return 0;
+            /* XSAVE (26) | OSXSAVE (27). The two bits are what makes xgetbv a
+             * defined instruction on this model CPU, and the only state they
+             * promise is the one the module keeps: x87 and SSE. AVX (28),
+             * FMA, SSE3/SSSE3/SSE4 stay clear -- the backend lowers no AVX
+             * encoding, so a library's IFUNC resolver selects its SSE path. */
+            return 0x0c000000;
         /* FPU | DE | CMOV | FXSR | SSE | SSE2 */
         return 0x07008005;
     case 0x80000000:
@@ -3757,6 +3787,41 @@ static void!error wl_cpuid(WModule *m)
         r++;
     }
     return 0;
+}
+
+/* xgetbv (0f 01 d0): EDX:EAX = the model's XCR0, selected by ECX.
+ *
+ * The model CPU advertises XSAVE|OSXSAVE in cpuid leaf 1 (wl_cpuid_value), so
+ * this instruction is defined rather than #UD -- but only for the state the
+ * module actually keeps. XCR0 = x87(0) | SSE(1) = 0x3: those are the two
+ * register files the module has (the x87 stack and the sixteen XMM slots), and
+ * the bit layout is the architectural one. AVX state (bit 2) stays clear
+ * because cpuid advertises no AVX and no AVX encoding is lowered, so a library
+ * that branches on the XCR0 bits takes its SSE path; nothing above bit 2 exists
+ * in this model (no AVX-512, no MPX, no AMX), so the whole word is a constant
+ * and cannot drift with the host the module runs on.
+ *
+ * The selector is ECX. Hardware raises #GP(0) for any selector other than 0,
+ * which this model reports as the reason-5 trap (the same reason hlt uses) at
+ * this instruction's own address. No flag is affected; both destination
+ * registers are written with 32-bit stores, which clear their upper halves
+ * exactly like hardware. */
+static void!error wl_xgetbv(WModule *m, WLower *l, WInsn *ins)
+{
+    try wl_get_gpr(m, (u8)WK_RCX);
+    try w_op_i64_const(m, 0xffffffff);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_set_rip(m, ins->addr);
+    try wl_trap(m, l, (u32)WT_PRIV);
+    try w_op_end(m);
+    /* XCR0: x87 state | SSE state. */
+    try w_op_i64_const(m, 0x3);
+    try wl_put_gpr(m, (u8)WK_RAX, 4);
+    try w_op_i64_const(m, 0);
+    return wl_put_gpr(m, (u8)WK_RDX, 4);
 }
 
 /* The function-table lookup a call target needs: the wasm index of the
@@ -8193,6 +8258,8 @@ enum WDKind {
      * the bit scan. */
     WD_MUL2, WD_MUL1, WD_DIV, WD_BIT, WD_CMPXCHG, WD_BSWAP, WD_BITSCAN,
     WD_DBL, WD_CPUID,
+    /* xgetbv: the one extended-control-register read the model answers. */
+    WD_XGETBV,
     /* The x87 stack (src/x64/wasm/x87.c6): one dispatcher for all 0xd8..0xdf
      * escapes, because the encoding inside them is already resolved into
      * Insn.x87_op and Insn.aux by the decoder. */
@@ -8299,6 +8366,9 @@ static const struct WDRow WD_ROWS[] = {
     {WM_SHLD, WD_DBL, 0, 0, 1},
     {WM_SHRD, WD_DBL, 0, 0, 0},
     {WM_CPUID, WD_CPUID, 0, 0, 0},
+    /* xgetbv: no operand fields, the selector is architectural (ECX) and the
+     * answer is the model's constant XCR0. */
+    {WM_XGETBV, WD_XGETBV, 0, 0, 0},
     /* The x87 stack: one row for the whole 0xd8..0xdf family. The row exists so
      * that wl_covers(M_X87) is true and --stats counts the mnemonic as
      * covered; the refusal for a form the model does not compute is still the
@@ -8467,6 +8537,9 @@ void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
         break;
     case WD_CPUID:
         try wl_cpuid(m);
+        break;
+    case WD_XGETBV:
+        try wl_xgetbv(m, l, ins);
         break;
     case WD_X87:
         try wl_x87(m, l, ins);
