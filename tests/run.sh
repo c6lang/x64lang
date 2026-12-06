@@ -3864,7 +3864,7 @@ fi
 #   L11  main_add without --lib: DT_NEEDED 'libadd.so' and no .ll
 #   L12  main_add --lib libundef.so: module, symbol, GLOB_DAT and offset
 #   L12b libtls.so: TLS is not supported in M2 (skip if no TLS relocation)
-#   L12c libpacked.so: DT_RELR + relink advice (skip if no DT_RELR)
+#   L12c libpacked.so: DT_RELR decoded + reloc count (skip if no DT_RELR)
 #   L12d two --lib inputs with one SONAME: two inputs claim SONAME
 #   L13  two wasm builds of one M2 target: byte-identical sha256
 #   L14  --version, --stats keys, --dump-symbols module prefixes
@@ -3919,6 +3919,14 @@ if m2_gcc_try "$M2FIX/libtls.so" libtls.c "$M2_DSO_FLAGS" \
         "-fPIC -ftls-model=initial-exec"; then
     ok "built $M2FIX/libtls.so"
     m2_have_libtls=1
+    # The reader half of the pair: it needs libtls.so to link because -ltls is
+    # searched in $M2FIX, so it is built after the library, and its absence only
+    # skips L12b rather than failing the run.
+    if m2_gcc_try "$M2FIX/main_tls" main_tls.c "$M2_MAIN_FLAGS" "-ltls"; then
+        ok "built $M2FIX/main_tls"
+    else
+        skip "main_tls: this toolchain cannot link against the TLS fixture"
+    fi
 else
     skip "libtls.so: this toolchain cannot build the TLS fixture"
 fi
@@ -4300,56 +4308,198 @@ else
     fi
 fi
 
-# --- M2 L12b: TLS relocations are rejected, if the toolchain emits them ---
-say "M2 L12b: a TLS relocation is refused with the documented message"
-if [ "$m2_have_libtls" -eq 1 ] \
-        && readelf_has "$M2FIX/libtls.so" -rW \
-            'R_X86_64_(TLSGD|TLSLD|DTPMOD64|DTPOFF|TPOFF|TLSDESC)'; then
-    if m2_lift "$M2FIX/main_add" --lib "$M2FIX/libtls.so" \
-            --lib "$M2FIX/libadd.so" -o "$M2OUT/libtls.ll" \
-            2>"$M2OUT/libtls.err"; then
-        bad "x64lang accepted libtls.so's TLS relocation"
-    elif grep -q 'TLS is not supported in M2' "$M2OUT/libtls.err"; then
-        ok "refused: $(cat "$M2OUT/libtls.err")"
+# --- M2 L12b: static TLS is laid out at lift time -------------------------
+# The DSO carries one R_X86_64_TPOFF64 against tls_var with the initial-exec
+# model, which the linker resolves to `S_tls + A - TP` and the lifter points the
+# main context's %fs at the thread pointer (docs/m2-design.md §13). The pair is
+# the whole TLS contract: 7 is the .tdata byte @x64_load_tls copies into the
+# block, 9 is a store that has to land in the same block.
+say "M2 L12b: a TLS DSO's __thread variable reads and writes through %fs"
+if [ "$m2_have_libtls" -eq 1 ] && [ -f "$M2FIX/main_tls" ] \
+        && readelf_has "$M2FIX/libtls.so" -rW 'R_X86_64_TPOFF64'; then
+    m2_run "$M2FIX/main_tls" "$M2OUT/main_tls.gcc"
+    if [ "$m2_rc" -eq 0 ] \
+            && cmp -s "$M2OUT/main_tls.gcc.out" "$EXPECTED/empty.out"; then
+        ok "native main_tls: exit 0 after 7 -> 9 -> 7 and 9"
     else
-        bad "the TLS error is not the documented one: $(cat "$M2OUT/libtls.err")"
+        bad "native main_tls: exit $m2_rc (want 0) or non-empty stdout"
+    fi
+    if m2_lift "$M2FIX/main_tls" --lib "$M2FIX/libtls.so" \
+            -o "$M2OUT/libtls.ll" 2>"$M2OUT/libtls.err"; then
+        ok "lifted main_tls --lib libtls.so"
+        if grep -qE '^@x64_mod_tls_count = global i64 1,' "$M2OUT/libtls.ll" \
+                && grep -q 'call void @x64_load_tls()' "$M2OUT/libtls.ll" \
+                && grep -q 'call void @x64_tls_setup(ptr %st)' "$M2OUT/libtls.ll"; then
+            ok "the IR lays out one TLS block, copies it and sets %fs"
+        else
+            bad "the IR is missing the TLS layout, the copy or the %fs setup"
+        fi
+        # Variant II: the block sits below the thread pointer, so the offset the
+        # GOT word holds is negative (all-ones prefix) rather than a small
+        # positive number.
+        if grep -qE '^@x64_reloc_value = private constant \[[0-9]+ x i64\] \[[^]]*18446744073709551[0-9]{3}' \
+                "$M2OUT/libtls.ll"; then
+            ok "the TPOFF64 slot holds a negative offset from TP"
+        else
+            bad "the TPOFF64 slot does not hold a negative offset from TP"
+        fi
+        if m2_build_target native "$M2FIX/main_tls" "$M2OUT/main_tls.native" \
+                --lib "$M2FIX/libtls.so"; then
+            m2_run "$M2OUT/main_tls.native" "$M2OUT/main_tls.native"
+            if [ "$m2_rc" -eq 0 ]; then
+                ok "lifted-native main_tls: exit 0"
+            else
+                bad "lifted-native main_tls: exit $m2_rc (want 0)"
+            fi
+        fi
+        if m2_build_target wasm "$M2FIX/main_tls" "$M2OUT/main_tls.wasm" \
+                --lib "$M2FIX/libtls.so"; then
+            m2_wasm_run "$M2OUT/main_tls.wasm" "$M2OUT/main_tls.wasm" 0 \
+                "$EXPECTED/empty.out"
+        fi
+    else
+        bad "x64lang refused libtls.so: $(cat "$M2OUT/libtls.err")"
     fi
 else
     skip "libtls.so: this toolchain emitted no TLS relocation"
 fi
 
-# --- M2 L12c: DT_RELR is rejected, if the toolchain can emit it -----------
-say "M2 L12c: a packed-relative relocation is refused with relink advice"
+# --- M2 L12c: a DT_RELR table is decoded, if the toolchain can emit it ----
+say "M2 L12c: a packed-relative table is decoded into RELATIVE relocations"
+
+# readelf_words <file> <section>: readelf's "<n> entries" count for one
+# relocation section, 0 when the section is absent. Section-content
+# relocations (.rela.text, .rela.eh_frame) are not DT_RELA/DT_JMPREL inputs
+# and are deliberately not counted.
+readelf_words() {
+    LC_ALL=C readelf -rW "$1" 2>/dev/null | awk -v want="$2" '
+        $1 == "Relocation" && $2 == "section" {
+            n = 0
+            for (i = 1; i <= NF; i++)
+                if ($i ~ /^entr(y|ies):$/) n = $(i - 1)
+            if (index($3, want) > 0) total += n
+        }
+        END { printf "%d", total }'
+}
+
+# rela_words <file>: the relocations x64lang reads from a module's DT_RELA
+# (.rela.dyn) and DT_JMPREL (.rela.plt) tables.
+rela_words() {
+    printf '%d' $(( $(readelf_words "$1" .rela.dyn) \
+        + $(readelf_words "$1" .rela.plt) ))
+}
+
+# relr_words <file>: the slots a DT_RELR bitmap decodes to, which readelf
+# prints as "  <n> offsets" right below the .relr.dyn table. Prints nothing
+# when this binutils does not decode RELR at all.
+relr_words() {
+    LC_ALL=C readelf -rW "$1" 2>/dev/null | awk '
+        /\.relr\.dyn/ { inrelr = 1; next }
+        /^Relocation section/ { inrelr = 0; next }
+        inrelr && $2 == "offsets" { printf "%d", $1; exit }'
+}
+
+# relr_patch <src> <dst> <word>: copy a packed module and overwrite its first
+# DT_RELR table word with <word> (a shell arithmetic constant such as
+# 0xffffffffffffffff), little-endian. The .relr.dyn file offset comes from
+# readelf -SW, so the patch carries no hardcoded layout.
+relr_patch() {
+    lock cp "$1" "$2" || return 1
+    m2_off=$(LC_ALL=C readelf -SW "$2" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++)
+              if ($i == ".relr.dyn") { printf "0x%s", $(i + 3); exit } }')
+    [ -n "$m2_off" ] || return 1
+    m2_bytes=""
+    m2_word=$3
+    m2_i=0
+    while [ "$m2_i" -lt 8 ]; do
+        m2_bytes="$m2_bytes\\$(printf '%03o' $((m2_word & 255)))"
+        m2_word=$((m2_word >> 8))
+        m2_i=$((m2_i + 1))
+    done
+    printf '%b' "$m2_bytes" \
+        | dd of="$2" bs=1 seek=$((m2_off)) conv=notrunc status=none
+}
+
 m2_packed=""
 if [ "$m2_have_libpacked" -eq 1 ] \
         && readelf_has "$M2FIX/libpacked.so" -d 'RELR'; then
     m2_packed="$M2FIX/libpacked.so"
 else
     # The §11.2 build deliberately omits -z pack-relative-relocs, and this
-    # binutils keeps a plain .rela.dyn for it. Probe once with the explicit
-    # flag so the negative leg is live where the toolchain supports DT_RELR;
-    # a toolchain that cannot emit it still skips rather than fails.
+    # binutils keeps a plain .rela.dyn for it. Build the packing variant with
+    # the explicit flag so the leg is live wherever the toolchain supports
+    # DT_RELR; one that cannot emit it skips instead of failing. The SONAME is
+    # pinned so main_packed's DT_NEEDED names the module under test.
     if m2_gcc_try "$M2OUT/libpacked-relr.so" libpacked.c \
-            "-shared -fPIC -O1 -Wl,-z,pack-relative-relocs" "" \
+            "-shared -fPIC -O1 -Wl,-z,pack-relative-relocs -Wl,-soname,libpacked-relr.so" "" \
             >"$M2OUT/libpacked-probe.log" 2>&1 \
             && readelf_has "$M2OUT/libpacked-relr.so" -d 'RELR'; then
         m2_packed="$M2OUT/libpacked-relr.so"
-        ok "rebuilt libpacked.c with -z pack-relative-relocs: DT_RELR present"
+        ok "built libpacked.c with -z pack-relative-relocs: DT_RELR present"
     fi
 fi
+m2_packed_ok=0
 if [ -n "$m2_packed" ]; then
-    if m2_lift "$M2FIX/main_add" --lib "$m2_packed" \
-            --lib "$M2FIX/libadd.so" -o "$M2OUT/libpacked.ll" \
-            2>"$M2OUT/libpacked.err"; then
-        bad "x64lang accepted $m2_packed's DT_RELR"
-    elif grep -q 'DT_RELR' "$M2OUT/libpacked.err" \
-            && grep -q 'nopack-relative-relocs' "$M2OUT/libpacked.err"; then
-        ok "refused: $(cat "$M2OUT/libpacked.err")"
+    if m2_gcc_try "$M2OUT/main_packed" main_packed.c "$M2_MAIN_FLAGS" \
+            "$m2_packed" >"$M2OUT/main_packed-gcc.log" 2>&1; then
+        m2_packed_ok=1
+        ok "built main_packed: a PIE whose DT_NEEDED needs $(basename "$m2_packed")"
     else
-        bad "the DT_RELR error lacks the relink advice: $(cat "$M2OUT/libpacked.err")"
+        bad "cannot build main_packed against $m2_packed"
+        sed -n '1,5p' "$M2OUT/main_packed-gcc.log"
     fi
 else
     skip "libpacked.so: this toolchain emitted no DT_RELR"
+fi
+if [ "$m2_packed_ok" -eq 1 ]; then
+    if m2_lift "$M2OUT/main_packed" --lib "$m2_packed" \
+            -o "$M2OUT/libpacked.ll" --stats 2>"$M2OUT/libpacked.err"; then
+        ok "accepted the DT_RELR module: $(grep -E '^x64lang: stats ' "$M2OUT/libpacked.err" | tail -1)"
+    else
+        bad "x64lang refused $m2_packed: $(cat "$M2OUT/libpacked.err")"
+    fi
+    if [ -s "$M2OUT/libpacked.ll" ]; then
+        ok "the lift wrote $(wc -c <"$M2OUT/libpacked.ll" | tr -d ' ') bytes of IR"
+    else
+        bad "the accepted DT_RELR lift produced no IR"
+    fi
+    # The decoded total must equal readelf's own view of the two DT_RELA /
+    # DT_JMPREL tables plus the slots the DT_RELR bitmap packs. A tool that
+    # still dropped DT_RELR would report only the RELA rows.
+    m2_relr_n=$(relr_words "$m2_packed")
+    m2_rela_main=$(rela_words "$M2OUT/main_packed")
+    m2_rela_lib=$(rela_words "$m2_packed")
+    m2_relocs=$(grep -E '^x64lang: stats ' "$M2OUT/libpacked.err" | tail -1 \
+        | sed -n 's/.* relocs=\([0-9][0-9]*\).*/\1/p')
+    m2_want=$((m2_rela_main + m2_rela_lib + ${m2_relr_n:-0}))
+    if [ -z "$m2_relr_n" ]; then
+        bad "readelf did not decode $m2_packed's DT_RELR table, so relocs= is unchecked"
+    elif [ "${m2_relocs:-none}" = "$m2_want" ]; then
+        ok "relocs=$m2_relocs matches readelf: $m2_rela_main + $m2_rela_lib RELA rows plus $m2_relr_n DT_RELR slots"
+    else
+        bad "relocs=${m2_relocs:-none}, readelf gives $m2_want ($((m2_rela_main + m2_rela_lib)) RELA rows plus $m2_relr_n DT_RELR slots)"
+    fi
+    # The elf.c6 shape validation is still exercised against a real DT_RELR
+    # image: a bitmap word before any address word (no base address exists)
+    # and an address word outside the loadable image (no slot to relocate).
+    m2_bad=$M2OUT/libpacked-bad
+    lock mkdir -p "$m2_bad"
+    m2_bad_so=$m2_bad/$(basename "$m2_packed")
+    m2_neg() {   # <label> <first-table-word> <extended regex>
+        if ! relr_patch "$m2_packed" "$m2_bad_so" "$2"; then
+            bad "$1: cannot patch a copy of $(basename "$m2_packed")"
+        elif m2_lift "$M2OUT/main_packed" --lib "$m2_bad_so" \
+                -o "$m2_bad/$1.ll" 2>"$m2_bad/$1.err"; then
+            bad "$1: x64lang accepted a malformed DT_RELR table"
+        elif grep -Eq "$3" "$m2_bad/$1.err"; then
+            ok "$1: refused: $(cat "$m2_bad/$1.err")"
+        else
+            bad "$1: the malformed-DT_RELR error is wrong: $(cat "$m2_bad/$1.err")"
+        fi
+    }
+    m2_neg bitmap-first 0xffffffffffffffff 'DT_RELR starts with a bitmap word'
+    m2_neg out-of-image 0x100000000 'DT_RELR slot is outside the loadable image'
 fi
 
 # --- M2 L12d: two --lib inputs claiming one SONAME -------------------------

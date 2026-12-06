@@ -44,6 +44,51 @@ static void!error lf_emit_load_image(Prog *p)
     return 0;
 }
 
+/* Copy every module's PT_TLS init image into the static TLS window.
+ *
+ * The window itself is `@x64_tls`, a zeroinitializer global, so .tbss needs no
+ * work here: only the p_filesz bytes of each block's template are written, at
+ * the block's offset from the window base (docs/m2-design.md §13). The source is
+ * the module's own image window, exactly like @x64_load_image, because a PT_TLS
+ * template is inside the PT_LOAD it belongs to and is already there by the time
+ * @_start calls this.
+ *
+ * A program without PT_TLS emits no function at all, which is what keeps every
+ * existing artifact byte-identical. */
+static void!error lf_emit_load_tls(Prog *p)
+{
+    Lifter *l = p->l;
+    if (p->lk == 0 || !p->lk->tls_any)
+        return 0;
+    l->fr.tmp = 0;
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; copy every module's PT_TLS init image into the static TLS block.");
+    try x64.machine.line(l, "define void @x64_load_tls() {");
+    try x64.machine.line(l, "entry:");
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Module *mm = p->mods[mid].mod;
+        if (mm->tls_filesz != 0) {
+            /* Both ends go through @x64_addr: in the default model that is the
+             * plain window lookup, and in the soft-MMU model it is the only
+             * path that reaches the arena the guest actually sees. The source
+             * is the module's own window, because a PT_TLS template always sits
+             * inside the PT_LOAD @x64_load_image just copied. */
+            u64 dst = (u64)x64.link.TLS_BASE + mm->tls_off;
+            u64 src = mm->base + mm->tls_init;
+            u32 dp = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {ir.ref_tmp(dp)} = call ptr @x64_addr(i64 {ir.ref_u64(dst)}, i64 {ir.ref_u64(mm->tls_filesz)})");
+            u32 sp = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {ir.ref_tmp(sp)} = call ptr @x64_addr(i64 {ir.ref_u64(src)}, i64 {ir.ref_u64(mm->tls_filesz)})");
+            try x64.machine.line(l, f"  call void @llvm.memcpy.p0.p0.i64(ptr {ir.ref_tmp(dp)}, ptr {ir.ref_tmp(sp)}, i64 {ir.ref_u64(mm->tls_filesz)}, i1 false)");
+        }
+        mid++;
+    }
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
 /* One data relocation table row, or emit = 0 for a code relocation (it was
  * eaten by the pre-scan) and for relocations that write nothing. */
 static void!error lf_reloc_row(Prog *p, u32 mid, Reloc *r, bool *emit,

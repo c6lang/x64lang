@@ -89,8 +89,8 @@
 **硬错误**：`ET_REL`（`.o`）、大端、非 ELF、截断、符号表缺失、入口或可达
 `call` 目标没有长度（零长度 `.init`/`.fini` 例外见上节）、可达函数互相重叠、
 指令越过函数末尾、入口不是有长度函数的起点等。M2 另加：`DT_NEEDED`
-找不到、重复 `DT_SONAME`、重定位指向未定义强符号、不支持的 TLS/`DT_RELR`
-重定位、代码重定位未被提升器消费、`jmp`/`call` 落到不是指令边界的函数中段或
+找不到、重复 `DT_SONAME`、重定位指向未定义强符号、不支持的 TLS 重定位、畸形的 `DT_RELR` 表、代码重定位
+未被提升器消费、`jmp`/`call` 落到不是指令边界的函数中段或
 定界有歧义的中段（§12.7）。
 
 ## 2. 指令子集与逐条语义
@@ -1666,7 +1666,7 @@ M0 之前那轮可行性研究留下一课（原文未随仓库迁入，结论�
 ```text
 x64lang: libtls.so: unsupported relocation R_X86_64_TPOFF64 at 0x0000000000001007
          (TLS is not supported in M2)
-x64lang: libpacked.so: DT_RELR is not supported; rebuild with -z nopack-relative-relocs
+x64lang: libpacked.so: DT_RELR starts with a bitmap word
 ```
 
 `R_X86_64_IRELATIVE` 不再拒绝。静态映像没有 `PT_DYNAMIC` 时，提升器按节头读
@@ -1699,8 +1699,11 @@ x64lang: libpacked.so: DT_RELR is not supported; rebuild with -z nopack-relative
   `@__x64_call`”（§12.3）；tail 形式再补 `ret void`。提升器在任何情况下都不把
   resolver 地址或 `.plt` 桩地址当作实现。
 
-`DT_RELR`/`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持；`DT_RELR`
-的错误带重建建议。符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
+`DT_RELR` 支持：packed bitmap 解码成 `R_X86_64_RELATIVE` 行，追加在
+`.rela.dyn`/`.rela.plt` 之后，计数进 `--stats relocs=`；只有畸形的表是硬错误
+（bitmap 先于地址字、槽落在 `PT_LOAD` 之外、`DT_RELRSZ` 不是 8 的倍数、
+`DT_RELRENT` 不是 8）。`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持。
+符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
 未定义强符号）在提升期报错，消息带模块名、重定位类型、
 偏移与符号名，例如：
 
@@ -1720,7 +1723,7 @@ x64lang: two inputs claim SONAME 'libadd.so': 'a/libadd.so' and 'b/libadd.so'
 - 运行时提升/重提升、JIT、checkpoint/resume、解释器回退；任意新 `.so` 的
   `dlopen`；卸载后重新加载；
 - TLS、线程、信号、`fork`/`exec`、guest argv/env；
-- `STT_GNU_IFUNC` 符号查找、版本化符号、`DT_RELR`、`DT_REL`、`TEXTREL`、
+- `STT_GNU_IFUNC` 符号查找、版本化符号、`DT_REL`、`TEXTREL`、
   `DT_SYMBOLIC`、`DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
 - 惰性绑定、非 IFUNC 的 `foo@plt` 作为函数指针（IFUNC 桩地址见 §12.3）、
   `jmp` 进入另一个函数中间；

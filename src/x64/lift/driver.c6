@@ -257,6 +257,14 @@ bool soft_mmu_enabled(void)
     return lf_soft_mmu_mode;
 }
 
+/* True when the program being lifted has a static TLS layout (docs/m2-design.md
+ * 12). Set once per program by lift_program from the linker's layout and read by
+ * every place that builds a %x64.state -- @_start and the scratch state a
+ * constructor, destructor or IFUNC path runs on -- because all of them enter
+ * guest code that may read %fs. Process-wide for the same reason as the flag
+ * above: the helpers have no Prog parameter. */
+static bool lf_tls_mode;
+
 static const char DIGITS[16] = "0123456789abcdef";
 
 /* Defined with the rest of the decoding helpers below; declared here because
@@ -315,14 +323,17 @@ static const char *lf_reloc_name(u32 type)
 static bool lf_reloc_is_unsupported(u32 type)
 {
     switch (type) {
+    /* TPOFF64, GOTTPOFF, DTPMOD64 and DTPOFF64 are resolved now: they are the
+     * 64-bit initial-exec and local-exec forms, i.e. every TLS access a
+     * -ftls-model=initial-exec DSO or a local-exec executable actually emits
+     * (docs/m2-design.md §13). The general-dynamic pair needs __tls_get_addr()
+     * and a per-thread DTV, the 32-bit forms are the small-code-model variants
+     * no input has produced, and the descriptor forms need TLSDESC support;
+     * all of those stay refused with the documented diagnostic. */
     case LR_TLSGD:
     case LR_TLSLD:
-    case LR_DTPMOD64:
-    case LR_DTPOFF64:
     case LR_DTPOFF32:
-    case LR_TPOFF64:
     case LR_TPOFF32:
-    case LR_GOTTPOFF:
     case LR_GOTPC32_TLSDESC:
     case LR_TLSDESC:
     case LR_TLSDESC_CALL:

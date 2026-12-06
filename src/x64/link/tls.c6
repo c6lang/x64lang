@@ -1,0 +1,167 @@
+/* src/x64/link/tls.c6 -- part of x64.link: the static TLS layout. */
+module x64.link;
+
+/* ---- the static TLS layout (M2 TLS) -------------------------------------
+ *
+ * Every module that carries a PT_TLS gets one block in a single static TLS
+ * window, and the thread pointer TP points just past them. This is the
+ * x86-64 psABI's TLS variant II, the layout the psABI defines for the static
+ * TLS block and the one GCC/LLVM's local-exec and initial-exec code assumes:
+ *
+ *     TLS_BASE                                        TP          TP+256
+ *     |  mod0 block  |  mod1 block  |  ...  |  pad  |  TCB  |
+ *     |<------------- blocks ---------------------->|< TCBSize >|
+ *     ^                                             ^
+ *     tls_off = 0                    %fs = TP, symbol offsets are negative
+ *
+ * A symbol at block-relative offset `v` in module `m` therefore has the
+ * offset `TLS_BASE + m->tls_off + v - TP` from the thread pointer, which is
+ * always in [-(TP - TLS_BASE), 0): the psABI's `%fs:-N` form, and small
+ * enough for the 32-bit signed displacement of the emitted `mov %fs:...`.
+ *
+ * The TCB is [TP, TP + TLS_TCB_SIZE). It is the block the `%fs:0`-relative
+ * stack guard (`%fs:0x28`), the `%fs:0` self pointer and the dynamic-thread-
+ * vector slot at `%fs:0x8` live in, so 256 bytes covers the largest published
+ * tcbhead_t (glibc's is 0x40 bytes today) with room to spare. Nothing writes
+ * the TCB: it is zero, exactly like a thread whose startup has not run yet.
+ *
+ * The blocks are placed in module-id order, each rounded up to its own
+ * p_align (clamped to the page size by x64.elf), so the layout is a pure
+ * function of the input modules: the same program always gets the same TP,
+ * which is what makes the emitted artifact deterministic.
+ *
+ * What this buys and what it does not: a module that reaches its TLS through
+ * a TPOFF/GOTTPOFF/DTPOFF relocation now resolves against a real address, so
+ * a DSO built with -ftls-model=initial-exec works. The general-dynamic model
+ * (`__tls_get_addr`) needs a per-thread DTV and a running ld.so and stays out
+ * of scope, and so does a guest whose own libc calls arch_prctl(ARCH_SET_FS)
+ * to install a thread pointer of its own: the runtime's initial %fs is the
+ * one this layout describes, and a guest that overwrites it takes the layout
+ * back over (docs/m2-design.md §13). */
+
+/* Highest p_align the layout honors. x64.elf already clamps p_align to the
+ * page size; this is the same bound on the linker side, so a hand-built Elf
+ * (the synthetic tests do exactly that) cannot ask for an alignment the
+ * window cannot satisfy. */
+#define LK_TLS_ALIGN_MAX 4096ull
+
+/* Round `v` up to a power-of-two `align` (1 when align is 0 or odd). */
+static u64 lk_align_up(u64 v, u64 align)
+{
+    if (align <= 1)
+        return v;
+    return (v + align - 1) & ~(align - 1);
+}
+
+/* Lay out every module's TLS block and the TCB, and publish TP.
+ *
+ * Called once, after link_assign_bases: the blocks do not depend on the
+ * module bases (they all live in the TLS window), so the order between the two
+ * is only "bases first" so a TOO_BIG/OVERLAP error names a placed program.
+ * A program with no PT_TLS at all leaves tls_any == 0 and every module's
+ * tls_size == 0; nothing is emitted for it. */
+void!error link_assign_tls(Linker *lk)
+{
+    u64 at = 0;
+    u32 id = 0;
+    u32 i = 0;
+    lk->tls_any = 0;
+    lk->tls_used = 0;
+    lk->tls_tp = 0;
+    while (i < lk->nmod) {
+        Module *m = &lk->mods[i];
+        m->tls_off = 0;
+        m->tls_size = 0;
+        m->tls_init = 0;
+        m->tls_filesz = 0;
+        m->tls_id = 0;
+        i++;
+    }
+    i = 0;
+    while (i < lk->nmod) {
+        Module *m = &lk->mods[i];
+        Elf *e = m->elf;
+        i++;
+        if (!e->has_tls || e->tls_memsz == 0)
+            continue;
+        u64 align = e->tls_align;
+        if (align > LK_TLS_ALIGN_MAX)
+            align = LK_TLS_ALIGN_MAX;
+        at = lk_align_up(at, align);
+        m->tls_size = e->tls_memsz;
+        m->tls_off = at;
+        /* .tdata lives inside the module's PT_LOAD, so the emitted copy reads
+         * it from the module window after @x64_load_image; only the offset
+         * from the image base is needed. A template that is not inside the
+         * image cannot be copied, and M2 refuses it instead of emitting a
+         * block full of zeroes. */
+        if (e->tls_filesz != 0) {
+            if (e->tls_vaddr < e->image_base
+                || e->tls_vaddr - e->image_base >= e->image_size
+                || e->tls_filesz > e->image_size - (e->tls_vaddr - e->image_base)) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: PT_TLS init image at 0x%016llx (+0x%llx) is not "
+                         "inside the module image",
+                         m->name, (unsigned long long)e->tls_vaddr,
+                         (unsigned long long)e->tls_filesz);
+                return err(RELOC, g_msg);
+            }
+            m->tls_init = e->tls_vaddr - e->image_base;
+            m->tls_filesz = e->tls_filesz;
+        }
+        if (at + m->tls_size < at) {
+            snprintf(g_msg, sizeof(g_msg), "%s: TLS block size overflows", m->name);
+            return err(TOO_BIG, g_msg);
+        }
+        at = at + m->tls_size;
+        id++;
+        m->tls_id = id;
+        lk->tls_any = 1;
+    }
+    if (!lk->tls_any)
+        return 0;
+    /* TP is 16-byte aligned so the TCB (and therefore every %fs:0x?? slot a
+     * libc reads) shares the alignment a real thread pointer has. */
+    at = lk_align_up(at, 16);
+    if (at + (u64)TLS_TCB_SIZE > (u64)TLS_SIZE) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "static TLS needs 0x%llx bytes (blocks + TCB), the window is 0x%x",
+                 (unsigned long long)(at + (u64)TLS_TCB_SIZE), (unsigned)TLS_SIZE);
+        return err(TOO_BIG, g_msg);
+    }
+    lk->tls_used = at + (u64)TLS_TCB_SIZE;
+    lk->tls_tp = (u64)TLS_BASE + at;
+    return 0;
+}
+
+/* The absolute guest address of module `mid`'s TLS block, or 0 when the module
+ * has none. */
+u64 link_tls_base(Linker *lk, u32 mid)
+{
+    if (mid >= lk->nmod || lk->mods[mid].tls_size == 0)
+        return 0;
+    return (u64)TLS_BASE + lk->mods[mid].tls_off;
+}
+
+/* S_tls + A - TP for a symbol at block offset `v` of module `def`, as the
+ * signed 64-bit value a TPOFF/GOTTPOFF slot holds. `lk->tls_tp` must already
+ * be assigned (link_assign_tls). Returns 0 and the value, or a RELOC error when
+ * the module has no TLS block. */
+bool!error link_tls_offset(Linker *lk, u32 def, u64 v, i64 addend, u64 *out)
+{
+    u64 base = 0;
+    if (out == 0)
+        return err(RELOC, "link_tls_offset: null output");
+    base = link_tls_base(lk, def);
+    if (base == 0) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "module '%s' has no TLS block, so it cannot define a TLS symbol",
+                 def < lk->nmod ? lk->mods[def].name : "?");
+        return err(UNDEF, g_msg);
+    }
+    /* The pointer arithmetic is done in unsigned 64-bit space on purpose:
+     * every term is a guest address below TP, so the difference is negative
+     * and the subtraction is exact modulo 2^64 either way. */
+    *out = base + v + (u64)addend - lk->tls_tp;
+    return 1;
+}

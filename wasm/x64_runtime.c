@@ -1496,6 +1496,37 @@ extern const char *x64_diag_fn_name[] __attribute__((weak));
  * init code; a runtime linked without one simply has nothing to call. */
 extern void x64_init_module(u64 mod) __attribute__((weak));
 
+/* Static TLS (docs/m2-design.md §13). The driver lays the blocks out at lift
+ * time and publishes the whole layout as @x64_mod_tls_* (base, offset from TP,
+ * .tdata image, size, 1-based DTV id); the window itself and the copy of the
+ * init images are @x64_tls and @x64_load_tls, which need the guest address
+ * translation this file must not duplicate. The one thing the runtime owns is
+ * the thread pointer: x86-64 TLS variant II puts TP *after* the blocks, so every
+ * offset from it is negative and the TCB starts at TP itself, i.e. %fs:0 is the
+ * TCB self-pointer and %fs:0x28 the stack canary. A program with no PT_TLS
+ * emits neither @x64_tls_tp nor a call to the function below. */
+extern u64 x64_tls_tp __attribute__((weak));
+
+/* Put the program's thread pointer in one context's FS base.
+ *
+ * @_start calls this once for the main context before the first guest
+ * instruction, and every scratch context a constructor, destructor or IFUNC
+ * resolver runs on calls it too -- %fs-relative TLS does not resolve without
+ * it. The thread pointer is a program constant, so this is a plain store.
+ * Fork and threads are not modelled, so "the thread pointer" is one value for
+ * the whole process (docs/m2-design.md §13).
+ *
+ * Nothing here touches the TLS window: the driver zero-fills it, @x64_load_tls
+ * copies the .tdata images in, and this only aims %fs at the TCB at TP, which is
+ * what makes %fs:0 (self pointer) and %fs:0x28 (stack canary) land in the
+ * reserved TCB bytes instead of in a block. */
+X64_ENTRY_API void x64_tls_setup(void *st)
+{
+    if (&x64_tls_tp == 0 || x64_tls_tp == 0)
+        return;
+    x64_state_set_seg_base(st, 1, (i64)x64_tls_tp);
+}
+
 /* Runtime-side state: reference counts (initial 1 for modules loaded at
  * startup, 0 for --lib preloads), the RTLD_GLOBAL set, and whether the
  * dlerror buffer currently holds a message. */

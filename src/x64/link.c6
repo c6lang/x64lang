@@ -76,6 +76,19 @@ enum LinkConst {
     RT_BASE = 100663296,            /* 0x06000000 */
     RT_SIZE = 65536,
     STACK_SIZE = 8388608,
+    /* The static TLS window: one guest window holding every module's TLS
+     * block plus the thread control block (TLS variant II, docs/m2-design.md
+     * 12). It starts exactly where the last module slot ends and is the only
+     * window above the modules, which is what makes every block offset from
+     * the thread pointer negative -- the x86-64 psABI's `%fs:-N` form.
+     *
+     * TP sits at TLS_BASE + (aligned sum of the blocks); the blocks themselves
+     * fill [TLS_BASE, TP) in module-id order and the TCB is [TP, TP + 256).
+     * 1 MiB is the whole budget: a program whose blocks or TCB do not fit is a
+     * hard TOO_BIG error instead of a silently overlapping layout. */
+    TLS_BASE = 536870912,           /* 0x20000000, MODULE_BASE + 16 slots */
+    TLS_SIZE = 1048576,             /* 1 MiB of blocks + TCB */
+    TLS_TCB_SIZE = 256,
     /* Symbol constants from the ELF64 spec (x64.elf does not export these). */
     SHN_UNDEF = 0,
     SHN_ABS = 65521,                /* 0xfff1 */
@@ -84,6 +97,10 @@ enum LinkConst {
     STB_WEAK = 2,
     STT_NOTYPE = 0,
     STT_OBJECT = 1,
+    /* STT_TLS: the symbol's st_value is an offset inside the defining module's
+     * TLS block, not a guest address, which is the one place the linker must
+     * not run it through the image-bias arithmetic. */
+    STT_TLS = 6,
     STT_GNU_IFUNC = 10,
     STV_DEFAULT = 0,
     STV_HIDDEN = 2,
@@ -184,6 +201,16 @@ struct Module {
     u32 nneeded;
     char needed_names[NEEDED_MAX][LINK_NAME_MAX];
     u32 nneeded_names;
+    /* The module's block in the static TLS window, filled by link_assign_tls.
+     * `tls_off` is the block's offset from TLS_BASE, `tls_size` its p_memsz,
+     * `tls_init` the offset of the .tdata init image from the module image
+     * base and `tls_filesz` its length. A module with no PT_TLS keeps
+     * tls_size == 0 and tls_id == 0. */
+    u64 tls_off;
+    u64 tls_size;
+    u64 tls_init;
+    u64 tls_filesz;
+    u32 tls_id;
 };
 
 /* A resolved COPY relocation: copy `size` bytes from src_mod:src to dst_mod:dst. */
@@ -207,6 +234,14 @@ struct Linker {
     u32 notype;
     u32 scope[MODULE_MAX];
     u32 nscope;
+    /* The static TLS layout (link_assign_tls): `tls_any` is true as soon as
+     * one module carries a PT_TLS, `tls_used` is the end of the TCB and
+     * `tls_tp` the absolute guest address of the thread pointer. All three
+     * stay 0 for a program with no TLS, which is what keeps every existing
+     * artifact byte-identical. */
+    bool tls_any;
+    u64 tls_used;
+    u64 tls_tp;
 };
 
 /* Split layout: the linker bodies below are the same lines, in the same order,
@@ -225,6 +260,9 @@ struct Linker {
 
 /* x64.link part: dependency search (2.3) (src/x64/link/deps.c6, was link.c6:569-1017). */
 #include "link/deps.c6"
+
+/* x64.link part: the static TLS layout (src/x64/link/tls.c6, M2 TLS). */
+#include "link/tls.c6"
 
 /* x64.link part: relocation symbol resolution (4.2) (src/x64/link/relocs.c6, was link.c6:1018-1498). */
 #include "link/relocs.c6"

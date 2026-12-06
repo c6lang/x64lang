@@ -393,10 +393,11 @@ Node/browser API needs.
 - `--cache-dir <dir>` enables the lift cache: `<dir>/lift/<key>.ll` plus a
   line-oriented `.manifest`. The key is SHA-256 of `x64lang-cache-v1`,
   `tool=0.4.0-m3`, `abi=3`, each module's `build-id:<hex>` (or
-  `sha256:<hex>` when the ELF has no build-id), and `lift_all=<0|1>`. A hit
-  prints `cache=hit` (plus `build_id=` on `--stats`) and reuses the IR; a
-  missing entry is `cache=miss`; a damaged entry is deleted, re-lifted and
-  reported as `cache=corrupt`.
+  `sha256:<hex>` when the ELF has no build-id), plus the `opt=` line with
+  `lift_all=<0|1> soft_mmu=<0|1>`. A hit prints `cache=hit` (plus
+  `build_id=` on `--stats`) and reuses the IR; a missing entry is
+  `cache=miss`; a damaged entry is deleted, re-lifted and reported as
+  `cache=corrupt`.
 - `--no-cache` never reads, writes or deletes a lift-cache entry and adds no
   `cache=` field to stats. The cache is off by default; there is no implicit
   cache directory and no `X64LANG_CACHE_DIR` fallback in this tree.

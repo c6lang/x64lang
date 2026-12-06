@@ -708,8 +708,8 @@ x64lang: self-modifying code at 0x<16hex>: write to 0x<16hex> width <n>
   仍然生效。上面第三条实际是一行，这里折行只为排版。
 - 三条诊断都只写 fd 2；fd 2 也写不出去时仍然以对应状态退出。M3 **不**在
   stderr 追加字节/符号行：结构化字段只走 `x64_last_trap` 记录与 JS 对象，
-  否则 M1/M2 的逐字节 `cmp` 腿会红。提升期错误（badop、TLS/`DT_RELR`、
-  未定义符号等）由 CLI 打印 `x64lang: ...` 并退出 1，不写 `.ll`。
+  否则 M1/M2 的逐字节 `cmp` 腿会红。提升期错误（badop、TLS、畸形的
+  `DT_RELR` 表、未定义符号等）由 CLI 打印 `x64lang: ...` 并退出 1，不写 `.ll`。
 
 ### 6.2 JS 错误面板
 
@@ -870,8 +870,8 @@ done
   `aluops`/`multi` 的 stdout 与退出码（0/55/45/26）、`badaddr` 的 134 与
   `x64lang: bad guest address 0x0000000000001000 width 8`、`reachable` 的不可达
   SSE 不进 IR。M2 腿覆盖 `main_add`、`indirect`、`smc_ok`、`dlopen`、`badcall`、
-  `smc_trap`，以及缺 `DT_NEEDED`、未定义 `GLOB_DAT`、TLS/`DT_RELR`、重复
-  SONAME 负向腿。M3 的 L20–L36 已由 M3-A 接入，末行是 `PASS: x64lang M3`。
+  `smc_trap`，缺 `DT_NEEDED`、未定义 `GLOB_DAT`、TLS、重复 SONAME 的负向腿，
+  以及 `DT_RELR` 解码与畸形表的负向腿。M3 的 L20–L36 已由 M3-A 接入，末行是 `PASS: x64lang M3`。
 - `tests/insns.sh`：`insns.c` 的 59 条记录在 native 与提升后逐字节比较
   stdout/退出码；`divzero`/`divzero32`/`idivovf`/`idivovf32` 对齐 #DE 路径，
   `ud2`/`int3` 对齐未定义指令路径（native 退出状态 136/132/133，提升后 132）。
@@ -908,7 +908,8 @@ done
   没有 `execve`/`getauxval`/`/proc/self/cmdline`。
 - 只有 fd 0/1/2；没有 open/stat/socket 等文件与网络系统调用，未实现编号返回
   `-ENOSYS`。
-- 没有线程、信号、`fork`/`exec`，也没有 TLS/`DT_RELR`（两者是提升期硬错误）；
+- 没有线程、信号、`fork`/`exec`，也没有 TLS（提升期硬错误）；`DT_RELR` 的
+  packed bitmap 会解码成 `R_X86_64_RELATIVE` 行，畸形的表才是硬错误；
   `R_X86_64_IRELATIVE` 槽在入口前由客户机 resolver 填好，不依赖宿主。Node 的 SIGINT/SIGTERM 不会变成 guest 退出码。
 - **自修改代码只诊断，不重提升**：客户机 store 走 `@x64_store_addr`，写
   已提升的可执行字节时调 `@__x64_smc` 并退出 132；没有 JIT、checkpoint/resume

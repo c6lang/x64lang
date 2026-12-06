@@ -144,7 +144,8 @@ x64lang CLI（目标形态）
   `COPY` 等；闭集 `dlopen`/`dlsym`/`dlclose`/`dlerror`；init/fini 顺序；
   `@x64_store_addr` 的 SMC 诊断（trap，不重提升）。
 - 明确未实现：TLS/线程/信号、任意 `.so` 热加载/卸载、惰性绑定、PLT 提升、
-  JIT/解释器回退、`STT_GNU_IFUNC` 符号查找、`DT_RELR`（argv/env 由 M3 的初始栈补上，见下）。
+  JIT/解释器回退、`STT_GNU_IFUNC` 符号查找（`DT_RELR` 的 packed bitmap 会解码成
+  `R_X86_64_RELATIVE`；argv/env 由 M3 的初始栈补上，见下）。
 - 验收：`./tests/run.sh` 末行 `PASS: x64lang M2`（172 ok / 0 FAIL / 1 skip），
   `tests/m2_runtime.sh` 29 ok，C6 单元测试全绿；三路差分（native/提升
   native/wasm32）42；`smc_trap`/`badcall` 只对诊断与退出码断言。

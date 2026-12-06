@@ -290,14 +290,48 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
         try x64.machine.line(l, " zeroinitializer, align 16");
         i++;
     }
+    /* The static TLS window: every module's TLS block plus the TCB, laid out
+     * by x64.link's link_assign_tls() (docs/m2-design.md §13). It is emitted
+     * only for a program that actually carries a PT_TLS, so a TLS-free lift is
+     * byte-identical to what M1/M2 produced. `zeroinitializer` is the whole
+     * .tbss initialisation: the block is zero and @x64_load_tls copies only
+     * the .tdata init images in. */
+    if (p->lk != 0 && p->lk->tls_any) {
+        try x64.machine.line(l, "");
+        try x64.machine.line(l, "; static TLS window: 16 blocks + TCB, TLS variant II.");
+        try ir.put(l->out, f"@x64_tls = global [{(int)x64.link.TLS_SIZE} x i8]");
+        try x64.machine.line(l, " zeroinitializer, align 16");
+    }
     /* c6c does not macro-expand inside an f-string interpolation, so the
      * padded size is computed here and the f-string only formats it. */
     u64 stack_glob_size = (u64)STACK_SIZE + LF_STACK_PAD;
     try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
     try x64.machine.line(l, " zeroinitializer, align 16");
-    try ir.put(l->out, f"@x64_heap = global [{(int)HEAP_SIZE} x i8]");
+    /* X2m: --soft-mmu replaces the heap and mmap windows' backing store with
+     * the page table.  Their pages are materialized per fault from the arena
+     * (x64_mmu.c dem_page for the heap) or by sys_mmap (the mmap window), and
+     * @x64_mmu_win_ptr is dereferenced only for a kind-1 row (dem_run).  A
+     * [HEAP_SIZE x i8] here would therefore reserve the window a *second*
+     * time, as .bss the process can never address, and it would pin the window
+     * to a static global's size -- exactly the cap this mode does not need.
+     * One page keeps the emitted shape (a non-null pointer in the window
+     * table) and costs nothing.  Window mode is unchanged: there the global
+     * *is* the memory. */
+    u64 heap_glob = (u64)HEAP_SIZE;
+    u64 mmap_glob = (u64)MMAP_SIZE;
+    u64 heap_size = (u64)HEAP_SIZE;
+    u64 mmap_base_g = (u64)MMAP_BASE;
+    u64 mmap_size = (u64)MMAP_SIZE;
+    if (lf_soft_mmu_mode) {
+        heap_glob = LF_WIN_PAGE;
+        mmap_glob = LF_WIN_PAGE;
+        heap_size = x64.machine.soft_mmu_heap_size();
+        mmap_base_g = x64.machine.soft_mmu_mmap_base();
+        mmap_size = x64.machine.soft_mmu_mmap_size();
+    }
+    try ir.put(l->out, f"@x64_heap = global [{ir.ref_u64(heap_glob)} x i8]");
     try x64.machine.line(l, " zeroinitializer, align 16");
-    try ir.put(l->out, f"@x64_mmap = global [{(int)MMAP_SIZE} x i8]");
+    try ir.put(l->out, f"@x64_mmap = global [{ir.ref_u64(mmap_glob)} x i8]");
     try x64.machine.line(l, " zeroinitializer, align 16");
     try ir.put(l->out, f"@x64_rt = global [{(int)RT_SIZE} x i8]");
     try x64.machine.line(l, " zeroinitializer, align 16");
@@ -320,11 +354,21 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
     try x64.machine.line(l, f"@x64_stack_base = global i64 {ir.ref_u64(sb)}, align 8");
     try x64.machine.line(l, f"@x64_stack_size = global i64 {(int)STACK_SIZE}, align 8");
     try x64.machine.line(l, f"@x64_heap_base = global i64 {(int)HEAP_BASE}, align 8");
-    try x64.machine.line(l, f"@x64_heap_size = global i64 {(int)HEAP_SIZE}, align 8");
-    try x64.machine.line(l, f"@x64_mmap_base = global i64 {(int)MMAP_BASE}, align 8");
-    try x64.machine.line(l, f"@x64_mmap_size = global i64 {(int)MMAP_SIZE}, align 8");
+    try ir.put(l->out, f"@x64_heap_size = global i64 {ir.ref_u64(heap_size)}");
+    try x64.machine.line(l, ", align 8");
+    try ir.put(l->out, f"@x64_mmap_base = global i64 {ir.ref_u64(mmap_base_g)}");
+    try x64.machine.line(l, ", align 8");
+    try ir.put(l->out, f"@x64_mmap_size = global i64 {ir.ref_u64(mmap_size)}");
+    try x64.machine.line(l, ", align 8");
     try x64.machine.line(l, f"@x64_rt_base = global i64 {(int)RT_BASE}, align 8");
     try x64.machine.line(l, f"@x64_rt_size = global i64 {(int)RT_SIZE}, align 8");
+    if (p->lk != 0 && p->lk->tls_any) {
+        /* The runtime's @x64_tls_setup reads @x64_tls_tp, and the trap/diagnostic
+         * paths read the base and size the way they read the other windows. */
+        try x64.machine.line(l, f"@x64_tls_base = global i64 {(int)x64.link.TLS_BASE}, align 8");
+        try x64.machine.line(l, f"@x64_tls_size = global i64 {(int)x64.link.TLS_SIZE}, align 8");
+        try x64.machine.line(l, f"@x64_tls_tp = global i64 {ir.ref_u64(p->lk->tls_tp)}, align 8");
+    }
     if (lf_soft_mmu_mode) {
         /* X2d: the runtime's bootstrap maps these windows for process 0.  The
          * table carries the global's address so the MMU never repeats a name
@@ -356,17 +400,26 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
         wk[wn] = 2;
         wn++;
         wb[wn] = (u64)HEAP_BASE;
-        wl[wn] = (u64)HEAP_SIZE;
+        wl[wn] = heap_size;
         wk[wn] = 2;
         wn++;
-        wb[wn] = (u64)MMAP_BASE;
-        wl[wn] = (u64)MMAP_SIZE - LF_WIN_PAGE; /* top page: guard, never mapped */
+        wb[wn] = mmap_base_g;
+        wl[wn] = mmap_size - LF_WIN_PAGE; /* top page: guard, never mapped */
         wk[wn] = 3;
         wn++;
         wb[wn] = (u64)RT_BASE;
         wl[wn] = (u64)RT_SIZE;
         wk[wn] = 2;
         wn++;
+        /* The static TLS window is zero-initialised RAM like the stack, and it
+         * is mapped before @x64_load_tls copies the init images in, so the copy
+         * lands in the arena the guest reads. */
+        if (p->lk != 0 && p->lk->tls_any) {
+            wb[wn] = (u64)x64.link.TLS_BASE;
+            wl[wn] = (u64)x64.link.TLS_SIZE;
+            wk[wn] = 2;
+            wn++;
+        }
         m = 0;
         while (m < wn) {
             if (lf_mmu_win_size(wb[m], wl[m], &ws[m]) != 0)
@@ -410,8 +463,10 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
                 try ir.put(l->out, "ptr @x64_heap");
             } else if (m == p->nmod + 2) {
                 try ir.put(l->out, "ptr @x64_mmap");
-            } else {
+            } else if (m == p->nmod + 3) {
                 try ir.put(l->out, "ptr @x64_rt");
+            } else {
+                try ir.put(l->out, "ptr @x64_tls");
             }
             m++;
         }
@@ -484,6 +539,105 @@ static void!error lf_emit_metadata(Prog *p)
         i++;
     }
     try lf_emit_u64_array(l, "@x64_mod_preload", tmp, p->nmod);
+    /* The static TLS layout (docs/m2-design.md §13). One row per module *with* a
+     * PT_TLS: `base` is the block's absolute guest address, `off` its offset
+     * from the thread pointer (negative), `id` its 1-based DTV index, `init`
+     * the absolute address of the .tdata init image inside the module window
+     * and `filesz` the bytes @x64_load_tls copies. Nothing is emitted for a
+     * program without TLS, so every existing artifact is byte-identical. */
+    if (p->lk != 0 && p->lk->tls_any) {
+        try x64.machine.line(l, "");
+        try x64.machine.line(l, "; static TLS layout: blocks below TP, TCB at TP.");
+        u32 n = 0;
+        i = 0;
+        while (i < p->nmod) {
+            if (p->mods[i].mod->tls_size != 0)
+                n++;
+            i++;
+        }
+        try x64.machine.line(l, f"@x64_mod_tls_count = global i64 {ir.ref_u64((u64)n)}, align 8");
+        /* `tmp` is reused row by row, exactly like the tables above: each one
+         * is emitted before the next one is filled, and its capacity is at
+         * least MODULE_MAX. */
+        u32 k = 0;
+        i = 0;
+        while (i < p->nmod) {
+            Module *mm = p->mods[i].mod;
+            if (mm->tls_size == 0) {
+                i++;
+                continue;
+            }
+            tmp[k] = (u64)x64.link.TLS_BASE + mm->tls_off;
+            k++;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_mod_tls_base", tmp, n);
+        k = 0;
+        i = 0;
+        while (i < p->nmod) {
+            Module *mm = p->mods[i].mod;
+            if (mm->tls_size == 0) {
+                i++;
+                continue;
+            }
+            tmp[k] = mm->tls_off;
+            k++;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_mod_tls_off", tmp, n);
+        k = 0;
+        i = 0;
+        while (i < p->nmod) {
+            Module *mm = p->mods[i].mod;
+            if (mm->tls_size == 0) {
+                i++;
+                continue;
+            }
+            tmp[k] = mm->tls_filesz == 0 ? 0 : mm->base + mm->tls_init;
+            k++;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_mod_tls_init", tmp, n);
+        k = 0;
+        i = 0;
+        while (i < p->nmod) {
+            Module *mm = p->mods[i].mod;
+            if (mm->tls_size == 0) {
+                i++;
+                continue;
+            }
+            tmp[k] = mm->tls_filesz;
+            k++;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_mod_tls_filesz", tmp, n);
+        k = 0;
+        i = 0;
+        while (i < p->nmod) {
+            Module *mm = p->mods[i].mod;
+            if (mm->tls_size == 0) {
+                i++;
+                continue;
+            }
+            tmp[k] = mm->tls_size;
+            k++;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_mod_tls_size", tmp, n);
+        k = 0;
+        i = 0;
+        while (i < p->nmod) {
+            Module *mm = p->mods[i].mod;
+            if (mm->tls_size == 0) {
+                i++;
+                continue;
+            }
+            tmp[k] = (u64)mm->tls_id;
+            k++;
+            i++;
+        }
+        try lf_emit_u64_array(l, "@x64_mod_tls_id", tmp, n);
+    }
     /* Export table: sorted by (name, module id) so the runtime's first match
      * is the ELF scope winner and the output is deterministic. */
     try x64.machine.line(l, "");
@@ -695,6 +849,11 @@ static void!error lf_emit_declares(Prog *p)
      * with these two runtime checks (the model has no hardware MMU). */
     try x64.machine.line(l, "declare void @__x64_perm_read(i64, i64)");
     try x64.machine.line(l, "declare void @__x64_perm_write(i64, i64)");
+    if (p->lk != 0 && p->lk->tls_any) {
+        /* The initial thread pointer lives in the runtime so a future
+         * fork/thread change has one place to land (docs/m2-design.md §13). */
+        try x64.machine.line(l, "declare void @x64_tls_setup(ptr)");
+    }
     if (lf_soft_mmu_mode) {
         /* X2d: the opt-in access path resolves through the software MMU. */
         try x64.machine.line(l, "declare ptr @x64_mmu_read(i64, i64)");

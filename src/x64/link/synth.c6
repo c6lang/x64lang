@@ -10,6 +10,9 @@ enum TFileOff {
     TF_DYNSYM = 1280,
     TF_RELA = 1536,
     TF_DYN = 1792,
+    /* PT_TLS template: 8 bytes of .tdata inside the one PT_LOAD, in the gap
+     * between the dynamic segment and the section-name strings. */
+    TF_TLS = 1952,
     TF_SHSTR = 2304,
     TF_SHDR = 2560,
     TF_SIZE = 4096,
@@ -50,6 +53,11 @@ struct TestDso {
     u32 reloc_type;
     u64 reloc_sym;
     i64 reloc_addend;
+    /* PT_TLS template. tls_memsz == 0 means "no PT_TLS segment", so every
+     * existing fixture keeps its two program headers and its exact bytes. */
+    u64 tls_filesz;
+    u64 tls_memsz;
+    u64 tls_align;
 };
 
 static void t_w16(u8 *p, u32 at, u16 v)
@@ -209,7 +217,7 @@ static bool t_write(TestDso *d)
     t_w16(img, 48, 0);
     t_w16(img, 52, 64);
     t_w16(img, 54, 56);
-    t_w16(img, 56, 2);
+    t_w16(img, 56, d->tls_memsz != 0 ? 3 : 2);
     t_w16(img, 58, 64);
     t_w16(img, 60, 6);
     t_w16(img, 62, 5);
@@ -232,6 +240,20 @@ static bool t_write(TestDso *d)
     t_w64(img, 96 + 56, (u64)dyn_size);
     t_w64(img, 104 + 56, (u64)dyn_size);
     t_w64(img, 112 + 56, 8);
+    if (d->tls_memsz != 0) {
+        u64 at = 64 + 2 * 56;
+        t_w32(img, (u32)at, 7);                     /* PT_TLS */
+        t_w32(img, (u32)at + 4, 4);                 /* PF_R */
+        t_w64(img, (u32)at + 8, (u64)TF_TLS);
+        t_w64(img, (u32)at + 16, (u64)(TF_BASE + TF_TLS));
+        t_w64(img, (u32)at + 24, (u64)(TF_BASE + TF_TLS));
+        t_w64(img, (u32)at + 32, d->tls_filesz);
+        t_w64(img, (u32)at + 40, d->tls_memsz);
+        t_w64(img, (u32)at + 48, d->tls_align);
+        /* .tdata bytes, so the emitted init-image copy has something to read. */
+        img[TF_TLS] = 0x5a;
+        img[TF_TLS + 1] = 0xa5;
+    }
 
     /* Section-name strings. */
     n_text = shs;

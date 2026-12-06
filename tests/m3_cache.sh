@@ -10,8 +10,8 @@
 #   hit       a second run reads the entry, prints cache=hit, does not lift and
 #             writes byte-identical IR; --dump-ir streams the same bytes;
 #   key       the key is sha256 of the canonical 7.4 text built from each
-#             module's build-id (or its file sha256); a second main program and
-#             a flipped --lift-all each address a distinct entry;
+#             module's build-id (or its file sha256); a second main program, a
+#             flipped --lift-all and --soft-mmu each address a distinct entry;
 #   corrupt   truncated/modified IR, modified key/ir_sha256, a short or missing
 #             manifest, a directory and a symlink are all cache=corrupt and are
 #             re-lifted, never used as-is; the entry is rebuilt after repair;
@@ -128,8 +128,10 @@ key_part() {
     fi
 }
 
-# key_of <main> <lib-or-empty> <lift_all>: the expected sha256 of the
-# canonical 7.4 text, computed independently of x64lang.
+# key_of <main> <lib-or-empty> <lift_all> <soft_mmu>: the expected sha256 of
+# the canonical 7.4 text, computed independently of x64lang. The opt line
+# carries every flag that changes the IR; src/main.c6 cache_prepare() writes
+# "opt=lift_all=<0|1> soft_mmu=<0|1>", so the test spells out both.
 key_of() {
     canon="x64lang-cache-v1
 tool=0.4.0-m3
@@ -140,7 +142,7 @@ main=$(key_part "$1")"
 lib=$(key_part "$2")"
     fi
     canon="$canon
-opt=lift_all=$3"
+opt=lift_all=$3 soft_mmu=$4"
     printf '%s\n' "$canon" | sha256sum | awk '{print $1}'
 }
 
@@ -222,7 +224,7 @@ else
     bad "$CACHE/lift mode is $(stat -c %a "$CACHE/lift" 2>/dev/null), want 700"
 fi
 
-WANT_KEY=$(key_of "$MAIN" "$LIB" 0)
+WANT_KEY=$(key_of "$MAIN" "$LIB" 0 0)
 if [ "$KEY" = "$WANT_KEY" ]; then
     ok "the key matches sha256 of the canonical 7.4 text"
 else
@@ -250,10 +252,11 @@ check_manifest "ir_sha256 $WANT_IR_SHA"
 WANT_IR_SIZE=$(wc -c <"$LL" | tr -d ' ')
 check_manifest "ir_size $WANT_IR_SIZE"
 check_manifest 'lift_all 0'
+check_manifest 'soft_mmu 0'
 check_manifest "$(input_line 0 "$MAIN")"
 check_manifest "$(input_line 1 "$LIB")"
 if [ "$MANIFEST_OK" -eq 1 ]; then
-    ok "the manifest header, key, tool/abi, ir_sha256/ir_size and lift_all match"
+    ok "the manifest header, key, tool/abi, ir_sha256/ir_size, lift_all and soft_mmu match"
 fi
 if [ "$(grep -c '^input ' "$MAN")" -eq 2 ]; then
     ok "the manifest has one input line per module (main + lib)"
@@ -357,7 +360,7 @@ else
 fi
 
 say "a second main program and --lift-all each change the key"
-SUB_KEY=$(key_of "$MAIN_SUB" "$LIB" 0)
+SUB_KEY=$(key_of "$MAIN_SUB" "$LIB" 0 0)
 rm -f "$WORK/out/sub.ll" "$WORK/out/sub.err"
 if lift "$MAIN_SUB" --lib "$LIB" -o "$WORK/out/sub.ll" \
         --cache-dir "$CACHE" --stats 2>"$WORK/out/sub.err" \
@@ -371,7 +374,7 @@ else
     bad "the second main program's cached run failed: $(cat "$WORK/out/sub.err")"
 fi
 
-ALL_KEY=$(key_of "$MAIN" "$LIB" 1)
+ALL_KEY=$(key_of "$MAIN" "$LIB" 1 0)
 rm -f "$WORK/out/all.ll" "$WORK/out/all.err"
 if lift "$MAIN" --lib "$LIB" --lift-all -o "$WORK/out/all.ll" \
         --cache-dir "$CACHE" --stats 2>"$WORK/out/all.err" \
@@ -396,6 +399,45 @@ if [ "$DISTINCT" -eq 3 ]; then
     ok "three distinct keys are stored for three distinct program shapes"
 else
     bad "found $DISTINCT distinct keys, want 3"
+fi
+
+# --soft-mmu changes the IR, so the canonical text's opt line must carry it:
+# a default lift and a --soft-mmu lift of the same inputs may never collide.
+say "--soft-mmu keys a fourth, distinct entry"
+CACHE_S=$WORK/cache-soft
+SOFT_KEY=$(key_of "$MAIN" "$LIB" 0 1)
+rm -rf "$CACHE_S" "$WORK/out/soft.ll" "$WORK/out/soft.err"
+if lift "$MAIN" --lib "$LIB" --soft-mmu -o "$WORK/out/soft.ll" \
+        --cache-dir "$CACHE_S" --stats 2>"$WORK/out/soft.err" \
+        && grep -q ' cache=miss' "$WORK/out/soft.err"; then
+    if [ -f "$CACHE_S/lift/$SOFT_KEY.ll" ]; then
+        ok "--soft-mmu stores its entry under $SOFT_KEY"
+    else
+        bad "--soft-mmu did not create $SOFT_KEY.ll"
+    fi
+    if cmp -s "$WORK/out/soft.ll" "$WORK/baseline.ll"; then
+        bad "--soft-mmu produced the default IR, so its separate key is pointless"
+    else
+        ok "--soft-mmu IR differs from the default lift"
+    fi
+else
+    bad "the --soft-mmu cached run failed: $(cat "$WORK/out/soft.err")"
+fi
+if [ "$SOFT_KEY" != "$WANT_KEY" ] && [ "$SOFT_KEY" != "$ALL_KEY" ]; then
+    ok "--soft-mmu's key differs from the default and from --lift-all"
+else
+    bad "--soft-mmu collides with another program shape"
+fi
+if lift "$MAIN" --lib "$LIB" --soft-mmu -o "$WORK/out/soft2.ll" \
+        --cache-dir "$CACHE_S" --stats 2>"$WORK/out/soft2.err" \
+        && grep -q ' cache=hit' "$WORK/out/soft2.err"; then
+    if cmp -s "$WORK/out/soft2.ll" "$WORK/out/soft.ll"; then
+        ok "--soft-mmu hits its own entry with byte-identical IR"
+    else
+        bad "--soft-mmu's hit returned different IR"
+    fi
+else
+    bad "--soft-mmu did not hit on the next run: $(cat "$WORK/out/soft2.err")"
 fi
 
 # ---------------------------------------------------------------------------

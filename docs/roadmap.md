@@ -110,8 +110,9 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - 自修改代码（SMC）：写已提升的可执行字节 → `x64lang: self-modifying code at
   0x...: write to 0x... width N`，退出 132；**不做运行时重提升**。数据驱动派发
   （改写函数指针/GOT）仍然生效；
-- 不支持：TLS、IFUNC、`DT_RELR`（带重建建议的类型化错误）、`DT_REL`、
-  `TEXTREL`、线程、信号、`fork`/`exec`、guest argv/env。
+- 不支持：TLS、IFUNC、`DT_REL`、`TEXTREL`、线程、信号、`fork`/`exec`、guest
+  argv/env。`DT_RELR` 的 packed bitmap 解码成 `R_X86_64_RELATIVE` 行，只有畸形
+  的表是类型化错误。
 
 验收（`./tests/run.sh` 末行 `PASS: x64lang M2`，172 个 ok / 0 个 FAIL /
 1 个 skip）：
@@ -124,8 +125,8 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
   补丁）；
 - `main_add` 缺 `--lib` → `DT_NEEDED 'libadd.so'` 硬错误且不留 `.ll`；
   `libundef.so` → 含模块名、符号名、`GLOB_DAT`、偏移；重复 SONAME 硬错误；
-  TLS 重定位 → `TLS is not supported in M2`；`DT_RELR` → 类型化错误 + 重建
-  建议；
+  TLS 重定位 → `TLS is not supported in M2`；`DT_RELR` → 提升被接受，`relocs=`
+  等于 readelf 的 RELA 行数加 `.relr.dyn` 槽数，畸形表才是类型化错误；
 - 同一输入两次 `.wasm` 构建字节相同；
 - C6 模块测试 620 test(s)（9 个模块，逐模块 `c6c -test`），0 失败。
 
@@ -184,8 +185,8 @@ FAIL；M2 起末行改为 `PASS: x64lang M2`）：
 - 仍不在门禁内（详见 `TODO.md` 的“剩余 / 限制”）：浏览器 Cache API、
   Node-worker 冷启动预算断言、S-1 文件规模拆分、大端后端与未对齐访存验证。
 - 已知限制与 M2 相同并加上 M3 的取舍：没有解释器/JIT/运行时重提升，SMC 是
-  trap（132）；`dlopen` 闭集；没有 TLS/`STT_GNU_IFUNC` 符号查找/`DT_RELR`/线程/信号/`fork`/
-  `exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
+  trap（132）；`dlopen` 闭集；没有 TLS/`STT_GNU_IFUNC` 符号查找/线程/信号/
+  `fork`/`exec`/guest 信号；`call`/`ret` 平坦；`timeoutMs`/AbortSignal 在主线程是
   协作式的，只在 host import 边界检查；没有真实 libc userland。
 
 ## M4 — ARM64 / RISC-V（已完成）

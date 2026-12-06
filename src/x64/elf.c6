@@ -73,6 +73,10 @@ enum ElfConst {
     PT_LOAD = 1,
     PT_NOTE = 4,
     PT_DYNAMIC = 2,
+    /* PT_TLS: the thread-local storage template (ELF gABI). p_vaddr/p_filesz
+     * locate the .tdata init image inside the module's PT_LOAD, p_memsz is
+     * the whole block (.tdata + .tbss) and p_align its alignment. */
+    PT_TLS = 7,
     SHT_SYMTAB = 2,
     SHT_STRTAB = 3,
     SHT_RELA = 4,
@@ -81,6 +85,9 @@ enum ElfConst {
     SHF_ALLOC = 2,
     SHF_EXEC = 4,
     STT_FUNC = 2,
+    /* R_X86_64_RELATIVE: the value a DT_RELR slot also holds (packed relative
+     * relocations are just these, with the addend stored in the slot). */
+    RELATIVE = 8,
     /* R_X86_64_IRELATIVE: the one relocation a static executable's own
      * startup applies (see parse_static_irelocs below). */
     IRELATIVE = 37,
@@ -207,6 +214,10 @@ struct Segment {
     u64 off;
     u64 filesz;
     u64 memsz;
+    /* p_align. Only PT_TLS consumes it today (the static TLS layout rounds
+     * each module's block up to it), but it is read for every segment so the
+     * field cannot drift from the program header it mirrors. */
+    u64 align;
 };
 
 /* Dynamic-link metadata, parsed from PT_DYNAMIC (docs/m2-design.md 1.2).
@@ -224,6 +235,12 @@ struct Dynamic {
     u64 rela;
     u64 relasz;
     u64 relaent;
+    /* DT_RELR/DT_RELRSZ/DT_RELRENT: the packed relative-relocation table
+     * (ELF gABI). `relrent` is 0 when the tag is absent, exactly like
+     * `relaent`; the reader defaults it to 8 before checking it. */
+    u64 relr;
+    u64 relrsz;
+    u64 relrent;
     u64 jmprel;
     u64 pltrelsz;
     u64 pltrel;
@@ -298,6 +315,18 @@ struct Elf {
      * is no PT_NOTE, no NT_GNU_BUILD_ID, or the note is malformed. */
     u8 build_id_bytes[BUILD_ID_MAX];
     u32 build_id_len;
+    /* PT_TLS: one TLS template per module (ELF gABI). `has_tls` is false for
+     * every image without a PT_TLS segment, and for one whose p_memsz is 0, so
+     * a module that carries no thread-local storage contributes no TLS block.
+     * `tls_vaddr`/`tls_filesz` address the .tdata init image inside the
+     * module's PT_LOAD; the .tbss tail is [tls_vaddr + tls_filesz,
+     * tls_vaddr + tls_memsz) and reads as zero. `tls_align` is p_align
+     * clamped to the psABI page cap. */
+    bool has_tls;
+    u64 tls_vaddr;
+    u64 tls_filesz;
+    u64 tls_memsz;
+    u64 tls_align;
 };
 
 /* ---- bounded reads ------------------------------------------------------- */
@@ -661,6 +690,7 @@ static void!error parse_phdrs(Elf *e)
         s->vaddr = try rd64(e, o + 16);
         s->filesz = try rd64(e, o + 32);
         s->memsz = try rd64(e, o + 40);
+        s->align = try rd64(e, o + 48);
         if (s->memsz < s->filesz)
             return err(PHDR, diag.at_addr("PT_LOAD p_memsz < p_filesz at vaddr", s->vaddr));
         if (s->filesz != 0 && (s->off > e->raw_len || s->filesz > e->raw_len - s->off))
@@ -671,6 +701,24 @@ static void!error parse_phdrs(Elf *e)
                 base = lo;
             if (s->vaddr + s->memsz > end)
                 end = s->vaddr + s->memsz;
+        }
+        if (s->type == PT_TLS && s->memsz != 0) {
+            /* One TLS template per module: the gABI allows a single PT_TLS and
+             * a second one would make "the module's TLS block" ambiguous, so
+             * the first one wins and a later one is ignored. A p_align that is
+             * 0 or not a power of two cannot be honored; nothing in the ABI
+             * allows it, and rounding to 1 keeps the layout well defined
+             * instead of turning a broken file into a lift error. */
+            if (!e->has_tls) {
+                s->align = s->align > 4096 ? 4096 : s->align;
+                e->has_tls = 1;
+                e->tls_vaddr = s->vaddr;
+                e->tls_filesz = s->filesz;
+                e->tls_memsz = s->memsz;
+                e->tls_align = 1;
+                while (e->tls_align * 2 <= s->align)
+                    e->tls_align = e->tls_align * 2;
+            }
         }
     }
     if (end == 0)
@@ -881,6 +929,7 @@ static void!error parse_dynamic(Elf *e)
     };
     bool terminated = 0;
     bool seen_relaent = 0;
+    bool seen_relrent = 0;
     u64 i = 0;
     while (i < n) {
         u64 at = off + i * 16;
@@ -990,9 +1039,14 @@ static void!error parse_dynamic(Elf *e)
                 return err(UNSUPPORTED,
                            diag.at_addr("DT_SYMTAB_SHNDX is not supported", entry));
             case DT_RELRSZ:
+                e->dyn.relrsz = val;
+                break;
             case DT_RELR:
+                e->dyn.relr = val;
+                break;
             case DT_RELRENT:
-                e->dyn.has_relr = 1;
+                e->dyn.relrent = val;
+                seen_relrent = 1;
                 break;
             case DT_GNU_HASH:
                 e->dyn.gnu_hash = val;
@@ -1029,9 +1083,25 @@ static void!error parse_dynamic(Elf *e)
         e->dyn.has_symbolic = 1;
     if (e->dyn.has_rel)
         return err(UNSUPPORTED, diag.plain("DT_REL is not supported (x86-64 uses RELA)"));
-    if (e->dyn.has_relr)
-        return err(RELR, diag.plain("DT_RELR is not supported; "
-                                    "relink with -Wl,-z,nopack-relative-relocs"));
+    /* DT_RELR is a table of packed R_X86_64_RELATIVE slots, so it decodes into
+     * the same flat Reloc array .rela.dyn feeds (parse_relocs). Only its own
+     * shape is checked here, in the same style as DT_RELA above. */
+    if (!seen_relrent && e->dyn.relr != 0)
+        e->dyn.relrent = 8;
+    if (e->dyn.relr != 0 || e->dyn.relrsz != 0) {
+        if (e->dyn.relrent != 8)
+            return err(DYN_TAG, diag.at_addr("DT_RELRENT is not 8", e->dyn.relrent));
+        if (e->dyn.relr == 0)
+            return err(RELOC, diag.plain("DT_RELRSZ without DT_RELR"));
+        if (e->dyn.relrsz == 0)
+            return err(DYN_TAG, diag.plain("DT_RELR without DT_RELRSZ"));
+        if (e->dyn.relrsz % 8 != 0)
+            return err(RELOC, diag.at_addr("DT_RELRSZ is not a multiple of 8", e->dyn.relrsz));
+        vaddr_to_file(e, e->dyn.relr, e->dyn.relrsz) catch ex {
+            return err(RELOC, diag.at_addr("DT_RELR is not covered by a PT_LOAD", e->dyn.relr));
+        };
+        e->dyn.has_relr = 1;
+    }
     if (e->dyn.has_textrel)
         return err(UNSUPPORTED, diag.plain("DT_TEXTREL is not supported "
                                            "(M2 never writes executable pages)"));
@@ -1281,8 +1351,80 @@ static void!error parse_static_irelocs(Elf *e)
     return;
 }
 
+/* One decoded DT_RELR slot becomes a Reloc row. The slot already holds the
+ * addend in the file image -- that is the whole point of the packing -- so the
+ * row is exactly an R_X86_64_RELATIVE entry: x64.link.reloc_value() computes
+ * base + addend for it and no RELR-specific base convention exists. `out == 0`
+ * only counts, so parse_relocs can size the flat table exactly. */
+static void!error relr_emit(Elf *e, Reloc *out, u32 cap, u32 *got, u64 addr)
+{
+    if (*got >= (u32)RELOC_MAX)
+        return err(TOO_MANY,
+                   diag.at_addr("more relocation entries than RELOC_MAX", addr));
+    if (addr < e->image_base || addr - e->image_base >= e->image_size ||
+        e->image_size - (addr - e->image_base) < 8)
+        return err(RELOC,
+                   diag.at_addr("DT_RELR slot is outside the loadable image", addr));
+    u64 at = vaddr_to_file(e, addr, 8) catch ex {
+        return err(RELOC,
+                   diag.at_addr("DT_RELR slot is not covered by a PT_LOAD", addr));
+    };
+    if (out != 0) {
+        if (*got >= cap)
+            return err(TOO_MANY,
+                       diag.at_addr("more relocation entries than RELOC_MAX", addr));
+        out[*got].offset = addr;
+        out[*got].sym = 0;
+        out[*got].type = (u32)RELATIVE;
+        out[*got].addend = (i64)try rd64(e, at);
+        out[*got].plt = 0;
+    }
+    (*got)++;
+    return;
+}
+
+/* Decode a DT_RELR table (ELF gABI packed relative relocations). An address
+ * word (bit 0 clear) names one slot and moves `where` just past it; a bitmap
+ * word (bit 0 set) names the slot at where + 8*(bit-1) for every set bit
+ * 1..63 and moves `where` past the whole 63-slot block. `n` receives the
+ * number of slots decoded; `out == 0` is the counting pass. */
+static void!error relr_decode(Elf *e, Reloc *out, u32 cap, u32 *n)
+{
+    u64 words = e->dyn.relrsz / 8;
+    u64 off = try vaddr_to_file(e, e->dyn.relr, e->dyn.relrsz);
+    u64 where = 0;
+    bool started = 0;
+    u32 got = 0;
+    u64 k = 0;
+    while (k < words) {
+        u64 entry = try rd64(e, off + k * 8);
+        k++;
+        if ((entry & 1) == 0) {
+            where = entry;
+            started = 1;
+            try relr_emit(e, out, cap, &got, where);
+            where += 8;
+            continue;
+        }
+        /* A bitmap with no address word before it has no base address, so the
+         * file is malformed rather than merely odd. */
+        if (!started)
+            return err(RELR, diag.plain("DT_RELR starts with a bitmap word"));
+        u32 bit = 1;
+        while (bit < 64) {
+            if ((entry & ((u64)1 << (u8)bit)) != 0)
+                try relr_emit(e, out, cap, &got, where + 8 * (u64)(bit - 1));
+            bit++;
+        }
+        where += 8 * 63;
+    }
+    *n = got;
+    return;
+}
+
 /* One flat table: .rela.dyn in file order, then .rela.plt (docs/m2-design.md
- * 5.4), with the `plt` flag marking JUMP_SLOT inputs. */
+ * 5.4), with the `plt` flag marking JUMP_SLOT inputs; a DT_RELR table appends
+ * its decoded R_X86_64_RELATIVE rows last. */
 static void!error parse_relocs(Elf *e)
 {
     if (!e->has_dyn) {
@@ -1291,7 +1433,13 @@ static void!error parse_relocs(Elf *e)
     }
     u64 nrela = e->dyn.relasz / 24;
     u64 njmp = e->dyn.pltrelsz / 24;
-    u64 total = nrela + njmp;
+    u64 nrelr = 0;
+    if (e->dyn.has_relr) {
+        u32 counted = 0;
+        try relr_decode(e, 0, 0, &counted);
+        nrelr = (u64)counted;
+    }
+    u64 total = nrela + njmp + nrelr;
     if (total == 0)
         return;
     if (total > (u64)RELOC_MAX)
@@ -1315,6 +1463,10 @@ static void!error parse_relocs(Elf *e)
             try read_reloc(e, off + k * 24, 1, &e->relocs[nrela + k]);
             k++;
         }
+    }
+    if (nrelr != 0) {
+        u32 got = 0;
+        try relr_decode(e, &e->relocs[nrela + njmp], (u32)(total - nrela - njmp), &got);
     }
 }
 
@@ -1436,12 +1588,20 @@ enum FakeOff {
     FK_RELA_OFF = 0x600,
     FK_JMPREL_OFF = 0x700,
     FK_SHSTR_OFF = 0x800,
+    /* DT_RELR table and the three slots its two words name (the file offset
+     * of a slot is vaddr - FK_BASE, so the payload sits at the same offset). */
+    FK_RELR_OFF = 0x1300,
+    FK_RELR_SLOT = 0x1500,
+    FK_RELR_SZ = 16,
     FK_DYN_OFF = 0x1000,
     FK_NOTE_OFF = 0x2000,
+    /* PT_TLS template: 8 bytes of .tdata inside the one PT_LOAD, so the
+     * parser can address it exactly like .dynstr or .rela.dyn. */
+    FK_TLS_OFF = 0x2800,
     FK_SHDR_OFF = 0x5000,
     FK_NSEC = 7,
     FK_SHSTR_SZ = 53,
-    FK_DYN_ENTRIES = 35,
+    FK_DYN_ENTRIES = 38,
     FK_DYNSYM_N = 3,
     FK_RELA_N = 2,
     FK_JMPREL_N = 1,
@@ -1483,7 +1643,10 @@ enum FakeDyn {
     FD_VERDEFNUM = 31,
     FD_BIND_NOW = 32,
     FD_DEBUG = 33,
-    FD_NULL = 34,
+    FD_RELR = 34,
+    FD_RELRSZ = 35,
+    FD_RELRENT = 36,
+    FD_NULL = 37,
 };
 
 /* .dynstr contents: offsets into the string table. */
@@ -1566,7 +1729,30 @@ enum FakeKnob {
      * invariant parse_static_irelocs() enforces (r_sym must stay zero). */
     FK_STATIC_IRELATIVE = 41,
     FK_STATIC_IRELATIVE_SYM = 42,
+    /* DT_RELR shapes. FK_RELR keeps the table but drops DT_RELRSZ, the other
+     * knobs break exactly one part of the tag triple or of the two words. */
+    FK_RELR_BAD_SZ = 43,
+    FK_RELR_NO_TABLE = 44,
+    FK_RELR_BAD_ENT = 45,
+    FK_RELR_UNMAPPED = 46,
+    FK_RELR_BITMAP_FIRST = 47,
+    FK_RELR_SLOT_OUT = 48,
+    FK_RELR_NO_ENT = 49,
+    /* PT_TLS shapes (TLS): one more program header, at FK_TLS_OFF. FK_TLS is
+     * the valid one (.tdata 8 bytes, .tbss 8 more, align 16); FK_TLS_NO_MEMSZ
+     * has an empty template, and FK_TLS_BAD_ALIGN carries a p_align that is
+     * not a power of two. */
+    FK_TLS = 50,
+    FK_TLS_NO_MEMSZ = 51,
+    FK_TLS_BAD_ALIGN = 52,
 };
+
+/* The PT_TLS knobs do not add a PT_NOTE, so the note builder must not run for
+ * them even though their numbers are above FK_NOTE_OK. */
+static bool fake_is_tls(int knob)
+{
+    return knob == FK_TLS || knob == FK_TLS_NO_MEMSZ || knob == FK_TLS_BAD_ALIGN;
+}
 
 /* Everything that behaves like a static M1 image: no PT_DYNAMIC segment and
  * no dynamic tags. The two IRELATIVE knobs start from the same shape so the
@@ -1623,6 +1809,23 @@ static void fake_phdr(u8 *b, u64 idx, u64 type, u64 flags, u64 off, u64 vaddr, u
     fake64(b, o + 48, 0x1000);      /* p_align */
 }
 
+/* PT_TLS is the one program header whose three size/alignment fields are not
+ * all the same number, so it gets its own writer: p_filesz is the .tdata init
+ * image, p_memsz the whole block and p_align the block alignment. */
+static void fake_phdr_tls(u8 *b, u64 idx, u64 off, u64 vaddr, u64 filesz,
+                          u64 memsz, u64 align)
+{
+    u64 o = FK_PH_OFF + idx * 56;
+    fake32(b, o, PT_TLS);
+    fake32(b, o + 4, 4);            /* PF_R */
+    fake64(b, o + 8, off);
+    fake64(b, o + 16, vaddr);
+    fake64(b, o + 24, vaddr);
+    fake64(b, o + 32, filesz);
+    fake64(b, o + 40, memsz);
+    fake64(b, o + 48, align);
+}
+
 static void fake_shdr(u8 *b, u64 idx, u64 name, u64 type, u64 flags, u64 addr, u64 off,
                       u64 size, u64 link, u64 entsize)
 {
@@ -1648,6 +1851,24 @@ static void fake_dyn(u8 *b, u64 idx, u64 tag, u64 val)
 {
     fake64(b, FK_DYN_OFF + idx * 16, tag);
     fake64(b, FK_DYN_OFF + idx * 16 + 8, val);
+}
+
+/* The packed relative-relocation table: one address word naming FK_RELR_SLOT,
+ * then one bitmap word whose bits 1 and 2 name the next two slots. Each slot
+ * carries its addend in the image, exactly as a real DT_RELR does, so the
+ * decoder's bit-1/bit-2 arithmetic is what the fixture exercises. */
+static void fake_relr(u8 *b, int knob)
+{
+    u64 addr = FK_BASE + FK_RELR_SLOT;
+    if (knob == FK_RELR_BITMAP_FIRST)
+        addr = 1;                           /* a bitmap with no address word */
+    if (knob == FK_RELR_SLOT_OUT)
+        addr = FK_BASE + FK_SIZE;
+    fake64(b, FK_RELR_OFF, addr);
+    fake64(b, FK_RELR_OFF + 8, 0x7);        /* tag bit | slot 0 | slot 1 */
+    fake64(b, FK_RELR_SLOT, 0x1111);
+    fake64(b, FK_RELR_SLOT + 8, 0x2222);
+    fake64(b, FK_RELR_SLOT + 16, 0x3333);
 }
 
 /* Bytes of PT_NOTE payload for each synthetic shape. The bytes always exist in
@@ -1729,7 +1950,7 @@ static void fake_build(u8 *b, int knob)
     fake16(b, 54, 56);
     if (fake_is_static(knob))
         fake16(b, 56, 1);
-    else if (knob >= FK_NOTE_OK)
+    else if (fake_is_tls(knob) || knob >= FK_NOTE_OK)
         fake16(b, 56, 3);
     else
         fake16(b, 56, 2);
@@ -1742,9 +1963,14 @@ static void fake_build(u8 *b, int knob)
     if (!fake_is_static(knob))
         fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
                   FK_DYN_ENTRIES * 16);
-    if (knob >= FK_NOTE_OK && !fake_is_static(knob))
+    if (knob >= FK_NOTE_OK && !fake_is_static(knob) && !fake_is_tls(knob))
         fake_phdr(b, 2, PT_NOTE, 4, FK_NOTE_OFF, FK_BASE + FK_NOTE_OFF,
                   fake_note_size(knob));
+    if (fake_is_tls(knob))
+        fake_phdr_tls(b, 2, FK_TLS_OFF, FK_BASE + FK_TLS_OFF,
+                      knob == FK_TLS_NO_MEMSZ ? 0 : 8,
+                      knob == FK_TLS_NO_MEMSZ ? 0 : 16,
+                      knob == FK_TLS_BAD_ALIGN ? 24 : 16);
     /* .text: one `ret`, enough for text_section(). */
     b[FK_TEXT_OFF] = 0xc3;
     /* .dynstr */
@@ -1768,6 +1994,8 @@ static void fake_build(u8 *b, int knob)
               (i64)(FK_BASE + FK_TEXT_OFF));
     fake_rela(b, FK_RELA_OFF + 24, FK_BASE + 0x1408, 1, FR_GLOB_DAT, 0);
     fake_rela(b, FK_JMPREL_OFF, FK_BASE + 0x1410, 2, FR_JUMP_SLOT, 0);
+    /* .relr.dyn and the slots it names. */
+    fake_relr(b, knob);
     /* .shstrtab */
     fake_str(b, FK_SHSTR_OFF + SS_TEXT, ".text");
     fake_str(b, FK_SHSTR_OFF + SS_DYNSYM, ".dynsym");
@@ -1833,6 +2061,11 @@ static void fake_build(u8 *b, int knob)
     fake_dyn(b, FD_VERDEFNUM, DT_VERDEFNUM, 1);
     fake_dyn(b, FD_BIND_NOW, DT_BIND_NOW, 0);
     fake_dyn(b, FD_DEBUG, DT_DEBUG, 0);
+    /* Every well-formed image below carries the packed relative table; the
+     * RELR knobs rewrite exactly one of these three tags. */
+    fake_dyn(b, FD_RELR, DT_RELR, FK_BASE + FK_RELR_OFF);
+    fake_dyn(b, FD_RELRSZ, DT_RELRSZ, FK_RELR_SZ);
+    fake_dyn(b, FD_RELRENT, DT_RELRENT, 8);
     fake_dyn(b, FD_NULL, DT_NULL, 0);
     switch (knob) {
     case FK_BAD_FILESZ:
@@ -1902,7 +2135,24 @@ static void fake_build(u8 *b, int knob)
         fake_dyn(b, FD_DEBUG, DT_REL, 0);
         break;
     case FK_RELR:
-        fake_dyn(b, FD_DEBUG, DT_RELR, FK_BASE + 0x1a00);
+        /* DT_RELR with no DT_RELRSZ: the size tag is what bounds the table. */
+        fake_dyn(b, FD_RELRSZ, DT_DEBUG, 0);
+        break;
+    case FK_RELR_BAD_SZ:
+        fake_dyn(b, FD_RELRSZ, DT_RELRSZ, 12);
+        break;
+    case FK_RELR_NO_TABLE:
+        fake_dyn(b, FD_RELR, DT_DEBUG, 0);
+        break;
+    case FK_RELR_BAD_ENT:
+        fake_dyn(b, FD_RELRENT, DT_RELRENT, 16);
+        break;
+    case FK_RELR_UNMAPPED:
+        fake_dyn(b, FD_RELR, DT_RELR, FK_BASE + FK_SIZE - 8);
+        break;
+    case FK_RELR_NO_ENT:
+        /* A missing DT_RELRENT defaults to 8, like DT_RELAENT defaults to 24. */
+        fake_dyn(b, FD_RELRENT, DT_DEBUG, 0);
         break;
     case FK_TEXTREL:
         fake_dyn(b, FD_DEBUG, DT_TEXTREL, 0);
@@ -1929,6 +2179,11 @@ static void fake_build(u8 *b, int knob)
         fake_dyn(b, FD_RELA, DT_DEBUG, 0);
         fake_dyn(b, FD_RELASZ, DT_DEBUG, 0);
         fake_dyn(b, FD_RELAENT, DT_DEBUG, 0);
+        /* A PIE whose only relative relocations live in .rela.plt has no
+         * packed table either. */
+        fake_dyn(b, FD_RELR, DT_DEBUG, 0);
+        fake_dyn(b, FD_RELRSZ, DT_DEBUG, 0);
+        fake_dyn(b, FD_RELRENT, DT_DEBUG, 0);
         break;
     case FK_JMPREL_BAD_RELAENT:
         fake_dyn(b, FD_RELA, DT_DEBUG, 0);
@@ -1938,7 +2193,7 @@ static void fake_build(u8 *b, int knob)
     default:
         break;
     }
-    if (knob >= FK_NOTE_OK)
+    if (knob >= FK_NOTE_OK && !fake_is_tls(knob))
         fake_notes(b, knob);
 }
 
@@ -2164,8 +2419,10 @@ test "合成 ET_DYN 解析动态段、dynsym、dynstr 与重定位表" {
         return err(16, "DT_RELACOUNT/DT_RELCOUNT");
     if (d->hash != FK_BASE + 0x1900 || d->gnu_hash != FK_BASE + 0x1908)
         return err(17, "DT_HASH/DT_GNU_HASH");
-    if (d->has_rel || d->has_relr || d->has_textrel || d->has_symbolic)
-        return err(18, "a conforming DSO must not set the reject flags");
+    if (d->has_rel || !d->has_relr || d->has_textrel || d->has_symbolic ||
+        d->relr != FK_BASE + FK_RELR_OFF || d->relrsz != FK_RELR_SZ ||
+        d->relrent != 8)
+        return err(18, "a conforming DSO sets only DT_RELR, with its three tags");
     if (x64.elf.ndynsym(&e) != 3)
         return err(19, "the null symbol and the SHN_UNDEF entry are both kept");
     Symbol *nullsym = x64.elf.dynsym_at(&e, 0);
@@ -2184,8 +2441,8 @@ test "合成 ET_DYN 解析动态段、dynsym、dynstr 与重定位表" {
         return err(24, "SHN_UNDEF entries keep their index and value");
     if (x64.elf.dynsym_at(&e, 3) != 0)
         return err(25, "dynsym_at past the table must return 0");
-    if (x64.elf.nreloc(&e) != 3)
-        return err(26, "two .rela.dyn entries plus one .rela.plt entry");
+    if (x64.elf.nreloc(&e) != 6)
+        return err(26, "two .rela.dyn entries, one .rela.plt entry and three RELR slots");
     Reloc *r = x64.elf.reloc_table(&e);
     if (r == 0)
         return err(27, "reloc_table() must point at the flat array");
@@ -2199,6 +2456,17 @@ test "合成 ET_DYN 解析动态段、dynsym、dynstr 与重定位表" {
     if (r[2].offset != FK_BASE + 0x1410 || r[2].sym != 2 ||
         r[2].type != (u32)FR_JUMP_SLOT || r[2].addend != 0 || !r[2].plt)
         return err(30, "the R_X86_64_JUMP_SLOT entry keeps its plt flag");
+    /* The address word names one slot, the bitmap word's bits 1 and 2 name the
+     * next two, and each carries its addend from the image. */
+    if (r[3].offset != FK_BASE + FK_RELR_SLOT || r[3].sym != 0 ||
+        r[3].type != (u32)FR_RELATIVE || r[3].addend != 0x1111 || r[3].plt)
+        return err(38, "the DT_RELR address-word slot");
+    if (r[4].offset != FK_BASE + FK_RELR_SLOT + 8 || r[4].sym != 0 ||
+        r[4].type != (u32)FR_RELATIVE || r[4].addend != 0x2222 || r[4].plt)
+        return err(39, "the DT_RELR bitmap bit 1 slot");
+    if (r[5].offset != FK_BASE + FK_RELR_SLOT + 16 || r[5].sym != 0 ||
+        r[5].type != (u32)FR_RELATIVE || r[5].addend != 0x3333 || r[5].plt)
+        return err(40, "the DT_RELR bitmap bit 2 slot");
     u8[:] ds = x64.elf.dynstr_bytes(&e);
     if (ds.len != (u64)DS_SIZE || ds.data == 0 || ds[0] != 0 || ds[1] != 'l')
         return err(31, "dynstr_bytes must expose the bounded .dynstr view");
@@ -2394,8 +2662,26 @@ test "坏动态元数据逐条给出带地址的错误码" {
     if (got != (int)x64.elf.UNSUPPORTED)
         return err(20, "DT_REL must be rejected as unsupported");
     got = fake_parse_code(FK_RELR);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(21, "DT_RELR without DT_RELRSZ must be DYN_TAG");
+    got = fake_parse_code(FK_RELR_BAD_SZ);
+    if (got != (int)x64.elf.RELOC)
+        return err(29, "DT_RELRSZ % 8 must be RELOC");
+    got = fake_parse_code(FK_RELR_NO_TABLE);
+    if (got != (int)x64.elf.RELOC)
+        return err(30, "DT_RELRSZ without DT_RELR must be RELOC");
+    got = fake_parse_code(FK_RELR_BAD_ENT);
+    if (got != (int)x64.elf.DYN_TAG)
+        return err(31, "DT_RELRENT != 8 must be DYN_TAG");
+    got = fake_parse_code(FK_RELR_UNMAPPED);
+    if (got != (int)x64.elf.RELOC)
+        return err(32, "a DT_RELR table outside PT_LOAD must be RELOC");
+    got = fake_parse_code(FK_RELR_BITMAP_FIRST);
     if (got != (int)x64.elf.RELR)
-        return err(21, "DT_RELR must be rejected with a RELR error");
+        return err(33, "a DT_RELR bitmap before any address word must be RELR");
+    got = fake_parse_code(FK_RELR_SLOT_OUT);
+    if (got != (int)x64.elf.RELOC)
+        return err(34, "a DT_RELR slot outside the loadable image must be RELOC");
     got = fake_parse_code(FK_TEXTREL);
     if (got != (int)x64.elf.UNSUPPORTED)
         return err(22, "DT_TEXTREL must be rejected as unsupported");
@@ -2419,6 +2705,39 @@ test "坏动态元数据逐条给出带地址的错误码" {
     got = fake_parse_code(FK_JMPREL_BAD_RELAENT);
     if (got != (int)x64.elf.DYN_TAG)
         return err(28, "a present DT_RELAENT != 24 must stay DYN_TAG");
+    return 0;
+}
+
+test "DT_RELR 解码：地址字加位图字展开成 R_X86_64_RELATIVE 行" {
+    /* FK_RELR_NO_ENT has the address word and bitmap word but no DT_RELRENT,
+     * so the default entry size is part of what this test proves. */
+    Elf e = {0};
+    if (fake_parse_image(&e, FK_RELR_NO_ENT) != 0)
+        return err(1, "the DT_RELR image must parse");
+    Dynamic *d = dynamic(&e);
+    if (d == 0 || !d->has_relr || d->relrent != 8)
+        return err(2, "a missing DT_RELRENT defaults to 8");
+    if (nreloc(&e) != 6)
+        return err(3, "three RELA entries plus the three decoded RELR slots");
+    Reloc *r = reloc_table(&e);
+    if (r == 0)
+        return err(4, "reloc_table() must point at the flat array");
+    u64 want_addr[3] = {FK_BASE + FK_RELR_SLOT, FK_BASE + FK_RELR_SLOT + 8,
+                        FK_BASE + FK_RELR_SLOT + 16};
+    i64 want_addend[3] = {0x1111, 0x2222, 0x3333};
+    u32 i = 0;
+    while (i < 3) {
+        Reloc *row = &r[3 + i];
+        if (row->offset != want_addr[i] || row->sym != 0 ||
+            row->type != (u32)FR_RELATIVE || row->addend != want_addend[i] ||
+            row->plt)
+            return err(5, "the decoded RELR row must look like R_X86_64_RELATIVE");
+        i++;
+    }
+    /* The row's type is what x64.link.reloc_value() dispatches on, so a
+     * decoded DT_RELR slot computes base + addend exactly like a RELA
+     * R_X86_64_RELATIVE row; no separate base convention exists. */
+    release(&e);
     return 0;
 }
 
@@ -2503,4 +2822,58 @@ test "PT_NOTE 的截断与 4 字节填充缺失不会致命" {
         return err(4, "a padded 5-byte descriptor must be accepted");
     if (id[0] != 0x11 || id[4] != 0x11)
         return err(5, "padded descriptor bytes");
+}
+
+/* PT_TLS: the reader records the template the linker's static layout needs
+ * (offset, init-image length, whole-block length, alignment) and nothing else.
+ * An image without a PT_TLS segment keeps has_tls == 0, so every M1/M2 caller
+ * and every existing artifact stays byte-identical. */
+test "PT_TLS 读出模板地址、初始化长度、块长度与对齐" {
+    Elf e = {0};
+    if (fake_parse_image(&e, FK_TLS) != 0)
+        return err(1, "the PT_TLS image must parse");
+    if (!e.has_tls)
+        return err(2, "PT_TLS must set has_tls");
+    if (e.tls_vaddr != FK_BASE + FK_TLS_OFF)
+        return err(3, "tls_vaddr mirrors p_vaddr");
+    if (e.tls_filesz != 8)
+        return err(4, "tls_filesz mirrors p_filesz (.tdata)");
+    if (e.tls_memsz != 16)
+        return err(5, "tls_memsz mirrors p_memsz (.tdata + .tbss)");
+    if (e.tls_align != 16)
+        return err(6, "tls_align mirrors p_align");
+    /* The .tdata init image is addressable through the module's PT_LOAD, which
+     * is what the emitted TLS copy reads after @x64_load_image. */
+    int code = -1;
+    u64 off = fake_map(&e, e.tls_vaddr, e.tls_filesz, &code);
+    if (code != 0 || off != FK_TLS_OFF)
+        return err(7, "the init image must map to its file offset");
+    release(&e);
+    /* An empty template is not a TLS block: the layout would only waste a
+     * slot, so the reader reports it as absent. */
+    Elf z = {0};
+    if (fake_parse_image(&z, FK_TLS_NO_MEMSZ) != 0)
+        return err(8, "an empty PT_TLS must still parse");
+    if (z.has_tls)
+        return err(9, "p_memsz == 0 means no TLS block");
+    if (z.tls_memsz != 0 || z.tls_filesz != 0)
+        return err(10, "an empty PT_TLS records no size");
+    release(&z);
+}
+
+test "PT_TLS 的非 2 的幂 p_align 取不超过它的最大 2 的幂" {
+    Elf e = {0};
+    if (fake_parse_image(&e, FK_TLS_BAD_ALIGN) != 0)
+        return err(1, "a non-power-of-two p_align must not be fatal");
+    if (e.tls_align != 16)
+        return err(2, "p_align 24 rounds down to the 16 it still guarantees");
+    release(&e);
+    /* An image with no PT_TLS reports zero, so no caller can mistake the
+     * synthetic tests' default shape for a module with a TLS block. */
+    Elf n = {0};
+    if (fake_parse_image(&n, FK_VALID) != 0)
+        return err(3, "the dynamic fixture must parse");
+    if (n.has_tls || n.tls_memsz != 0)
+        return err(4, "no PT_TLS means has_tls == 0");
+    release(&n);
 }

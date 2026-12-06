@@ -333,6 +333,14 @@ static void!error lf_emit_start(Prog *p)
         try x64.machine.line(l, "  unreachable");
         try x64.machine.line(l, "mmu_boot_done:");
     }
+    /* The TLS window is mapped (soft-MMU) and its init images are in place
+     * before any relocation is applied or any guest store goes through
+     * @x64_addr, and the main context's %fs points at the thread pointer before
+     * the first guest instruction runs. */
+    if (lf_tls_mode) {
+        try x64.machine.line(l, "  call void @x64_load_tls()");
+        try x64.machine.line(l, "  call void @x64_tls_setup(ptr %st)");
+    }
     try x64.machine.line(l, "  call void @x64_apply_relocs()");
     /* IFUNC slots are filled from the guest resolvers right after the data
      * relocations, because a resolver may read relocated data and nothing may
@@ -615,6 +623,11 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
         return err(x64.machine.MODULE, diag.plain("more modules than MODULE_MAX"));
     if (main_path == 0)
         main_path = "<program>";
+    /* The static TLS layout must exist before anything looks at a TLS symbol:
+     * the pre-scan below, the row collection and @x64_load_tls all read it.
+     * link_assign_tls() is a no-op for a program with no PT_TLS. */
+    try x64.link.link_assign_tls(lk);
+    lf_tls_mode = lk->tls_any;
     try lf_reject_unsupported_relocs(lk);
     u32 insn_cap = 0;
     try lf_insn_cap(lk, &insn_cap);
@@ -669,6 +682,7 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_emit_check_range(p);
     try lf_emit_store_addr(p);
     try lf_emit_load_image(p);
+    try lf_emit_load_tls(p);
     try lf_emit_apply_relocs(p);
     try lf_emit_apply_ifuncs(p);
     try lf_emit_dispatcher(p);

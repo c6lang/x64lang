@@ -4,7 +4,7 @@
 > 上位文档：`docs/roadmap.md`（M2 范围与验收）、`docs/m1-design.md`（M1 契约）、
 > `docs/semantics.md`（逐条语义）、`docs/coding-style.md`（强制规范）。
 > 执行清单进 `TODO.md` 的 M2 段；本文只覆盖 M2，M3 的运行时服务、解释器回退、
-> TLS、真实 `ld.so` 行为都不在范围内。
+> 真实 `ld.so` 行为都不在范围内；TLS 的通用动态部分也不在范围内，静态子集见 §13。
 
 阅读顺序（给实施者）：§0 定边界 → §3 定地址布局 → §4/§5 定解析与重定位 →
 §6 定控制流 → §10 直接按任务卡开工；§11/§12 是验收与风险。
@@ -58,9 +58,10 @@
 ### 0.4 明确不做（写进 `docs/semantics.md` 的覆盖表）
 
 - 运行时提升任意新 `.so`；卸载后重新加载；JIT；解释执行回退；增量重提升。
-- TLS（`%fs`、`R_X86_64_TLSGD/TLSIE/TPOFF*`、`TLSDESC`）、线程、信号、`fork`。
-- IFUNC（`STT_GNU_IFUNC`、`R_X86_64_IRELATIVE`）、版本化符号选择、`DT_RELR`、
-  `DT_REL`、`DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`、`DT_SYMBOLIC`。
+- TLS 的通用动态部分（`R_X86_64_TLSGD/TLSLD`、`TLSDESC`、`__tls_get_addr`、
+  每线程 DTV）、线程、信号、`fork`；静态 TLS 在 §13 的范围内。
+- IFUNC（`STT_GNU_IFUNC`、`R_X86_64_IRELATIVE`）、版本化符号选择、`DT_REL`、
+  `DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`、`DT_SYMBOLIC`。
 - `PT_GNU_RELRO` 的页保护（GOT 仍是普通可写客户机内存）、`mprotect`。
 - 真实 libc：M2 的“程序”是自包含二进制 + 本文夹具；`libc.so.6` 出现在
   `DT_NEEDED` 时会在符号解析处报缺失符号，不假装能跑。
@@ -137,7 +138,7 @@ struct Dynamic {
     u64 relacount, relcount;
     u64 hash, gnu_hash;             /* 只记录，M2 不用（§4.5） */
     bool has_rel;                   /* DT_REL：拒绝 */
-    bool has_relr;                  /* DT_RELR：拒绝并给重建建议 */
+    bool has_relr;                  /* DT_RELR：解码成 RELATIVE 行（§1.5） */
     bool has_textrel;               /* DT_TEXTREL / DF_TEXTREL：拒绝 */
     bool has_symbolic;              /* DT_SYMBOLIC / DF_SYMBOLIC：拒绝 */
 };
@@ -218,7 +219,7 @@ u64!error vaddr_to_file(Elf *e, u64 vaddr, u64 size);
 | `DT_FINI_ARRAY`/`DT_FINI_ARRAYSZ` | 26/28 | §7 |
 | `DT_FLAGS` | 30 | 只看 `DF_TEXTREL`/`DF_SYMBOLIC` |
 | `DT_PREINIT_ARRAY`/`SZ` | 32/33 | 拒绝（只对主程序合法，M2 不需要） |
-| `DT_RELRSZ`/`DT_RELR` | 35/36 | 拒绝并给重建命令（§1.5） |
+| `DT_RELRSZ`/`DT_RELR`/`DT_RELRENT` | 35/36/37 | 解码成 `R_X86_64_RELATIVE` 行（§1.5） |
 | `DT_GNU_HASH` | `0x6ffffef5` | 记录，不用（§4.5） |
 | `DT_SYMTAB_SHNDX` | 34 | 拒绝（需要辅助节表） |
 | `DT_FLAGS_1` | `0x6ffffffb` | 记录；`DF_1_NOW` 接受，其余忽略 |
@@ -227,10 +228,15 @@ u64!error vaddr_to_file(Elf *e, u64 vaddr, u64 size);
 
 ### 1.5 明确不支持，以及要给的错误文本
 
-- **`DT_RELR`**（新版 binutils 默认 `-z pack-relative-relocs`）：
-  `libadd.so: DT_RELR is not supported; relink with -Wl,-z,nopack-relative-relocs`。
-  夹具构建命令因此固定带 `-Wl,-z,nopack-relative-relocs`，测试工具链不支持该
-  选项时跳过对应负向腿（§11.4）。
+- **`DT_RELR`**（新版 binutils 默认 `-z pack-relative-relocs`）：**支持**。地址字
+  （bit 0 清）给一个槽并把游标移到它之后，bitmap 字（bit 0 置）给
+  `where + 8*(bit-1)` 的每个置位槽并把游标移过 63 槽块；每个槽在文件映像里已经
+  存着 `base + addend`，所以直接成为一条 `R_X86_64_RELATIVE` 行，追加在
+  `.rela.dyn`/`.rela.plt` 之后，并计入 `--stats relocs=`。只有**畸形的表**是
+  硬错误：`DT_RELRENT` 不是 8、`DT_RELRSZ` 不是 8 的倍数、`DT_RELR` 与
+  `DT_RELRSZ` 只出现一个、表不被 `PT_LOAD` 覆盖、bitmap 先于任何地址字
+  （`DT_RELR starts with a bitmap word`）、槽落在装载映像之外
+  （`DT_RELR slot is outside the loadable image`）。
 - **`DT_REL`**：x86-64 Linux 用 RELA；REL 直接拒绝。
 - **`DT_TEXTREL`/`DF_TEXTREL`**：M2 不写可执行页（§9），文本重定位没有落点。
 - **`DT_SYMBOLIC`/`DF_SYMBOLIC`**：会改变符号查找序，M2 不实现“自优先”作用域，
@@ -239,8 +245,9 @@ u64!error vaddr_to_file(Elf *e, u64 vaddr, u64 size);
   同名不同版本的符号在 M2 里等价；夹具不使用版本化依赖。
 - **IFUNC**：`STT_GNU_IFUNC` 与 `R_X86_64_IRELATIVE` 在 `x64.link` 处硬错误
   （带符号名与地址）。
-- **TLS**：`R_X86_64_TLSGD/TLSLD/DTPMOD64/DTPOFF*/TPOFF*/TLSDESC` 一律
-  `unsupported relocation <NAME> at 0x… (TLS is not supported in M2)`。
+- **TLS**：静态 TLS 由 §13 在提升期一次排布；`TPOFF64`/`GOTTPOFF`/`DTPMOD64`/
+  `DTPOFF64` 解析出值，`TLSGD`/`TLSLD`/`DTPOFF32`/`TPOFF32`/`TLSDESC` 家族仍
+  `unsupported relocation <NAME> at 0x… (…)` 硬错误。
 - **`PT_GNU_RELRO`**：只记录，不做页保护；GOT 在运行期仍可写（这也是 §9.4 的
   动态派发能工作的原因之一）。
 - **`.gnu.hash`/`.hash`**：M2 **不用**。我们在提升期拥有全部符号表，`dlsym`
@@ -635,7 +642,11 @@ M2 不把这种表项当数据写进代码页（§9 的写检查也不允许运�
 | `R_X86_64_32S` | `S + A` | 4 | `i32` 符号范围检查 |
 | `R_X86_64_PC64` | `S + A - P` | 8 | 少见，照写 |
 | `R_X86_64_GOTPCREL` 及 `*X` 变体 | 编码值 | 4 | 只校验：解码出的地址在本模块映像内且有对应动态重定位；不写内存 |
-| 其它（TLS、IFUNC、SIZE、`GOTOFF`…） | — | — | 硬错误（带类型名 + 地址） |
+| `R_X86_64_TPOFF64` | `S_tls + A - TP` | 8 | 32 位符号范围检查；值必为负（§13） |
+| `R_X86_64_GOTTPOFF` | `S_tls + A - TP` | 8 | 数据槽填写与 TPOFF64 相同；落在可执行段则硬错误 |
+| `R_X86_64_DTPMOD64` | 定义模块的 1 基 TLS id | 8 | 模块没有 TLS 块则 `RELOC` |
+| `R_X86_64_DTPOFF64` | `st_value + A` | 8 | 块内偏移，模板基址相消（§13） |
+| 其它（`TLSGD`/`TLSLD`/`*32`/`TLSDESC`/IFUNC/SIZE/`GOTOFF`…） | — | — | 硬错误（带类型名 + 地址） |
 
 范围检查失败的错误：
 
@@ -778,10 +789,13 @@ x64lang: build/fixtures/m2/main_add: libundef.so: relocation at 0x0000000000003f
   测试命令是 `x64lang main_add --lib libundef.so -o ...`：`libundef.so` 只是预载
   模块、从未 `dlopen`，但**预载模块的重定位同样在提升期解析**，所以照样报错。
   这条腿同时钉住“不会因为没 `dlopen` 就把错误推迟到运行期”这个契约。
-- `libtls.c` → `__thread` 变量（若工具链不生成 TLS 重定位则跳过该腿），
-  用来触发“不支持的重定位类型”错误。
-- `libpacked.c` → 不带 `-z nopack-relative-relocs` 生成 `DT_RELR`（工具链不支持
-  该特性时跳过），触发 `DT_RELR` 错误。
+- `libtls.c` + `main_tls.c` → `__thread long tls_var = 7` 与它的读写方
+  （`-ftls-model=initial-exec`，工具链不生成 `TPOFF64` 时跳过该腿）。这是 §13
+  静态 TLS 的正向验收：`7` 来自 `.tdata` 的初始映像，`9` 是写到块里的值。
+- `libpacked.c` → 不带 `-z nopack-relative-relocs` 构建；工具链默认打包时直接
+  得到 `DT_RELR`，否则测试用 `-Wl,-z,pack-relative-relocs` 显式重建一份
+  `libpacked-relr.so`（工具链不支持该特性时跳过）。`main_packed.c` 的
+  `DT_NEEDED` 指向它，正例断言解码后的 `relocs=`，畸形副本断言 §1.5 的错误。
 
 ## 6. GOT/PLT 与间接控制流
 
@@ -1492,8 +1506,9 @@ readelf -d "$M2FIX/libadd.so" | grep -q SONAME
 | --- | --- | --- |
 | L11 | 提升 `main_add` 但不给 `--lib` | 非 0 退出；stderr 含 `DT_NEEDED 'libadd.so'`；不留 `.ll` |
 | L12 | `main_add --lib libundef.so` | stderr 含模块名、符号名、`GLOB_DAT`、偏移 |
-| L12b | `libtls.so`（若生成 TLS 重定位） | stderr 含 `TLS is not supported in M2`；否则 `skip:` |
-| L12c | `libpacked.so`（若生成 `DT_RELR`） | stderr 含 `DT_RELR` 与重建建议；否则 `skip:` |
+| L12b | `main_tls --lib libtls.so` | 三条腿都是退出 0 且空 stdout（`7` → 写 `9` → 读回 `9`）；`.ll` 含一块 TLS、
+`@x64_load_tls`、`@x64_tls_setup`，`TPOFF64` 槽为负数；否则 `skip:` |
+| L12c | `libpacked-relr.so` + `main_packed`（若生成 `DT_RELR`） | 提升被接受并写出 IR；`relocs=` 等于 readelf 的 RELA 行数加 `.relr.dyn` 槽数；畸形副本（bitmap 先于地址字、槽越出映像）被拒绝；否则 `skip:` |
 | L12d | 两个 `--lib` 声明同一 SONAME（`cp` 一份） | stderr 含 `two inputs claim SONAME` |
 
 `skip:` 只在工具链确实无法生成该特性时打印，且不影响 `PASS`——这与
@@ -1550,8 +1565,9 @@ PASS: x64lang M2
 
 ### 12.3 ELF 生态现实
 
-- **现代工具链默认 `DT_RELR`**：夹具固定 `-z nopack-relative-relocs`，错误消息
-  给出重建命令；M2 不实现打包相对重定位。
+- **现代工具链默认 `DT_RELR`**：M2 解码 packed bitmap（§1.5），把每个槽当作
+  `R_X86_64_RELATIVE`；夹具仍固定 `-z nopack-relative-relocs` 以保持 M2 其他腿的
+  `.rela.dyn` 形状可预期，L12c 单独构建打包版本。
 - **`-fno-plt` 的 GOTPCREL 家族**：M2 只做“编码值一致性校验”，不重写；如果某个
   链接器把它留成需要改写的动态重定位，报 `unsupported relocation` 而不是猜。
 - **PLT stub 地址作为数据**（`lea foo@plt`）：M2 不支持（§6.2），GLOB_DAT 槽里
@@ -1608,7 +1624,7 @@ PASS: x64lang M2
 | 18 | `DYNSYM` | `.dynsym` 形状错 | `dynsym size is not a multiple of 24` |
 | 19 | `RELOC` | 重定位表越界/不整除 | `relocation entry past end of file` |
 | 20 | `RELOC_TYPE` | 类型不支持 | `unsupported relocation R_X86_64_TLSDESC at 0x…` |
-| 21 | `RELR` | 存在 `DT_RELR` | `DT_RELR is not supported; rebuild with -z nopack-relative-relocs` |
+| 21 | `RELR` | `DT_RELR` 表畸形 | `DT_RELR starts with a bitmap word` / `DT_RELR slot is outside the loadable image at 0x…` |
 | 22 | `NEEDED` | `DT_NEEDED` 过多/命名坏 | `more DT_NEEDED entries than NEEDED_MAX` |
 
 `x64.machine`（从 `BAD_SYM = 12` 之后追加）：
@@ -1642,7 +1658,8 @@ more than 16 modules (MODULE_MAX)
 module 'libadd.so' at 0x0000000001100000 overlaps module 'main_add' at 0x…
 libundef.so: relocation at 0x… (R_X86_64_GLOB_DAT) needs symbol 'undefined_here',
   which no module defines
-libadd.so: unsupported relocation R_X86_64_TLSGD at 0x… (TLS is not supported in M2)
+libadd.so: unsupported relocation R_X86_64_TLSGD at 0x… (general-dynamic TLS needs
+  __tls_get_addr, which M2 does not provide)
 libadd.so: symbol 'foo' is STT_GNU_IFUNC; IFUNC is not supported in M2
 main_add: init_array entry 0x… is not a lifted function
 main_add: COPY relocation for 'x' has st_size 0
@@ -1663,6 +1680,8 @@ main_add: COPY relocation for 'x' has st_size 0
 | `RT_RANDOM_OFF` | `0x2100` | M3：`AT_RANDOM` 的 16 个字节（确定性，非密码学随机） |
 | `HEAP_BASE`/`HEAP_SIZE` | `0x04000000` / 4 MiB | 沿用 |
 | `MMAP_BASE`/`MMAP_SIZE` | `0x05000000` / 16 MiB | 沿用 |
+| `TLS_BASE`/`TLS_SIZE` | `0x20000000` / 1 MiB | 静态 TLS 窗口，§13 |
+| `TLS_TCB_SIZE` | 256 | `TP` 之后的 TCB：`%fs:0`/`%fs:0x28` 落在其中 |
 | `STACK_BASE`/`STACK_SIZE` | `0x7fffff010000` / 8 MiB | 沿用 `x64.machine.stack_base()` |
 | `MAX_FUNCS` | 65536/模块 | 硬闸；表按 `STT_FUNC` 符号数分配 |
 | `MAX_FUNCS_TOTAL` | 65536 | 硬闸 + dispatcher 上限 |
@@ -1700,3 +1719,100 @@ declare i64 @__x64_dlerror()                                    ; M2
 @x64_rt_base = global i64 100663296
 @x64_rt_size = global i64 65536
 ```
+
+只有带 `PT_TLS` 的程序才有下面这组（§13.4），否则一个字节都不发射：
+
+```llvm
+@x64_tls = global [1048576 x i8] zeroinitializer, align 16
+@x64_tls_base = global i64 536870912
+@x64_tls_size = global i64 1048576
+@x64_tls_tp = global i64 <TLS_BASE + tp_off>
+@x64_mod_tls_count = global i64 <M>            ; 只有带 PT_TLS 的模块计数
+@x64_mod_tls_base = global [<M> x i64] [...]   ; 块的绝对客户机地址
+@x64_mod_tls_off = global [<M> x i64] [...]    ; 相对 TP 的偏移（负数）
+@x64_mod_tls_init = global [<M> x i64] [...]   ; .tdata 映像的绝对地址，0 = 没有
+@x64_mod_tls_filesz = global [<M> x i64] [...] ; 要拷贝的字节数
+@x64_mod_tls_size = global [<M> x i64] [...]   ; 整块 = filesz + .tbss
+@x64_mod_tls_id = global [<M> x i64] [...]     ; DTV 的 1 基编号
+declare void @x64_tls_setup(ptr)               ; runtime：把 TP 写进 %st 的 FS base
+```
+
+## 13. 静态 TLS（增量）
+
+> 本节是追加的实现增量：§0–§12 与附录不改，与“TLS 一律拒绝”的旧表述冲突处以本节为准。
+> 范围是**静态 TLS 的一个子集**，不是通用的 TLS 运行时。
+
+### 13.1 范围与边界
+
+- 单线程、单进程：线程指针是**程序常量**，没有 `__tls_get_addr()`、没有 DTV、
+  没有每线程块；`fork`/线程仍不在范围内（§0.4）。
+- 排布在**提升期一次算好**：`x64.link` 的 `link_assign_tls()` 遍历模块，
+  `x64.elf` 只负责把 `PT_TLS` 读出来（§1.2 的 `has_tls`/`tls_*` 字段）。
+- 解析的重定位：`R_X86_64_TPOFF64`、`R_X86_64_GOTTPOFF`（数据槽形式）、
+  `R_X86_64_DTPMOD64`、`R_X86_64_DTPOFF64`。这四种是
+  `-ftls-model=initial-exec` 的 DSO 与 local-exec 可执行文件真正产生的全部形式。
+- 仍拒绝（带类型名与地址的硬错误）：`TLSGD`/`TLSLD`（需要 `__tls_get_addr()`）、
+  `DTPOFF32`/`TPOFF32`（小代码模型变体，没有输入会产生）、
+  `GOTPC32_TLSDESC`/`TLSDESC`/`TLSDESC_CALL`（描述符需要 GOT 对和解析器）。
+  `GOTTPOFF` 若落在可执行段（说明初始执行访问没有被静态链接器松弛），也拒绝：
+  改写寻址模式不是本模型敢猜的事。
+
+### 13.2 布局（x86-64 TLS variant II）
+
+```text
+TLS_BASE + 0                    module 0 的块（主程序有 PT_TLS 时）
+          ...                   之后按模块编号升序，每个有 PT_TLS 的模块一块
+          tp_off                最后一个块按 16 对齐之后就是 TP
+TP = TLS_BASE + tp_off          块全在 TP 之下 => 相对 TP 的偏移为负数
+TP + 0                           TCB：%fs:0 自指针、%fs:0x28 canary
+TP + TLS_TCB_SIZE               窗口末尾（TLS_BASE + TLS_SIZE）
+```
+
+- 块的起点按该模块 `p_align` 对齐；`p_align` 先夹到 4096，再取“不超过它的
+  最大 2 的幂”，所以非 2 的幂的 `p_align` 不会浪费窗口也不会错位。
+- 块大小是 `p_memsz`，其中前 `p_filesz` 字节来自 `PT_TLS` 的 `.tdata` 映像，
+  其余是 `.tbss`——窗口本身是 `zeroinitializer`，所以 `.tbss` 不需要任何代码。
+- `TLS_TCB_SIZE = 256` 覆盖 glibc/musl 用到的 TCB 头部（`%fs:0`、`%fs:0x28`
+  canary、`%fs:0x10` 的 `dtv` 指针字段不会被 TLS 变量踩到）。
+- 两种错误：模板不在模块映像内 → `RELOC`（带模块名、虚拟地址、
+  `IMAGE_MAX` 常量都在错误里）；排布超过 `TLS_SIZE` → `TOO_BIG`。
+
+### 13.3 重定位取值
+
+| 类型 | 值 | 宽度 | 备注 |
+| --- | --- | --- | --- |
+| `TPOFF64` | `S_tls + A - TP` | 8 | `S_tls` 是块内偏移；须在 `i32` 范围内（variant II
+下为负，高位全 1） |
+| `GOTTPOFF` | 同上 | 8 | 写 GOT 槽（数据）；落在可执行段则硬错误 |
+| `DTPMOD64` | 定义模块的 `tls_id` | 8 | 1 基，`__tls_get_addr()` 的第一个参数形态；模块没有块则 `RELOC` |
+| `DTPOFF64` | `st_value + A` | 8 | 块内偏移：模板基址在相减中消掉，所以不出现绝对地址 |
+
+`r_sym == 0` 的空符号是**本模块自己的块**（glibc 的 `libc.so.6` 就这么写它的
+`TPOFF64`），此时整个值来自 addend。未定义的弱引用没有块，取 `def = 本模块`、
+`S_tls = 0`，与 ELF 的宽松解析一致。
+
+### 13.4 `%fs` 与元数据
+
+- 每个上下文的 FS/GS base 就存在 `%x64.state` 的成员 3/4 里（沿用 M1 的
+  `@x64_state_seg_base`/`@x64_state_set_seg_base`），所以 `%fs` 相对访存
+  经过 `@x64_addr` 时落在最后一行窗口——TLS 窗口（§13.2），行序在 rt 之后。
+- 初始 `%fs` 由 runtime 的 `x64_tls_setup(ptr %st)` 设置：它只把 `@x64_tls_tp`
+  写进成员 3。`@_start` 在 `@x64_apply_relocs()` 之前调用它，构造器/析构器/
+  IFUNC 解析器用的临时状态（`lf_emit_state_init`）也调用同一个函数——那些路径
+  同样是客户机代码，同样会读 `%fs`。
+- 初始化映像的拷贝是 `@x64_load_tls()`：两端都走 `@x64_addr`，所以默认窗口模型
+  和 `--soft-mmu` 模型（数据在私有 arena 里）都是对的。软 MMU 的窗口表把 TLS
+  窗口作为第 5 行以 kind 2（清零 RAM）映射，映射发生在拷贝之前。
+- 没有 `PT_TLS` 的程序不发射 `@x64_tls*`、`@x64_mod_tls_*`、`@x64_load_tls`、
+  `x64_tls_setup` 的 declare，窗口表也不多那一行：产物与之前逐字节相同
+  （`tests/expected/default-artifacts.sha256`）。
+
+### 13.5 验收
+
+- 单元测试：`src/x64/elf.c6` 的 `PT_TLS` 解析两条、`src/x64/link.c6` 的布局与
+  四种重定位取值两条（含“没有 `PT_TLS` 时零成本”与超预算 `TOO_BIG`）。
+- 端到端 L12b：`main_tls --lib libtls.so`，原生、提升后原生、wasm32 三条腿都是
+  退出 0，且 `get() == 7`、`set(9)` 之后 `get() == 9`；`.ll` 里必须有一个块、
+  `@x64_load_tls`、`@x64_tls_setup`，且 `TPOFF64` 槽是负数。
+- 静态 BusyBox 的 `%fs:0x28` canary 腿不变（那个程序没有 `PT_TLS`，路径与之前
+  完全一样）。

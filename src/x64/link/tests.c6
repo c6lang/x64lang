@@ -708,10 +708,13 @@ test "link 不支持的 TLS 与 IRELATIVE" {
     r.type = (u32)LR_TLSGD;
     if (!t_fail_reloc(&lk, 0, &r, (int)RELOC,
                       "unsupported relocation R_X86_64_TLSGD at 0x0000000000401100",
-                      "(TLS is not supported in M2)"))
+                      "general-dynamic TLS needs __tls_get_addr"))
         return err(1, "TLSGD is an unsupported TLS relocation");
+    /* The 64-bit TLS forms (TPOFF64/GOTTPOFF/DTPMOD64/DTPOFF64) resolve; the
+     * 32-bit ones and the general-dynamic pair stay refusals. */
     r.type = (u32)LR_TPOFF32;
-    if (!t_fail_reloc(&lk, 0, &r, (int)RELOC, "R_X86_64_TPOFF32", "TLS is not supported"))
+    if (!t_fail_reloc(&lk, 0, &r, (int)RELOC, "R_X86_64_TPOFF32",
+                      "32-bit TLS relocations are not supported"))
         return err(2, "TPOFF32 is an unsupported TLS relocation");
     r.type = (u32)LR_IRELATIVE;
     if (!t_fail_reloc(&lk, 0, &r, (int)RELOC, "R_X86_64_IRELATIVE",
@@ -893,3 +896,172 @@ test "link 初始化顺序与循环依赖" {
         return err(4, "a dependency cycle terminates in post-order");
 }
 
+
+/* One reloc_value call on one TLS relocation, reported as (code, value, width,
+ * kind, view) so a test can assert both the value and the error path without a
+ * `catch` body that has to end in `return`. */
+static u32 t_tls_reloc(Linker *lk, u32 mid, u64 offset, u32 type, u64 sym,
+                       i64 addend, u64 *value, u8 *width, u8 *kind,
+                       SymbolView *view)
+{
+    Reloc r = {0};
+    r.offset = offset;
+    r.type = type;
+    r.sym = sym;
+    r.addend = addend;
+    reloc_value(lk, mid, &r, value, width, kind, view) catch ex {
+        return (u32)ex.id;
+    };
+    return 0;
+}
+
+/* link_assign_tls's error id, or 0 when the layout was accepted. */
+static u32 t_tls_layout(Linker *lk)
+{
+    link_assign_tls(lk) catch ex {
+        return (u32)ex.id;
+    };
+    return 0;
+}
+
+test "静态 TLS 布局：按 p_align 排块、TP 在块之后、偏移为负" {
+    char nm[] = "tls_var";
+    Linker lk = {0};
+    Elf e0 = {0};
+    Elf e1 = {0};
+    Elf e2 = {0};
+    link_init(&lk);
+    /* Module 0 (the main program) carries 8 bytes at align 8, module 1 carries
+     * 48 bytes at align 16 after 8 bytes of .tdata, module 2 has no TLS at all.
+     * The blocks must land at 0 and 16, i.e. module 1's block is rounded up to
+     * its own p_align rather than packed right after module 0's. */
+    t_elf(&e0, (u16)ET_EXEC, 0x400000, 0x1000);
+    e0.has_tls = 1;
+    e0.tls_vaddr = 0x400000;
+    e0.tls_filesz = 8;
+    e0.tls_memsz = 8;
+    e0.tls_align = 8;
+    t_elf(&e1, (u16)ET_DYN, 0x1000, 0x1000);
+    e1.has_tls = 1;
+    e1.tls_vaddr = 0x2000;          /* outside the image: no init image */
+    e1.tls_filesz = 0;
+    e1.tls_memsz = 48;
+    e1.tls_align = 16;
+    e1.dynsyms = calloc(2, sizeof(Symbol));
+    if (e1.dynsyms == 0)
+        return err(1, "out of memory for the TLS symbol");
+    e1.ndynsym = 2;
+    e1.dynsyms[1].name = nm;
+    e1.dynsyms[1].bind = (u8)STB_GLOBAL;
+    e1.dynsyms[1].type = (u8)STT_TLS;
+    e1.dynsyms[1].shndx = 1;
+    e1.dynsyms[1].value = 0x20;     /* offset inside module 1's TLS block */
+    e1.dynsyms[1].size = 8;
+    t_elf(&e2, (u16)ET_DYN, 0x1000, 0x1000);
+
+    try t_add(&lk, &e0, "/x/tls0", 0);
+    try t_add(&lk, &e1, "/x/tls1", 1);
+    try t_add(&lk, &e2, "/x/tls2", 1);
+    try link_assign_bases(&lk);
+    try link_assign_tls(&lk);
+
+    if (!lk.tls_any)
+        return err(2, "a module with PT_TLS makes the program TLS-bearing");
+    if (lk.mods[0].tls_off != 0 || lk.mods[0].tls_size != 8 || lk.mods[0].tls_id != 1)
+        return err(3, "module 0's block is the first one");
+    if (lk.mods[1].tls_off != 16 || lk.mods[1].tls_size != 48 || lk.mods[1].tls_id != 2)
+        return err(4, "module 1's block is aligned up to 16 and gets id 2");
+    if (lk.mods[2].tls_size != 0 || lk.mods[2].tls_id != 0)
+        return err(5, "a module without PT_TLS has no block and no id");
+    if (link_tls_base(&lk, 0) != (u64)TLS_BASE
+        || link_tls_base(&lk, 1) != (u64)TLS_BASE + 16)
+        return err(6, "block base is TLS_BASE + tls_off");
+    if (link_tls_base(&lk, 2) != 0)
+        return err(7, "a blockless module has base 0");
+    /* 8 + 48 = 56 bytes of blocks, TP rounded up to 16 = 64, then the TCB. */
+    if (lk.tls_tp != (u64)TLS_BASE + 64)
+        return err(8, "TP sits right past the blocks, 16-byte aligned");
+    if (lk.tls_used != 64 + (u64)TLS_TCB_SIZE)
+        return err(9, "the TCB ends the used TLS window");
+
+    /* TPOFF64/GOTTPOFF in a data slot: S_tls + A - TP, negative. */
+    u64 val = 0;
+    u8 width = 0;
+    u8 kind = 0;
+    SymbolView view = {0};
+    u32 code = t_tls_reloc(&lk, 1, 0x1010, (u32)LR_GOTTPOFF, 0, 8, &val, &width,
+                           &kind, &view);
+    if (code != 0)
+        return err(10, "GOTTPOFF in a data slot must resolve");
+    if (width != 8 || kind != (u8)RK_DATA)
+        return err(11, "GOTTPOFF fills an 8-byte data slot");
+    if (val != (u64)TLS_BASE + 16 + 8 - lk.tls_tp)
+        return err(12, "GOTTPOFF value is S_tls + A - TP");
+    if ((i64)val >= 0)
+        return err(13, "a TLS offset from TP must be negative (variant II)");
+
+    /* A STT_TLS symbol contributes its offset inside the defining block. */
+    val = 0;
+    code = t_tls_reloc(&lk, 1, 0x1010, (u32)LR_TPOFF64, 1, 0, &val, &width, &kind,
+                       &view);
+    if (code != 0)
+        return err(14, "TPOFF64 against a STT_TLS symbol must resolve");
+    if (val != (u64)TLS_BASE + 16 + 0x20 - lk.tls_tp)
+        return err(15, "TPOFF64 adds st_value, the block-relative offset");
+    if (view.mod != 1 || view.sym != &e1.dynsyms[1])
+        return err(16, "the view names the defining module and symbol");
+
+    /* DTPOFF64 is the same offset without the TP term; DTPMOD64 is the id. */
+    val = 0;
+    code = t_tls_reloc(&lk, 1, 0x1010, (u32)LR_DTPOFF64, 1, 4, &val, &width,
+                       &kind, 0);
+    if (code != 0 || val != 0x24 || width != 8)
+        return err(17, "DTPOFF64 is st_value + addend");
+    val = 0;
+    code = t_tls_reloc(&lk, 1, 0x1010, (u32)LR_DTPMOD64, 1, 0, &val, &width,
+                       &kind, 0);
+    if (code != 0 || val != 2 || width != 8)
+        return err(18, "DTPMOD64 is the defining module's 1-based TLS id");
+    /* A module with no TLS block cannot be named by a TLS relocation. */
+    code = t_tls_reloc(&lk, 2, 0x1020, (u32)LR_DTPMOD64, 0, 0, &val, &width,
+                       &kind, 0);
+    if (code == 0)
+        return err(19, "a TLS relocation in a blockless module must fail");
+
+    free(e1.dynsyms);
+    e1.dynsyms = 0;
+    link_release(&lk);
+}
+
+test "TLS：没有 PT_TLS 的程序零成本，超预算报 TOO_BIG" {
+    Linker lk = {0};
+    Elf a = {0};
+    Elf b = {0};
+    Elf c = {0};
+    link_init(&lk);
+    t_elf(&a, (u16)ET_EXEC, 0x400000, 0x1000);
+    t_elf(&b, (u16)ET_DYN, 0x1000, 0x1000);
+    try t_add(&lk, &a, "/x/nt0", 0);
+    try t_add(&lk, &b, "/x/nt1", 1);
+    try link_assign_bases(&lk);
+    try link_assign_tls(&lk);
+    if (lk.tls_any || lk.tls_tp != 0 || lk.tls_used != 0)
+        return err(1, "no PT_TLS means no TLS layout at all");
+    if (lk.mods[0].tls_size != 0 || lk.mods[1].tls_off != 0)
+        return err(2, "no module gets a block");
+    link_release(&lk);
+
+    /* A template larger than the whole window is a clear error, not an
+     * overlapping layout. */
+    Linker big = {0};
+    link_init(&big);
+    t_elf(&c, (u16)ET_DYN, 0x1000, 0x1000);
+    c.has_tls = 1;
+    c.tls_memsz = 2 * 1024 * 1024;
+    c.tls_align = 1;
+    try t_add(&big, &c, "/x/bigtls", 0);
+    try link_assign_bases(&big);
+    if (t_tls_layout(&big) != (u32)TOO_BIG)
+        return err(3, "a TLS block larger than the window is TOO_BIG");
+    link_release(&big);
+}

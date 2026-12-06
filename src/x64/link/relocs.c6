@@ -133,6 +133,59 @@ static void!error lk_symbol(Linker *lk, u32 mid, Reloc *r, SymbolView *view, u64
     lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
 }
 
+/* ---- TLS symbol references ----------------------------------------------- */
+
+/* Resolve the definition a TLS relocation names (docs/m2-design.md §13).
+ *
+ * A TLS symbol is special in one way that matters here: its st_value is an
+ * offset *inside the defining module's TLS block*, not a guest address, so the
+ * caller must not run it through lk_abs(). The block is chosen by the same
+ * rules lk_symbol applies to an ordinary symbol (self for a local or hidden
+ * definition, the global scope otherwise), so this reuses lk_symbol and only
+ * reinterprets the result.
+ *
+ * *def is the defining module id and *tls_v the offset in its block; *view, when
+ * non-NULL, receives the definition for the driver's Fixup row. r_sym == 0 is
+ * the null symbol a static linker emits for "this module's own block" (glibc's
+ * libc.so.6 spells its TPOFF64 slots that way): the whole offset is then in the
+ * addend. An unresolved weak reference has no block at all and yields def =
+ * mod_id with tls_v == 0. */
+static void!error lk_tls_def(Linker *lk, u32 mid, Reloc *r, u32 *def, u64 *tls_v,
+                             SymbolView *vout)
+{
+    Module *m = &lk->mods[mid];
+    Symbol *s = x64.elf.dynsym_at(m->elf, r->sym);
+    SymbolView g = {0};
+    u64 addr = 0;
+    if (def == 0 || tls_v == 0)
+        return err(RELOC, "lk_tls_def: null output");
+    *def = mid;
+    *tls_v = 0;
+    if (vout != 0) {
+        vout->mod = 0;
+        vout->sym = 0;
+        vout->addr = 0;
+    }
+    if (s == 0)
+        return;
+    if (s->shndx == (u16)SHN_UNDEF && (s->name == 0 || s->name[0] == 0)) {
+        /* r_sym == 0 with a well-formed table: the module's own block. */
+        return;
+    }
+    lk_symbol(lk, mid, r, &g, &addr) catch ex {
+        return err(ex.id, ex.msg == 0 ? "cannot resolve a TLS symbol" : ex.msg);
+    };
+    if (g.sym == 0 || g.sym->shndx == (u16)SHN_UNDEF)
+        return;                         /* unresolved weak reference */
+    *def = g.mod;
+    *tls_v = g.sym->value;
+    if (vout != 0) {
+        vout->mod = g.mod;
+        vout->sym = g.sym;
+        vout->addr = g.addr;
+    }
+}
+
 /* ---- relocation values (5.2) --------------------------------------------- */
 
 /* Compute S + A - P for a GOTPCREL encoding that is already final, then prove
@@ -253,6 +306,73 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
         }
         return;
     }
+    if (type == (u32)LR_DTPMOD64 || type == (u32)LR_DTPOFF64
+        || type == (u32)LR_TPOFF64 || type == (u32)LR_GOTTPOFF) {
+        u32 def = mod_id;
+        u64 tls_v = 0;
+        SymbolView tv = {0};
+        lk_tls_def(lk, mod_id, r, &def, &tls_v, &tv) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot resolve the TLS symbol" : ex.msg);
+        };
+        if (view != 0) {
+            view->mod = tv.mod;
+            view->sym = tv.sym;
+            view->addr = tv.addr;
+        }
+        if (type == (u32)LR_DTPMOD64) {
+            /* The 1-based module id the DTV is indexed by. It is what
+             * __tls_get_addr()'s first argument holds, so it is per module and
+             * never reused. */
+            if (def >= lk->nmod || lk->mods[def].tls_id == 0) {
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: relocation %s at 0x%016llx names module '%s', "
+                         "which has no TLS block",
+                         m->name, lk_type_name(type), r->offset,
+                         def < lk->nmod ? lk->mods[def].name : "?");
+                return err(RELOC, g_msg);
+            }
+            *value = (u64)lk->mods[def].tls_id;
+            *width = 8;
+            *kind = (u8)RK_DATA;
+            return;
+        }
+        if (type == (u32)LR_DTPOFF64) {
+            /* S + A - module_TLS_base. A STT_TLS st_value is already the
+             * offset inside the defining module's block, so the base cancels
+             * and the slot holds the block-relative offset. */
+            *value = tls_v + (u64)r->addend;
+            *width = 8;
+            *kind = (u8)RK_DATA;
+            return;
+        }
+        /* TPOFF64 and GOTTPOFF both put S_tls + A - TP in an 8-byte slot. In
+         * the initial-exec model that slot is the GOT word a
+         * `mov x@gottpoff(%rip),%r` reads; the static linker normally relaxes
+         * the instruction and leaves TPOFF64 on the slot, which is why a real
+         * shared object carries TPOFF64 and not GOTTPOFF. A GOTTPOFF that
+         * still lands inside an executable segment is the unrelaxed access
+         * itself: filling instruction bytes would need a rewrite of the
+         * addressing mode, which M2 refuses instead of guessing. */
+        if (type == (u32)LR_GOTTPOFF && lk_in_exec(m, r->offset)) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: GOTTPOFF at 0x%016llx is inside an executable "
+                     "segment; the initial-exec access was not relaxed",
+                     m->name, r->offset);
+            return err(RELOC, g_msg);
+        }
+        u64 toff = 0;
+        link_tls_offset(lk, def, tls_v, r->addend, &toff) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot place a TLS symbol" : ex.msg);
+        };
+        if (!lk_fits_i32(toff)) {
+            lk_range_msg(m, r, toff);
+            return err(RELOC, g_msg);
+        }
+        *value = toff;
+        *width = 8;
+        *kind = (u8)RK_DATA;
+        return;
+    }
     lk_symbol(lk, mod_id, r, &v, &S) catch ex {
         return err(ex.id, ex.msg == 0 ? "cannot resolve the relocation symbol" : ex.msg);
     };
@@ -328,10 +448,24 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
         *kind = (u8)RK_NONE;
         return;
     default:
-        if (type >= (u32)LR_DTPMOD64 && type <= (u32)LR_TPOFF32) {
+        /* The remaining TLS spellings. TPOFF64/GOTTPOFF/DTPMOD64/DTPOFF64 are
+         * resolved above; the general-dynamic pair needs a running
+         * __tls_get_addr() and a per-thread DTV, and the 32-bit forms are the
+         * small-code-model variants no M2 input has produced, so they stay a
+         * documented refusal instead of a guessed value (docs/m2-design.md §13).
+         */
+        if (type == (u32)LR_TLSGD || type == (u32)LR_TLSLD) {
             snprintf(g_msg, sizeof(g_msg),
                      "%s: unsupported relocation %s at 0x%016llx "
-                     "(TLS is not supported in M2)",
+                     "(general-dynamic TLS needs __tls_get_addr, "
+                     "which M2 does not provide)",
+                     m->name, lk_type_name(type), r->offset);
+            return err(RELOC, g_msg);
+        }
+        if (type == (u32)LR_DTPOFF32 || type == (u32)LR_TPOFF32) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "%s: unsupported relocation %s at 0x%016llx "
+                     "(32-bit TLS relocations are not supported in M2)",
                      m->name, lk_type_name(type), r->offset);
             return err(RELOC, g_msg);
         }
@@ -346,7 +480,7 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
             type == (u32)LR_TLSDESC) {
             snprintf(g_msg, sizeof(g_msg),
                      "%s: unsupported relocation %s at 0x%016llx "
-                     "(TLS is not supported in M2)",
+                     "(TLS descriptors are not supported in M2)",
                      m->name, lk_type_name(type), r->offset);
             return err(RELOC, g_msg);
         }

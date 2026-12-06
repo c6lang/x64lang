@@ -79,11 +79,27 @@ static void lf_window_row(Prog *p, u32 k, char *glob, usize cap, u64 *base, u64 
         snprintf(glob, cap, "x64_mmap");
         *base = (u64)MMAP_BASE;
         *size = (u64)MMAP_SIZE;
-    } else {
+    } else if (k == p->nmod + 3) {
         snprintf(glob, cap, "x64_rt");
         *base = (u64)RT_BASE;
         *size = (u64)RT_SIZE;
+    } else {
+        /* The static TLS window, present only for a TLS-bearing program and
+         * always the last row, so the rows above keep their positions and a
+         * TLS-free lift emits the identical chain (docs/m2-design.md §13). */
+        snprintf(glob, cap, "x64_tls");
+        *base = (u64)x64.link.TLS_BASE;
+        *size = (u64)x64.link.TLS_SIZE;
     }
+}
+
+/* Rows in the guest window table: the modules, stack, heap, mmap, rt, and the
+ * TLS window when the program has one. */
+static u32 lf_window_count(Prog *p)
+{
+    if (p->lk != 0 && p->lk->tls_any)
+        return p->nmod + 5;
+    return p->nmod + 4;
 }
 
 static void!error lf_emit_addr(Prog *p)
@@ -111,11 +127,16 @@ static void!error lf_emit_addr(Prog *p)
         return 0;
     }
     try x64.machine.line(l, "; guest address -> host pointer, or a diagnosed trap.");
-    try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt.");
+    /* The tail of the lookup chain is a comment in the artifact, so it must not
+     * mention the TLS row unless this program has one. */
+    if (p->lk != 0 && p->lk->tls_any)
+        try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt, tls.");
+    else
+        try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt.");
     try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
     try x64.machine.line(l, "entry:");
     u32 k = 0;
-    u32 total = p->nmod + 4;
+    u32 total = lf_window_count(p);
     while (k < total) {
         char glob[24] = {0};
         u64 base = 0;
@@ -170,7 +191,7 @@ static void!error lf_emit_probe(Prog *p)
     try x64.machine.line(l, "define i64 @x64_probe(i64 %addr, i64 %width) {");
     try x64.machine.line(l, "entry:");
     u32 k = 0;
-    u32 total = p->nmod + 4;
+    u32 total = lf_window_count(p);
     while (k < total) {
         char glob[24] = {0};
         u64 base = 0;
