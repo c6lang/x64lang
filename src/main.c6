@@ -80,6 +80,10 @@ struct Cli {
     bool table_base_set;
     /* Code generator: BACKEND_IR (the default) or BACKEND_DIRECT. */
     u8 backend;
+    /* --survey: with --backend=direct, analyse every function of the program and
+     * report the block-model buckets without writing an artifact. It exists so
+     * the backend's coverage numbers are measured, not quoted. */
+    bool survey;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
     bool no_cache;
@@ -128,6 +132,8 @@ static void usage(void)
     printf("                   `wasm-ld --table-base=n` gets; recorded in the metadata\n");
     printf("  --dump-ir        print the lifted LLVM IR to stdout in addition to -o\n");
     printf("  --stats          print one lift-statistics line to stderr\n");
+    printf("  --survey         with --backend=direct: analyse every function and\n");
+    printf("                   report the block-model buckets, writing no artifact\n");
     printf("  --dump-symbols   print each module's header, sections and symbols\n");
     printf("  --cache-dir <dir> enable the on-disk lift cache under <dir> (off by default)\n");
     printf("  --no-cache       never read, write or delete lift-cache entries\n");
@@ -396,6 +402,11 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--stats") == 0) {
             c->stats = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--survey") == 0) {
+            c->survey = 1;
             i++;
             continue;
         }
@@ -1170,15 +1181,16 @@ static int write_ir_path(const char *path, const char *p, u64 len)
 
 /* --backend=direct: ELF -> wasm32, with no LLVM IR and no clang in the path.
  *
- * The direct backend has its own artifact (a .wasm, not a .ll) and its own
- * scope: the D1 vertical slice emits one ET_EXEC program's entry function. Every
- * option that only means something to the IR path is refused by name here
- * instead of being silently ignored, so a command line can never look like it
- * asked for something the emitted module does not do.
+ * The direct backend has its own artifact (a .wasm, not a .ll) and works from the
+ * lifter's *plan* (x64.lift.lift_plan) rather than its IR: the same function and
+ * block discovery, then x64.wasm.module emits the module. Every option that only
+ * means something to the IR path is refused by name here instead of being
+ * silently ignored, so a command line can never look like it asked for something
+ * the emitted module does not do.
  */
-static int run_direct(Cli *c, Elf *e)
+static int run_direct(Cli *c, Linker *lk, Elf *e)
 {
-    if (c->output == 0)
+    if (c->output == 0 && !c->survey)
         return cli_error("-o <out.wasm> is required with --backend=direct");
     if (c->dump_ir || c->dump)
         return cli_error("--dump-ir/--dump-symbols describe the LLVM IR path");
@@ -1186,22 +1198,101 @@ static int run_direct(Cli *c, Elf *e)
         return cli_error("--lib/--lib-path belong to the IR path's program model (D3)");
     if (c->module || c->rtld || c->table_base_set)
         return cli_error("--module/--rtld/--table-base describe IR loader metadata (D3)");
+    /* --program-module is the IR path's link shape (imported Memory+Table, the
+     * module metadata block, a published table window). The direct backend
+     * emits one self-contained module and carries none of that, so the two
+     * cannot be combined: refuse by name rather than silently ignoring the
+     * flag and emitting something a loader cannot register. */
+    if (c->program_module)
+        return cli_error("--program-module is an IR-path link mode; the direct backend emits a self-contained module");
     if (c->soft_mmu)
         return cli_error("--soft-mmu only exists on the IR path; the direct backend maps guest addresses 1:1 (D5)");
     if (c->cache_dir != 0 || c->no_cache)
         return cli_error("the lift cache stores LLVM IR, not wasm");
     if (c->lift_all)
-        return cli_error("--lift-all lifts unreachable functions; D1 emits the entry function only");
-    WDirectStats st = {0};
-    u8[:] wasm = {0};
-    wm_build(e, &st, &wasm) catch ex {
-        return fail_input(c->input, "cannot emit wasm directly", ex.msg);
+        return cli_error("--lift-all lifts unreachable functions; the direct backend emits the reachable set (D3)");
+    Plan plan = {0};
+    lift_plan(lk, c->input, 0, &plan) catch ex {
+        return fail_input(c->input, "cannot plan the program", ex.msg);
     };
-    defer wm_free(wasm);
-    if (write_ir_path(c->output, (const char *)wasm.data, wasm.len) != 0)
-        return 1;
-    fprintf(stderr, "x64lang: wrote %s (%llu bytes of wasm)\n", c->output,
-            (unsigned long long)wasm.len);
+    defer lift_plan_free(&plan);
+    if (plan.nfunc == 0)
+        return fail_input(c->input, "cannot emit wasm directly",
+                          "the program has no functions");
+    /* The plan crosses into x64.wasm.module as two plain arrays: no lifter type
+     * is visible on the other side of the backend boundary. */
+    WFunc *fns = calloc((usize)plan.nfunc, sizeof(WFunc));
+    if (fns == 0)
+        return cli_error("out of memory for the function plan");
+    defer free(fns);
+    u32 i = 0;
+    while (i < plan.nfunc) {
+        fns[i].addr = plan.funcs[i].addr;
+        fns[i].size = plan.funcs[i].size;
+        fns[i].skip = plan.funcs[i].skip ? 1u : 0u;
+        i++;
+    }
+    WDirectStats st = {0};
+    WBytes wasm = {0};
+    if (c->survey) {
+        /* Survey: every function, refusals counted instead of fatal, no
+         * artifact. The module is built and thrown away, so the numbers come
+         * from the real lowering and not from a separate checker. */
+        WImage img = {0};
+        img.e = e;
+        wm_build_program(&img, fns, plan.nfunc, plan.nblocks,
+                         plan.entry, 1, &st, &wasm) catch ex {
+            return fail_input(c->input, "cannot survey the program", ex.msg);
+        };
+    } else {
+        wm_build(e, fns, plan.nfunc, plan.nblocks, plan.entry, &st, &wasm) catch ex {
+            return fail_input(c->input, "cannot emit wasm directly", ex.msg);
+        };
+        defer wm_free(wasm);
+        if (write_ir_path(c->output, (const char *)wasm.data, wasm.len) != 0)
+            return 1;
+        fprintf(stderr, "x64lang: wrote %s (%llu bytes of wasm)\n", c->output,
+                (unsigned long long)wasm.len);
+    }
+    if (c->survey) {
+        /* One machine-readable summary line, then the refusal histogram in
+         * descending count order: the mnemonics D3/D4 have to cover next. */
+        fprintf(stderr,
+                "x64lang: survey backend=direct plan=%u reached=%u emitted=%u "
+                "functions=%u blocks=%u structured=%u dispatcher=%u "
+                "cfgs_irreducible=%u cfgs_indirect=%u refused=%u instructions=%u syscalls=%u "
+                "blocks_model=%u lifter_blocks=%u first_refusal=0x%016llx\n",
+                (unsigned)plan.nfunc, (unsigned)st.nfn_reachable,
+                (unsigned)st.nfn_emitted, (unsigned)st.funcs, (unsigned)st.blocks,
+                (unsigned)st.nfn_structured, (unsigned)st.nfn_dispatcher,
+                (unsigned)st.nfn_irreducible, (unsigned)st.nfn_indirect,
+                (unsigned)st.nfn_refused, (unsigned)st.insns, (unsigned)st.syscalls,
+                (unsigned)st.nblocks_model, (unsigned)st.nblocks_lift,
+                (unsigned long long)st.refuse_first);
+        if (st.refuse_msg[0] != 0)
+            fprintf(stderr, "x64lang: survey refusal_first %s\n", st.refuse_msg);
+        /* Top refusals, highest count first, ties by mnemonic index so the
+         * report is deterministic. */
+        u32 shown = 0;
+        while (shown < 16) {
+            u32 best = 0;
+            u32 bestn = 0;
+            u32 k = 0;
+            while (k < (u32)WL_MNEM_COUNT) {
+                if (st.refuse_mnem[k] > bestn) {
+                    bestn = st.refuse_mnem[k];
+                    best = k;
+                }
+                k++;
+            }
+            if (bestn == 0)
+                break;
+            fprintf(stderr, "x64lang: survey refusal %s=%u\n",
+                    wl_mnem_name((int)best), (unsigned)bestn);
+            st.refuse_mnem[best] = 0;
+            shown++;
+        }
+    }
     if (c->stats) {
         /* The direct backend's stats line is its own: the IR line's fields
          * (functions/instructions/syscalls/traps/...) describe the lifted IR,
@@ -1209,9 +1300,12 @@ static int run_direct(Cli *c, Elf *e)
          * backend=direct marker is the first field. */
         fprintf(stderr,
                 "x64lang: stats backend=direct funcs=%u blocks=%u instructions=%u "
-                "syscalls=%u bytes=%llu\n",
+                "syscalls=%u bytes=%llu structured=%u dispatcher=%u reachable=%u "
+                "plan=%u\n",
                 (unsigned)st.funcs, (unsigned)st.blocks, (unsigned)st.insns,
-                (unsigned)st.syscalls, (unsigned long long)st.bytes);
+                (unsigned)st.syscalls, (unsigned long long)st.bytes,
+                (unsigned)st.nfn_structured, (unsigned)st.nfn_dispatcher,
+                (unsigned)st.nfn_reachable, (unsigned)plan.nfunc);
     }
     return 0;
 }
@@ -1222,12 +1316,6 @@ static int run(Cli *c)
     if (load_elf(&e, c->input) != 0)
         return 1;
     defer x64.elf.release(&e);
-    /* The direct backend shares the ELF reader and nothing else: it does not
-     * link, lift or cache, so it branches off before any of that state exists.
-     * An absent --backend keeps BACKEND_IR and the bytes it always wrote. */
-    if (c->backend == BACKEND_DIRECT)
-        return run_direct(c, &e);
-
     Linker lk = {0};
     x64.link.link_init(&lk);
     /* --module is a process-wide mode in x64.link, read by every body that
@@ -1259,6 +1347,20 @@ static int run(Cli *c)
     x64.link.link_add_input(&lk, &e, c->input, 0) catch ex {
         return fail_input(c->input, "cannot add the main module", ex.msg);
     };
+    /* The direct backend shares the linker and the lifter's *discovery* (so its
+     * function and block split is the IR chain's own split) and nothing else: no
+     * IR is built, no cache is read and clang is never run. An absent --backend
+     * keeps BACKEND_IR and the bytes it always wrote. The bases are assigned here
+     * because every absolute address the plan reports is module-base relative. */
+    if (c->backend == BACKEND_DIRECT) {
+        x64.link.link_assign_bases(&lk) catch ex {
+            return fail_input(c->input, "cannot assign module bases", ex.msg);
+        };
+        x64.link.link_build_scope(&lk) catch ex {
+            return fail_input(c->input, "cannot build the global scope", ex.msg);
+        };
+        return run_direct(c, &lk, &e);
+    }
 
     Elf libs[MODULE_MAX] = {0};
     u32 nlib = 0;

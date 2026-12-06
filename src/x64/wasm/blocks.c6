@@ -1,0 +1,1276 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/wasm/blocks.c6 — a guest function's control flow, as wasm blocks. */
+/* x64.wasm.blocks: one decoded guest function -> a wasm function body.
+ *
+ * It owns the half of the lowering that x64.wasm.lower deliberately does not:
+ * the control-flow *structure*. Three jobs:
+ *
+ *  1. **Blocks.** Split the function at the same leaders the lifter uses
+ *     (src/x64/lift/scan.c6): the entry, every direct branch target, and the
+ *     fall-through after a branch or a return. A branch target that is not an
+ *     instruction boundary of the function is a shape error, never a guess.
+ *
+ *  2. **Classify.** Reducible CFG without an indirect jump -> the structured
+ *     shape; otherwise -> the dispatcher shape (docs/x64lang-wasm-backend.md
+ *     §4.2). Reducibility is the textbook test: compute dominators by iterative
+ *     dataflow over the reverse postorder, and require every retreating edge to
+ *     be a back edge (its target dominating its source). Natural loops are the
+ *     bodies of those back edges; a loop whose body is not a contiguous block
+ *     interval, or two loops that are neither disjoint nor nested, are also
+ *     refused as unstructured -- the dispatcher handles them, and no CFG shape
+ *     is ever silently mis-structured.
+ *
+ *  3. **Emit.** Two shapes, one block-body emitter:
+ *
+ *     structured            dispatcher (fallback)
+ *     ------------------    ------------------------
+ *     block $b_i ... end    loop $L
+ *     loop $h ... end         block $trap
+ *     br depth                block $b0 block $b1 ...
+ *                               br_table (pc)
+ *                             end; body(n-1); br $L
+ *                           ... body(0); br $L
+ *                           end; br $L end
+ *
+ *     The structured shape uses the standard block-chain nesting: item `p` of a
+ *     chain opens `block`, so a forward branch to item `p+1`.. is a `br` to an
+ *     open label, and a backward branch is a `br` to a `loop` label (only back
+ *     edges are legal backward targets, which is exactly what reducibility
+ *     guarantees). This keeps the wasm nesting at O(blocks), not O(2^blocks):
+ *     one `block` per chain item and one `loop` per natural loop.
+ *
+ *     The dispatcher shape is a pc-driven `loop`/`br_table`: every branch stores
+ *     the target block's id and branches back to the loop. It handles
+ *     irreducible CFGs and indirect jumps (an indirect target is turned into an
+ *     id by a branch-free `select` chain over this function's block addresses;
+ *     an address outside the function is the reason-4 trap with the target as
+ *     `where`, i.e. exactly the IR chain's "unknown control-flow target").
+ *
+ * A guest block's last instruction is the only place control flow is decided, so
+ * that is where the branch opcodes are emitted; everything else goes through
+ * wl_insn. A block whose fall-through runs off the end of the function is the
+ * reason-1 trap, not a silent `return`.
+ *
+ * Emitted code makes no assumption about which shape produced it: the shapes
+ * differ only in how a "go to block k" is encoded, and both end a body the same
+ * way (an unconditional transfer or a diverging op).
+ */
+module x64.wasm.blocks;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import x64.wasm.encode;
+import x64.wasm.lower;
+
+enum Error {
+    OK = 0,
+    SHAPE = 1,
+    UNSUPPORTED = 2,
+    /* No open label lands on a branch target: the structured shape cannot
+     * express this edge. The caller retries with the dispatcher shape. */
+    UNRESOLVED = 3,
+    OOM = 4,
+};
+
+enum WBConst {
+    WBN_NONE = 0xffffffff,
+    /* Enough for the deepest chain a function can build: one label per block
+     * (plus the dispatcher's loop and trap labels and one `if`). */
+    WB_MAX_LABELS = 1024,
+    WB_MAX_BLOCKS = 65536,
+};
+
+/* One basic block: an instruction range and its resolved successors. */
+struct WBlock {
+    u32 start;      /* first instruction index */
+    u32 end;        /* one past the last instruction index */
+    /* The block's place in the *emission order*: the reverse postorder for a
+     * reachable block, and n..n-1 (after every reachable one) for dead code.
+     * Laying the chain out in RPO is what makes the structured shape work: a
+     * DFS guarantees every non-retreating edge u->v has rpo[u] < rpo[v], so a
+     * branch that is not a back edge always points forward in the chain. Address
+     * order does not have that property (a `jmp` back to a lower address can
+     * still be a forward edge in the DFS), so it cannot be used. */
+    u32 rpo;
+    u32 idom;       /* immediate dominator, WBN_NONE when unknown */
+    u8 nsucc;
+    u32 succ[2];    /* successor block ids */
+    bool has_fall;  /* the last instruction can fall through */
+};
+
+struct WBlocks {
+    WBlock *b;
+    u32 n;
+    u32 cap;
+    u32 nin;
+    u32 *bid;         /* instruction index -> block id, WBN_NONE if not a leader */
+    u32 *order;       /* rpo/position -> block id */
+    u32 *loop_end;    /* block -> last *position* of the natural loop it heads */
+    bool indirect;    /* the function contains an indirect jump */
+    bool irreducible; /* the CFG fails the reducibility test */
+    u32 nloops;
+};
+
+void wb_init(WBlocks *w)
+{
+    memset(w, 0, sizeof(*w));
+}
+
+void wb_free(WBlocks *w)
+{
+    free(w->b);
+    free(w->bid);
+    free(w->order);
+    free(w->loop_end);
+    w->b = 0;
+    w->bid = 0;
+    w->order = 0;
+    w->loop_end = 0;
+    w->n = 0;
+    w->cap = 0;
+    w->nin = 0;
+}
+
+static u32!error wb_new_block(WBlocks *w)
+{
+    if (w->n == w->cap) {
+        u32 cap = w->cap == 0 ? 32 : w->cap * 2;
+        if (cap > (u32)WB_MAX_BLOCKS)
+            return err(SHAPE, "the function has more basic blocks than the backend models");
+        WBlock *nb = realloc(w->b, (usize)cap * sizeof(WBlock));
+        if (nb == 0)
+            return err(OOM, "out of memory for the block table");
+        w->b = nb;
+        w->cap = cap;
+    }
+    memset(&w->b[w->n], 0, sizeof(WBlock));
+    w->b[w->n].idom = (u32)WBN_NONE;
+    w->b[w->n].rpo = (u32)WBN_NONE;
+    w->b[w->n].succ[0] = (u32)WBN_NONE;
+    w->b[w->n].succ[1] = (u32)WBN_NONE;
+    u32 id = w->n;
+    w->n++;
+    return id;
+}
+
+/* The instruction index of `addr`, or WBN_NONE. The instruction array is sorted
+ * by address (it is a decode of contiguous bytes), so a binary search is exact.
+ * A target address that lands in the middle of an instruction is therefore not
+ * found, which is what the leader check below reports. */
+static u32 wb_find_insn(WInsn *ins, u32 n, u64 addr)
+{
+    u32 lo = 0;
+    u32 hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u64 at = ins[mid].addr;
+        if (at == addr)
+            return mid;
+        if (at < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (u32)WBN_NONE;
+}
+
+/* Is the last instruction of block `b` an unconditional transfer that was
+ * already resolved to a block id? Set by wb_analyse. */
+
+/* ---- analysis ---------------------------------------------------------- */
+
+/* Leaders. The rule mirrors src/x64/lift/scan.c6's lf_mark_leaders:
+ *
+ *   leaders[0] = 1
+ *   every JCC/JMP target inside the function is a leader
+ *   the instruction after a JCC/JMP/RET is a leader (its fall-through)
+ *
+ * The one difference is a `jmp` whose target is *outside* the function: that is
+ * a tail call into another lifted function, which blocks.c6 lowers as a wasm
+ * call plus a return, so it marks nothing here. The lifter sees the same
+ * address because it lifts whole programs; a JCC to another function, on the
+ * other hand, would be a conditional tail call, which neither shape can
+ * express, so it is refused here by name. */
+static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr)
+{
+    w->bid = calloc((usize)n, sizeof(u32));
+    if (w->bid == 0)
+        return err(OOM, "out of memory for the block map");
+    u32 i = 0;
+    while (i < n) {
+        w->bid[i] = (u32)WBN_NONE;
+        i++;
+    }
+    bool *lead = calloc((usize)n, sizeof(bool));
+    if (lead == 0)
+        return err(OOM, "out of memory for the block leaders");
+    defer free(lead);
+    lead[0] = 1;
+    i = 0;
+    while (i < n) {
+        WInsn *in = &ins[i];
+        bool flow = 0;
+        if (in->mnem == (int)WM_JCC || in->mnem == (int)WM_JMP) {
+            if (in->dst.kind != (int)WKO_REL)
+                return err(SHAPE, "control-flow instruction without a resolved target");
+            u64 target = (u64)in->dst.disp;
+            if (target < entry || target >= end_addr) {
+                if (in->mnem != (int)WM_JMP)
+                    return err(UNSUPPORTED,
+                               "conditional branch out of the function is not in the direct subset");
+                /* a `jmp` to another lifted function is a tail call: no leader
+                 * inside this function, but the next instruction is still the
+                 * jump's fall-through (dead code or an indirect target) */
+                flow = 1;
+            } else {
+                u32 k = wb_find_insn(ins, n, target);
+                if (k == (u32)WBN_NONE)
+                    return err(SHAPE, "branch target is not an instruction boundary of this function");
+                lead[k] = 1;
+                flow = 1;
+            }
+        } else if (in->mnem == (int)WM_JMP_IND || in->mnem == (int)WM_CALL_IND) {
+            if (in->mnem == (int)WM_JMP_IND)
+                w->indirect = 1;
+            flow = in->mnem == (int)WM_JMP_IND;
+        } else if (in->mnem == (int)WM_RET || in->mnem == (int)WM_RET_IMM
+                   || in->mnem == (int)WM_UD2 || in->mnem == (int)WM_INT3
+                   || in->mnem == (int)WM_HLT) {
+            flow = 1;
+        }
+        if (flow && i + 1 < n)
+            lead[i + 1] = 1;
+        i++;
+    }
+    /* Build the blocks in address order. */
+    u32 k = 0;
+    u32 cur = (u32)WBN_NONE;
+    while (k < n) {
+        if (lead[k]) {
+            cur = try wb_new_block(w);
+            w->b[cur].start = k;
+            w->bid[k] = cur;
+        }
+        w->b[cur].end = k + 1;
+        k++;
+    }
+    return 0;
+}
+
+/* Resolve the successors of every block. Only the last instruction can transfer
+ * control, so this is a single pass over the block table. */
+static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
+{
+    u32 i = 0;
+    while (i < w->n) {
+        WBlock *b = &w->b[i];
+        u32 last = b->end - 1;
+        WInsn *in = &ins[last];
+        b->nsucc = 0;
+        b->has_fall = 0;
+        switch (in->mnem) {
+        case WM_JMP: {
+            u64 target = (u64)in->dst.disp;
+            if (target >= entry && target < end_addr) {
+                u32 k = wb_find_insn(ins, w->nin, target);
+                if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE)
+                    return err(SHAPE, "branch target is not a block start");
+                b->succ[0] = w->bid[k];
+                b->nsucc = 1;
+            }
+            /* outside: a tail call, no successor inside this function */
+            break;
+        }
+        case WM_JCC: {
+            u64 target = (u64)in->dst.disp;
+            u32 k = wb_find_insn(ins, w->nin, target);
+            if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE)
+                return err(SHAPE, "branch target is not a block start");
+            b->succ[0] = w->bid[k];
+            b->nsucc = 1;
+            if (last + 1 < w->nin) {
+                b->succ[1] = i + 1;
+                b->nsucc = 2;
+                b->has_fall = 1;
+            }
+            break;
+        }
+        case WM_JMP_IND:
+            /* every block is a possible successor; wb_analyse refuses to
+             * structure a function with one, so this only feeds the stats */
+            break;
+        case WM_RET:
+        case WM_RET_IMM:
+        case WM_UD2:
+        case WM_INT3:
+        case WM_HLT:
+            break;
+        default:
+            if (last + 1 < w->nin) {
+                b->succ[0] = i + 1;
+                b->nsucc = 1;
+                b->has_fall = 1;
+            }
+            break;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Predecessor lists in CSR form: pred_off[b]..pred_off[b+1] indexes pred[]. */
+static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge_out)
+{
+    u32 *off = calloc((usize)w->n + 1, sizeof(u32));
+    if (off == 0)
+        return err(OOM, "out of memory for the predecessor table");
+    u32 i = 0;
+    while (i < w->n) {
+        u32 s = 0;
+        while (s < (u32)w->b[i].nsucc) {
+            off[w->b[i].succ[s] + 1]++;
+            s++;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < w->n) {
+        off[i + 1] += off[i];
+        i++;
+    }
+    u32 total = off[w->n];
+    u32 *pred = calloc((usize)(total == 0 ? 1 : total), sizeof(u32));
+    if (pred == 0)
+        return err(OOM, "out of memory for the predecessor table");
+    u32 *fill = calloc((usize)w->n, sizeof(u32));
+    if (fill == 0) {
+        free(pred);
+        return err(OOM, "out of memory for the predecessor table");
+    }
+    defer free(fill);
+    i = 0;
+    while (i < w->n) {
+        u32 s = 0;
+        while (s < (u32)w->b[i].nsucc) {
+            u32 v = w->b[i].succ[s];
+            pred[off[v] + fill[v]] = i;
+            fill[v]++;
+            s++;
+        }
+        i++;
+    }
+    *off_out = off;
+    *pred_out = pred;
+    *nedge_out = total;
+    return 0;
+}
+
+/* Reverse postorder from the entry block, by an explicit-stack DFS. */
+static void!error wb_rpo(WBlocks *w, u32 **out, u32 *nout)
+{
+    u32 *post = calloc((usize)w->n, sizeof(u32));
+    if (post == 0)
+        return err(OOM, "out of memory for the block order");
+    defer free(post);
+    bool *seen = calloc((usize)w->n, sizeof(bool));
+    if (seen == 0)
+        return err(OOM, "out of memory for the block order");
+    defer free(seen);
+    u32 *stk = calloc((usize)w->n, sizeof(u32));
+    if (stk == 0)
+        return err(OOM, "out of memory for the block order");
+    defer free(stk);
+    u8 *si = calloc((usize)w->n, sizeof(u8));
+    if (si == 0)
+        return err(OOM, "out of memory for the block order");
+    defer free(si);
+    u32 sp = 0;
+    u32 npost = 0;
+    seen[0] = 1;
+    stk[sp] = 0;
+    si[sp] = 0;
+    sp++;
+    while (sp > 0) {
+        u32 u = stk[sp - 1];
+        if (si[sp - 1] < w->b[u].nsucc) {
+            u32 v = w->b[u].succ[si[sp - 1]];
+            si[sp - 1]++;
+            if (!seen[v]) {
+                seen[v] = 1;
+                stk[sp] = v;
+                si[sp] = 0;
+                sp++;
+            }
+        } else {
+            post[npost++] = u;
+            sp--;
+        }
+    }
+    free(w->order);
+    u32 *order = calloc((usize)w->n, sizeof(u32));
+    if (order == 0) {
+        w->order = 0;
+        return err(OOM, "out of memory for the block order");
+    }
+    u32 i = 0;
+    while (i < npost) {
+        u32 b = post[npost - 1 - i];
+        order[i] = b;
+        w->b[b].rpo = i;
+        i++;
+    }
+    /* Dead code goes after every reachable block. Nothing can branch into it, so
+     * its position never has to be the landing of an open label. */
+    u32 d = 0;
+    while (d < w->n) {
+        if (!seen[d]) {
+            order[i] = d;
+            w->b[d].rpo = i;
+            i++;
+        }
+        d++;
+    }
+    w->order = order;
+    *out = order;
+    *nout = npost;
+    return 0;
+}
+
+/* Does `a` dominate `b`? Entry-first walk up the dominator tree. */
+static bool wb_dominates(WBlocks *w, u32 a, u32 b)
+{
+    u32 x = b;
+    u32 guard = 0;
+    while (x != (u32)WBN_NONE) {
+        if (x == a)
+            return 1;
+        if (x == 0)
+            return a == 0;
+        x = w->b[x].idom;
+        if (guard++ > w->n)
+            return 0;
+    }
+    return 0;
+}
+
+/* Iterative dominator dataflow over the RPO (Cooper/Harvey/Kennedy). */
+static void!error wb_doms(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norder)
+{
+    w->b[0].idom = 0;
+    bool changed = 1;
+    u32 rounds = 0;
+    while (changed) {
+        changed = 0;
+        if (rounds++ > w->n + 2)
+            return err(SHAPE, "dominator computation did not converge");
+        u32 oi = 1;
+        while (oi < norder) {
+            u32 b = order[oi];
+            u32 nd = (u32)WBN_NONE;
+            u32 p = off[b];
+            while (p < off[b + 1]) {
+                u32 q = pred[p];
+                if (w->b[q].idom != (u32)WBN_NONE || q == 0) {
+                    if (nd == (u32)WBN_NONE) {
+                        nd = q;
+                    } else {
+                        u32 a = nd;
+                        u32 c = q;
+                        while (a != c) {
+                            while (w->b[a].rpo > w->b[c].rpo)
+                                a = w->b[a].idom;
+                            while (w->b[c].rpo > w->b[a].rpo)
+                                c = w->b[c].idom;
+                        }
+                        nd = a;
+                    }
+                }
+                p++;
+            }
+            if (nd != (u32)WBN_NONE && w->b[b].idom != nd) {
+                w->b[b].idom = nd;
+                changed = 1;
+            }
+            oi++;
+        }
+    }
+    return 0;
+}
+
+/* Natural loops, in emission-position space: a loop headed at block h covers
+ * every position in [rpo(h), hi]. The walk below computes `hi`; a body that is
+ * not a contiguous run of positions, or a retreating edge whose target does not
+ * dominate its source, makes the CFG irreducible, which the emitter answers with
+ * the dispatcher shape instead of a structured one. */
+static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norder)
+{
+    bool *mark = calloc((usize)w->n, sizeof(bool));
+    if (mark == 0)
+        return err(OOM, "out of memory for the loop bodies");
+    defer free(mark);
+    u32 *work = calloc((usize)w->n, sizeof(u32));
+    if (work == 0)
+        return err(OOM, "out of memory for the loop walk");
+    defer free(work);
+    /* Every retreating edge must be a back edge, or the CFG is irreducible. */
+    u32 u = 0;
+    while (u < w->n) {
+        if (w->b[u].rpo == (u32)WBN_NONE) {
+            u++;
+            continue;
+        }
+        u32 s = 0;
+        while (s < (u32)w->b[u].nsucc) {
+            u32 v = w->b[u].succ[s];
+            s++;
+            if (w->b[v].rpo == (u32)WBN_NONE)
+                continue;
+            if (w->b[v].rpo <= w->b[u].rpo && !wb_dominates(w, v, u)) {
+                w->irreducible = 1;
+                return 0;
+            }
+        }
+        u++;
+    }
+    /* Bodies, one back edge at a time; the marks are cleared as each interval is
+     * finished, so two loops can share a header without losing each other. */
+    u = 0;
+    while (u < w->n) {
+        u32 s = 0;
+        while (s < (u32)w->b[u].nsucc) {
+            u32 h = w->b[u].succ[s];
+            s++;
+            if (w->b[u].rpo == (u32)WBN_NONE || w->b[h].rpo == (u32)WBN_NONE)
+                continue;
+            if (w->b[h].rpo > w->b[u].rpo || !wb_dominates(w, h, u))
+                continue;
+            u32 sp = 0;
+            u32 hi = w->b[h].rpo;
+            if (u != h) {
+                work[sp++] = u;
+                mark[u] = 1;
+            }
+            while (sp > 0) {
+                u32 x = work[--sp];
+                if (w->b[x].rpo > hi)
+                    hi = w->b[x].rpo;
+                u32 p = off[x];
+                while (p < off[x + 1]) {
+                    u32 q = pred[p];
+                    p++;
+                    if (q == h || mark[q])
+                        continue;
+                    if (w->b[q].rpo < w->b[h].rpo) {
+                        /* a member below the header: not a contiguous interval */
+                        w->irreducible = 1;
+                        return 0;
+                    }
+                    mark[q] = 1;
+                    work[sp++] = q;
+                }
+            }
+            mark[h] = 1;
+            /* WBN_NONE is 0xffffffff, so "no loop yet" needs its own test: a
+             * plain `hi > loop_end[h]` would reject every first back edge. */
+            if (w->loop_end[h] == (u32)WBN_NONE || hi > w->loop_end[h])
+                w->loop_end[h] = hi;
+            /* The body has to be every position in [rpo(h), hi], or the chain
+             * cannot lay it out as one item. */
+            u32 q = w->b[h].rpo;
+            u32 members = 0;
+            while (q <= hi) {
+                if (mark[order[q]])
+                    members++;
+                q++;
+            }
+            q = w->b[h].rpo;
+            while (q <= hi) {
+                mark[order[q]] = 0;
+                q++;
+            }
+            if (members != hi - w->b[h].rpo + 1) {
+                w->irreducible = 1;
+                return 0;
+            }
+            w->nloops++;
+        }
+        u++;
+    }
+    /* Loop intervals must nest or be disjoint. Natural loops in a reducible CFG
+     * always do, but the emitter's chain has no way to express a partial
+     * overlap, so it is refused here rather than mis-nested later. */
+    u = 0;
+    while (u < w->n) {
+        if (w->loop_end[u] == (u32)WBN_NONE) {
+            u++;
+            continue;
+        }
+        u32 v = 0;
+        while (v < w->n) {
+            if (v != u && w->loop_end[v] != (u32)WBN_NONE) {
+                u32 pu = w->b[u].rpo;
+                u32 pv = w->b[v].rpo;
+                bool overlap = pv <= w->loop_end[u] && pu <= w->loop_end[v];
+                bool u_in_v = pu >= pv && w->loop_end[u] <= w->loop_end[v];
+                bool v_in_u = pv >= pu && w->loop_end[v] <= w->loop_end[u];
+                if (overlap && !u_in_v && !v_in_u) {
+                    w->irreducible = 1;
+                    return 0;
+                }
+            }
+            v++;
+        }
+        u++;
+    }
+    (void)norder;
+    return 0;
+}
+
+/* Split, classify, and compute the loop intervals. After this, `w->indirect`
+ * and `w->irreducible` say which shape the emitter must use. */
+void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr, WBlocks *w)
+{
+    wb_init(w);
+    w->nin = n;
+    if (n == 0)
+        return err(SHAPE, "the function has no instructions");
+    try wb_leaders(ins, n, w, entry, end_addr);
+    try wb_edges(ins, w, entry, end_addr);
+    w->loop_end = calloc((usize)w->n, sizeof(u32));
+    if (w->loop_end == 0)
+        return err(OOM, "out of memory for the loop table");
+    w->order = calloc((usize)w->n, sizeof(u32));
+    if (w->order == 0)
+        return err(OOM, "out of memory for the block order");
+    u32 i = 0;
+    while (i < w->n) {
+        w->loop_end[i] = (u32)WBN_NONE;
+        /* Address order, until the reverse postorder replaces it. The shapes that
+         * return here (a single block, or an indirect jump) are emitted by the
+         * dispatcher, which indexes blocks by id and never reads a position. */
+        w->order[i] = i;
+        w->b[i].rpo = i;
+        i++;
+    }
+    if (w->indirect || w->n == 1)
+        return 0;
+    u32 *off = 0;
+    u32 *pred = 0;
+    u32 nedge = 0;
+    try wb_preds(w, &off, &pred, &nedge);
+    defer free(off);
+    defer free(pred);
+    u32 *order = 0;
+    u32 norder = 0;
+    /* wb_rpo replaces w->order (WBlocks owns it from here) and reports the
+     * reachable prefix; `order` aliases w->order and is not freed separately. */
+    try wb_rpo(w, &order, &norder);
+    try wb_doms(w, off, pred, order, norder);
+    try wb_loops(w, off, pred, order, norder);
+    (void)nedge;
+    return 0;
+}
+
+/* ---- emission ---------------------------------------------------------- */
+
+struct WLab {
+    u32 lands;      /* the emission position (or block id) this label lands on */
+    bool is_loop;
+};
+
+/* One pending emission. Positions, not block ids, are what the structured chain
+ * is addressed in: the item order is the reverse postorder. */
+struct WEmit {
+    WModule *m;
+    WLower *l;
+    WInsn *ins;
+    WBlocks *w;
+    u64 entry;
+    u64 end_addr;
+    bool dispatch;
+    struct WLab *lab;
+    u32 nlab;
+    u32 caplab;
+    u32 loop_pos;     /* index of the dispatcher's loop label */
+    u32 *scratch;     /* the chain item starts of the chain being emitted */
+    u32 scratch_cap;
+};
+
+/* The position `p` is a chain item; a natural loop headed at `p` swallows
+ * [p, loop_end[p]]. */
+static u32 wb_next(WEmit *e, u32 p, u32 hi)
+{
+    u32 le = e->w->loop_end[e->w->order[p]];
+    if (le != (u32)WBN_NONE && le < hi)
+        return le + 1;
+    return p + 1;
+}
+
+/* Emit "go back to the dispatch loop". Only the dispatcher shape has one. */
+static void!error wb_br_only(WEmit *e, u32 extra)
+{
+    if (e->dispatch) {
+        u32 depth = (e->nlab - 1 - e->loop_pos) + extra;
+        return w_op_br(e->m, depth);
+    }
+    return err(UNRESOLVED, "an internal branch in the structured shape needs a target");
+}
+
+/* Emit "go to emission position `target`". In the structured shape that is a
+ * `br` to the innermost open label landing there; in the dispatcher it is a pc
+ * store (the block id) plus a `br` back to the dispatch loop. `extra` accounts
+ * for the `if` the caller opened after the label stack was recorded. */
+static void!error wb_br(WEmit *e, u32 target, u32 extra)
+{
+    if (e->dispatch) {
+        try w_op_i64_const(e->m, (i64)e->w->order[target]);
+        try w_op_local_set(e->m, (u32)WL_PC);
+        return wb_br_only(e, extra);
+    }
+    u32 i = e->nlab;
+    while (i > 0) {
+        i--;
+        /* A `loop` label is a valid target too: it lands on the loop header,
+         * which is the only position a back edge may point at. The dispatcher's
+         * own labels carry WBN_NONE and so never match a position. */
+        if (e->lab[i].lands == target)
+            return w_op_br(e->m, (e->nlab - 1 - i) + extra);
+    }
+    return err(UNRESOLVED, "no open block label lands on this branch target");
+}
+
+/* A block that runs off the end of the function: the IR chain's reason-1 trap
+ * at the address past the last instruction. */
+static void!error wb_off_end(WEmit *e)
+{
+    try wl_set_rip(e->m, e->end_addr);
+    return wl_trap(e->m, e->l, (u32)WT_OFF_END);
+}
+
+/* The emission position of a direct branch target, or WBN_NONE when it leaves
+ * the function (a tail call). */
+static u32 wb_target(WEmit *e, WInsn *in)
+{
+    u64 target = (u64)in->dst.disp;
+    if (target < e->entry || target >= e->end_addr)
+        return (u32)WBN_NONE;
+    u32 k = wb_find_insn(e->ins, e->w->nin, target);
+    if (k == (u32)WBN_NONE)
+        return (u32)WBN_NONE;
+    return e->w->b[e->w->bid[k]].rpo;
+}
+
+/* A `jmp` to another lifted function: tail call. The outer return address stays
+ * on the guest stack, so the callee's entry check and its `ret` behave as if
+ * this frame had never existed. */
+static void!error wb_tail(WEmit *e, WInsn *in)
+{
+    u32 callee = wl_find_fn(e->l, (u64)in->dst.disp);
+    if (callee == 0)
+        return err(UNSUPPORTED, "jump target is neither a block of this function nor a lifted function");
+    try wl_set_rip(e->m, in->addr);
+    return wl_tailcall(e->m, e->l, callee);
+}
+
+/* An indirect jump, dispatcher shape only. The target is read through the
+ * normal operand path (so `jmp *r64` and `jmp *m64,idx` are the same code), then
+ * mapped to a block id by a branch-free select chain: pc starts at the trap id
+ * (n) and every block whose start address matches overwrites it. An address
+ * that matches nothing keeps the trap id and lands in the reason-4 trap below. */
+static void!error wb_jmp_ind(WEmit *e, WInsn *in)
+{
+    try wl_set_rip(e->m, in->addr);
+    try wl_read_rm(e->m, e->l, in, &in->dst, 0);
+    try w_op_local_set(e->m, (u32)WL_TMP2);
+    try w_op_i64_const(e->m, (i64)e->w->n);
+    try w_op_local_set(e->m, (u32)WL_PC);
+    u32 k = 0;
+    while (k < e->w->n) {
+        u64 addr = e->ins[e->w->b[k].start].addr;
+        try w_op_i32_const(e->m, (i32)k);
+        try w_op_local_get(e->m, (u32)WL_PC);
+        try w_op(e->m, WOP_I32_WRAP_I64);
+        try w_op_local_get(e->m, (u32)WL_TMP2);
+        try w_op_i64_const(e->m, (i64)addr);
+        try w_op(e->m, WOP_I64_EQ);
+        try w_op_select(e->m);
+        try w_op(e->m, WOP_I64_EXTEND_I32_U);
+        try w_op_local_set(e->m, (u32)WL_PC);
+        k++;
+    }
+    return wb_br_only(e, 0);
+}
+
+/* One block body: every instruction but the last through wl_insn, then the
+ * block's exit. `pos` is the block's emission position. */
+static void!error wb_plain(WEmit *e, u32 pos)
+{
+    u32 bid = e->w->order[pos];
+    WBlock *b = &e->w->b[bid];
+    u32 last = b->end - 1;
+    u32 i = b->start;
+    while (i < last) {
+        try wl_insn(e->l, e->m, &e->ins[i]);
+        i++;
+    }
+    WInsn *in = &e->ins[last];
+    /* Block ids are in address order, so the fall-through block of `bid` is
+     * bid+1; the position it is emitted at comes from the reverse postorder. */
+    u32 fall = (last + 1 < e->w->nin) ? e->w->b[bid + 1].rpo : (u32)WBN_NONE;
+    switch (in->mnem) {
+    case WM_JCC: {
+        u32 t = wb_target(e, in);
+        if (t == (u32)WBN_NONE)
+            return err(UNSUPPORTED,
+                       "conditional branch to another function is not in the direct subset");
+        if (fall != (u32)WBN_NONE && t == fall) {
+            /* Both edges go to the same block: no consumer of the flags, so
+             * neither the condition nor the materialisation is needed. */
+            return wb_br(e, fall, 0);
+        }
+        try wl_cond(e->m, e->l, in->cc);
+        try w_op_if(e->m, WT_VOID);
+        try wb_br(e, t, 1);
+        try w_op_end(e->m);
+        if (fall == (u32)WBN_NONE)
+            return wb_off_end(e);
+        return wb_br(e, fall, 0);
+    }
+    case WM_JMP: {
+        u32 t = wb_target(e, in);
+        if (t == (u32)WBN_NONE)
+            return wb_tail(e, in);
+        return wb_br(e, t, 0);
+    }
+    case WM_JMP_IND:
+        if (!e->dispatch)
+            return err(UNRESOLVED, "an indirect jump needs the dispatcher shape");
+        return wb_jmp_ind(e, in);
+    default:
+        try wl_insn(e->l, e->m, in);
+        if (in->mnem == (int)WM_RET || in->mnem == (int)WM_RET_IMM
+                || in->mnem == (int)WM_UD2 || in->mnem == (int)WM_INT3
+                || in->mnem == (int)WM_HLT)
+            return 0;      /* wl_insn already diverged */
+        if (fall == (u32)WBN_NONE)
+            return wb_off_end(e);
+        return wb_br(e, fall, 0);
+    }
+}
+
+static void!error wb_items(WEmit *e, u32 lo, u32 hi);
+
+static void wb_restore_scratch(WEmit *e, u32 *s, u32 cap)
+{
+    e->scratch = s;
+    e->scratch_cap = cap;
+}
+
+/* A nested chain gets its own item buffer: the enclosing chain is still walking
+ * the starts of the one it owns. */
+static void!error wb_items_nested(WEmit *e, u32 lo, u32 hi)
+{
+    u32 *saved = e->scratch;
+    u32 saved_cap = e->scratch_cap;
+    u32 *buf = calloc((usize)(hi - lo), sizeof(u32));
+    if (buf == 0)
+        return err(OOM, "out of memory for the block chain");
+    e->scratch = buf;
+    e->scratch_cap = hi - lo;
+    defer free(buf);
+    defer wb_restore_scratch(e, saved, saved_cap);
+    try wb_items(e, lo, hi);
+}
+
+/* A chain of items over positions [lo, hi): each item is one block or one
+ * natural loop, and one wrapper block per item makes every item start a branch
+ * target. Because the item order is a reverse postorder, every edge that is not
+ * a back edge points forward, so "forward" and "an open wrapper lands there"
+ * are the same thing. The chain's own start needs no wrapper: nothing branches
+ * to it except a back edge, which the `loop` around it serves. */
+static void!error wb_items(WEmit *e, u32 lo, u32 hi)
+{
+    if (lo >= hi)
+        return 0;
+    u32 *starts = e->scratch;
+    u32 cap = e->scratch_cap;
+    u32 cnt = 0;
+    u32 s = lo;
+    while (s < hi) {
+        u32 le = e->w->loop_end[e->w->order[s]];
+        if (le != (u32)WBN_NONE && le >= hi)
+            return err(UNRESOLVED, "a natural loop crosses its enclosing chain");
+        if (cnt >= cap)
+            return err(UNRESOLVED, "the block chain is longer than the block table");
+        starts[cnt++] = s;
+        s = wb_next(e, s, hi);
+    }
+    /* Wrapper (p) is closed after item (cnt-1-p), so it lands at item (cnt-p)'s
+     * start -- or past the whole chain for the outermost one. */
+    u32 p = 0;
+    while (p < cnt) {
+        u32 lands = (p == 0) ? hi : starts[cnt - p];
+        if (e->nlab >= e->caplab)
+            return err(UNRESOLVED, "the block chain is deeper than the label stack");
+        try w_op_block(e->m, WT_VOID);
+        e->lab[e->nlab].lands = lands;
+        e->lab[e->nlab].is_loop = 0;
+        e->nlab++;
+        p++;
+    }
+    p = 0;
+    while (p < cnt) {
+        u32 st = starts[p];
+        u32 le = e->w->loop_end[e->w->order[st]];
+        if (le != (u32)WBN_NONE && le < hi) {
+            if (e->nlab + 1 >= e->caplab)
+                return err(UNRESOLVED, "the block chain is deeper than the label stack");
+            try w_op_loop(e->m, WT_VOID);
+            e->lab[e->nlab].lands = st;
+            e->lab[e->nlab].is_loop = 1;
+            e->nlab++;
+            if (le > st) {
+                /* The loop body has blocks after the header. The header's
+                 * forward branches must be able to reach the body's first item,
+                 * and that item is the one position no chain wrapper lands on
+                 * (it is the chain's own start). One block around the header
+                 * closes right before it, which makes `st+1` a landing. */
+                try w_op_block(e->m, WT_VOID);
+                e->lab[e->nlab].lands = st + 1;
+                e->lab[e->nlab].is_loop = 0;
+                e->nlab++;
+                try wb_plain(e, st);
+                e->nlab--;
+                try w_op_end(e->m);
+                try wb_items_nested(e, st + 1, le + 1);
+            } else {
+                try wb_plain(e, st);
+            }
+            e->nlab--;
+            try w_op_end(e->m);
+        } else {
+            try wb_plain(e, st);
+        }
+        e->nlab--;
+        try w_op_end(e->m);
+        p++;
+    }
+    return 0;
+}
+
+/* The dispatcher shape: a pc-driven loop with a br_table over this function's
+ * blocks. Laid out as
+ *
+ *   loop $L
+ *     block $trap
+ *       block $b0 block $b1 ... block $b(n-1)
+ *         pc; br_table [n-1, n-2, ..., 0] $trap
+ *       end           <- body(n-1)
+ *       ...
+ *     end             <- body(0)
+ *     <reason-4 trap> <- $trap
+ *   end
+ */
+static void!error wb_dispatch_body(WEmit *e)
+{
+    u32 n = e->w->n;
+    try w_op_i64_const(e->m, 0);
+    try w_op_local_set(e->m, (u32)WL_PC);
+    try w_op_loop(e->m, WT_VOID);
+    e->loop_pos = e->nlab;
+    e->lab[e->nlab].lands = (u32)WBN_NONE;
+    e->lab[e->nlab].is_loop = 1;
+    e->nlab++;
+    try w_op_block(e->m, WT_VOID);      /* the trap label */
+    e->lab[e->nlab].lands = (u32)WBN_NONE;
+    e->lab[e->nlab].is_loop = 0;
+    e->nlab++;
+    u32 k = 0;
+    while (k < n) {
+        try w_op_block(e->m, WT_VOID);
+        e->lab[e->nlab].lands = k;
+        e->lab[e->nlab].is_loop = 0;
+        e->nlab++;
+        k++;
+    }
+    /* The dispatch itself: br_table index k selects block k, whose label is the
+     * (n-1-k)-th opened block; anything else falls to the trap label. */
+    u32 *labels = e->scratch;
+    k = 0;
+    while (k < n) {
+        labels[k] = n - 1 - k;
+        k++;
+    }
+    try w_op_local_get(e->m, (u32)WL_PC);
+    try w_op(e->m, WOP_I32_WRAP_I64);
+    try w_op_br_table(e->m, labels, n, n);
+    /* Bodies, innermost block first: block k's body is emitted right after its
+     * own `end`, so the region between two ends is one block's body. */
+    k = n;
+    while (k > 0) {
+        k--;
+        e->nlab--;
+        try w_op_end(e->m);
+        try wb_plain(e, e->w->b[k].rpo);
+    }
+    e->nlab--;              /* the trap label */
+    try w_op_end(e->m);
+    /* The trap landing: pc = n (an indirect target that is not a block start). */
+    try w_op_local_get(e->m, (u32)WL_TMP2);
+    try w_op_local_set(e->m, (u32)WL_RIP);
+    try wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
+    e->nlab--;
+    return w_op_end(e->m);
+}
+
+/* Emit the whole body (no w_begin_body/w_end_body, no prologue). `dispatch`
+ * selects the fallback shape; `w->indirect`/`w->irreducible` are the reasons the
+ * caller would pick it. A structured emission that hits an unexpressible edge
+ * returns UNRESOLVED so the caller can retry. */
+void!error wb_emit(WModule *m, WLower *l, WInsn *ins, WBlocks *w, u64 entry,
+                   u64 end_addr, bool dispatch)
+{
+    u32 n = w->n == 0 ? 1 : w->n;
+    WEmit e = {0};
+    e.m = m;
+    e.l = l;
+    e.ins = ins;
+    e.w = w;
+    e.entry = entry;
+    e.end_addr = end_addr;
+    e.dispatch = dispatch;
+    e.scratch = calloc((usize)n, sizeof(u32));
+    if (e.scratch == 0)
+        return err(OOM, "out of memory for the block chain");
+    defer free(e.scratch);
+    e.scratch_cap = n;
+    /* One label per open wrapper, one per open loop, one per `if`, plus the
+     * dispatcher's two: 2n+8 covers every chain and nested chain. */
+    e.caplab = 2 * n + 8;
+    e.lab = calloc((usize)e.caplab, sizeof(struct WLab));
+    if (e.lab == 0)
+        return err(OOM, "out of memory for the label stack");
+    defer free(e.lab);
+    if (dispatch)
+        return wb_dispatch_body(&e);
+    return wb_items(&e, 0, w->n);
+}
+
+/* ------------------------------------------------------------------------ *
+ * Tests
+ * ------------------------------------------------------------------------ */
+
+/* A placeholder non-control instruction: only its address and length matter to
+ * the block model. */
+static void wb_t_mov(WInsn *in, u64 addr, u32 len)
+{
+    in->addr = addr;
+    in->len = len;
+    in->mnem = (int)WM_MOV;
+}
+
+static void wb_t_jcc(WInsn *in, u64 addr, u64 target, u8 cc)
+{
+    in->addr = addr;
+    in->len = 4;
+    in->mnem = (int)WM_JCC;
+    in->cc = cc;
+    in->dst.kind = (u8)WKO_REL;
+    in->dst.disp = (i64)target;
+}
+
+static void wb_t_jmp(WInsn *in, u64 addr, u64 target)
+{
+    in->addr = addr;
+    in->len = 5;
+    in->mnem = (int)WM_JMP;
+    in->dst.kind = (u8)WKO_REL;
+    in->dst.disp = (i64)target;
+}
+
+test "基本块、后继与自然循环区间" {
+    /* 0x1000 mov; 0x1004 jne 0x1000; 0x1008 mov; 0x100c ret, i.e. a self loop
+     * over the first block -- the sumloop entry's shape. */
+    WInsn ins[4] = {0};
+    wb_t_mov(&ins[0], 0x1000, 4);
+    wb_t_jcc(&ins[1], 0x1004, 0x1000, 5);
+    wb_t_mov(&ins[2], 0x1008, 4);
+    ins[3].addr = 0x100c;
+    ins[3].len = 1;
+    ins[3].mnem = (int)WM_RET;
+    WBlocks wb = {0};
+    defer wb_free(&wb);
+    wb_analyse(ins, 4, 0x1000, 0x100d, &wb) catch ex {
+        return err(1, ex.msg);
+    };
+    /* Two blocks, not three: 0x100c only starts one if the instruction before
+     * it is control flow, and 0x1008 is a plain mov. */
+    if (wb.n != 2)
+        return err(2, "0x1000..0x100c is two blocks");
+    if (wb.b[0].nsucc != 2 || wb.b[0].succ[0] != 0 || wb.b[0].succ[1] != 1)
+        return err(3, "the jcc keeps the taken edge (its own header) and the fall-through");
+    if (wb.irreducible)
+        return err(4, "a self loop is reducible");
+    if (wb.loop_end[0] != 0)
+        return err(5, "the loop interval is the header's own position");
+    if (wb.b[1].nsucc != 0)
+        return err(6, "the block ends in ret, so it has no successor");
+    if (wb.b[0].idom != 0 || wb.b[1].idom != 0)
+        return err(7, "the header dominates the block after it");
+}
+
+test "块的发射顺序是逆后序，不是地址序" {
+    /* 0x2000 jne 0x2008; 0x2004 jmp 0x200c; 0x2008 jmp 0x2010;
+     * 0x200c jne 0x2008; 0x2010 ret.
+     *
+     * The last jump goes to a *lower address* but is a forward edge in the DFS,
+     * so address order would put block 2 before block 3 and the structured
+     * chain could not express the edge. The reverse postorder puts 3 first. */
+    WInsn ins[5] = {0};
+    wb_t_jcc(&ins[0], 0x2000, 0x2008, 5);
+    wb_t_jmp(&ins[1], 0x2004, 0x200c);
+    wb_t_jmp(&ins[2], 0x2008, 0x2010);
+    wb_t_jcc(&ins[3], 0x200c, 0x2008, 5);
+    ins[4].addr = 0x2010;
+    ins[4].len = 1;
+    ins[4].mnem = (int)WM_RET;
+    WBlocks wb = {0};
+    defer wb_free(&wb);
+    wb_analyse(ins, 5, 0x2000, 0x2011, &wb) catch ex {
+        return err(1, ex.msg);
+    };
+    if (wb.n != 5)
+        return err(2, "five blocks");
+    if (wb.order[2] != 3 || wb.order[3] != 2)
+        return err(3, "the reverse postorder visits 0x200c before 0x2008");
+    /* The property the structured chain depends on: every edge that is not a
+     * back edge into a loop header points at a later position. */
+    u32 k = 0;
+    while (k < wb.n) {
+        u32 s = 0;
+        while (s < (u32)wb.b[k].nsucc) {
+            u32 v = wb.b[k].succ[s];
+            s++;
+            if (wb.b[v].rpo <= wb.b[k].rpo && wb.loop_end[v] == (u32)WBN_NONE)
+                return err(4, "a non-loop edge points backwards in the emission order");
+        }
+        k++;
+    }
+}
+
+test "不可归约的 CFG 被识别出来" {
+    /* 0x3000 jne 0x3008; 0x3004 jmp 0x300c; 0x3008 jmp 0x300c;
+     * 0x300c jne 0x3008; 0x3010 ret: two entries into the 0x3008..0x300c
+     * region, so the backward edge's target does not dominate its source. */
+    WInsn ins[5] = {0};
+    wb_t_jcc(&ins[0], 0x3000, 0x3008, 5);
+    wb_t_jmp(&ins[1], 0x3004, 0x300c);
+    wb_t_jmp(&ins[2], 0x3008, 0x300c);
+    wb_t_jcc(&ins[3], 0x300c, 0x3008, 5);
+    ins[4].addr = 0x3010;
+    ins[4].len = 1;
+    ins[4].mnem = (int)WM_RET;
+    WBlocks wb = {0};
+    defer wb_free(&wb);
+    wb_analyse(ins, 5, 0x3000, 0x3011, &wb) catch ex {
+        return err(1, ex.msg);
+    };
+    if (!wb.irreducible)
+        return err(2, "the two entries into the loop body make it irreducible");
+}
+
+test "间接跳转把函数标成 dispatcher 形态" {
+    WInsn ins[1] = {0};
+    ins[0].addr = 0x4000;
+    ins[0].len = 2;
+    ins[0].mnem = (int)WM_JMP_IND;
+    ins[0].src.kind = (u8)WKO_REG;
+    ins[0].src.file = 0;
+    ins[0].src.reg = (u8)WK_RAX;
+    ins[0].src.size = 8;
+    WBlocks wb = {0};
+    defer wb_free(&wb);
+    wb_analyse(ins, 1, 0x4000, 0x4002, &wb) catch ex {
+        return err(1, ex.msg);
+    };
+    if (!wb.indirect)
+        return err(2, "an indirect jump needs the dispatcher shape");
+    if (wb.n != 1)
+        return err(3, "one block");
+}
+
+/* The module a shape test needs: flags helper at 0, trap at 1, bad address at
+ * 2, one void guest function at 3. The imports carry the signatures lower.c6
+ * calls them with, so the emitted body would also validate. */
+static int!error wb_t_begin(WModule *m, WLower *l, u32 *fn)
+{
+    u8 flags_args[5] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    u32 tf = try w_type(m, flags_args, 5, WT_I64);
+    u8 trap_args[2] = {WT_I64, WT_I64};
+    u32 tt = try w_type(m, trap_args, 2, WT_VOID);
+    try w_import(m, "env", "__w_flags", tf);
+    try w_import(m, "env", "__x64_trap", tt);
+    try w_import(m, "env", "__x64_bad_addr", tt);
+    u32 tv = try w_type(m, 0, 0, WT_VOID);
+    *fn = try w_func(m, tv);
+    wl_init(l);
+    l->flags_helper = 0;
+    l->trap_import = 1;
+    l->bad_addr_import = 2;
+    l->syscall_import = 0;
+    l->mem_limit = 65536;
+    l->state_base = 0x100;
+    l->stack_top = 0x1000;
+    return 0;
+}
+
+test "结构化发射拒绝不可归约的 CFG，dispatcher 形态接受它" {
+    WInsn ins[5] = {0};
+    wb_t_jcc(&ins[0], 0x3000, 0x3008, 5);
+    wb_t_jmp(&ins[1], 0x3004, 0x300c);
+    wb_t_jmp(&ins[2], 0x3008, 0x300c);
+    wb_t_jcc(&ins[3], 0x300c, 0x3008, 5);
+    ins[4].addr = 0x3010;
+    ins[4].len = 1;
+    ins[4].mnem = (int)WM_RET;
+    WBlocks wb = {0};
+    defer wb_free(&wb);
+    wb_analyse(ins, 5, 0x3000, 0x3011, &wb) catch ex {
+        return err(1, ex.msg);
+    };
+    if (!wb.irreducible)
+        return err(2, "the crafted CFG must be irreducible");
+    WModule m = {0};
+    w_module_new(&m);
+    defer w_module_free(&m);
+    WLower l = {0};
+    u32 fn = 0;
+    wb_t_begin(&m, &l, &fn) catch ex {
+        return err(3, ex.msg);
+    };
+    WLocal locs[1] = {0};
+    u32 nl = 0;
+    wl_local_groups(locs, &nl);
+    w_begin_body(&m, fn, locs, nl) catch ex {
+        return err(4, ex.msg);
+    };
+    wb_emit(&m, &l, ins, &wb, 0x3000, 0x3011, 0) catch ex {
+        goto structured_refused;
+    };
+    return err(5, "the structured shape must refuse an irreducible CFG");
+structured_refused:
+    /* The abandoned body has to be discarded before the retry: the encoder only
+     * accepts one open body at a time and the size back-patch happens at end. */
+    w_abort_body(&m);
+    w_begin_body(&m, fn, locs, nl) catch ex {
+        return err(6, ex.msg);
+    };
+    wb_emit(&m, &l, ins, &wb, 0x3000, 0x3011, 1) catch ex {
+        return err(7, ex.msg);
+    };
+    w_end_body(&m) catch ex {
+        return err(8, ex.msg);
+    };
+}

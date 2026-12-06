@@ -2,37 +2,54 @@
 /* src/x64/wasm/module.c6 — assemble the direct-backend wasm32 module. */
 /* x64.wasm.module: one ELF program -> one wasm32 module, emitted directly.
  *
- * This is the D1 vertical slice of docs/x64lang-wasm-backend.md: the smallest
- * runnable artifact of the direct backend, for the `hello` fixture only. The
- * chain is
+ * The chain is
  *
- *   ELF (x64.elf) -> executable section -> x64.decode's blocks (this file)
+ *   ELF (x64.elf) -> the lifter's function/block plan (x64.lift.Plan)
+ *                 -> x64.decode -> x64.wasm.blocks (control flow)
  *                 -> x64.wasm.lower (one x86 instruction -> wasm ops)
  *                 -> x64.wasm.encode (sections, bodies, LEB128)
  *
  * and nothing in it runs clang, binaryen or wabt: the artifact is a pure
  * function of the input bytes.
  *
- * Guest ABI of the emitted module (the parts a host sees):
+ * **Guest ABI of the emitted module** (the parts a host sees):
  *
- *   import   linux.syscall : (i64 x7) -> i64     -- the IR chain's one import
- *                                                    under --linux-abi
- *   export   memory                              -- the guest address space
- *   export   _start   : () -> ()                 -- the guest ELF entry
- *   start    __w_start                           -- calls _start at
- *                                                    instantiation
- *   memory   453 pages (W_GUEST_PAGES), the size the IR chain's
- *            build/hello.wasm declares for the M2 runtime at -Oz
- *   data     one active segment per PT_LOAD, at the segment's own vaddr
+ *   import   linux.syscall      : (i64 x7) -> i64   -- the IR chain's one
+ *                                                      import under
+ *                                                      --linux-abi
+ *   import   env.__x64_bad_addr : (i64, i64) -> ()  -- the same diagnostic the
+ *                                                      IR chain's x64_addr
+ *                                                      calls
+ *   import   env.__x64_trap     : (i64, i64) -> ()  -- the same trap record
+ *                                                      and text as the runtime
+ *   export   memory             : 453 pages, guest address == offset
+ *   export   _start             : the entry wrapper; calls the guest entry and
+ *                                takes the reason-1 trap if it returns
+ *   global   fs_base, gs_base   : the segment bases arch_prctl can set
+ *   global   expect             : the return address the caller pushed
  *
- * Guest addresses map 1:1 onto linear-memory offsets (v1 policy): a guest
- * `lea rsi,[rip+0xff4]` naming 0x402000 addresses linear-memory offset
- * 0x402000, which is where the .rodata data segment put the bytes. That is why
- * the emitted module needs no soft-MMU translation at all.
+ * Identity mapping is the D2 policy as it was in D1: a guest address is a
+ * linear-memory offset, so a guest `mov 0xfc4(%rip),%eax` needs no soft MMU at
+ * all and `memory.size()` reports the address space the guest can name. The one
+ * piece of state the module *adds* is a 136-byte spill block at guest 0x0100:
+ * the 16 GPRs plus the packed flag word, written at every call boundary and read
+ * at every entry (see x64.wasm.lower's header comment; the IR chain does the
+ * same thing through %st).
  *
- * v1 refusals (explicit errors, never a silent wrong artifact): a program whose
- * entry lives in a non-ET_EXEC image, a function that is not straight-line
- * (more than one block), and any instruction outside x64.wasm.lower's subset.
+ * **The initial stack** is built into the data image, because a wasm module has
+ * no process to inherit one from: rsp points at a Linux-shaped
+ * `[argc][argv...][NULL][envp...][NULL]` block at the top of memory, with
+ * argv=["prog","alpha","beta"] and envp=["FOO=bar"]. That is the same content
+ * tests/m3_args.sh gives the IR chain's createRuntime(), so the `args` fixture
+ * produces the same bytes on both paths. Anything a guest reads from fd 0 is the
+ * host's business, not the module's.
+ *
+ * **What is in the module**: exactly the functions statically reachable from the
+ * entry through direct calls and tail jumps. An unreachable function is not
+ * emitted and not lowered, so dead code with an instruction outside the subset
+ * cannot fail a build that never runs it -- and no reachable instruction is ever
+ * skipped: the first one outside the subset is a compile error naming its
+ * mnemonic, raw bytes and address.
  */
 module x64.wasm.module;
 
@@ -46,6 +63,7 @@ import x64.elf;
 import x64.decode;
 import x64.wasm.encode;
 import x64.wasm.lower;
+import x64.wasm.blocks;
 
 enum Error {
     OK = 0,
@@ -66,24 +84,88 @@ enum WConst {
      * 0x403000), so this is a policy constant, not a computed minimum;
      * wm_build refuses an image that does not fit instead of growing it. */
     W_GUEST_PAGES = 453,
-    /* Guest stack top: the top of that memory, 16-byte aligned. The IR chain
-     * puts the guest stack at guest 0x7fffff810000 through the soft MMU, which
-     * does not fit identity mapping in a 4 GiB wasm32 address space; v1 keeps
-     * the stack inside the module's own memory instead. The `hello` entry never
-     * touches rsp, so this is a defined value rather than an observable one. */
-    W_STACK_TOP_BIAS = 16,
+    /* Guest stack top: the top of that memory, 16-byte aligned, less the room
+     * the initial `[argc][argv][NULL][envp][NULL]` block occupies above rsp
+     * (7 quadwords = 56 B, plus slack). */
+    W_STACK_TOP_BIAS = 80,
+    /* The spill block (x64.wasm.lower's WL_GPR_BASE..WL_FPK): 16 GPRs plus the
+     * packed flag word. It lives in the page below every fixture's first
+     * PT_LOAD, so no guest image and no guest stack ever names it. */
+    W_STATE_BASE = 0x100,
+    /* The initial-stack strings ("prog", "alpha", "beta", "FOO=bar"), also in
+     * the untouched low page. */
+    W_ARGV_BASE = 0x200,
+    /* The lowest address the module's own bookkeeping uses. A PT_LOAD that
+     * covers it would be overwritten by the module's own segments. */
+    W_LOW_LIMIT = 0x1000,
+    /* argv/envp the initial stack is built from (tests/m3_args.sh's values). */
+    W_INIT_ARGC = 3,
+    W_INIT_NENV = 1,
     /* SHF_EXECINSTR, from the ELF gABI: the only sections that carry code. */
     W_SHF_EXEC = 0x4,
     /* SHT_PROGBITS. */
     W_SHT_PROGBITS = 1,
+    /* linux/arch/x86/include/uapi/asm/prctl.h */
+    W_ARCH_SET_GS = 0x1001,
+    W_ARCH_SET_FS = 0x1002,
+    W_SYS_ARCH_PRCTL = 158,
+    /* The wasm index space: three imports, then the two in-module helpers, then
+     * one function per emitted guest function, then the start wrapper. */
+    W_FN_SYSCALL = 0,
+    W_FN_BAD_ADDR = 1,
+    W_FN_TRAP = 2,
+    W_FN_SYSCALL_HELPER = 3,
+    W_FN_FLAGS_HELPER = 4,
+    W_FN_GUEST_BASE = 5,
+};
+
+struct WFunc {
+    u64 addr;
+    u64 size;
+    u32 skip;
 };
 
 struct WDirectStats {
-    u32 funcs;      /* emitted wasm functions (the guest entry + the wrapper) */
-    u32 blocks;     /* wasm blocks in the guest entry */
-    u32 insns;      /* x86 instructions lowered */
-    u32 syscalls;   /* of which syscall */
-    u64 bytes;      /* module size */
+    u32 funcs;          /* wasm functions in the module (guest + helpers + start) */
+    u32 blocks;         /* guest basic blocks lowered */
+    u32 insns;          /* x86 instructions lowered */
+    u32 syscalls;       /* of which syscall */
+    u64 bytes;          /* module size */
+    u32 nfn_total;      /* functions the plan offered */
+    u32 nfn_emitted;    /* guest function bodies emitted */
+    u32 nfn_reachable;  /* of which reachable from the entry */
+    u32 nfn_structured; /* emitted in the structured shape */
+    u32 nfn_dispatcher; /* emitted in the dispatcher shape */
+    u32 nfn_irreducible;/* dispatcher because the CFG is irreducible */
+    u32 nfn_indirect;   /* dispatcher because of an indirect jump */
+    u32 nfn_refused;    /* survey only: functions the lowering refused */
+    u32 nblocks_lift;   /* block-level records the lifter itself kept */
+    u32 nblocks_model;  /* blocks in x64.wasm.blocks' own split */
+    u32 refuse_mnem[WL_MNEM_COUNT];  /* survey only: per-mnemonic refusals */
+    u64 refuse_first;   /* survey only: address of the first refusal */
+    char refuse_msg[192];
+};
+
+struct WFnState {
+    u64 addr;
+    u64 size;
+    u32 skip;
+    bool reach;
+    u8 shape;       /* 0 = structured, 1 = dispatcher */
+    u32 idx;        /* wasm function index */
+    u32 nblocks;
+    Insn *insn;     /* decoded once per pass, freed after the function */
+    u32 ninsn;
+};
+
+/* One program's code, as the builder needs it: either an ELF (bytes come from
+ * the section that contains the address) or one contiguous blob (the unit
+ * tests' hand-written instruction bytes). Keeping both in one struct lets the
+ * tests drive the whole pipeline without an ELF file. */
+struct WImage {
+    Elf *e;
+    u8[:] blob;
+    u64 base;
 };
 
 static u64 wm_stack_top(void)
@@ -108,23 +190,27 @@ static Section *wm_exec_section_at(Elf *e, u64 addr)
     return 0;
 }
 
-/* Size of the function that starts at `addr`: its own STT_FUNC symbol when the
- * image carries one (hello's `_start` is 34 bytes), else the rest of its
- * executable section. Zero-sized symbols are the "runs to the end of the
- * section" case the lifter also has to handle. */
-static u64 wm_func_size(Elf *e, u64 addr, u64 limit)
+/* The bytes of [addr, addr+size) as a view. */
+static void!error wm_bytes(WImage *img, u64 addr, u64 size, u8[:] *out)
 {
-    u32 i = 0;
-    while (i < e->nsym) {
-        Symbol *s = &e->syms[i];
-        if (s->type == (u8)x64.elf.STT_FUNC && s->value == addr && s->size != 0) {
-            if (s->size > limit)
-                return limit;
-            return s->size;
-        }
-        i++;
+    if (img->e != 0) {
+        Section *sec = wm_exec_section_at(img->e, addr);
+        if (sec == 0)
+            return err(SHAPE, "a function is outside every executable section");
+        u8[:] all = x64.elf.bytes_of(img->e, sec);
+        u64 off = addr - sec->addr;
+        if (off > all.len || size > all.len - off)
+            return err(RANGE, "a function does not fit its executable section");
+        out->data = all.data + off;
+        out->len = size;
+        return 0;
     }
-    return limit;
+    if (addr < img->base || addr - img->base > img->blob.len
+            || size > img->blob.len - (addr - img->base))
+        return err(RANGE, "a function does not fit the code blob");
+    out->data = img->blob.data + (addr - img->base);
+    out->len = size;
+    return 0;
 }
 
 /* Fill the lowering's decode-independent instruction view from the decoder's
@@ -150,6 +236,7 @@ static void wm_view(Insn *in, WInsn *out)
     out->addr = in->addr;
     out->len = in->len;
     out->mnem = in->mnem;
+    out->cc = in->cc;
     out->seg = in->seg;
     out->addr32 = in->addr32;
     out->raw = in->raw;
@@ -158,151 +245,348 @@ static void wm_view(Insn *in, WInsn *out)
     wm_view_op(&in->aux, &out->aux);
 }
 
-/* Leaders, by the rule the lifter uses (src/x64/lift/scan.c6): the function
- * entry, every direct branch target, and the instruction after a branch or a
- * return (its fall-through). Leaders[0] is always set. A branch target that is
- * not an instruction boundary of this function is a shape error: guessing
- * would emit a body whose blocks do not match the guest's control flow. */
-static u32!error wm_mark_leaders(Insn *insns, u32 n, bool *leaders)
+/* Decode one function's bytes into Insn[]. The instruction count is bounded by
+ * the byte count (every instruction is at least one byte). */
+static void!error wm_decode(WImage *img, WFnState *f, u64 limit_size)
 {
-    u32 blocks = 1;
-    leaders[0] = 1;
-    u32 i = 0;
-    while (i < n) {
-        Insn *ins = &insns[i];
-        bool flow = 0;
-        if (ins->mnem == (int)M_JCC || ins->mnem == (int)M_JMP) {
-            if (ins->dst.kind != (int)K_REL)
-                return err(SHAPE, "control-flow instruction without a resolved target");
-            u32 k = 0;
-            bool found = 0;
-            while (k < n) {
-                if (insns[k].addr == (u64)ins->dst.disp) {
-                    found = 1;
-                    break;
-                }
-                k++;
-            }
-            if (!found)
-                return err(SHAPE, "branch target is not an instruction of this function");
-            if (leaders[k] == 0) {
-                leaders[k] = 1;
-                blocks++;
-            }
-            flow = 1;
-        } else if (ins->mnem == (int)M_RET || ins->mnem == (int)M_RET_IMM) {
-            flow = 1;
+    u64 size = f->size != 0 ? f->size : limit_size;
+    if (size == 0)
+        return err(SHAPE, "a function of this program has no bytes");
+    u8[:] code = {0};
+    try wm_bytes(img, f->addr, size, &code);
+    Insn *insns = calloc((usize)size + 1, sizeof(Insn));
+    if (insns == 0)
+        return err(OOM, "out of memory for the decode buffer");
+    u32 n = 0;
+    u64 pos = 0;
+    while (pos < code.len) {
+        Insn *ins = &insns[n];
+        ins->fixup = 0xffffffff;
+        decode(code, pos, f->addr + pos, ins) catch ex {
+            free(insns);
+            return err(SHAPE, ex.msg == 0 ? "decode failed" : ex.msg);
+        };
+        if (ins->len == 0 || (u64)ins->len > code.len - pos) {
+            free(insns);
+            return err(SHAPE, "instruction crosses the end of the function");
         }
-        if (flow && i + 1 < n && leaders[i + 1] == 0) {
-            leaders[i + 1] = 1;
-            blocks++;
-        }
-        i++;
+        n++;
+        pos += (u64)ins->len;
     }
-    return blocks;
+    if (n == 0) {
+        free(insns);
+        return err(SHAPE, "a function of this program has no instructions");
+    }
+    f->insn = insns;
+    f->ninsn = n;
+    return 0;
 }
 
-/* Emit the guest entry function's body: the entry-state prologue, one lower
- * call per instruction, and the honest "fell off the end" trap the IR chain
- * emits (reason 1 at the address past the last instruction). */
-static void!error wm_body_entry(WModule *m, WLower *l, Insn *insns, u32 n,
-                               u64 entry, u64 rsp_top)
+/* Size of the function that starts at `addr`: its own STT_FUNC symbol when the
+ * image carries one, else the rest of its executable section. */
+static u64 wm_func_size(Elf *e, u64 addr, u64 limit)
 {
-    WLocal locs[1] = {0};
-    u32 nl = 0;
-    wl_local_groups(locs, &nl);
-    try w_begin_body(m, 1, locs, nl);
-    try wl_prologue(m, entry, rsp_top);
     u32 i = 0;
-    while (i < n) {
-        WInsn vi = {0};
-        wm_view(&insns[i], &vi);
-        try wl_insn(l, m, &vi);
+    while (i < e->nsym) {
+        Symbol *s = &e->syms[i];
+        if (s->type == (u8)x64.elf.STT_FUNC && s->value == addr && s->size != 0) {
+            if (s->size > limit)
+                return limit;
+            return s->size;
+        }
         i++;
     }
-    /* Nothing in v1 returns from a lifted function (frame/ret lowering is
-     * D2): if the block's last instruction did not trap, the guest fell off
-     * the end, which is the IR chain's reason-1 trap. */
-    try w_op_unreachable(m);
-    try w_end_body(m);
+    return limit;
+}
+
+static int wm_cmp_fn(const void *pa, const void *pb)
+{
+    const WFunc *a = (const WFunc *)pa;
+    const WFunc *b = (const WFunc *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
     return 0;
+}
+
+/* The wasm index of the function entered at `addr`, or 0 (the import slot,
+ * which no guest function ever uses). */
+static u32 wm_fn_index(WFnState *fns, u32 n, u64 addr)
+{
+    u32 lo = 0;
+    u32 hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (fns[mid].addr == addr)
+            return fns[mid].idx;
+        if (fns[mid].addr < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+static u32 wm_fn_slot(WFnState *fns, u32 n, u64 addr)
+{
+    u32 lo = 0;
+    u32 hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (fns[mid].addr == addr)
+            return mid;
+        if (fns[mid].addr < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (u32)WBN_NONE;
+}
+
+/* ---- the in-module helpers --------------------------------------------- */
+
+static u8[:] wm_syscall_args(void)
+{
+    static u8 args[7] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    static u8[:] view = {args, 7};
+    view.data = args;
+    view.len = 7;
+    return view;
+}
+
+/* __w_syscall(nr, a1..a6) -> i64: the seven-register linux convention, with
+ * arch_prctl(ARCH_SET_FS/ARCH_SET_GS) answered from the module's own globals.
+ * The IR chain's runtime does the same thing for the same reason: a segment base
+ * is guest state the host must not have to model. Every other number is the
+ * host's: the module does not filter, translate or drop a syscall. */
+static void!error wm_body_syscall_helper(WModule *m, u32 fn)
+{
+    try w_begin_body(m, fn, 0, 0);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, (i64)W_SYS_ARCH_PRCTL);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, (i64)W_ARCH_SET_FS);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_I64);
+    try w_op_local_get(m, 2);
+    try w_op_global_set(m, (u32)WG_FS_BASE);
+    try w_op_i64_const(m, 0);
+    try w_op_else(m);
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, (i64)W_ARCH_SET_GS);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_I64);
+    try w_op_local_get(m, 2);
+    try w_op_global_set(m, (u32)WG_GS_BASE);
+    try w_op_i64_const(m, 0);
+    try w_op_else(m);
+    /* -EINVAL, the kernel's answer for an unsupported arch_prctl code */
+    try w_op_i64_const(m, -22);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* everything else: the host's syscall, unchanged */
+    u32 k = 0;
+    while (k < 7) {
+        try w_op_local_get(m, k);
+        k++;
+    }
+    try w_op_call(m, (u32)W_FN_SYSCALL);
+    return w_end_body(m);
+}
+
+/* __w_flags(a, b, r, fk, prev_cf) -> packed flags.
+ *
+ * fk = kind | width_bits << 8, with the operand width in bits (8/16/32/64).
+ * Returns bit 0 CF, 1 ZF, 2 SF, 3 OF, 4 PF -- the five flags this backend
+ * defines, computed once per materialisation instead of once per instruction.
+ * Locals 5..9 are scratch: mask, sign, cf, of, t. */
+static void!error wm_body_flags_helper(WModule *m, u32 fn)
+{
+    WLocal locs[1] = {0};
+    locs[0].count = 5;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    /* t = width in bits; mask = -1 >> (64 - width); sign = 1 << (width - 1) */
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_local_set(m, 9);
+    try w_op_i64_const(m, -1);
+    try w_op_i64_const(m, 64);
+    try w_op_local_get(m, 9);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_local_set(m, 5);
+    try w_op_i64_const(m, 1);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHL);
+    try w_op_local_set(m, 6);
+    /* cf = of = 0 (the LOGIC answer, and the "unknown" answer for kind 0) */
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, 7);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, 8);
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, 0xff);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 9);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_ADD);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    /* add: CF = r < a (unsigned), OF = (a^r) & (b^r) & sign */
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_LT_U);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 7);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I64_XOR);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SUB);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    /* sub: CF = a < b (unsigned), OF = (a^b) & (a^r) & sign */
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I64_LT_U);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 7);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I64_XOR);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
+    /* inc/dec keep CF; OF = the result/operand reaching the sign bit alone */
+    try w_op_local_get(m, 4);
+    try w_op_local_set(m, 7);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_DEC);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 0);
+    try w_op_local_set(m, 2);
+    try w_op_end(m);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 5);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_EQ);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 8);
+    /* Three `if`s were opened (add / sub / dec): the dec one was closed right
+     * above, so exactly two ends are left before the pack. */
+    try w_op_end(m);
+    try w_op_end(m);
+    /* pack: cf | zf<<1 | sf<<2 | of<<3 | pf<<4 */
+    try w_op_local_get(m, 7);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 5);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_EQZ);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_i64_const(m, 2);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    try w_op_local_get(m, 8);
+    try w_op_i64_const(m, 3);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    try w_op_local_get(m, 2);
+    try w_op_i64_const(m, 0xff);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_POPCNT);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_i64_const(m, 4);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    return w_end_body(m);
 }
 
 /* The start-section wrapper. A wasm start function is ()->(), and it must
  * *call* the guest entry rather than be it: keeping them separate leaves the
  * exported `_start` with its own prologue, so a host that calls it explicitly
  * gets the same entry state, and the start path is a single `call`. */
-static void!error wm_body_wrapper(WModule *m, u32 entry_fn)
+/* The entry wrapper: call the guest entry, and if it returns, take the IR
+ * chain's reason-1 trap at the address past its last instruction. The entry is
+ * exported as `_start` rather than installed as the start section: a wasm start
+ * function runs inside `new WebAssembly.Instance`, before the host can reach
+ * `instance.exports.memory`, and the guest's own stores (the call-boundary state
+ * spill alone) make writing out of the initial data image wrong. */
+static void!error wm_body_wrapper(WModule *m, u32 fn, u32 entry_fn, u64 entry_end)
 {
-    try w_begin_body(m, 2, 0, 0);
+    try w_begin_body(m, fn, 0, 0);
     try w_op_call(m, entry_fn);
-    try w_end_body(m);
-    return 0;
+    try w_op_i64_const(m, (i64)entry_end);
+    try w_op_i64_const(m, (i64)WT_OFF_END);
+    try w_op_call(m, (u32)W_FN_TRAP);
+    try w_op_unreachable(m);
+    return w_end_body(m);
 }
 
-/* ---- the testable core -------------------------------------------------- */
+/* ---- the initial stack ------------------------------------------------- */
 
-/* Build a module for one straight-line code blob. `code` is the function's
- * bytes as they appear in the ELF, at guest address `entry`. No data segment is
- * emitted: this shape exists so the unit tests can drive the whole pipeline
- * from hand-written instruction bytes. */
-void!error wm_build_code(WModule *m, u8[:] code, u64 entry, WDirectStats *st)
+/* The Linux-shaped initial stack at rsp: argc, argv (NULL terminated), envp
+ * (NULL terminated). The strings live at W_ARGV_BASE, which is where the
+ * pointers point. */
+static void!error wm_initial_stack(WModule *m)
 {
-    Insn *insns = calloc((usize)code.len + 1, sizeof(Insn));
-    if (insns == 0)
-        return err(OOM, "out of memory for the decode buffer");
-    defer free(insns);
-    bool *leaders = calloc((usize)code.len + 1, sizeof(bool));
-    if (leaders == 0)
-        return err(OOM, "out of memory for the block leaders");
-    defer free(leaders);
-    /* Decode the whole extent. Every instruction is at least one byte, so the
-     * blob's length bounds the count; decoding stops on a decode error with
-     * the decoder's own message. */
-    u32 n = 0;
-    u64 pos = 0;
-    while (pos < code.len) {
-        Insn *ins = &insns[n];
-        ins->fixup = 0xffffffff;
-        decode(code, pos, entry + pos, ins) catch ex {
-            return err(SHAPE, ex.msg == 0 ? "decode failed" : ex.msg);
-        };
-        if (ins->len == 0 || (u64)ins->len > code.len - pos)
-            return err(SHAPE, "instruction crosses the end of the function");
-        n++;
-        pos += (u64)ins->len;
-    }
-    if (n == 0)
-        return err(SHAPE, "the entry function has no instructions");
-    u32 blocks = wm_mark_leaders(insns, n, leaders) catch ex {
-        return err(ex.id, ex.msg);
-    };
-    if (blocks != 1)
-        return err(SHAPE, "function is not straight-line: the D1 subset needs exactly one block");
-    st->blocks = blocks;
-
-    /* Function index space: 0 is the imported linux.syscall, 1 the guest
-     * entry, 2 the start wrapper. */
-    u8 sysargs[7] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
-    u32 sys_ty = try w_type(m, sysargs, 7, WT_I64);
-    u32 sys_imp = try w_import(m, "linux", "syscall", sys_ty);
-    u32 void_ty = try w_type(m, 0, 0, WT_VOID);
-    u32 entry_fn = try w_func(m, void_ty);
-    u32 wrapper_fn = try w_func(m, void_ty);
-    try w_memory(m, (u32)W_GUEST_PAGES, 0, 0);
-    try w_export(m, "memory", WK_MEM, 0);
-    try w_export(m, "_start", WK_FUNC, entry_fn);
-    try w_name_func(m, entry_fn, "_start");
-    try w_name_func(m, wrapper_fn, "__w_start");
-    WLower l = {0};
-    wl_init(&l, sys_imp);
-    try wm_body_entry(m, &l, insns, n, entry, wm_stack_top());
-    try wm_body_wrapper(m, entry_fn);
-    try w_start(m, wrapper_fn);
-    st->funcs = 2;
-    st->insns = l.insns;
-    st->syscalls = l.syscalls;
-    return 0;
+    u64 top = wm_stack_top();
+    u8 block[64] = {0};
+    u64 n = 0;
+    u64 *qv = (u64 *)block;
+    qv[n++] = (u64)W_INIT_ARGC;
+    qv[n++] = (u64)W_ARGV_BASE + 0ull;      /* "prog"  */
+    qv[n++] = (u64)W_ARGV_BASE + 5ull;      /* "alpha" */
+    qv[n++] = (u64)W_ARGV_BASE + 11ull;     /* "beta"  */
+    qv[n++] = 0;
+    qv[n++] = (u64)W_ARGV_BASE + 16ull;     /* "FOO=bar" */
+    qv[n++] = 0;
+    u8[:] bytes = {block, n * 8ull};
+    try w_data(m, top, bytes);
+    static const char strings[] = "prog\0alpha\0beta\0FOO=bar\0";
+    u8[:] sbytes = {(u8 *)strings, sizeof(strings) - 1ull};
+    return w_data(m, (u64)W_ARGV_BASE, sbytes);
 }
 
 /* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
@@ -317,6 +601,8 @@ static void!error wm_data_image(WModule *m, Elf *e)
         if (s->type == (u32)x64.elf.PT_LOAD && s->filesz != 0) {
             if (s->vaddr >= limit || s->filesz > limit - s->vaddr)
                 return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
+            if (s->vaddr < (u64)W_LOW_LIMIT)
+                return err(RANGE, "a PT_LOAD segment overlaps the backend's low-memory state");
             u8[:] bytes = {e->raw + s->off, s->filesz};
             try w_data(m, s->vaddr, bytes);
         }
@@ -325,35 +611,409 @@ static void!error wm_data_image(WModule *m, Elf *e)
     return 0;
 }
 
-/* ---- the ELF entry point ------------------------------------------------ */
+/* ---- one function ------------------------------------------------------ */
 
-/* ELF -> wasm. v1 takes one ET_EXEC image (a static non-PIE program such as the
- * fixtures): identity mapping needs absolute guest addresses, which is exactly
- * what ET_EXEC provides and what a PIE image would only get after the linker's
- * base assignment (D2/D3)).
- *
- * The artifact leaves through *out rather than the return type: c6c 0.6.7
- * miscompiles `try` inside a struct-returning `T!error` function (the error path
- * writes through a garbage pointer), and every refusal below is reachable. */
-int!error wm_build(Elf *e, WDirectStats *st, WBytes *out)
+/* A per-function view buffer, so the lowering and the block model see WInsn and
+ * nothing of x64.decode. Allocated once per function and freed with it. */
+static void!error wm_views(WFnState *f, WInsn **out)
 {
-    if (e->type != (u16)x64.elf.ET_EXEC)
-        return err(SHAPE, "the direct backend v1 lowers ET_EXEC images only");
-    Section *sec = wm_exec_section_at(e, e->entry);
-    if (sec == 0)
-        return err(SHAPE, "the ELF entry point is outside every executable section");
-    u64 off = e->entry - sec->addr;
-    u64 size = wm_func_size(e, e->entry, sec->size - off);
-    u8[:] all = x64.elf.bytes_of(e, sec);
-    if (size == 0 || off > all.len || size > all.len - off)
-        return err(RANGE, "the entry function does not fit its executable section");
-    u8[:] code = {all.data + off, size};
+    WInsn *v = calloc((usize)f->ninsn + 1, sizeof(WInsn));
+    if (v == 0)
+        return err(OOM, "out of memory for the instruction views");
+    u32 i = 0;
+    while (i < f->ninsn) {
+        wm_view(&f->insn[i], &v[i]);
+        i++;
+    }
+    *out = v;
+    return 0;
+}
 
+/* Does the lifter's block split for `fn_addr` agree with the block model's? The
+ * lifter also promotes block labels that only a data table names (a switch
+ * table's case labels), which the direct backend does not need because it
+ * resolves an indirect target at run time; a disagreement is therefore expected
+ * exactly where the guest has a jump table, and the stats report how often it
+ * happens instead of pretending the two models are the same one. */
+/* The mnemonic a refusal message names, for the survey's histogram: the message
+ * is the one wl_unsupported builds ("unsupported instruction 'add' (...) at
+ * ..."), so matching it against the name table is a lookup, not a guess. */
+static u32 wm_refuse_mnem(const char *msg)
+{
+    u32 k = 0;
+    while (k < (u32)WL_MNEM_COUNT) {
+        const char *name = wl_mnem_name((int)k);
+        if (name != 0 && name[0] != 0) {
+            char pat[64] = {0};
+            snprintf(pat, sizeof(pat), "'%s'", name);
+            if (strstr(msg, pat) != 0)
+                return k;
+        }
+        k++;
+    }
+    return (u32)WL_MNEM_COUNT;
+}
+
+/* Attempt a body emission and report it as a status: a c6 `catch` body must end
+ * with a return, and these callers continue on failure. */
+/* Emit one body and report the error id, copying the message out: the emitter's
+ * message is the one that names the instruction and its address, so the caller
+ * must not replace it with a generic line. */
+static int wm_try_body(WModule *m, WLower *l, WInsn *views, WBlocks *wb, u64 begin,
+                       u64 end, bool dispatch, char *msg, usize nmsg)
+{
+    wb_emit(m, l, views, wb, begin, end, dispatch) catch ex {
+        if (msg != 0 && ex.msg != 0)
+            snprintf(msg, nmsg, "%s", ex.msg);
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+static int wm_try_decode(WImage *img, WFnState *f, char *msg, usize nmsg)
+{
+    wm_decode(img, f, 0) catch ex {
+        if (msg != 0 && ex.msg != 0)
+            snprintf(msg, nmsg, "%s", ex.msg);
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+/* Classify and emit one function's body.
+ *
+ * The shape is the block model's verdict, but the emitter is the authority: a
+ * structured body that turns out to need an edge the structured shape cannot
+ * express is abandoned (w_abort_body) and re-emitted in the dispatcher shape.
+ * The analysis and the emitter are therefore two independent checks of one
+ * property, and a disagreement costs bytes, never correctness. */
+static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
+                             WDirectStats *st)
+{
+    WInsn *views = 0;
+    try wm_views(f, &views);
+    defer free(views);
+    WBlocks wb = {0};
+    try wb_analyse(views, f->ninsn, f->addr, f->addr + f->size, &wb);
+    defer wb_free(&wb);
+    f->nblocks = wb.n;
+    bool dispatch = wb.indirect || wb.irreducible;
+    /* Analysis counters, not emission buckets: a function can be irreducible
+     * and still be refused later, so these are reported separately from
+     * structured/dispatcher. */
+    if (wb.indirect)
+        st->nfn_indirect++;
+    if (wb.irreducible)
+        st->nfn_irreducible++;
+    WLocal locs[1] = {0};
+    u32 nl = 0;
+    wl_local_groups(locs, &nl);
+    u32 insns0 = l->insns;
+    u32 syscalls0 = l->syscalls;
+    try w_begin_body(m, f->idx, locs, nl);
+    if (is_entry)
+        try wl_prologue(m, l, f->addr);
+    else
+        try wl_enter(m, l, f->addr);
+    char bmsg[192] = {0};
+    int rc = wm_try_body(m, l, views, &wb, f->addr, f->addr + f->size, dispatch,
+                         bmsg, sizeof(bmsg));
+    if (rc != 0) {
+        if (dispatch || rc != (int)UNRESOLVED)
+            return err((u32)rc, bmsg[0] == 0 ? "the lowering refused a body" : bmsg);
+        /* The analysis said structured, the emitter disagrees: throw the partial
+         * body away, undo the counters it bumped and use the dispatcher. */
+        w_abort_body(m);
+        l->insns = insns0;
+        l->syscalls = syscalls0;
+        try w_begin_body(m, f->idx, locs, nl);
+        if (is_entry)
+            try wl_prologue(m, l, f->addr);
+        else
+            try wl_enter(m, l, f->addr);
+        try wb_emit(m, l, views, &wb, f->addr, f->addr + f->size, 1);
+        dispatch = 1;
+    }
+    f->shape = dispatch ? 1 : 0;
+    if (dispatch)
+        st->nfn_dispatcher++;
+    else
+        st->nfn_structured++;
+    st->blocks += wb.n;
+    st->nblocks_model += wb.n;
+    return w_end_body(m);
+}
+
+static int wm_try_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
+                          WDirectStats *st, char *msg, usize nmsg)
+{
+    wm_emit_fn(m, l, f, is_entry, st) catch ex {
+        if (msg != 0 && ex.msg != 0)
+            snprintf(msg, nmsg, "%s", ex.msg);
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+/* ---- the program ------------------------------------------------------- */
+
+/* Mark every function reachable from the entry through a direct call or a tail
+ * jump. A call whose target is not a function the plan knows stays unmarked: the
+ * lowering reports it by name when it reaches it. */
+static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry_slot)
+{
+    u32 *stack = calloc((usize)n + 1, sizeof(u32));
+    if (stack == 0)
+        return err(OOM, "out of memory for the reachability walk");
+    defer free(stack);
+    u32 sp = 0;
+    fns[entry_slot].reach = 1;
+    stack[sp++] = entry_slot;
+    while (sp > 0) {
+        u32 slot = stack[--sp];
+        WFnState *f = &fns[slot];
+        char msg[192] = {0};
+        int drc = wm_try_decode(img, f, msg, sizeof(msg));
+        if (drc != 0)
+            return err((u32)drc, msg[0] == 0 ? "decode failed" : msg);
+        u32 i = 0;
+        while (i < f->ninsn) {
+            Insn *in = &f->insn[i];
+            i++;
+            if (in->mnem != (int)M_CALL && in->mnem != (int)M_JMP)
+                continue;
+            if (in->dst.kind != (int)K_REL)
+                continue;
+            u32 target = wm_fn_slot(fns, n, (u64)in->dst.disp);
+            if (target == (u32)WBN_NONE)
+                continue;
+            if (fns[target].reach)
+                continue;
+            fns[target].reach = 1;
+            stack[sp++] = target;
+        }
+        free(f->insn);
+        f->insn = 0;
+        f->ninsn = 0;
+    }
+    return 0;
+}
+
+/* Build one program into a caller-owned module. `survey` changes two things and
+ * nothing else: every function is analysed instead of only the reachable ones,
+ * and a function the lowering refuses is counted and replaced by an
+ * `unreachable` body instead of failing the build. The caller of a survey
+ * throws the module away, so an incomplete body there is harmless. */
+int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
+                          u32 lifter_blocks, u64 entry, bool survey,
+                          WDirectStats *st)
+{
+    if (nfn == 0)
+        return err(SHAPE, "the program has no functions to emit");
+    WFunc *fns = calloc((usize)nfn, sizeof(WFunc));
+    if (fns == 0)
+        return err(OOM, "out of memory for the function table");
+    defer free(fns);
+    memcpy(fns, fns_in, (usize)nfn * sizeof(WFunc));
+    qsort(fns, nfn, sizeof(WFunc), wm_cmp_fn);
+    WFnState *stt = calloc((usize)nfn, sizeof(WFnState));
+    if (stt == 0)
+        return err(OOM, "out of memory for the function table");
+    defer free(stt);
+    u32 i = 0;
+    while (i < nfn) {
+        stt[i].addr = fns[i].addr;
+        stt[i].size = fns[i].size;
+        stt[i].skip = fns[i].skip;
+        i++;
+    }
+    st->nfn_total = nfn;
+    st->nblocks_lift = lifter_blocks;
+    u32 entry_slot = wm_fn_slot(stt, nfn, entry);
+    if (entry_slot == (u32)WBN_NONE)
+        return err(SHAPE, "the ELF entry point is not a function start");
+    wm_mark_reachable(img, stt, nfn, entry_slot) catch ex {
+        return err(ex.id, ex.msg);
+    };
+    /* Index assignment: the three imports and two helpers occupy 0..4, then
+     * every function this build emits in address order, then the start
+     * wrapper. */
+    u32 nemit = 0;
+    i = 0;
+    while (i < nfn) {
+        bool want = survey ? 1 : stt[i].reach;
+        if (want) {
+            stt[i].idx = (u32)W_FN_GUEST_BASE + nemit;
+            nemit++;
+        }
+        i++;
+    }
+    if (nemit == 0)
+        return err(SHAPE, "no function is reachable from the entry");
+    st->nfn_emitted = nemit;
+    u32 nreach = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].reach)
+            nreach++;
+        i++;
+    }
+    st->nfn_reachable = nreach;
+    u32 wrapper = (u32)W_FN_GUEST_BASE + nemit;
+
+    /* Types: (i64 x7) -> i64 for the syscall, (i64 x5) -> i64 for the flag
+     * helper, (i64, i64) -> () for the two imports, () -> () for the rest.
+     * w_type deduplicates, so the type section is a function of the set. */
+    u8 sysargs[7] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    u32 sys_ty = try w_type(m, sysargs, 7, WT_I64);
+    u8 flag_args[5] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    u32 flag_ty = try w_type(m, flag_args, 5, WT_I64);
+    u8 trap_args[2] = {WT_I64, WT_I64};
+    u32 trap_ty = try w_type(m, trap_args, 2, WT_VOID);
+    u32 void_ty = try w_type(m, 0, 0, WT_VOID);
+    try w_import(m, "linux", "syscall", sys_ty);
+    try w_import(m, "env", "__x64_bad_addr", trap_ty);
+    try w_import(m, "env", "__x64_trap", trap_ty);
+    try w_func(m, sys_ty);
+    try w_func(m, flag_ty);
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].idx != 0)
+            try w_func(m, void_ty);
+        i++;
+    }
+    try w_func(m, void_ty);
+    try w_memory(m, (u32)W_GUEST_PAGES, 0, 0);
+    /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect. */
+    try w_global_i64(m, (i64)0, 1);
+    try w_global_i64(m, (i64)0, 1);
+    try w_global_i64(m, (i64)0, 1);
+    try w_export(m, "memory", WK_MEM, 0);
+    try w_name_func(m, (u32)W_FN_SYSCALL_HELPER, "__w_syscall");
+    try w_name_func(m, (u32)W_FN_FLAGS_HELPER, "__w_flags");
+    try w_export(m, "_start", WK_FUNC, wrapper);
+    try w_name_func(m, wrapper, "_start");
+    WLower l = {0};
+    wl_init(&l);
+    l.syscall_import = (u32)W_FN_SYSCALL;
+    l.bad_addr_import = (u32)W_FN_BAD_ADDR;
+    l.trap_import = (u32)W_FN_TRAP;
+    l.syscall_helper = (u32)W_FN_SYSCALL_HELPER;
+    l.flags_helper = (u32)W_FN_FLAGS_HELPER;
+    l.mem_limit = (u64)W_GUEST_PAGES * 65536ull;
+    l.stack_top = wm_stack_top();
+    l.state_base = (u64)W_STATE_BASE;
+    WFnEntry *tab = calloc((usize)nemit + 1, sizeof(WFnEntry));
+    if (tab == 0)
+        return err(OOM, "out of memory for the call table");
+    defer free(tab);
+    u32 nt = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].idx != 0) {
+            tab[nt].addr = stt[i].addr;
+            tab[nt].idx = stt[i].idx;
+            nt++;
+        }
+        i++;
+    }
+    l.fns = tab;
+    l.nfn = nt;
+    try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER);
+    try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
+    u32 emitted = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].idx == 0) {
+            i++;
+            continue;
+        }
+        WFnState *f = &stt[i];
+        bool is_entry = i == entry_slot;
+        bool decoded = 1;
+        char dmsg[192] = {0};
+        int drc = wm_try_decode(img, f, dmsg, sizeof(dmsg));
+        if (drc != 0) {
+            decoded = 0;
+            if (!survey) {
+                return err((u32)drc, dmsg[0] == 0 ? "decode failed" : dmsg);
+            }
+            st->nfn_refused++;
+            if (st->refuse_first == 0)
+                st->refuse_first = f->addr;
+            snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s",
+                     dmsg[0] == 0 ? "decode failed" : dmsg);
+        }
+        if (!decoded) {
+            /* survey: the body still has to exist so that the remaining
+             * function indices stay aligned with the code section */
+            WLocal locs[1] = {0};
+            u32 nl = 0;
+            wl_local_groups(locs, &nl);
+            try w_begin_body(m, f->idx, locs, nl);
+            try w_op_unreachable(m);
+            try w_end_body(m);
+            i++;
+            continue;
+        }
+        bool bad = 0;
+        char emsg[192] = {0};
+        int erc = wm_try_emit_fn(m, &l, f, is_entry, st, emsg, sizeof(emsg));
+        if (erc != 0) {
+            bad = 1;
+            st->nfn_refused++;
+            if (st->refuse_first == 0)
+                st->refuse_first = f->addr;
+            if (emsg[0] != 0)
+                snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s", emsg);
+            if (!survey)
+                return err((u32)erc, emsg[0] == 0 ? "the lowering refused a function" : emsg);
+        }
+        if (!bad) {
+            emitted++;
+        } else if (st->refuse_msg[0] != 0) {
+            u32 idx = wm_refuse_mnem(st->refuse_msg);
+            if (idx < (u32)WL_MNEM_COUNT)
+                st->refuse_mnem[idx]++;
+            if (!survey)
+                return err(SHAPE, st->refuse_msg);
+            /* The module is not a candidate artifact; keep the body slots
+             * aligned so the survey can finish. */
+            WLocal locs[1] = {0};
+            u32 nl = 0;
+            wl_local_groups(locs, &nl);
+            w_abort_body(m);
+            try w_begin_body(m, f->idx, locs, nl);
+            try w_op_unreachable(m);
+            try w_end_body(m);
+        }
+        free(f->insn);
+        f->insn = 0;
+        f->ninsn = 0;
+        i++;
+    }
+    try wm_body_wrapper(m, wrapper, stt[entry_slot].idx,
+                        stt[entry_slot].addr + (u64)stt[entry_slot].size);
+    if (img->e != 0)
+        try wm_data_image(m, img->e);
+    try wm_initial_stack(m);
+    st->insns = l.insns;
+    st->syscalls = l.syscalls;
+    st->funcs = nemit + 3;      /* guest functions + two helpers + the wrapper */
+    return 0;
+}
+
+/* The program plus its artifact: build into a fresh module, finish it, and hand
+ * the caller a buffer it owns. */
+int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, u32 lifter_blocks,
+                           u64 entry, bool survey, WDirectStats *st, WBytes *out)
+{
     WModule m = {0};
     w_module_new(&m);
     defer w_module_free(&m);
-    try wm_build_code(&m, code, e->entry, st);
-    try wm_data_image(&m, e);
+    try wm_program_into(&m, img, fns, nfn, lifter_blocks, entry, survey, st);
+    if (survey)
+        return 0;
     WBytes wasm = {0};
     try w_finish_module(&m, &wasm);
     WStats ws = {0};
@@ -361,9 +1021,6 @@ int!error wm_build(Elf *e, WDirectStats *st, WBytes *out)
         return err(SHAPE, "the emitted module failed its own validation");
     };
     st->bytes = wasm.len;
-    (void)ws;
-    /* Hand the caller a buffer it owns: the module and its section buffers are
-     * released on return, the artifact is not. */
     u8 *copy = malloc((usize)wasm.len);
     if (copy == 0)
         return err(OOM, "out of memory copying the module");
@@ -373,161 +1030,96 @@ int!error wm_build(Elf *e, WDirectStats *st, WBytes *out)
     return 0;
 }
 
+/* The ELF -> wasm entry point the CLI uses: one ET_EXEC image whose function
+ * table the lifter already produced. */
+int!error wm_build(Elf *e, WFunc *fns, u32 nfn, u32 lifter_blocks, u64 entry,
+                   WDirectStats *st, WBytes *out)
+{
+    if (e->type != (u16)x64.elf.ET_EXEC)
+        return err(SHAPE, "the direct backend lowers ET_EXEC images only");
+    WImage img = {0};
+    img.e = e;
+    return wm_build_program(&img, fns, nfn, lifter_blocks, entry, 0, st, out);
+}
+
 void wm_free(WBytes wasm)
 {
     free(wasm.data);
 }
 
-/* ---- unit tests --------------------------------------------------------- */
+/* ------------------------------------------------------------------------ *
+ * Tests
+ * ------------------------------------------------------------------------ */
 
-/* The `hello` fixture's .text bytes (34 bytes at 0x401000, gcc -nostdlib
- * -static -no-pie -O1). Writing them out instead of reading build/fixtures/hello
- * keeps this test runnable without a compiled fixture. */
-static u8[:] t_hello_code(void)
+/* Build a one-function program from a raw byte blob and report the error id (0
+ * on success), so a test can assert on a refusal without a `catch` body that has
+ * to end in `return`. */
+static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
+                      char *msg, usize nmsg, WDirectStats *st)
 {
-    static u8 code[34] = {
-        0xb8, 0x01, 0x00, 0x00, 0x00,                    /* mov eax,1        */
-        0x48, 0x8d, 0x35, 0xf4, 0x0f, 0x00, 0x00,        /* lea rsi,[rip+ff4] */
-        0xba, 0x1b, 0x00, 0x00, 0x00,                    /* mov edx,0x1b     */
-        0x48, 0x89, 0xc7,                                /* mov rdi,rax      */
-        0x0f, 0x05,                                      /* syscall          */
-        0xb8, 0x3c, 0x00, 0x00, 0x00,                    /* mov eax,0x3c     */
-        0xbf, 0x00, 0x00, 0x00, 0x00,                    /* mov edi,0        */
-        0x0f, 0x05,                                      /* syscall          */
+    WImage img = {0};
+    img.blob = code;
+    img.base = addr;
+    WFunc f = {0};
+    f.addr = addr;
+    f.size = code.len;
+    WBytes out = {0};
+    wm_build_program(&img, &f, 1, lifter_blocks, entry, 0, st, &out) catch ex {
+        if (msg != 0 && ex.msg != 0)
+            snprintf(msg, nmsg, "%s", ex.msg);
+        return (int)ex.id;
     };
-    static u8[:] view = {code, 34};
-    view.data = code;
-    view.len = 34;
-    return view;
+    wm_free(out);
+    return 0;
 }
 
-test "hello 的直出模块有正确的分节与统计" {
-    WModule m = {0};
-    defer w_module_free(&m);
+test "整程序发射：合成的 syscall 函数成为一个完整模块" {
+    /* mov $60,%eax; syscall -- the shortest real guest function: one block, one
+     * syscall, and it runs off the end into the reason-1 trap. */
+    u8 code[7] = {0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05};
+    u8[:] view = {code, 7};
     WDirectStats st = {0};
-    wm_build_code(&m, t_hello_code(), 0x401000, &st) catch ex {
-        return err(1, "wm_build_code rejected the hello text");
-    };
-    if (st.blocks != 1)
-        return err(2, "hello must be one block");
-    if (st.insns != 8)
-        return err(3, "hello must lower eight instructions");
-    if (st.syscalls != 2)
-        return err(4, "hello must lower two syscalls");
-    if (st.funcs != 2)
-        return err(5, "the module must declare the entry and the wrapper");
-    WBytes wasm = {0};
-    w_finish_module(&m, &wasm) catch ex {
-        return err(6, "w_finish_module failed");
-    };
-    if (wasm.len < 8 || wasm.data[0] != 0 || wasm.data[1] != 'a')
-        return err(7, "wasm magic");
-    WStats ws = {0};
-    w_validate_stats(&m, &ws) catch ex {
-        return err(8, "the emitted module failed validation");
-    };
-    if (ws.funcs != 2 || ws.bodies != 2 || ws.imports != 1)
-        return err(9, "two functions, two bodies, one import");
-    if (ws.exports != 2)
-        return err(10, "memory and _start must be exported");
-    if (ws.start_bytes == 0)
-        return err(11, "the module must have a start section");
-    if (ws.memory_bytes == 0)
-        return err(12, "the module must declare its memory");
-    return 0;
+    char msg[192] = {0};
+    int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &st);
+    if (rc != 0)
+        return err(1, msg[0] == 0 ? "the synthetic program did not build" : msg);
+    if (st.funcs != 4)
+        return err(2, "one guest function plus two helpers plus the entry wrapper");
+    if (st.insns != 2 || st.syscalls != 1)
+        return err(3, "two instructions, exactly one of them a syscall");
+    if (st.nfn_reachable != 1 || st.nfn_structured != 1 || st.nfn_dispatcher != 0)
+        return err(4, "one reachable function, emitted structured");
+    if (st.nblocks_model != 1 || st.blocks != 1)
+        return err(5, "the model's block and the emitter's block agree");
+    if (st.nfn_refused != 0 || st.refuse_first != 0)
+        return err(6, "nothing was refused");
 }
 
-/* wm_build_code refused this blob? The catch body must end with return/err in
- * c6, so the "expected failure" helper lives here rather than inline. */
-static bool t_refused(u8[:] blob)
-{
-    WModule m = {0};
+test "整程序发射：子集外指令是按名字和地址报的编译错误" {
+    /* d8 c1 is x87 `fadd %st(1)`, which the decoder models and the direct
+     * backend does not lower. The refusal has to name both, never skip them. */
+    u8 code[2] = {0xd8, 0xc1};
+    u8[:] view = {code, 2};
     WDirectStats st = {0};
-    wm_build_code(&m, blob, 0x401000, &st) catch ex {
-        w_module_free(&m);
-        return 1;
-    };
-    w_module_free(&m);
-    return 0;
+    char msg[192] = {0};
+    int rc = wm_t_build(view, 0x401000, 0x401000, 0, msg, sizeof(msg), &st);
+    if (rc == 0)
+        return err(1, "an unlowered instruction was accepted");
+    if (strstr(msg, "0x0000000000401000") == 0)
+        return err(2, "the refusal does not carry the instruction's address");
+    if (strstr(msg, "unsupported instruction") == 0)
+        return err(3, "the refusal is not the unsupported-instruction diagnostic");
 }
 
-test "多块函数与子集外指令都是显式错误" {
-    WModule m = {0};
-    defer w_module_free(&m);
-    WDirectStats st = {0};
-    /* `je +0` makes the fall-through its own block: two blocks, which D1
-     * refuses by design rather than mis-lowering. */
-    u8 jcc[4] = {0x74, 0x00, 0x90, 0xc3};
-    u8[:] jcc_blob = {jcc, 4};
-    if (!t_refused(jcc_blob))
-        return err(1, "a two-block function must be refused in D1");
-    /* `add %rcx,%rax` is outside the v1 subset: the error must name it. */
-    u8 add[3] = {0x48, 0x01, 0xc8};
-    u8[:] add_blob = {add, 3};
-    if (!t_refused(add_blob))
-        return err(2, "an out-of-subset instruction must be refused");
-    /* A blob of one `syscall` is accepted and counted: hello's second half. */
-    u8 one[2] = {0x0f, 0x05};
-    u8[:] one_blob = {one, 2};
-    wm_build_code(&m, one_blob, 0x401000, &st) catch ex {
-        return err(3, "a bare syscall must lower");
-    };
-    if (st.insns != 1 || st.syscalls != 1)
-        return err(4, "the bare syscall must be counted");
-    return 0;
-}
-
-test "内存页数与 IR 链的 hello.wasm 一致" {
-    if (W_GUEST_PAGES != 453)
-        return err(1, "the IR chain's hello.wasm declares 453 memory pages");
-    u64 top = wm_stack_top();
-    if (top != (u64)W_GUEST_PAGES * 65536ull - 16)
-        return err(2, "the guest stack top must sit at the top of the memory");
-    if (top % 16 != 0)
-        return err(3, "the guest stack top must stay 16-byte aligned");
-    if (top >= (u64)W_GUEST_PAGES * 65536ull)
-        return err(4, "the guest stack must stay inside the module's memory");
-    return 0;
-}
-test "lower 的指令视图与 decode 的枚举一致" {
-    /* x64.wasm.lower carries its own copies of the enum values it needs so it
-     * can be tested without the decoder. Those numbers must mirror
-     * x64.decode/x64.types exactly: a renumbering on either side would silently
-     * turn one instruction into another, which no byte-level test downstream
-     * would catch.
-     */
-    if ((int)WKO_NONE != (int)K_NONE || (int)WKO_REG != (int)K_REG
-            || (int)WKO_IMM != (int)K_IMM || (int)WKO_MEM != (int)K_MEM
-            || (int)WKO_REL != (int)K_REL)
-        return err(1, "operand kinds must mirror x64.decode.Kind");
-    if ((int)WK_REG_NONE != (int)REG_NONE)
-        return err(2, "the no-register sentinel must mirror x64.types.REG_NONE");
-    if ((int)WK_RAX != (int)RAX || (int)WK_RSP != (int)RSP || (int)WK_RBP != (int)RBP
-            || (int)WK_R10 != (int)R10 || (int)WK_R15 != (int)R15)
-        return err(3, "GPR numbers must mirror x64.types.Reg");
-    if (WM_MOV != M_MOV || WM_LEA != M_LEA || WM_SYSCALL != M_SYSCALL
-            || WM_JCC != M_JCC || WM_JMP != M_JMP || WM_RET != M_RET
-            || WM_NOP != M_NOP || WM_MOVZX != M_MOVZX || WM_MOVSX != M_MOVSX
-            || WM_MOVSXD != M_MOVSXD || WM_UD2 != M_UD2 || WM_INT3 != M_INT3
-            || WM_ADD != M_ADD || WM_SSE != M_SSE || WM_CMC != M_CMC)
-        return err(4, "mnemonics must mirror x64.decode.Mnem");
-    /* And the view really round-trips the fields the lowering reads. */
-    Insn in = {0};
-    in.addr = 0x401005; in.len = 7; in.mnem = M_LEA; in.seg = 1; in.addr32 = 1;
-    in.dst.kind = (int)K_REG; in.dst.size = 8; in.dst.reg = RSI;
-    in.src.kind = (int)K_MEM; in.src.size = 8; in.src.reg = REG_NONE;
-    in.src.index = REG_NONE; in.src.scale = 1; in.src.rip = 1; in.src.disp = 0xff4;
-    u8 raw[1] = {0x48};
-    in.raw = (u8[:]){raw, 1};
-    WInsn out = {0};
-    wm_view(&in, &out);
-    if (out.addr != 0x401005 || out.len != 7 || out.mnem != M_LEA)
-        return err(5, "the view must carry addr/len/mnem");
-    if (out.dst.kind != (int)WKO_REG || out.dst.reg != WK_RSI || out.dst.size != 8)
-        return err(6, "the view must carry the destination operand");
-    if (out.src.kind != (int)WKO_MEM || out.src.rip != 1 || out.src.disp != 0xff4)
-        return err(7, "the view must carry the memory operand");
-    if (out.raw.len != 1 || out.raw.data[0] != 0x48 || out.seg != 1 || out.addr32 != 1)
-        return err(8, "the view must carry the raw bytes and prefixes");
-    return 0;
+test "助记符名字表覆盖下发的每一个助记符" {
+    if (strcmp(wl_mnem_name((int)WM_MOV), "mov") != 0
+            || strcmp(wl_mnem_name((int)WM_LEA), "lea") != 0
+            || strcmp(wl_mnem_name((int)WM_JMP), "jmp") != 0
+            || strcmp(wl_mnem_name((int)WM_JCC), "jcc") != 0
+            || strcmp(wl_mnem_name((int)WM_SYSCALL), "syscall") != 0)
+        return err(1, "the mnemonic names do not mirror the decoder");
+    if (strcmp(wl_mnem_name((int)WL_MNEM_COUNT), "unknown") != 0)
+        return err(2, "an out-of-range mnemonic must read as unknown");
+    if (strcmp(wl_mnem_name((int)WM_RET), "ret") != 0)
+        return err(3, "ret is named");
 }

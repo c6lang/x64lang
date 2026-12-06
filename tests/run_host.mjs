@@ -8,6 +8,7 @@
  *   node tests/run_host.mjs <file.wasm> --expect-exit N
  *        [--expect-out PATH] [--expect-err-regex REGEX]
  *        [--stdin PATH] [--save-out PATH] [--save-err PATH]
+ *        [--argv a,b,c] [--env K=V,K2=V2]
  *
  * --expect-out is compared byte-for-byte (Buffers, never decoded text), and
  * --expect-err-regex is a JavaScript RegExp applied to stderr bytes as UTF-8.
@@ -20,7 +21,7 @@ import { createRuntime } from '../wasm/host-node.mjs';
 
 const USAGE = `usage: node tests/run_host.mjs <file.wasm> --expect-exit N
        [--expect-out PATH] [--expect-err-regex REGEX] [--stdin PATH]
-       [--save-out PATH] [--save-err PATH]`;
+       [--save-out PATH] [--save-err PATH] [--argv a,b,c] [--env K=V]`;
 
 function usage(message) {
     console.error(`run_host.mjs: ${message}`);
@@ -70,6 +71,8 @@ const options = {
     stdin: null,
     saveOut: null,
     saveErr: null,
+    argv: null,
+    env: null,
 };
 
 for (let i = 3; i < process.argv.length; i++) {
@@ -97,6 +100,26 @@ for (let i = 3; i < process.argv.length; i++) {
     case '--save-err':
         options.saveErr = value;
         break;
+    /* The process-mode initial stack: what the loader would hand a native
+     * process. The direct backend writes the same image into its module, so a
+     * leg that compares the two paths needs the IR side to be given the same
+     * argv and env. */
+    case '--argv':
+        options.argv = value.split(',');
+        break;
+    case '--env': {
+        const env = {};
+        for (const pair of value.split(',')) {
+            if (pair === '')
+                continue;
+            const at = pair.indexOf('=');
+            if (at <= 0)
+                usage(`--env wants K=V, got '${pair}'`);
+            env[pair.slice(0, at)] = pair.slice(at + 1);
+        }
+        options.env = env;
+        break;
+    }
     default:
         usage(`unknown option ${flag}`);
     }
@@ -122,12 +145,17 @@ const stdin = options.stdin === null ? undefined : readFileSync(options.stdin);
 
 const stdout = makeSink();
 const stderr = makeSink();
-const runtime = await createRuntime({
+const runtimeOptions = {
     wasm: readFileSync(wasmPath),
     stdin,
     stdout,
     stderr,
-});
+};
+if (options.argv !== null)
+    runtimeOptions.argv = options.argv;
+if (options.env !== null)
+    runtimeOptions.env = options.env;
+const runtime = await createRuntime(runtimeOptions);
 const { exitCode } = await runtime.run();
 
 const out = stdout.bytes();

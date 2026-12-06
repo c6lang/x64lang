@@ -915,6 +915,140 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     return 0;
 }
 
+/* Plan-only entry: run the discovery half of lift_program and hand back the
+ * program's function and block tables, without emitting one row of IR.
+ *
+ * The direct wasm backend needs the lifter's *decisions* (which addresses are
+ * functions, which addresses are block leaders) and not its output: reusing
+ * them is what makes the direct backend's block model the same split the IR
+ * chain dispatches to, instead of a second opinion. Every table is copied into
+ * caller-owned arrays so the caller can free the whole lift state immediately.
+ *
+ * `out->funcs` is sorted by address (lf_finish_funcs sorts it) and carries the
+ * skip flag, so the survey can report CPU-feature skips separately instead of
+ * miscounting them as functions it failed to lower. */
+void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out)
+{
+    if (lk == 0 || out == 0 || lk->nmod == 0)
+        return err(x64.machine.PROGRAM, diag.plain("lift_plan: no linked program"));
+    if (lk->nmod > (u32)MODULE_MAX)
+        return err(x64.machine.MODULE, diag.plain("more modules than MODULE_MAX"));
+    if (main_path == 0)
+        main_path = "<program>";
+    try x64.link.link_assign_tls(lk);
+    lf_tls_mode = lk->tls_any;
+    try lf_reject_unsupported_relocs(lk);
+    u32 insn_cap = 0;
+    try lf_insn_cap(lk, &insn_cap);
+    Insn *insns = calloc((usize)insn_cap, sizeof(Insn));
+    if (insns == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the decoded instructions"));
+    defer free(insns);
+    bool *leaders = calloc((usize)insn_cap, sizeof(bool));
+    if (leaders == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the block leaders"));
+    defer free(leaders);
+    Fixup *fixups = calloc((usize)insn_cap, sizeof(Fixup));
+    if (fixups == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the fixup table"));
+    defer free(fixups);
+    Prog *p = calloc(1, sizeof(Prog));
+    if (p == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the lift driver"));
+    defer free(p);
+    defer lf_free_func_tables(p);
+    defer free(p->disp);
+    defer free(p->blocks);
+    defer free(p->exports);
+    defer free(p->ifuncs);
+    defer free(p->plt_aliases);
+    defer free(p->skips);
+    Lifter l = {0};
+    /* The IR buffer is never written in plan mode; lf_init_prog only stores the
+     * pointer, so a null buffer is safe here and says "no rows". */
+    ir.Buf scratch = {0};
+    try lf_init_prog(p, lk, &scratch, &l, insns, leaders, fixups);
+    p->lift_all = lift_all;
+    if (x64.link.module_mode())
+        p->l->entry = 0;
+    else
+        try lf_collect_entry(p);
+    try lf_discover(p, lift_all);
+    try lf_finish_funcs(p);
+    lf_finish_skips(p);
+    try lf_prescan(p);
+    try lf_mark_runtime(p);
+    try lf_collect_exports(p);
+    try lf_build_dispatch(p);
+    out->funcs = 0;
+    out->nfunc = 0;
+    out->blocks = 0;
+    out->nblocks = 0;
+    out->entry = l.entry;
+    out->nmod = p->nmod;
+    out->dispatcher = (u64)p->ndisp;
+    out->skips = (u32)p->nskips;
+    /* Function table: every module's, concatenated (the direct backend lifts
+     * one program, and a program is one module until D3 brings DSOs in). */
+    u32 total = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        total += p->mods[mid].nfunc;
+        mid++;
+    }
+    if (total != 0) {
+        PlanFunc *fns = calloc((usize)total, sizeof(PlanFunc));
+        if (fns == 0)
+            return err(x64.machine.OOM, diag.plain("out of memory for the function plan"));
+        u32 n = 0;
+        mid = 0;
+        while (mid < p->nmod) {
+            u32 i = 0;
+            while (i < p->mods[mid].nfunc) {
+                Func *f = &p->mods[mid].funcs[i];
+                fns[n].addr = f->addr;
+                fns[n].size = f->size;
+                fns[n].mod = f->mod;
+                fns[n].skip = f->skip;
+                n++;
+                i++;
+            }
+            mid++;
+        }
+        out->funcs = fns;
+        out->nfunc = n;
+    }
+    if (p->nblocks != 0) {
+        PlanBlock *bs = calloc((usize)p->nblocks, sizeof(PlanBlock));
+        if (bs == 0) {
+            free(out->funcs);
+            out->funcs = 0;
+            return err(x64.machine.OOM, diag.plain("out of memory for the block plan"));
+        }
+        u32 i = 0;
+        while (i < p->nblocks) {
+            bs[i].addr = p->blocks[i].addr;
+            bs[i].fn_addr = p->blocks[i].fn_addr;
+            i++;
+        }
+        out->blocks = bs;
+        out->nblocks = p->nblocks;
+    }
+    return 0;
+}
+
+void lift_plan_free(Plan *plan)
+{
+    if (plan == 0)
+        return;
+    free(plan->funcs);
+    free(plan->blocks);
+    plan->funcs = 0;
+    plan->blocks = 0;
+    plan->nfunc = 0;
+    plan->nblocks = 0;
+}
+
 /* One-module wrapper: the M1 CLI and its tests keep calling this until M2-6
  * switches the CLI to lift_program. */
 void!error lift(Elf *e, ir.Buf *out, const char *path, Stats *stats)

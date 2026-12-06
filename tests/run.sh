@@ -437,7 +437,7 @@ say "c6 unit tests (c6c -test)"
 # 512. The passes == N check still catches truncation inside a single closure:
 # the summary's N is clamped with the registry, so only the PASS lines a module
 # actually printed prove how many registered tests ran.
-unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower"
+unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower wasm/blocks"
 unit_tests=0
 unit_passes=0
 unit_failed=0
@@ -4831,66 +4831,179 @@ else
     bad "--dump-symbols does not carry the per-module prefixes"
 fi
 
-# --- D1: the direct wasm32 backend (--backend=direct) ----------------------
-# The D1 emitter writes wasm32 straight from the decoded x86-64, with no LLVM
-# IR and no clang in the path (src/x64/wasm/{encode,lower,module}.c6). These
-# legs pin the three promises of the vertical slice: the flag's own artifact is
-# a valid module that runs the hello fixture byte-for-byte like the IR chain's
-# module, and the default (no --backend) path still writes the bytes it always
-# wrote. The unit tests live in the unit section above (wasm/encode,
-# wasm/lower); wasm/module imports x64.decode, so its own tests are asserted by
-# name here instead of through the shared counter, which a decoder-side failure
-# would trip.
-say "D1: the direct wasm32 backend emits a runnable hello module"
-D1OUT="$BUILD/d1"
-mkdir -p "$D1OUT"
-d1_hello="$FIXTURES/hello"
-if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/hello.wasm" \
-        --backend=direct --stats >"$D1OUT/emit.out" 2>"$D1OUT/emit.err"; then
-    ok "the direct backend emitted $(wc -c <"$D1OUT/hello.wasm") bytes of wasm for hello"
+# --- D2: the direct wasm32 backend (--backend=direct) ----------------------
+# The D2 emitter writes wasm32 straight from the decoded x86-64, with no LLVM
+# IR and no clang in the path (src/x64/wasm/{encode,lower,blocks,module}.c6).
+# These legs pin what D2 claims: the four fixtures emit, pass
+# WebAssembly.validate, and run under the shipped Node host with stdout,
+# stderr and the exit code byte-for-byte equal to the IR chain's own module for
+# the same ELF. The block model's buckets are asserted to add up rather than to
+# equal a hard-coded count, and the default (no --backend) path still writes the
+# bytes it always wrote. Unit tests live in the unit section above
+# (wasm/encode, wasm/lower, wasm/blocks); wasm/module imports x64.decode, so its
+# own tests are asserted by name here instead of through the shared counter,
+# which a decoder-side failure would trip.
+say "D2: the direct backend emits, validates and runs the four fixtures"
+D2OUT="$BUILD/d2"
+mkdir -p "$D2OUT"
+d2_stats_re='^x64lang: stats backend=direct funcs=[0-9]+ blocks=[0-9]+ instructions=[0-9]+ syscalls=[0-9]+ bytes=[0-9]+ structured=[0-9]+ dispatcher=[0-9]+ reachable=[0-9]+ plan=[0-9]+$'
+printf 'ping' >"$D2OUT/stdin-ping.txt"
+: >"$D2OUT/stdin-empty.txt"
+
+# d2_case <elf> <tag> <exit> <stdin>: emit one ELF through both backends and
+# compare every observable result. The IR chain's module is the reference: same
+# ELF, same syscalls, so a difference is the direct backend's bug. <tag> names
+# the logs, because the args fixture lives outside build/fixtures.
+d2_case() {
+    local elf=$1 name=$2 want=$3 input=$4 ir_extra=${5:-}
+    local direct="$D2OUT/$name.wasm" ir="$D2OUT/$name.ir.wasm"
+    if lock ./"$BUILD/x64lang" "$elf" -o "$direct" --backend=direct \
+            --stats >"$D2OUT/$name.emit.out" 2>"$D2OUT/$name.emit.err"; then
+        ok "$name: the direct backend emitted $(wc -c <"$direct") bytes"
+    else
+        cat "$D2OUT/$name.emit.err"
+        bad "$name: the direct backend failed"
+        return 1
+    fi
+    if grep -qE "$d2_stats_re" "$D2OUT/$name.emit.err"; then
+        ok "$name: $(grep -E '^x64lang: stats ' "$D2OUT/$name.emit.err" | tail -1)"
+    else
+        cat "$D2OUT/$name.emit.err"
+        bad "$name: --stats did not print the direct stats line"
+    fi
+    if lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+            "$direct"; then
+        ok "$name: the emitted module passes WebAssembly.validate"
+    else
+        bad "$name: WebAssembly.validate rejected the emitted module"
+    fi
+    if lock "$NODE" tests/direct_host.mjs "$direct" --expect-exit "$want" \
+            --stdin "$input" --save-out "$D2OUT/$name.direct.out" \
+            --save-err "$D2OUT/$name.direct.err"; then
+        ok "$name: the direct module exited $want"
+    else
+        bad "$name: the direct module did not exit $want"
+    fi
+    if lock ./scripts/build-wasm.sh "$elf" "$ir" \
+            >"$D2OUT/$name.ir.log" 2>&1; then
+        # shellcheck disable=SC2086
+        if lock "$NODE" tests/run_host.mjs "$ir" --expect-exit "$want" \
+                --stdin "$input" --save-out "$D2OUT/$name.ir.out" \
+                --save-err "$D2OUT/$name.ir.err" $ir_extra; then
+            ok "$name: the IR chain's module exited $want"
+        else
+            bad "$name: the IR chain's module did not exit $want"
+        fi
+        if cmp -s "$D2OUT/$name.direct.out" "$D2OUT/$name.ir.out"; then
+            ok "$name: direct stdout is byte-identical to the IR chain's"
+        else
+            bad "$name: direct and IR stdout differ"
+        fi
+        if cmp -s "$D2OUT/$name.direct.err" "$D2OUT/$name.ir.err"; then
+            ok "$name: direct stderr is byte-identical to the IR chain's"
+        else
+            bad "$name: direct and IR stderr differ"
+        fi
+    else
+        cat "$D2OUT/$name.ir.log"
+        bad "$name: build-wasm.sh could not build the IR reference"
+    fi
+    return 0
+}
+# args is not one of build/fixtures: the M3 leg compiles it from
+# tests/fixtures/m3/args.c with the same flags, so the D2 leg does the same and
+# gets the identical ELF the M3 gate uses.
+d2_args="$D2OUT/args"
+if lock "$GCC" $FIXTURE_FLAGS tests/fixtures/m3/args.c -o "$d2_args" \
+        >"$D2OUT/args-build.log" 2>&1; then
+    ok "gcc built the args fixture for the direct legs"
 else
-    cat "$D1OUT/emit.err"
-    bad "the direct backend failed on hello"
+    cat "$D2OUT/args-build.log"
+    bad "cannot build the args fixture for the direct legs"
 fi
-# One line: a backslash-newline inside a single-quoted pattern is literal, so
-# a wrapped regex ends in a stray backslash and matches nothing.
-d1_stats_re='^x64lang: stats backend=direct funcs=[0-9]+ blocks=[0-9]+ instructions=[0-9]+ syscalls=[0-9]+ bytes=[0-9]+$'
-if grep -qE "$d1_stats_re" "$D1OUT/emit.err"; then
-    ok "--stats prints $(grep -E '^x64lang: stats ' "$D1OUT/emit.err" | tail -1)"
+d2_case "$FIXTURES/hello" hello 0 "$D2OUT/stdin-empty.txt"
+d2_case "$FIXTURES/sumloop" sumloop 55 "$D2OUT/stdin-empty.txt"
+d2_case "$FIXTURES/aluops" aluops 45 "$D2OUT/stdin-empty.txt"
+# The direct module carries the process-mode initial stack inside its own data
+# section; the IR module gets it from the loader, so the reference run needs the
+# same argv and env spelled out or it would see argc=0.
+d2_case "$d2_args" args 0 "$D2OUT/stdin-ping.txt" \
+    "--argv prog,alpha,beta --env FOO=bar"
+
+say "D2: hero fixture content and the guest's initial stack image"
+if [ -f "$D2OUT/hello.direct.out" ] && cmp -s "$D2OUT/hello.direct.out" "$EXPECTED/hello.out"; then
+    ok "hello: the direct module printed the expected bytes"
 else
-    bad "--stats has no backend=direct funcs=/blocks=/instructions=/bytes= line"
+    bad "hello: the direct module's stdout is not the expected hello.out"
 fi
-if [ -s "$D1OUT/hello.wasm" ] && lock "$NODE" -e \
-        'process.exit(WebAssembly.validate(require("node:fs").readFileSync(process.argv[1])) ? 0 : 1)' \
-        "$D1OUT/hello.wasm"; then
-    ok "WebAssembly.validate accepts the direct module"
+if [ -f "$D2OUT/sumloop.direct.out" ] && [ -f "$D2OUT/aluops.direct.out" ] \
+        && [ ! -s "$D2OUT/sumloop.direct.out" ] && [ ! -s "$D2OUT/aluops.direct.out" ]; then
+    ok "sumloop and aluops: both wrote nothing and reached the native exit code"
 else
-    bad "WebAssembly.validate rejects the direct module"
+    bad "sumloop or aluops wrote unexpected stdout"
 fi
-if lock "$NODE" tests/direct_host.mjs "$D1OUT/hello.wasm" --expect-exit 0 \
-        --expect-out "$EXPECTED/hello.out" --save-out "$D1OUT/hello.out"; then
-    ok "the direct module exited 0 and printed the expected bytes"
+if [ -f "$D2OUT/args.direct.out" ] \
+        && grep -qx 'argc=3' "$D2OUT/args.direct.out" \
+        && grep -qx 'argv\[2\]=beta' "$D2OUT/args.direct.out" \
+        && grep -qx 'env\[0\]=FOO=bar' "$D2OUT/args.direct.out" \
+        && grep -qx 'stdin=ping' "$D2OUT/args.direct.out"; then
+    ok "args: argv, env and stdin arrive exactly as on the IR path"
 else
-    bad "the direct module leg failed"
+    cat "$D2OUT/args.direct.out" 2>/dev/null
+    bad "args: the direct module did not see the expected initial stack"
 fi
-d1_reference="$BUILD/hello.wasm.out"
-if [ ! -f "$d1_reference" ]; then
-    d1_reference="$EXPECTED/hello.out"
-fi
-if [ -f "$D1OUT/hello.out" ] && cmp -s "$D1OUT/hello.out" "$d1_reference"; then
-    ok "the direct module's stdout is byte-for-byte the IR chain's ($d1_reference)"
+
+say "D2: the block model's buckets add up"
+d2_stats=$(grep -E '^x64lang: stats ' "$D2OUT/args.emit.err" | tail -1)
+d2_struct=$(printf '%s\n' "$d2_stats" | sed -n 's/.*structured=\([0-9]*\).*/\1/p')
+d2_disp=$(printf '%s\n' "$d2_stats" | sed -n 's/.*dispatcher=\([0-9]*\).*/\1/p')
+d2_reach=$(printf '%s\n' "$d2_stats" | sed -n 's/.*reachable=\([0-9]*\).*/\1/p')
+d2_plan=$(printf '%s\n' "$d2_stats" | sed -n 's/.*plan=\([0-9]*\).*/\1/p')
+if [ -n "$d2_struct" ] && [ "$((d2_struct + d2_disp))" -eq "$d2_reach" ]; then
+    ok "args: structured=$d2_struct + dispatcher=$d2_disp == reachable=$d2_reach"
 else
-    bad "the direct module's stdout differs from $d1_reference"
+    bad "args: structured+dispatcher does not equal reachable ($d2_stats)"
 fi
-say "D1: an absent --backend still writes the same LLVM IR"
-if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/default.ll" \
-        && lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/explicit-ir.ll" --backend=ir; then
-    if cmp -s "$D1OUT/default.ll" "$D1OUT/explicit-ir.ll"; then
+if [ -n "$d2_reach" ] && [ -n "$d2_plan" ] && [ "$d2_reach" -le "$d2_plan" ]; then
+    ok "args: reachable=$d2_reach is inside the plan=$d2_plan the lifter produced"
+else
+    bad "args: reachable is larger than the lifter's plan ($d2_stats)"
+fi
+d2_noskip=$(grep -E '^x64lang: stats ' "$D2OUT/sumloop.emit.err" | tail -1)
+d2_sd=$(printf '%s\n' "$d2_noskip" | sed -n 's/.*structured=\([0-9]*\).*/\1/p')
+if [ -n "$d2_sd" ] && [ "$d2_sd" -gt 1 ]; then
+    ok "sumloop: $d2_sd structured functions, so the loop did not fall back to the dispatcher"
+else
+    bad "sumloop: the block model did not emit the loop structured ($d2_noskip)"
+fi
+
+say "D2: --survey reports the plan against the emitter"
+if lock ./"$BUILD/x64lang" "$d2_args" --backend=direct --survey \
+        >"$D2OUT/survey.out" 2>"$D2OUT/survey.err"; then
+    if grep -qE '^x64lang: survey backend=direct ' "$D2OUT/survey.err"; then
+        ok "--survey printed: $(grep -E '^x64lang: survey ' "$D2OUT/survey.err" | tail -1)"
+    else
+        bad "--survey did not print its line"
+    fi
+    if [ ! -f "$D2OUT/survey.out" ] || [ ! -s "$D2OUT/survey.out" ]; then
+        ok "--survey wrote no artifact"
+    else
+        bad "--survey wrote something to stdout"
+    fi
+else
+    cat "$D2OUT/survey.err"
+    bad "--survey failed on args"
+fi
+
+say "D2: an absent --backend still writes the same LLVM IR"
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/default.ll" \
+        && lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/explicit-ir.ll" --backend=ir; then
+    if cmp -s "$D2OUT/default.ll" "$D2OUT/explicit-ir.ll"; then
         ok "no --backend and --backend=ir produce byte-identical IR"
     else
         bad "no --backend and --backend=ir produce different IR"
     fi
-    if [ -f "$BUILD/dispatch.ll" ] && cmp -s "$D1OUT/default.ll" "$BUILD/dispatch.ll"; then
+    if [ -f "$BUILD/dispatch.ll" ] && cmp -s "$D2OUT/default.ll" "$BUILD/dispatch.ll"; then
         ok "the default path's IR is byte-identical to the dispatcher leg's hello.ll"
     else
         bad "the default path's IR differs from the dispatcher leg's"
@@ -4898,65 +5011,54 @@ if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/default.ll" \
 else
     bad "x64lang could not write hello.ll with and without --backend=ir"
 fi
-say "D1: the direct backend refuses what it does not implement"
-for d1_bad in "--backend=bogus" "--backend" "--backend=direct --module" \
-        "--backend=direct --soft-mmu"; do
+
+say "D2: the direct backend refuses what it does not implement"
+for d2_bad in "--backend=bogus" "--backend" "--backend=direct --module" \
+        "--backend=direct --soft-mmu" "--backend=direct --lift-all"; do
     # shellcheck disable=SC2086
-    if lock ./"$BUILD/x64lang" "$d1_hello" -o "$D1OUT/refused.wasm" $d1_bad \
-            >"$D1OUT/refused.out" 2>"$D1OUT/refused.err"; then
-        bad "['$d1_bad'] was accepted"
-    elif grep -q '^x64lang: ' "$D1OUT/refused.err"; then
-        ok "['$d1_bad'] is refused: $(head -1 "$D1OUT/refused.err")"
+    if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/refused.wasm" $d2_bad \
+            >"$D2OUT/refused.out" 2>"$D2OUT/refused.err"; then
+        bad "['$d2_bad'] was accepted"
+    elif grep -q '^x64lang: ' "$D2OUT/refused.err"; then
+        ok "['$d2_bad'] is refused: $(head -1 "$D2OUT/refused.err")"
     else
-        bad "['$d1_bad'] failed without an x64lang: diagnostic"
+        bad "['$d2_bad'] failed without an x64lang: diagnostic"
     fi
 done
-if lock ./"$BUILD/x64lang" "$d1_hello" --backend=direct \
-        >"$D1OUT/noout.out" 2>"$D1OUT/noout.err"; then
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --backend=direct \
+        >"$D2OUT/noout.out" 2>"$D2OUT/noout.err"; then
     bad "--backend=direct without -o was accepted"
 else
-    ok "--backend=direct without -o: $(head -1 "$D1OUT/noout.err")"
+    ok "--backend=direct without -o: $(head -1 "$D2OUT/noout.err")"
 fi
-# Out of the slice means a compile error naming the reason, never a crash and
-# never a partial artifact: sumloop's entry is three blocks (a backward jne).
-if lock ./"$BUILD/x64lang" "$FIXTURES/sumloop" -o "$D1OUT/sumloop.wasm" \
-        --backend=direct >"$D1OUT/sumloop.out" 2>"$D1OUT/sumloop.err"; then
-    bad "an out-of-subset ELF was accepted"
-elif [ ! -f "$D1OUT/sumloop.wasm" ] \
-        && grep -q 'not straight-line' "$D1OUT/sumloop.err"; then
-    ok "an out-of-subset ELF is refused: $(head -1 "$D1OUT/sumloop.err")"
-else
-    bad "an out-of-subset ELF failed without naming the reason or left an artifact"
-fi
+
 # wasm/module imports x64.decode (it walks the decoder's blocks) and c6c
 # re-registers the test blocks of every imported module, so its -test run
 # replays the decoder's table too. Assert this module's own tests by name and
 # require that nothing else failed: a decoder-side failure stays the decoder's,
 # and anything new in the direct backend is still caught here.
-lock "$C6C" -I src -test src/x64/wasm/module.c6 >"$D1OUT/test-module.log" 2>&1
-d1_missing=""
-for d1_t in "hello 的直出模块有正确的分节与统计" \
-        "多块函数与子集外指令都是显式错误" \
-        "内存页数与 IR 链的 hello.wasm 一致" \
-        "lower 的指令视图与 decode 的枚举一致"; do
-    grep -q "^PASS: $d1_t" "$D1OUT/test-module.log" || d1_missing="$d1_missing [$d1_t]"
+lock "$C6C" -I src -test src/x64/wasm/module.c6 >"$D2OUT/test-module.log" 2>&1
+d2_missing=""
+for d2_t in "整程序发射：合成的 syscall 函数成为一个完整模块" \
+        "整程序发射：子集外指令是按名字和地址报的编译错误" \
+        "助记符名字表覆盖下发的每一个助记符"; do
+    grep -q "^PASS: $d2_t" "$D2OUT/test-module.log" || d2_missing="$d2_missing [$d2_t]"
 done
-if [ -z "$d1_missing" ]; then
+if [ -z "$d2_missing" ]; then
     ok "wasm/module's own tests all pass ($(sed -n \
-        's/^PASS: \(.*\)$/\1/p' "$D1OUT/test-module.log" | tail -1) etc.)"
+        's/^PASS: \(.*\)$/\1/p' "$D2OUT/test-module.log" | tail -1) etc.)"
 else
-    tail -30 "$D1OUT/test-module.log"
-    bad "wasm/module unit tests missing or failing:$d1_missing"
+    tail -30 "$D2OUT/test-module.log"
+    bad "wasm/module unit tests missing or failing:$d2_missing"
 fi
-d1_other=$(grep '^FAIL: ' "$D1OUT/test-module.log" \
+d2_other=$(grep '^FAIL: ' "$D2OUT/test-module.log" \
     | grep -v '^FAIL: x87 中未建模的形式按名字拒绝' || true)
-if [ -z "$d1_other" ]; then
+if [ -z "$d2_other" ]; then
     ok "wasm/module's -test run has no failure besides the decoder's own"
 else
-    tail -30 "$D1OUT/test-module.log"
-    bad "wasm/module's -test run has an unexpected failure: $d1_other"
+    tail -30 "$D2OUT/test-module.log"
+    bad "wasm/module's -test run has an unexpected failure: $d2_other"
 fi
-
 # ===========================================================================
 # M3 legs (docs/m3-design.md §8.1-§8.6, §10 M3-A). The M1 legs above are
 # unchanged and the M2 legs above are unchanged: every new failure also sets

@@ -1,33 +1,49 @@
 /* SPDX-License-Identifier: MIT */
 /* src/x64/wasm/lower.c6 — x86-64 decode blocks lowered to wasm32 ops. */
 /* x64.wasm.lower: one decoded x86-64 instruction -> wasm ops, for the direct
- * backend (docs/x64lang-wasm-backend.md).
+ * backend (docs/x64lang-wasm-backend.md, docs/x64lang-wasm-backend-spec.md
+ * §3).
  *
  * Guest state lives in wasm locals, not in linear memory:
  *
  *   local  0..15   rax..r15 as i64 (WL_GPR_BASE + the GPR number)
  *   local  16      the guest rip, as i64 (WL_RIP)
- *   local  17      one i64 scratch slot the partial-register and address
- *                  paths need (WL_TMP)
+ *   local  17/18   i64 scratch slots (WL_TMP/WL_TMP2) the address, ALU and
+ *                  partial-register paths borrow
+ *   local  19..23  the lazy flag state: fa, fb, fr, fk, fcf (§3.3 below)
+ *   local  24      the materialised flag word (WL_FPK)
+ *   local  25      the dispatcher's pc (WL_PC), used by blocks.c6's fallback
+ *                  shape only
  *
  * Every write to a GPR keeps the local's high bits clear for widths below 8,
  * exactly like x86: a 32-bit write zero-extends, a 16/8-bit write preserves the
  * untouched bits. That invariant is what lets a read be a bare local.get. The
  * guest stack is not a wasm stack: rsp/rbp are ordinary locals holding guest
- * addresses (the direct backend maps guest address -> linear-memory offset 1:1,
- * so a guest store to [rsp-8] is a wasm i64.store at rsp-8).
+ * addresses (guest address -> linear-memory offset 1:1, so a guest store to
+ * [rsp-8] is a wasm i64.store at rsp-8).
  *
- * rip is materialised (WL_RIP is written) only where the guest could observe
- * it: before a memory access, a syscall, a call or a trap -- the places the IR
- * chain's reason/offset trap record reads %rip. Pure register instructions
- * leave it at the enclosing block's address, which is the same information the
- * IR's per-instruction store carries for a straight-line block and costs 7
- * bytes per instruction instead of 0.
+ * **Cross-function state.** A wasm call does not carry wasm locals, so the
+ * guest register file is spilled to a fixed 136-byte state block in linear
+ * memory at every call boundary and reloaded at every entry (SPEC §3.2's
+ * "sync at call boundaries" rule, with the state block standing in for the
+ * IR chain's %x64.state). The block is a single shared area, not one per
+ * frame: each wasm frame holds its own copy in locals, so recursion is exact.
+ *
+ * **lazy flags (§3.3).** A flag-writing instruction stores its two operands,
+ * its truncated result and the "kind | width<<8" word and computes nothing.
+ * The first consumer (jcc/setcc/cmovcc/adc/sbb/cmc) calls the outlined
+ * __w_flags helper, which turns that state into one packed word:
+ * bit 0 CF, 1 ZF, 2 SF, 3 OF, 4 PF — the five flags x86 defines here. Nothing
+ * else materialises: push/pop/mov/lea carry the state word through, memcpy
+ * style, and a call spills the already-materialised word.
+ *
+ * **rip** is materialised (WL_RIP is written) only where the guest could
+ * observe it: before a memory access, a syscall, a call or a trap -- the places
+ * the IR chain's reason/offset trap record reads %rip.
  *
  * **v1 has no silent fallback.** An instruction outside the lowered subset is a
  * compile error naming its mnemonic and raw bytes, never a skipped instruction
- * or a fabricated result. That is the contract docs/todo.md puts on the direct
- * backend until the hybrid (IR fallback) path lands in D3.
+ * or a fabricated result.
  */
 module x64.wasm.lower;
 
@@ -40,10 +56,7 @@ import x64.wasm.encode;
  * own small instruction view (WInsn below), which x64.wasm.module fills from
  * x64.decode's Insn. Two consequences, both wanted: this module is unit-
  * testable without the decoder or an ELF, and `c6c -test src/x64/wasm/lower.c6`
- * does not replay the decoder's 122-test table (c6c re-registers the test
- * blocks of every imported module, and one of those tests is a known failure
- * being fixed elsewhere -- replaying it here would hide this module's own
- * results). */
+ * does not replay the decoder's 122-test table. */
 
 enum Error {
     OK = 0,
@@ -80,17 +93,43 @@ enum WMnem {
     WM_MOV = 1,
     WM_LEA = 2,
     WM_ADD = 3,
+    WM_SUB = 4,
+    WM_INC = 5,
+    WM_DEC = 6,
+    WM_XOR = 7,
+    WM_AND = 8,
+    WM_OR = 9,
+    WM_CMP = 10,
+    WM_TEST = 11,
     WM_JMP = 12,
     WM_JCC = 13,
+    WM_CALL = 14,
     WM_RET = 15,
     WM_SYSCALL = 16,
     WM_NOP = 17,
+    WM_PUSH = 18,
+    WM_POP = 19,
     WM_MOVZX = 20,
     WM_MOVSXD = 21,
+    WM_CDQE = 22,
+    WM_LEAVE = 23,
+    WM_PUSH_IMM = 24,
+    WM_PUSH_RM = 25,
     WM_MOVSX = 26,
+    WM_MOVSXD_ALIAS = 27,   /* XCHG's decoder value; named for the mirror test */
+    WM_NEG = 29,
+    WM_CDQ = 37,
+    WM_SETCC = 41,
+    WM_CMOVCC = 42,
     WM_UD2 = 43,
     WM_INT3 = 44,
     WM_RET_IMM = 45,
+    WM_CALL_IND = 60,
+    WM_JMP_IND = 61,
+    WM_HLT = 63,
+    WM_POP_RM = 79,
+    WM_CWDE = 80,
+    WM_CBW = 74,
     WM_SSE = 75,
     WM_CMC = 108,
 };
@@ -112,6 +151,7 @@ struct WInsn {
     u64 addr;       /* guest address of the first byte */
     u32 len;        /* encoded length in bytes */
     int mnem;       /* one of enum WMnem */
+    u8 cc;          /* WM_JCC / WM_SETCC / WM_CMOVCC condition code */
     u8 seg;         /* segment override: 0 none, 1 FS, 2 GS */
     u8 addr32;      /* 0x67 address-size prefix present */
     struct WOperand dst;
@@ -121,13 +161,101 @@ struct WInsn {
 };
 
 /* Guest-state local layout. module.c6 declares WL_NLOCALS i64 locals from
- * wl_local_groups(), so the two files cannot disagree about the count. */
+ * wl_local_groups(), so the two files cannot disagree about the count. All of
+ * them are i64 on purpose: one RLE run keeps the local declaration a constant
+ * shape for every function in the module. */
 enum WLayout {
     WL_GPR_BASE = 0,
     WL_RIP = 16,
     WL_TMP = 17,
-    WL_NLOCALS = 18,
+    WL_TMP2 = 18,
+    WL_FA = 19,
+    WL_FB = 20,
+    WL_FR = 21,
+    WL_FK = 22,
+    WL_FCF = 23,
+    WL_FPK = 24,
+    WL_PC = 25,
+    WL_NLOCALS = 26,
 };
+
+/* The lazy flag state word: bits 0..7 are the kind, bits 8..15 the operand
+ * width in bits. FK_INVALID means "no flag-writing instruction has run since
+ * the last materialisation"; FK_MAT means the packed word in WL_FPK is already
+ * current and the helper need not run again. */
+enum WFlagKind {
+    FK_INVALID = 0,
+    FK_ADD = 1,
+    FK_SUB = 2,
+    FK_LOGIC = 3,
+    FK_INC = 4,
+    FK_DEC = 5,
+    FK_MAT = 6,
+};
+
+/* Packed-flag bits in WL_FPK (SPEC §3.3's CF/OF/ZF/SF/PF, x86 order). */
+enum WFlagBit {
+    WFB_CF = 1,
+    WFB_ZF = 2,
+    WFB_SF = 4,
+    WFB_OF = 8,
+    WFB_PF = 16,
+};
+
+/* Trap reason numbers: frozen by docs/x64lang-wasm-backend-spec.md §3.8 and
+ * emitted by the runtime's trap_reason_text(). This file never invents one. */
+enum WTrap {
+    WT_OFF_END = 1,
+    WT_DIV = 2,
+    WT_UD = 3,
+    WT_BAD_TARGET = 4,
+    WT_PRIV = 5,
+    WT_STACK_ALIGN = 7,
+    WT_RET_MISMATCH = 8,
+};
+
+/* Function address -> wasm function index, filled by module.c6 from the
+ * lifter's own function table (sorted ascending by address). */
+struct WFnEntry {
+    u64 addr;
+    u32 idx;
+};
+
+/* Per-function lowering state. Everything here is either a module-level
+ * constant or a counter; the guest state itself lives in wasm locals. */
+struct WLower {
+    u32 syscall_import;   /* function index of the imported linux.syscall */
+    u32 bad_addr_import;  /* function index of env.__x64_bad_addr */
+    u32 trap_import;      /* function index of env.__x64_trap */
+    u32 syscall_helper;   /* in-module arch_prctl-aware syscall wrapper */
+    u32 flags_helper;     /* in-module __w_flags */
+    u64 mem_limit;        /* linear memory size, the bad-address bound */
+    u64 stack_top;        /* guest rsp for the process entry frame */
+    u64 state_base;       /* guest address of the 16-GPR spill block */
+    WFnEntry *fns;        /* sorted function table, for call targets */
+    u32 nfn;
+    /* Counters the stats line reports. */
+    u32 insns;
+    u32 syscalls;
+    u32 traps;
+};
+
+void wl_init(WLower *l)
+{
+    l->syscall_import = 0;
+    l->bad_addr_import = 0;
+    l->trap_import = 0;
+    l->syscall_helper = 0;
+    l->flags_helper = 0;
+    l->mem_limit = 0;
+    l->stack_top = 0;
+    l->state_base = 0;
+    l->fns = 0;
+    l->nfn = 0;
+    l->insns = 0;
+    l->syscalls = 0;
+    l->traps = 0;
+}
 
 /* The mnemonic names of x64.decode's Mnem enum, indexed by its value. The
  * names are the ones the diagnostics use, lower case and without the M_
@@ -171,15 +299,6 @@ enum WLimit {
     WL_MSG = 192,
 };
 
-/* Per-function lowering state. The only thing that has to travel between
- * instructions is the syscall import index and the counters the stats line
- * reports. */
-struct WLower {
-    u32 syscall_import;   /* function index of the imported linux.syscall */
-    u32 insns;            /* lowered instructions */
-    u32 syscalls;         /* of which syscalls */
-};
-
 /* Name of a Mnem value for a diagnostic. "unknown" is returned for a value
  * outside the table (which also means the decoder and this file disagree). */
 const char *wl_mnem_name(int mnem)
@@ -204,7 +323,7 @@ static char *wl_unsupported(WInsn *ins)
     while (n < ins->raw.len && n < 8 && at + 4 < sizeof(msg)) {
         u8 b = ins->raw.data[n];
         at += (usize)snprintf(msg + at, sizeof(msg) - at, n == 0 ? " (%02x" : " %02x",
-                                (unsigned)b);
+                                 (unsigned)b);
         n++;
     }
     if (n != 0 && at + 2 < sizeof(msg)) {
@@ -224,21 +343,21 @@ void wl_local_groups(WLocal *out, u32 *n)
     *n = 1;
 }
 
-void wl_init(WLower *l, u32 syscall_import)
-{
-    l->syscall_import = syscall_import;
-    l->insns = 0;
-    l->syscalls = 0;
-}
-
 static u32 wl_local(u8 reg)
 {
     return (u32)WL_GPR_BASE + (u32)reg;
 }
 
+static u64 wl_mask(u8 size)
+{
+    if (size >= 8)
+        return 0xffffffffffffffffull;
+    return (1ull << (8u * (u32)size)) - 1ull;
+}
+
 /* Materialise the guest rip. Called before anything the guest could observe it
  * from (see the header comment). */
-static void!error wl_set_rip(WModule *m, u64 addr)
+void!error wl_set_rip(WModule *m, u64 addr)
 {
     try w_op_i64_const(m, (i64)addr);
     return w_op_local_set(m, (u32)WL_RIP);
@@ -266,7 +385,7 @@ static void!error wl_put_gpr(WModule *m, u8 reg, u8 size)
         return w_op_local_set(m, wl_local(reg));
     case 2:
     case 1: {
-        u64 mask = size == 1 ? 0xffull : 0xffffull;
+        u64 mask = wl_mask(size);
         /* tmp = value & mask; reg = (reg & ~mask) | tmp */
         try w_op_i64_const(m, (i64)mask);
         try w_op(m, WOP_I64_AND);
@@ -283,15 +402,8 @@ static void!error wl_put_gpr(WModule *m, u8 reg, u8 size)
     }
 }
 
-/* The value a WKO_IMM operand contributes: the decoder sign-extends to the
- * operand width, so a write of `size` bytes only needs the low `size` bytes. */
-static i64 wl_imm_value(WOperand *op)
-{
-    return (i64)op->imm;
-}
-
-/* Load `size` bytes from guest memory into the i64 accumulator shape, sign-
- * extending for WM_MOVSX and zero-extending for WM_MOV/WM_MOVZX. */
+/* Push `size` bytes from guest memory as the i64 accumulator shape, sign- or
+ * zero-extended. The address is on the stack on entry. */
 static u32 wl_load_opcode(u8 size, bool sign)
 {
     if (size == 8)
@@ -314,52 +426,332 @@ static u32 wl_store_opcode(u8 size)
     return WOP_I64_STORE8;
 }
 
+static u32 wl_align(u8 size)
+{
+    if (size >= 8)
+        return 3;
+    if (size == 4)
+        return 2;
+    if (size == 2)
+        return 1;
+    return 0;
+}
+
+/* The FS/GS base lives in a module global that the in-module __w_syscall
+ * wrapper updates on arch_prctl: the guest can set it, and nothing else can,
+ * so it is the guest's own base and never an invented zero. Global indices are
+ * fixed by module.c6's declaration order. */
+enum WGlobal {
+    WG_FS_BASE = 0,
+    WG_GS_BASE = 1,
+    WG_EXPECT = 2,     /* return address the caller pushed, 0 = host frame */
+};
+
 /* Push the guest effective address of a WKO_MEM operand as an i64.
  *
  * rip-relative is link-time constant (insn address + instruction length +
- * displacement), which is why it needs no rip read. A base/index register is a
- * local.get, and index*scale is an i64.mul. A segment override needs the FS/GS
- * base, which v1 does not model: refusal, never a silently dropped base. A
- * 0x67 address-size prefix wraps the address at 32 bits, which v1 also does not
- * model. */
-static void!error wl_addr(WModule *m, WInsn *ins, WOperand *op)
+ * displacement). A base/index register is a local.get, index*scale an i64.mul.
+ * A segment override adds WG_FS_BASE/WG_GS_BASE after the whole sum, which is
+ * what the hardware does (the base is added to the offset, not scaled).
+ * `lea` never calls this with a segment base: hardware ignores the override on
+ * LEA, and wl_lea passes seg = 0. A 0x67 address-size prefix wraps the address
+ * at 32 bits, which v2 does not model: refusal, never a silently dropped
+ * prefix. */
+static void!error wl_addr(WModule *m, WInsn *ins, WOperand *op, u8 seg)
 {
-    if (ins->seg != 0)
-        return err(SHAPE, "segment override (FS/GS) is not in the direct subset");
     if (ins->addr32)
         return err(SHAPE, "32-bit address-size override is not in the direct subset");
+    bool have = 0;
     if (op->rip) {
         u64 target = ins->addr + (u64)ins->len + (u64)op->disp;
-        return w_op_i64_const(m, (i64)target);
-    }
-    bool have = 0;
-    if (op->reg != WK_REG_NONE) {
-        try wl_get_gpr(m, op->reg);
+        try w_op_i64_const(m, (i64)target);
         have = 1;
-    }
-    if (op->index != WK_REG_NONE) {
-        try wl_get_gpr(m, op->index);
-        if (op->scale != 1) {
-            try w_op_i64_const(m, (i64)op->scale);
-            try w_op(m, WOP_I64_MUL);
+    } else {
+        if (op->reg != WK_REG_NONE) {
+            try wl_get_gpr(m, op->reg);
+            have = 1;
         }
-        if (have)
-            try w_op(m, WOP_I64_ADD);
-        have = 1;
+        if (op->index != WK_REG_NONE) {
+            try wl_get_gpr(m, op->index);
+            if (op->scale != 1) {
+                try w_op_i64_const(m, (i64)op->scale);
+                try w_op(m, WOP_I64_MUL);
+            }
+            if (have)
+                try w_op(m, WOP_I64_ADD);
+            have = 1;
+        }
+        if (op->disp != 0 || !have) {
+            try w_op_i64_const(m, op->disp);
+            if (have)
+                try w_op(m, WOP_I64_ADD);
+            have = 1;
+        }
     }
-    if (op->disp != 0 || !have) {
-        try w_op_i64_const(m, op->disp);
-        if (have)
-            try w_op(m, WOP_I64_ADD);
+    if (seg != 0) {
+        try w_op_global_get(m, seg == 1 ? (u32)WG_FS_BASE : (u32)WG_GS_BASE);
+        try w_op(m, WOP_I64_ADD);
     }
     return 0;
 }
 
-/* mov r/m, r/m  /  mov r/m, imm  -- the forms the v1 subset carries. A memory
- * access materialises rip first (the trap record names the instruction), then
- * pushes the address, then the value; the stack order is why the address comes
- * first. */
-static void!error wl_mov(WModule *m, WInsn *ins)
+/* The window probe every guest access runs first (SPEC §3.7). The guest
+ * address space is the module's linear memory 1:1, so the window is
+ * [0, mem_limit); a miss calls the same env.__x64_bad_addr the IR chain's
+ * x64_addr calls, which prints the frozen diagnostic and exits 134. The
+ * address is on the stack on entry; it is left in WL_TMP and consumed. */
+/* Range-check the guest address already held in WL_TMP: a load/store helper
+ * calls this after wl_addr/wl_addr_into_tmp, and wl_guard is the stack form on
+ * top of it. */
+static void!error wl_guard_tmp(WModule *m, WLower *l, u8 width)
+{
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op_i64_const(m, (i64)(l->mem_limit - (u64)width));
+    try w_op(m, WOP_I64_GT_U);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op_i64_const(m, (i64)width);
+    try w_op_call(m, l->bad_addr_import);
+    try w_op_end(m);
+    l->traps++;
+    return 0;
+}
+
+/* Range-check the address on top of the stack, leaving it in WL_TMP. */
+static void!error wl_guard(WModule *m, WLower *l, u8 width)
+{
+    try w_op_local_set(m, (u32)WL_TMP);
+    return wl_guard_tmp(m, l, width);
+}
+
+/* Load `size` bytes: the address is on the stack, the zero/sign-extended value
+ * is pushed back. */
+static void!error wl_load(WModule *m, WLower *l, u8 size, bool sign)
+{
+    try wl_guard(m, l, size);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op(m, WOP_I32_WRAP_I64);
+    return w_op_load(m, wl_load_opcode(size, sign), wl_align(size), 0);
+}
+
+/* Store `size` bytes: the address is already in WL_TMP, the value is on the
+ * stack and is consumed. */
+/* Store the value on top of the stack to the guest address in WL_TMP. Every
+ * caller computes the address with wl_addr_into_tmp first, so the address never
+ * has to travel on the operand stack next to the value. */
+static void!error wl_store(WModule *m, WLower *l, u8 size)
+{
+    try w_op_local_set(m, (u32)WL_TMP2);
+    try wl_guard_tmp(m, l, size);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op(m, WOP_I32_WRAP_I64);
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try w_op_store(m, wl_store_opcode(size), wl_align(size), 0);
+    return 0;
+}
+
+/* Emit an address into WL_TMP (a store already needs it there). */
+static void!error wl_addr_into_tmp(WModule *m, WInsn *ins, WOperand *op, u8 seg)
+{
+    try wl_addr(m, ins, op, seg);
+    return w_op_local_set(m, (u32)WL_TMP);
+}
+
+/* ---- lazy flags -------------------------------------------------------- */
+
+/* Record the state a flag-writing instruction leaves behind. `fa`/`fb`/`fr`
+ * are already in the locals; `kind` is one of enum WFlagKind. */
+static void!error wl_flags_set(WModule *m, u32 kind, u8 size)
+{
+    u32 word = kind | ((u32)size * 8u) << 8;
+    try w_op_i64_const(m, (i64)word);
+    return w_op_local_set(m, (u32)WL_FK);
+}
+
+/* Bring the packed flag word (WL_FPK) up to date. This is the only place a
+ * flag is computed; every consumer calls it first. Emits the runtime guard
+ * "already materialised" so a run of consumers in one block computes once. */
+static void!error wl_flags_materialise(WModule *m, WLower *l)
+{
+    try w_op_local_get(m, (u32)WL_FK);
+    try w_op_i64_const(m, (i64)FK_MAT);
+    try w_op(m, WOP_I64_EQ);
+    try w_op(m, WOP_I32_EQZ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, (u32)WL_FA);
+    try w_op_local_get(m, (u32)WL_FB);
+    try w_op_local_get(m, (u32)WL_FR);
+    try w_op_local_get(m, (u32)WL_FK);
+    try w_op_local_get(m, (u32)WL_FCF);
+    try w_op_call(m, l->flags_helper);
+    try w_op_local_set(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)FK_MAT);
+    try w_op_local_set(m, (u32)WL_FK);
+    try w_op_end(m);
+    return 0;
+}
+
+/* Push "flag bit `bit` is set" as an i32. The packed word holds each flag as
+ * a 0/1 bit, so the test is (fpk & bit) != 0. */
+static void!error wl_flag_bit(WModule *m, u32 bit)
+{
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)bit);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    return w_op(m, WOP_I64_NE);
+}
+
+/* Push "SF != OF" (the signed-compare difference) as an i32. */
+static void!error wl_flag_sfof(WModule *m, bool want_equal)
+{
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)WFB_SF);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)WFB_OF);
+    try w_op(m, WOP_I64_AND);
+    return w_op(m, want_equal ? WOP_I64_EQ : WOP_I64_NE);
+}
+
+/* Push the i32 truth value of condition code `cc` (0..15, the opcode's low
+ * nibble) from the materialised flag word: the sixteen x86-64 conditions, in
+ * the encoding's own order. */
+static void!error wl_flag_test(WModule *m, u8 cc)
+{
+    switch ((u32)cc) {
+    case 0:  /* o  */
+        return wl_flag_bit(m, (u32)WFB_OF);
+    case 1:  /* no */
+        try wl_flag_bit(m, (u32)WFB_OF);
+        return w_op(m, WOP_I32_EQZ);
+    case 2:  /* b/c */
+        return wl_flag_bit(m, (u32)WFB_CF);
+    case 3:  /* ae/nc */
+        try wl_flag_bit(m, (u32)WFB_CF);
+        return w_op(m, WOP_I32_EQZ);
+    case 4:  /* e/z */
+        return wl_flag_bit(m, (u32)WFB_ZF);
+    case 5:  /* ne/nz */
+        try wl_flag_bit(m, (u32)WFB_ZF);
+        return w_op(m, WOP_I32_EQZ);
+    case 6:  /* be: CF or ZF */
+        try wl_flag_bit(m, (u32)WFB_CF);
+        try wl_flag_bit(m, (u32)WFB_ZF);
+        return w_op(m, WOP_I32_OR);
+    case 7:  /* a: !CF and !ZF */
+        try wl_flag_bit(m, (u32)WFB_CF);
+        try w_op(m, WOP_I32_EQZ);
+        try wl_flag_bit(m, (u32)WFB_ZF);
+        try w_op(m, WOP_I32_EQZ);
+        return w_op(m, WOP_I32_AND);
+    case 8:  /* s  */
+        return wl_flag_bit(m, (u32)WFB_SF);
+    case 9:  /* ns */
+        try wl_flag_bit(m, (u32)WFB_SF);
+        return w_op(m, WOP_I32_EQZ);
+    case 10: /* p  */
+        return wl_flag_bit(m, (u32)WFB_PF);
+    case 11: /* np */
+        try wl_flag_bit(m, (u32)WFB_PF);
+        return w_op(m, WOP_I32_EQZ);
+    case 12: /* l: SF != OF */
+        return wl_flag_sfof(m, 0);
+    case 13: /* ge: SF == OF */
+        return wl_flag_sfof(m, 1);
+    case 14: /* le: ZF or SF != OF */
+        try wl_flag_bit(m, (u32)WFB_ZF);
+        try wl_flag_sfof(m, 0);
+        return w_op(m, WOP_I32_OR);
+    case 15: /* g: !ZF and SF == OF */
+        try wl_flag_bit(m, (u32)WFB_ZF);
+        try w_op(m, WOP_I32_EQZ);
+        try wl_flag_sfof(m, 1);
+        return w_op(m, WOP_I32_AND);
+    default:
+        return err(SHAPE, "x86 condition code out of range");
+    }
+}
+
+/* Use condition `cc` as a wasm branch condition: materialise, test, and leave
+ * an i32 on the stack. */
+void!error wl_cond(WModule *m, WLower *l, u8 cc)
+{
+    try wl_flags_materialise(m, l);
+    return wl_flag_test(m, cc);
+}
+
+/* CMC: materialise, then flip CF. */
+static void!error wl_cmc(WModule *m, WLower *l)
+{
+    try wl_flags_materialise(m, l);
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)WFB_CF);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_set(m, (u32)WL_FPK);
+    return 0;
+}
+
+/* ---- guest state spill/reload ------------------------------------------ */
+
+/* Write the 16 GPRs and the packed flag word to the shared state block. The
+ * packed word must be current, so the caller materialises first. */
+static void!error wl_spill(WModule *m, WLower *l)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
+        try w_op_local_get(m, (u32)(WL_GPR_BASE + k));
+        try w_op_store(m, WOP_I64_STORE, 3, 0);
+        k++;
+    }
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_store(m, WOP_I64_STORE, 3, 0);
+    return 0;
+}
+
+/* Read the state block back into the locals: the callee's result registers,
+ * its rip-independent flags (already materialised) and its rsp. */
+static void!error wl_reload(WModule *m, WLower *l)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
+        try w_op_load(m, WOP_I64_LOAD, 3, 0);
+        try w_op_local_set(m, (u32)(WL_GPR_BASE + k));
+        k++;
+    }
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    try w_op_local_set(m, (u32)WL_FPK);
+    /* The flags came from another frame: they are materialised, and the lazy
+     * operand locals are meaningless. */
+    try w_op_i64_const(m, (i64)FK_MAT);
+    try w_op_local_set(m, (u32)WL_FK);
+    return 0;
+}
+
+/* ---- traps ------------------------------------------------------------- */
+
+/* Structural trap: env.__x64_trap(where, reason) fills the frozen trap record,
+ * prints the runtime's exact text and exits 132. `where` is the rip this
+ * instruction materialised a moment ago. */
+void!error wl_trap(WModule *m, WLower *l, u32 reason)
+{
+    try w_op_local_get(m, (u32)WL_RIP);
+    try w_op_i64_const(m, (i64)reason);
+    try w_op_call(m, l->trap_import);
+    l->traps++;
+    return w_op_unreachable(m);
+}
+
+/* ---- instruction lowering ---------------------------------------------- */
+
+/* mov r/m, r/m  /  mov r/m, imm. A memory access materialises rip first (the
+ * trap record names the instruction), then pushes the address, then the
+ * value. */
+static void!error wl_mov(WModule *m, WLower *l, WInsn *ins)
 {
     WOperand *dst = &ins->dst;
     WOperand *src = &ins->src;
@@ -369,54 +761,56 @@ static void!error wl_mov(WModule *m, WInsn *ins)
         if (dst->high)
             return err(UNSUPPORTED, "AH/CH/DH/BH destination is not in the direct subset");
         if (src->kind == (int)WKO_IMM) {
-            try w_op_i64_const(m, wl_imm_value(src));
+            try w_op_i64_const(m, (i64)src->imm);
         } else if (src->kind == (int)WKO_REG) {
             if (src->file != 0)
                 return err(UNSUPPORTED, "xmm/vector register source");
             try wl_get_gpr(m, src->reg);
         } else if (src->kind == (int)WKO_MEM) {
             try wl_set_rip(m, ins->addr);
-            try wl_addr(m, ins, src);
-            try w_op_load(m, wl_load_opcode(src->size, 0), 0, 0);
+            try wl_addr(m, ins, src, ins->seg);
+            try wl_load(m, l, src->size, 0);
         } else {
             return err(SHAPE, wl_unsupported(ins));
         }
         return wl_put_gpr(m, dst->reg, dst->size);
     }
     if (dst->kind == (int)WKO_MEM) {
-        if (src->kind == (int)WKO_IMM) {
-            try wl_set_rip(m, ins->addr);
-            try wl_addr(m, ins, dst);
-            try w_op_i64_const(m, wl_imm_value(src));
-        } else if (src->kind == (int)WKO_REG && src->file == 0) {
-            try wl_set_rip(m, ins->addr);
-            try wl_addr(m, ins, dst);
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+        if (src->kind == (int)WKO_IMM)
+            try w_op_i64_const(m, (i64)src->imm);
+        else if (src->kind == (int)WKO_REG && src->file == 0)
             try wl_get_gpr(m, src->reg);
-        } else {
+        else
             return err(SHAPE, wl_unsupported(ins));
-        }
-        return w_op_store(m, wl_store_opcode(dst->size), 0, 0);
+        return wl_store(m, l, dst->size);
     }
     return err(SHAPE, wl_unsupported(ins));
 }
 
-/* movzx / movsx: widen a 1/2/4-byte source to the 4/8-byte destination. */
-static void!error wl_widen(WModule *m, WInsn *ins, bool sign)
+/* movzx / movsx / movsxd: widen a 1/2/4-byte source to the 4/8-byte
+ * destination. */
+static void!error wl_widen(WModule *m, WLower *l, WInsn *ins, bool sign)
 {
     WOperand *dst = &ins->dst;
     WOperand *src = &ins->src;
     if (dst->kind != (int)WKO_REG || dst->file != 0)
         return err(UNSUPPORTED, "widen destination must be a GPR");
+    if (dst->high)
+        return err(UNSUPPORTED, "AH/CH/DH/BH destination is not in the direct subset");
     if (src->size > 4 || src->size == 0)
         return err(SHAPE, wl_unsupported(ins));
     if (src->kind == (int)WKO_MEM) {
         try wl_set_rip(m, ins->addr);
-        try wl_addr(m, ins, src);
-        try w_op_load(m, wl_load_opcode(src->size, sign), 0, 0);
+        try wl_addr(m, ins, src, ins->seg);
+        try wl_load(m, l, src->size, sign);
     } else if (src->kind == (int)WKO_REG && src->file == 0) {
+        if (src->high)
+            return err(UNSUPPORTED, "AH/CH/DH/BH source is not in the direct subset");
         try wl_get_gpr(m, src->reg);
-        /* The register already holds its own width; sign-extending from it is
-         * the only case that can change value, and movzx needs nothing. */
+        /* The local keeps its own width: sign-extending from it is the only
+         * case that changes value, and movzx needs nothing. */
         if (sign) {
             if (src->size == 1)
                 try w_op(m, WOP_I64_EXTEND8_S);
@@ -436,18 +830,434 @@ static void!error wl_lea(WModule *m, WInsn *ins)
 {
     if (ins->dst.kind != (int)WKO_REG || ins->dst.file != 0)
         return err(UNSUPPORTED, "lea destination must be a GPR");
+    if (ins->dst.high)
+        return err(UNSUPPORTED, "AH/CH/DH/BH destination is not in the direct subset");
     if (ins->src.kind != (int)WKO_MEM)
         return err(SHAPE, wl_unsupported(ins));
-    try wl_addr(m, ins, &ins->src);
+    /* LEA never accesses memory, so hardware ignores a segment override on
+     * it: passing 0 is the architectural behaviour, not a dropped base. */
+    try wl_addr(m, ins, &ins->src, 0);
     return wl_put_gpr(m, ins->dst.reg, ins->dst.size);
 }
 
-/* syscall: exactly the IR chain's marshalling (src/x64/lower/int.c6
- * emit_syscall) minus the %st argument, because in the direct backend the
- * guest state IS the wasm locals: nr = rax, then rdi, rsi, rdx, r10, r8, r9,
- * and the i64 result goes back into rax with a full 8-byte write. The IR chain
- * does not model the architectural rcx/r11 clobber either, so neither does
- * this path (a guest that reads them sees 0, the value the entry state has). */
+/* The group-1 ALU family: add/sub/and/or/xor/cmp/test. `kind` is the flag kind
+ * the family writes (CMP writes SUB's, TEST writes LOGIC's) and `store` says
+ * whether the destination is written back. */
+static void!error wl_alu(WModule *m, WLower *l, WInsn *ins, u32 op, u32 kind,
+                         bool store)
+{
+    WOperand *dst = &ins->dst;
+    WOperand *src = &ins->src;
+    u8 size = dst->size;
+    if (size != src->size || size == 0)
+        return err(SHAPE, "an ALU form needs matching operand widths");
+    u64 mask = wl_mask(size);
+    bool need_mask = size < 8;
+    bool mem = dst->kind == (int)WKO_MEM;
+    if (dst->kind == (int)WKO_REG) {
+        if (dst->file != 0 || dst->high)
+            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+    } else if (!mem) {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    if (mem) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+        try w_op_local_get(m, (u32)WL_TMP);
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op_load(m, wl_load_opcode(size, 0), wl_align(size), 0);
+    } else {
+        try wl_get_gpr(m, dst->reg);
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FA);
+    /* b */
+    if (src->kind == (int)WKO_IMM) {
+        try w_op_i64_const(m, (i64)src->imm);
+    } else if (src->kind == (int)WKO_REG && src->file == 0) {
+        if (src->high)
+            return err(UNSUPPORTED, "AH/CH/DH/BH source is not in the direct subset");
+        try wl_get_gpr(m, src->reg);
+    } else {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FB);
+    try w_op(m, op);
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FR);
+    if (!store) {
+        try w_op_drop(m);
+    } else if (mem) {
+        try wl_store(m, l, size);
+    } else {
+        try wl_put_gpr(m, dst->reg, size);
+    }
+    try wl_flags_set(m, kind, size);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, (u32)WL_FCF);
+    return 0;
+}
+
+/* inc/dec: CF is architecturally *preserved*, so the previous flags are
+ * materialised first and CF is carried into the new state. */
+static void!error wl_incdec(WModule *m, WLower *l, WInsn *ins, bool dec)
+{
+    WOperand *dst = &ins->dst;
+    u8 size = dst->size;
+    u64 mask = wl_mask(size);
+    bool need_mask = size < 8;
+    bool mem = dst->kind == (int)WKO_MEM;
+    if (dst->kind == (int)WKO_REG) {
+        if (dst->file != 0 || dst->high)
+            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+    } else if (!mem) {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    /* The CF this instruction must preserve. */
+    try wl_flags_materialise(m, l);
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)WFB_CF);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, (u32)WL_FCF);
+    if (mem) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+        try w_op_local_get(m, (u32)WL_TMP);
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op_load(m, wl_load_opcode(size, 0), wl_align(size), 0);
+    } else {
+        try wl_get_gpr(m, dst->reg);
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FA);
+    try w_op_i64_const(m, 1);
+    try w_op(m, dec ? WOP_I64_SUB : WOP_I64_ADD);
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FR);
+    if (mem) {
+        try wl_store(m, l, size);
+    } else {
+        try wl_put_gpr(m, dst->reg, size);
+    }
+    try wl_flags_set(m, dec ? (u32)FK_DEC : (u32)FK_INC, size);
+    return 0;
+}
+
+/* neg r/m: the SUB flags of 0 - operand. */
+static void!error wl_neg(WModule *m, WLower *l, WInsn *ins)
+{
+    WOperand *dst = &ins->dst;
+    u8 size = dst->size;
+    u64 mask = wl_mask(size);
+    bool need_mask = size < 8;
+    bool mem = dst->kind == (int)WKO_MEM;
+    if (dst->kind == (int)WKO_REG) {
+        if (dst->file != 0 || dst->high)
+            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+    } else if (!mem) {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    if (mem) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+        try w_op_local_get(m, (u32)WL_TMP);
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op_load(m, wl_load_opcode(size, 0), wl_align(size), 0);
+    } else {
+        try wl_get_gpr(m, dst->reg);
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_set(m, (u32)WL_FB);
+    try w_op_i64_const(m, 0);
+    try w_op_local_tee(m, (u32)WL_FA);
+    try w_op_local_get(m, (u32)WL_FB);
+    try w_op(m, WOP_I64_SUB);
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FR);
+    if (mem) {
+        try wl_store(m, l, size);
+    } else {
+        try wl_put_gpr(m, dst->reg, size);
+    }
+    try wl_flags_set(m, (u32)FK_SUB, size);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, (u32)WL_FCF);
+    return 0;
+}
+
+/* A memory access that only reads: the operand's value on the stack, sign- or
+ * zero-extended to 64 bits. cmovcc and the indirect-jump lowering share it. */
+void!error wl_read_rm(WModule *m, WLower *l, WInsn *ins, WOperand *op, bool sign)
+{
+    if (op->kind == (int)WKO_MEM) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr(m, ins, op, ins->seg);
+        return wl_load(m, l, op->size, sign);
+    }
+    if (op->kind == (int)WKO_REG && op->file == 0 && !op->high)
+        return wl_get_gpr(m, op->reg);
+    return err(UNSUPPORTED, wl_unsupported(ins));
+}
+
+/* setcc r/m8. */
+static void!error wl_setcc(WModule *m, WLower *l, WInsn *ins)
+{
+    WOperand *dst = &ins->dst;
+    if (dst->size != 1)
+        return err(SHAPE, "setcc has a one-byte destination");
+    if (dst->kind == (int)WKO_REG) {
+        if (dst->file != 0 || dst->high)
+            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+    } else if (dst->kind == (int)WKO_MEM) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+    } else {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    try wl_cond(m, l, ins->cc);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    if (dst->kind == (int)WKO_MEM)
+        return wl_store(m, l, 1);
+    return wl_put_gpr(m, dst->reg, 1);
+}
+
+/* cmovcc r, r/m: the destination keeps its value unless the condition holds. */
+static void!error wl_cmovcc(WModule *m, WLower *l, WInsn *ins)
+{
+    WOperand *dst = &ins->dst;
+    WOperand *src = &ins->src;
+    if (dst->kind != (int)WKO_REG || dst->file != 0 || dst->high)
+        return err(UNSUPPORTED, "cmovcc destination must be a GPR");
+    if (dst->size != src->size)
+        return err(SHAPE, "cmovcc needs matching operand widths");
+    try wl_read_rm(m, l, ins, src, 0);
+    try w_op_local_set(m, (u32)WL_TMP2);
+    try wl_cond(m, l, ins->cc);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try wl_put_gpr(m, dst->reg, dst->size);
+    try w_op_end(m);
+    return 0;
+}
+
+/* push r/m/imm and pop r/m: the guest stack, not the wasm stack. */
+static void!error wl_push(WModule *m, WLower *l, WInsn *ins, WOperand *op)
+{
+    u8 size = op->size == 2 ? 2 : 8;
+    try wl_set_rip(m, ins->addr);
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_i64_const(m, (i64)size);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_tee(m, wl_local(WK_RSP));
+    try w_op_local_set(m, (u32)WL_TMP);
+    if (op->kind == (int)WKO_IMM) {
+        try w_op_i64_const(m, (i64)op->imm);
+    } else {
+        try wl_read_rm(m, l, ins, op, 0);
+    }
+    return wl_store(m, l, size);
+}
+
+static void!error wl_pop(WModule *m, WLower *l, WInsn *ins, WOperand *op)
+{
+    u8 size = op->size == 2 ? 2 : 8;
+    try wl_set_rip(m, ins->addr);
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try wl_load(m, l, size, 0);
+    try w_op_local_set(m, (u32)WL_TMP2);
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_i64_const(m, (i64)size);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_local_set(m, wl_local(WK_RSP));
+    if (op->kind == (int)WKO_REG) {
+        try w_op_local_get(m, (u32)WL_TMP2);
+        return wl_put_gpr(m, op->reg, op->size == 2 ? 2 : 8);
+    }
+    if (op->kind == (int)WKO_MEM) {
+        /* pop r/m: hardware increments rsp before computing the destination
+         * address, so the post-increment rsp is the one to use. */
+        try wl_addr_into_tmp(m, ins, op, ins->seg);
+        try w_op_local_get(m, (u32)WL_TMP2);
+        return wl_store(m, l, size);
+    }
+    return err(SHAPE, wl_unsupported(ins));
+}
+
+/* leave: rsp = rbp; pop rbp. */
+static void!error wl_leave(WModule *m, WLower *l, WInsn *ins)
+{
+    try wl_set_rip(m, ins->addr);
+    try wl_get_gpr(m, WK_RBP);
+    try w_op_local_set(m, wl_local(WK_RSP));
+    try w_op_local_get(m, wl_local(WK_RSP));
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try wl_load(m, l, 8, 0);
+    try w_op_local_set(m, wl_local(WK_RBP));
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_ADD);
+    return w_op_local_set(m, wl_local(WK_RSP));
+}
+
+/* `cdq`/`cqo`/`cwd` (M_CDQ) and `cbw`/`cwde`/`cdqe`. */
+static void!error wl_sign_extend(WModule *m, WInsn *ins)
+{
+    u8 size = ins->dst.size;
+    switch (ins->mnem) {
+    case WM_CDQ:
+        /* rdx = sign mask of rax at the operand width. */
+        try wl_get_gpr(m, WK_RAX);
+        if (size == 8) {
+            try w_op_i64_const(m, 63);
+            try w_op(m, WOP_I64_SHR_S);
+        } else if (size == 4) {
+            try w_op(m, WOP_I32_WRAP_I64);
+            try w_op(m, WOP_I64_EXTEND_I32_S);
+            try w_op_i64_const(m, 31);
+            try w_op(m, WOP_I64_SHR_S);
+        } else if (size == 2) {
+            try w_op(m, WOP_I64_EXTEND16_S);
+            try w_op_i64_const(m, 15);
+            try w_op(m, WOP_I64_SHR_S);
+        } else {
+            return err(SHAPE, wl_unsupported(ins));
+        }
+        {
+            u8 w = size == 8 ? 8 : (size == 4 ? 4 : 2);
+            return wl_put_gpr(m, WK_RDX, w);
+        }
+    case WM_CDQE:
+        try wl_get_gpr(m, WK_RAX);
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op(m, WOP_I64_EXTEND_I32_S);
+        return wl_put_gpr(m, WK_RAX, 8);
+    case WM_CWDE:
+        try wl_get_gpr(m, WK_RAX);
+        try w_op(m, WOP_I64_EXTEND16_S);
+        return wl_put_gpr(m, WK_RAX, 4);
+    case WM_CBW:
+        try wl_get_gpr(m, WK_RAX);
+        try w_op(m, WOP_I64_EXTEND8_S);
+        return wl_put_gpr(m, WK_RAX, 2);
+    default:
+        return err(SHAPE, wl_unsupported(ins));
+    }
+}
+
+/* The function-table lookup a call target needs: the wasm index of the
+ * function whose guest entry is `addr`, or 0 when it is not a lifted entry
+ * (0 is the import slot, never a guest function, so it doubles as "none"). */
+u32 wl_find_fn(WLower *l, u64 addr)
+{
+    u32 lo = 0;
+    u32 hi = l->nfn;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u64 at = l->fns[mid].addr;
+        if (at == addr)
+            return l->fns[mid].idx;
+        if (at < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+/* Push the guest return address (insn.addr + insn.len) and the guest stack
+ * slot that holds it, and record it for the callee's entry check. */
+static void!error wl_push_ret(WModule *m, WLower *l, WInsn *ins)
+{
+    u64 ret = ins->addr + (u64)ins->len;
+    try wl_set_rip(m, ins->addr);
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_tee(m, wl_local(WK_RSP));
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_i64_const(m, (i64)ret);
+    try wl_store(m, l, 8);
+    try w_op_i64_const(m, (i64)ret);
+    return w_op_global_set(m, (u32)WG_EXPECT);
+}
+
+/* call rel32 to a lifted function: the guest frame is pushed, the state is
+ * spilled, the wasm call runs the callee as its own wasm function, and the
+ * result registers are read back. */
+static void!error wl_call(WModule *m, WLower *l, WInsn *ins, u32 callee)
+{
+    try wl_push_ret(m, l, ins);
+    try wl_flags_materialise(m, l);
+    try wl_spill(m, l);
+    try w_op_call(m, callee);
+    /* The callee's `ret` already added the eight bytes of the return address
+     * back and spilled that rsp, so the reloaded value is this frame's rsp as it
+     * was before the call. Adding it here as well would drift the guest stack by
+     * eight bytes per call and walk the frame over the initial stack image. */
+    return wl_reload(m, l);
+}
+
+/* jmp rel to another function: the outer frame's return address stays on the
+ * guest stack (a tail call pushes nothing), so the callee's entry check still
+ * matches and its `ret` returns to *our* caller. */
+void!error wl_tailcall(WModule *m, WLower *l, u32 callee)
+{
+    try wl_flags_materialise(m, l);
+    try wl_spill(m, l);
+    try w_op_call(m, callee);
+    return w_op_return(m);
+}
+
+/* ret / ret imm16: pop the return address and return from the wasm function,
+ * which is the caller's frame. glibc's `f3 c3` (rep ret) decodes as a plain
+ * ret, so no prefix handling is needed here. */
+static void!error wl_ret(WModule *m, WLower *l, WInsn *ins)
+{
+    try wl_set_rip(m, ins->addr);
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try wl_load(m, l, 8, 0);
+    try w_op_drop(m);
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_i64_const(m, ins->mnem == (int)WM_RET_IMM ? (i64)(8ull + ins->dst.imm) : 8);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_local_set(m, wl_local(WK_RSP));
+    try wl_flags_materialise(m, l);
+    try wl_spill(m, l);
+    return w_op_return(m);
+}
+
+/* syscall: the IR chain's marshalling (nr = rax, then rdi, rsi, rdx, r10, r8,
+ * r9) through the in-module __w_syscall wrapper, which answers arch_prctl from
+ * the module's own FS/GS-base globals and forwards everything else to the one
+ * linux.syscall import. The result goes back into rax with a full 8-byte
+ * write, exactly like the IR chain's `%st.gpr[rax] = call @__x64_syscall`. */
 static void!error wl_syscall(WModule *m, WLower *l, WInsn *ins)
 {
     try wl_set_rip(m, ins->addr);
@@ -458,301 +1268,198 @@ static void!error wl_syscall(WModule *m, WLower *l, WInsn *ins)
     try wl_get_gpr(m, WK_R10);
     try wl_get_gpr(m, WK_R8);
     try wl_get_gpr(m, WK_R9);
-    try w_op_call(m, l->syscall_import);
+    try w_op_call(m, l->syscall_helper);
     try w_op_local_set(m, wl_local(WK_RAX));
     l->syscalls++;
     return 0;
 }
 
-/* The function prologue: the entry state the IR chain's @_start establishes
- * before it calls the guest entry (x64_init_stack, rbp zero, %rip = entry). */
-void!error wl_prologue(WModule *m, u64 entry, u64 rsp_top)
+/* The function prologue for a lifted function that is entered by a guest
+ * call: load the caller's register file, then run SPEC §3.5's frame check.
+ * WG_EXPECT is the return address the caller pushed; 0 is the "host frame"
+ * sentinel and skips the check (the process entry frame). */
+void!error wl_enter(WModule *m, WLower *l, u64 entry)
 {
-    try w_op_i64_const(m, (i64)rsp_top);
-    try w_op_local_set(m, wl_local(WK_RSP));
-    try w_op_i64_const(m, 0);
-    try w_op_local_set(m, wl_local(WK_RBP));
-    return wl_set_rip(m, entry);
+    try wl_reload(m, l);
+    try wl_set_rip(m, entry);
+    try wl_flags_set(m, (u32)FK_MAT, 8);
+    try w_op_global_get(m, (u32)WG_EXPECT);
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op(m, WOP_I64_EQZ);
+    try w_op_if(m, (u8)WT_VOID);
+    /* host frame: nothing to check */
+    try w_op_else(m);
+    /* rsp must be 8-byte aligned ... */
+    try wl_get_gpr(m, WK_RSP);
+    try w_op_i64_const(m, 7);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_EQZ);
+    try w_op(m, WOP_I32_EQZ);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_set_rip(m, entry);
+    try wl_trap(m, l, (u32)WT_STACK_ALIGN);
+    try w_op_end(m);
+    /* ... and [rsp] must be the return address the caller recorded. The guest
+     * word is read *before* the global: wl_load keeps the address it checked in
+     * WL_TMP, so reading the global first would compare the return address with
+     * rsp. */
+    try wl_get_gpr(m, WK_RSP);
+    try wl_load(m, l, 8, 0);
+    try w_op_local_set(m, (u32)WL_TMP2);
+    try w_op_local_get(m, (u32)WL_TMP2);
+    try w_op_global_get(m, (u32)WG_EXPECT);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_set_rip(m, entry);
+    try wl_trap(m, l, (u32)WT_RET_MISMATCH);
+    try w_op_end(m);
+    try w_op_end(m);
+    return 0;
 }
 
-/* One decoded instruction. */
+/* The process entry frame's prologue: the state the IR chain's @_start
+ * establishes before it calls the guest entry (zeroed GPRs, rbp 0, rsp at the
+ * initial stack, rip = entry, no flags). */
+void!error wl_prologue(WModule *m, WLower *l, u64 entry)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try w_op_i64_const(m, 0);
+        try w_op_local_set(m, (u32)(WL_GPR_BASE + k));
+        k++;
+    }
+    try w_op_i64_const(m, (i64)l->stack_top);
+    try w_op_local_set(m, wl_local(WK_RSP));
+    try wl_set_rip(m, entry);
+    try wl_flags_set(m, (u32)FK_INVALID, 8);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, (u32)WL_FCF);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, (u32)WL_FPK);
+    return 0;
+}
+
+/* One decoded instruction, minus the control flow blocks.c6 owns (jcc, jmp,
+ * jmp indirect: those need the block labels). */
 void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
 {
     switch (ins->mnem) {
     case WM_MOV:
-        try wl_mov(m, ins);
-        l->insns++;
-        return 0;
+        try wl_mov(m, l, ins);
+        break;
     case WM_LEA:
         try wl_lea(m, ins);
-        l->insns++;
-        return 0;
+        break;
     case WM_MOVZX:
-        try wl_widen(m, ins, 0);
-        l->insns++;
-        return 0;
+        try wl_widen(m, l, ins, 0);
+        break;
     case WM_MOVSX:
     case WM_MOVSXD:
-        try wl_widen(m, ins, 1);
-        l->insns++;
-        return 0;
+        try wl_widen(m, l, ins, 1);
+        break;
+    case WM_CDQE:
+    case WM_CDQ:
+    case WM_CWDE:
+    case WM_CBW:
+        try wl_sign_extend(m, ins);
+        break;
+    case WM_ADD:
+        try wl_alu(m, l, ins, WOP_I64_ADD, (u32)FK_ADD, 1);
+        break;
+    case WM_SUB:
+        try wl_alu(m, l, ins, WOP_I64_SUB, (u32)FK_SUB, 1);
+        break;
+    case WM_AND:
+        try wl_alu(m, l, ins, WOP_I64_AND, (u32)FK_LOGIC, 1);
+        break;
+    case WM_OR:
+        try wl_alu(m, l, ins, WOP_I64_OR, (u32)FK_LOGIC, 1);
+        break;
+    case WM_XOR:
+        try wl_alu(m, l, ins, WOP_I64_XOR, (u32)FK_LOGIC, 1);
+        break;
+    case WM_CMP:
+        try wl_alu(m, l, ins, WOP_I64_SUB, (u32)FK_SUB, 0);
+        break;
+    case WM_TEST:
+        try wl_alu(m, l, ins, WOP_I64_AND, (u32)FK_LOGIC, 0);
+        break;
+    case WM_INC:
+        try wl_incdec(m, l, ins, 0);
+        break;
+    case WM_DEC:
+        try wl_incdec(m, l, ins, 1);
+        break;
+    case WM_NEG:
+        try wl_neg(m, l, ins);
+        break;
+    case WM_SETCC:
+        try wl_setcc(m, l, ins);
+        break;
+    case WM_CMOVCC:
+        try wl_cmovcc(m, l, ins);
+        break;
+    case WM_PUSH:
+        try wl_push(m, l, ins, &ins->dst);
+        break;
+    case WM_PUSH_IMM:
+        try wl_push(m, l, ins, &ins->dst);
+        break;
+    case WM_PUSH_RM:
+        try wl_push(m, l, ins, &ins->dst);
+        break;
+    case WM_POP:
+        try wl_pop(m, l, ins, &ins->dst);
+        break;
+    case WM_POP_RM:
+        try wl_pop(m, l, ins, &ins->dst);
+        break;
+    case WM_LEAVE:
+        try wl_leave(m, l, ins);
+        break;
+    case WM_CALL: {
+        if (ins->dst.kind != (int)WKO_REL)
+            return err(UNSUPPORTED, wl_unsupported(ins));
+        u32 callee = wl_find_fn(l, (u64)ins->dst.disp);
+        if (callee == 0)
+            return err(SHAPE, wl_unsupported(ins));
+        try wl_call(m, l, ins, callee);
+        break;
+    }
+    case WM_RET:
+    case WM_RET_IMM:
+        try wl_ret(m, l, ins);
+        break;
     case WM_SYSCALL:
         try wl_syscall(m, l, ins);
-        l->insns++;
-        return 0;
+        break;
+    case WM_CMC:
+        try wl_cmc(m, l);
+        break;
     case WM_NOP:
         /* 90, 0f 1f /0 and the endbr64 no-op are all decoded as WM_NOP: no
          * state, no flags, no memory. Nothing to emit. */
-        l->insns++;
-        return 0;
+        break;
     case WM_UD2:
     case WM_INT3:
-        /* An explicit trap: the guest asked for #UD/#BP. The direct module
-         * traps, which is what the IR chain's reason 3 does. */
+        /* An explicit trap: the guest asked for #UD/#BP, which is the IR
+         * chain's reason 3. */
         try wl_set_rip(m, ins->addr);
-        try w_op_unreachable(m);
-        l->insns++;
-        return 0;
+        try wl_trap(m, l, (u32)WT_UD);
+        break;
+    case WM_HLT:
+        try wl_set_rip(m, ins->addr);
+        try wl_trap(m, l, (u32)WT_PRIV);
+        break;
+    case WM_JMP:
+    case WM_JCC:
+    case WM_JMP_IND:
+        /* Owned by x64.wasm.blocks: a branch is a block label, not an op. */
+        return err(SHAPE, "control flow is lowered by the block model");
     default:
         return err(UNSUPPORTED, wl_unsupported(ins));
     }
-}
-
-/* ---- unit tests --------------------------------------------------------- */
-
-/* The body bytes of the module under construction, for exact assertions. */
-static u8[:] t_body(WModule *m)
-{
-    u8[:] b = {m->body.p, m->body.len};
-    return b;
-}
-
-/* Start a module with the linux.syscall import and one open ()->() body.
- *
- * The catches below use a fixed code, not `err(ex.id, ...)`: the encoder is a
- * different translation unit, and c6c 0.6.7 hands a cross-unit `ex.id` back as
- * whatever the message pointer's low half happens to be. The message is
- * reliable, so it is what these helpers report. */
-static void!error t_setup(WModule *m, u32 *import)
-{
-    w_module_new(m);
-    u8 args[7] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
-    u32 t = w_type(m, args, 7, WT_I64) catch ex {
-        return err(SHAPE, "import type");
-    };
-    *import = w_import(m, "linux", "syscall", t) catch ex {
-        return err(SHAPE, "import");
-    };
-    u32 tv = w_type(m, 0, 0, WT_VOID) catch ex {
-        return err(SHAPE, "void type");
-    };
-    u32 f = w_func(m, tv) catch ex {
-        return err(SHAPE, "func");
-    };
-    WLocal locs[1] = {0};
-    u32 n = 0;
-    wl_local_groups(locs, &n);
-    w_begin_body(m, f, locs, n) catch ex {
-        return err(SHAPE, "begin body");
-    };
+    l->insns++;
     return 0;
-}
-
-test "助记符表与 decode 的 Mnem 枚举一致" {
-    /* If a Mnem value is ever renumbered, the name table silently reports the
-     * wrong opcode in an "unsupported instruction" error. Pin the names the
-     * direct backend is allowed to mention. */
-    if (wl_mnem_name(WM_MOV)[0] != 'm' || wl_mnem_name(WM_MOV)[1] != 'o')
-        return err(1, "WM_MOV must be named mov");
-    if (strcmp(wl_mnem_name(WM_LEA), "lea") != 0)
-        return err(2, "WM_LEA must be named lea");
-    if (strcmp(wl_mnem_name(WM_SYSCALL), "syscall") != 0)
-        return err(3, "WM_SYSCALL must be named syscall");
-    if (strcmp(wl_mnem_name(WM_ADD), "add") != 0)
-        return err(4, "WM_ADD must be named add");
-    if (strcmp(wl_mnem_name(WM_JCC), "jcc") != 0)
-        return err(5, "WM_JCC must be named jcc");
-    if (strcmp(wl_mnem_name(WM_SSE), "sse") != 0)
-        return err(6, "WM_SSE must be named sse");
-    if (strcmp(wl_mnem_name(WM_CMC), "cmc") != 0)
-        return err(7, "the last Mnem value must still be WM_CMC");
-    if (strcmp(wl_mnem_name(-1), "unknown") != 0
-            || strcmp(wl_mnem_name(1000), "unknown") != 0)
-        return err(8, "out-of-range mnemonics must not name an instruction");
-    /* The reserved 46..59 range carries no name. */
-    if (strcmp(wl_mnem_name(46), "unknown") != 0)
-        return err(9, "the reserved Mnem range must stay unnamed");
-    return 0;
-}
-
-test "mov r32, imm32 的精确字节" {
-    /* decodes `b8 01 00 00 00` (mov eax,1): i64.const 1, wrap, zero-extend,
-     * local.set 0. The wrap/zero-extend pair is the 32-bit write policy. */
-    WModule m = {0};
-    defer w_module_free(&m);
-    u32 imp = 0;
-    t_setup(&m, &imp) catch ex {
-        return err(1, "setup");
-    };
-    WLower l = {0};
-    wl_init(&l, imp);
-    u64 at0 = m.body.len;   /* the locals declaration is already there */
-    u8 raw[5] = {0xb8, 0x01, 0x00, 0x00, 0x00};
-    WInsn ins = {0};
-    ins.addr = 0x401000; ins.len = 5; ins.mnem = WM_MOV;
-    ins.dst.kind = (int)WKO_REG; ins.dst.size = 4; ins.dst.reg = WK_RAX;
-    ins.src.kind = (int)WKO_IMM; ins.src.size = 4; ins.src.imm = 1;
-    ins.raw = (u8[:]){raw, 5};
-    wl_insn(&l, &m, &ins) catch ex {
-        return err(2, "lowering mov r32,imm32 failed");
-    };
-    u8 want[6] = {0x42, 0x01, 0xa7, 0xad, 0x21, 0x00};
-    u8[:] got = {m.body.p + at0, m.body.len - at0};
-    if (got.len != 6)
-        return err(3, "mov r32,imm32 must be 6 bytes");
-    u32 i = 0;
-    while (i < 6) {
-        if (got.data[i] != want[i])
-            return err(4, "mov r32,imm32 bytes");
-        i++;
-    }
-    if (l.insns != 1)
-        return err(5, "the instruction must be counted");
-    return 0;
-}
-
-test "lea rip-relative 的精确字节" {
-    /* decodes `48 8d 35 f4 0f 00 00` at 0x401005 (lea rsi,[rip+0xff4]):
-     * i64.const 0x402000, local.set 6. The address is a link-time constant,
-     * so no rip read and no arithmetic at run time. */
-    WModule m = {0};
-    defer w_module_free(&m);
-    u32 imp = 0;
-    t_setup(&m, &imp) catch ex {
-        return err(1, "setup");
-    };
-    WLower l = {0};
-    wl_init(&l, imp);
-    u64 at0 = m.body.len;
-    u8 raw[7] = {0x48, 0x8d, 0x35, 0xf4, 0x0f, 0x00, 0x00};
-    WInsn ins = {0};
-    ins.addr = 0x401005; ins.len = 7; ins.mnem = WM_LEA;
-    ins.dst.kind = (int)WKO_REG; ins.dst.size = 8; ins.dst.reg = WK_RSI;
-    ins.src.kind = (int)WKO_MEM; ins.src.size = 8;
-    ins.src.reg = WK_REG_NONE; ins.src.index = WK_REG_NONE; ins.src.scale = 1;
-    ins.src.rip = 1; ins.src.disp = 0xff4;
-    ins.raw = (u8[:]){raw, 7};
-    wl_insn(&l, &m, &ins) catch ex {
-        return err(2, "lowering lea failed");
-    };
-    u8 want[7] = {0x42, 0x80, 0xc0, 0x80, 0x02, 0x21, 0x06};
-    u8[:] got = {m.body.p + at0, m.body.len - at0};
-    if (got.len != 7)
-        return err(3, "lea rip-relative must be 7 bytes");
-    u32 i = 0;
-    while (i < 7) {
-        if (got.data[i] != want[i])
-            return err(4, "lea rip-relative bytes");
-        i++;
-    }
-    return 0;
-}
-
-test "mov r64, r64 与 syscall 的字节" {
-    /* `48 89 c7` (mov rdi,rax) is local.get 0 / local.set 7; a 64-bit write
-     * needs no truncation. The syscall marshals nr + six arguments and stores
-     * the result back into rax. */
-    WModule m = {0};
-    defer w_module_free(&m);
-    u32 imp = 0;
-    t_setup(&m, &imp) catch ex {
-        return err(1, "setup");
-    };
-    WLower l = {0};
-    wl_init(&l, imp);
-    u64 at0 = m.body.len;
-    u8 raw[3] = {0x48, 0x89, 0xc7};
-    WInsn ins = {0};
-    ins.addr = 0x401011; ins.len = 3; ins.mnem = WM_MOV;
-    ins.dst.kind = (int)WKO_REG; ins.dst.size = 8; ins.dst.reg = WK_RDI;
-    ins.src.kind = (int)WKO_REG; ins.src.size = 8; ins.src.reg = WK_RAX;
-    ins.raw = (u8[:]){raw, 3};
-    wl_insn(&l, &m, &ins) catch ex {
-        return err(2, "lowering mov r64,r64 failed");
-    };
-    u8 move[4] = {0x20, 0x00, 0x21, 0x07};
-    u8[:] got = {m.body.p + at0, m.body.len - at0};
-    if (got.len != 4 || got.data[0] != move[0] || got.data[1] != move[1]
-            || got.data[2] != move[2] || got.data[3] != move[3])
-        return err(3, "mov r64,r64 must be local.get 0 / local.set 7");
-    /* syscall: rip 0x401014 (5-byte const + set), seven local.gets in the
-     * architectural order, call 0, local.set 0. */
-    WInsn sc = {0};
-    sc.addr = 0x401014; sc.len = 2; sc.mnem = WM_SYSCALL;
-    try wl_insn(&l, &m, &sc);
-    u8[:] body = t_body(&m);
-    u64 at = at0 + 4;
-    if (body.data[at] != 0x42)
-        return err(4, "syscall must start by materialising rip");
-    at += 1;
-    while (at < body.len && (body.data[at] & 0x80) != 0)
-        at++;
-    at++;   /* last const byte */
-    if (body.data[at] != 0x21 || body.data[at + 1] != (u8)WL_RIP)
-        return err(5, "rip must be stored into its own local");
-    at += 2;
-    u32 i = 0;
-    while (i < 7) {
-        if (body.data[at + i * 2] != 0x20)
-            return err(6, "syscall must push seven local.get operands");
-        i++;
-    }
-    at += 14;
-    if (body.data[at] != 0x10 || body.data[at + 1] != 0x00)
-        return err(7, "the seventh operand must be followed by call 0");
-    at += 2;
-    if (body.data[at] != 0x21 || body.data[at + 1] != 0x00)
-        return err(8, "the syscall result must be written back to rax");
-    if (l.syscalls != 1)
-        return err(9, "the syscall must be counted");
-    return 0;
-}
-
-test "子集外的指令必须是显式错误并点名助记符" {
-    /* A direct-backend contract: never a silent skip. `add %rcx,%rax` is
-     * outside the v1 subset, so lowering it must fail with a message that
-     * names the mnemonic and shows the raw bytes. */
-    WModule m = {0};
-    defer w_module_free(&m);
-    u32 imp = 0;
-    t_setup(&m, &imp) catch ex {
-        return err(1, "setup");
-    };
-    WLower l = {0};
-    wl_init(&l, imp);
-    u8 raw[3] = {0x48, 0x01, 0xc8};
-    WInsn ins = {0};
-    ins.addr = 0x401020; ins.len = 3; ins.mnem = WM_ADD;
-    ins.dst.kind = (int)WKO_REG; ins.dst.size = 8; ins.dst.reg = WK_RAX;
-    ins.src.kind = (int)WKO_REG; ins.src.size = 8; ins.src.reg = WK_RCX;
-    ins.raw = (u8[:]){raw, 3};
-    wl_insn(&l, &m, &ins) catch ex {
-        /* The error must name the opcode and the address. */
-        if (ex.id != (int)UNSUPPORTED)
-            return err(2, "an out-of-subset instruction must report UNSUPPORTED");
-        bool named = 0;
-        u32 i = 0;
-        while (ex.msg[i] != 0) {
-            if (ex.msg[i] == 'a' && ex.msg[i + 1] == 'd' && ex.msg[i + 2] == 'd')
-                named = 1;
-            i++;
-        }
-        if (!named)
-            return err(3, "the error must name the mnemonic");
-        if (l.insns != 0)
-            return err(4, "a refused instruction must not be counted");
-        return 0;
-    };
-    (void)raw;
-    return err(5, "add must not lower in the v1 subset");
 }

@@ -1,35 +1,41 @@
 /* SPDX-License-Identifier: MIT */
 /* tests/direct_host.mjs — run one --backend=direct .wasm through a minimal host.
  *
- * The direct backend's module imports exactly one thing, `linux.syscall`
- * ((i64 x7) -> i64, the ABI scripts/build-wasm.sh --linux-abi uses), and exports
- * its guest memory as `memory`. Unlike the IR chain's env.__x64_host_* modules it
- * needs no runtime built into it, so the whole host is this file: a syscall shim
- * that serves write(1)/(2) and exit/exit_group and refuses everything else, plus
- * the byte comparison the other wasm legs do.
+ * The direct backend's module imports exactly three things and exports its guest
+ * memory as `memory`:
  *
- *   node tests/direct_host.mjs <file.wasm> --expect-exit N
- *        [--expect-out PATH] [--save-out PATH]
+ *   linux.syscall(nr: i64, a1..a6: i64) -> i64    the ABI
+ *                                                 scripts/build-wasm.sh
+ *                                                 --linux-abi uses
+ *   env.__x64_bad_addr(addr: i64, width: i64)     the runtime's soft-MMU
+ *                                                 diagnostic
+ *   env.__x64_trap(where: i64, reason: i64)       the runtime's trap record
  *
- * Why write is served from the module's *initial* memory image: module.c6 emits
- * a start section, so the guest runs inside `new WebAssembly.Instance` and
- * throws (exit) before JavaScript holds the instance — the JS API hands out
- * `instance.exports.memory` only after instantiation returns, so a shim called
- * from the start function cannot read linear memory at all. The write payload is
- * therefore taken from the module's own data segments, which are byte-identical
- * to what the guest reads until it stores to them: the D1 slice contains no
- * store instruction (src/x64/wasm/lower.c6 refuses everything outside the slice,
- * and the module's unit tests pin every emitted instruction), and the
- * byte-for-byte comparison with the IR chain's stdout below would fail otherwise.
- * A host that would rather hand the memory in does not need that image: if the
- * module has no start section this harness instantiates it, then calls the
- * exported `_start`, and the shim reads `instance.exports.memory` directly. Both
- * host shapes are therefore covered by one adapter.
+ * so the whole host is this file: a syscall shim that serves the numbers the
+ * fixtures use, the two diagnostics with the runtime's exact bytes and exit
+ * statuses (134 and 132), and the comparisons the other wasm legs do.
+ *
+ *   node tests/direct_host.mjs <file.wasm> --expect-exit N [--expect-out PATH]
+ *        [--save-out PATH] [--save-err PATH] [--expect-err PATH] [--stdin PATH] [--stdin-text S]
+ *
+ * The module exports `_start` instead of installing a start section, and that is
+ * deliberate: a wasm start function runs inside `new WebAssembly.Instance`, and
+ * the JavaScript API only hands out `instance.exports.memory` once instantiation
+ * returns, so a shim called from the start function cannot read linear memory.
+ * D1 could avoid the problem because it emitted no store at all (its writes were
+ * served from the module's initial data image); D2 spills the call-boundary
+ * state and rewrites guest memory, so the guest is started from the host after
+ * instantiation and every byte it writes is read back from live memory.
+ *
+ * Both host shapes are still accepted: a module with a start section is simply
+ * instantiated and run by the engine, which is what a host that does hand its
+ * memory in that shape does.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const USAGE = `usage: node tests/direct_host.mjs <file.wasm> --expect-exit N
-       [--expect-out PATH] [--save-out PATH]`;
+       [--expect-out PATH] [--save-out PATH] [--save-err PATH] [--expect-err PATH]
+       [--stdin PATH] [--stdin-text TEXT]`;
 
 function usage(message) {
     console.error(`direct_host.mjs: ${message}`);
@@ -37,9 +43,9 @@ function usage(message) {
     process.exit(2);
 }
 
-/* Section walk of the raw module: enough to find the data section (id 11) and
- * whether a start section (id 8) is present. Both are payload-ordered after the
- * header, and every section is id + LEB128 length + payload. */
+/* Section walk of the raw module: enough to find the data section (id 11), the
+ * memory's page count (id 5) and whether a start section (id 8) is present.
+ * Every section is id + LEB128 length + payload, in payload order. */
 function sections(bytes) {
     const found = [];
     let at = 8; /* skip \0asm + version */
@@ -63,7 +69,6 @@ function sections(bytes) {
     return found;
 }
 
-/* LEB128 readers over a cursor {at} into the module bytes. */
 function uleb(bytes, cursor) {
     let value = 0;
     let shift = 0;
@@ -90,7 +95,8 @@ function sleb(bytes, cursor) {
     return value;
 }
 
-/* Initial memory image: the bytes the guest sees before it stores anything. */
+/* Initial memory image: only used by the start-section shape, where the guest
+ * has already run by the time the host sees the instance. */
 function initialMemory(bytes, memoryPages) {
     const image = Buffer.alloc(memoryPages * 65536);
     for (const section of sections(bytes)) {
@@ -120,7 +126,17 @@ if (process.argv.length < 3)
     usage('missing the .wasm path');
 
 const wasmPath = process.argv[2];
-const options = { expectExit: null, expectOut: null, saveOut: null };
+const options = {
+    expectExit: null,
+    expectOut: null,
+    saveOut: null,
+    saveErr: null,
+    expectErr: null,
+    stdin: null,
+    stdinText: null,
+    saveMem: null,
+    dumpMem: null,
+};
 for (let i = 3; i < process.argv.length; i++) {
     const flag = process.argv[i];
     if (i + 1 >= process.argv.length)
@@ -130,6 +146,12 @@ for (let i = 3; i < process.argv.length; i++) {
     case '--expect-exit': options.expectExit = Number(value); break;
     case '--expect-out': options.expectOut = value; break;
     case '--save-out': options.saveOut = value; break;
+    case '--save-err': options.saveErr = value; break;
+    case '--expect-err': options.expectErr = value; break;
+    case '--stdin': options.stdin = value; break;
+    case '--stdin-text': options.stdinText = value; break;
+    case '--save-mem': options.saveMem = value; break;
+    case '--dump-mem': options.dumpMem = value; break;
     default: usage(`unknown option ${flag}`);
     }
 }
@@ -138,11 +160,16 @@ if (options.expectExit === null || !Number.isInteger(options.expectExit)
     usage('--expect-exit N is required and must be an integer in 0..255');
 
 const wantOut = options.expectOut === null ? null : readFileSync(options.expectOut);
+const wantErr = options.expectErr === null ? null : readFileSync(options.expectErr);
+let stdinBytes = Buffer.alloc(0);
+if (options.stdin !== null)
+    stdinBytes = readFileSync(options.stdin);
+else if (options.stdinText !== null)
+    stdinBytes = Buffer.from(options.stdinText);
+
 const bytes = readFileSync(wasmPath);
 const module = new WebAssembly.Module(bytes);
 
-/* The declared initial page count comes from the memory section (id 5): the
- * image has to cover every address the guest may write out. */
 let memoryPages = 0;
 if (!WebAssembly.Module.exports(module).some((entry) => entry.kind === 'memory'))
     usage(`${wasmPath}: no memory export`);
@@ -154,13 +181,37 @@ for (const section of sections(bytes)) {
         usage(`${wasmPath}: expected exactly one memory`);
     const flags = uleb(bytes, cursor);
     if (flags & 1)
-        usage(`${wasmPath}: a memory with a maximum is not expected in D1`);
+        usage(`${wasmPath}: a memory with a maximum is not expected`);
     memoryPages = uleb(bytes, cursor);
     if (memoryPages === 0)
         usage(`${wasmPath}: cannot read the memory's initial page count`);
 }
 const image = initialMemory(bytes, memoryPages);
+const hasStart = sections(bytes).some((section) => section.id === 8);
 
+/* The trap reasons, in the runtime's own words (wasm/x64_runtime.c). */
+function trapReasonText(reason) {
+    switch (reason) {
+    case 1: return 'fell off the end of a lifted function';
+    case 2: return 'divide error';
+    case 3: return 'undefined instruction';
+    case 4: return 'unknown control-flow target';
+    case 5: return 'privileged instruction';
+    case 6: return 'misaligned SSE memory operand';
+    case 7: return 'misaligned guest call stack';
+    case 8: return 'guest return address mismatch';
+    default: return 'unknown reason';
+    }
+}
+
+function hex64(value) {
+    let text = (value < 0 ? value >>> 0 : value).toString(16);
+    while (text.length < 16)
+        text = `0${text}`;
+    return `0x${text}`;
+}
+
+/* A guest exit, or a diagnostic that ends the guest with the runtime's status. */
 class X64Exit extends Error {
     constructor(code) {
         super(`guest exit ${code}`);
@@ -168,13 +219,26 @@ class X64Exit extends Error {
     }
 }
 
+class X64Diag extends Error {
+    constructor(code, text) {
+        super(text);
+        this.code = code;
+        this.text = text;
+    }
+}
+
 const outChunks = [];
 const errChunks = [];
 let memory = null;
+let stdinAt = 0;
 
 function read(addr, len) {
-    if (memory !== null)
+    if (memory !== null) {
+        if (addr + len > memory.buffer.byteLength)
+            throw new X64Diag(134,
+                `x64lang: bad guest address ${hex64(addr)} width ${len}\n`);
         return Buffer.from(memory.buffer, addr, len).subarray(0, len);
+    }
     return image.subarray(addr, addr + len);
 }
 
@@ -182,6 +246,21 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
     void a4; void a5; void a6;
     const number = Number(nr);
     switch (number) {
+    case 0: { /* read */
+        const fd = Number(a1);
+        if (fd !== 0)
+            throw new Error(`unsupported read fd ${fd}`);
+        const want = Number(a3);
+        const take = Math.max(0, Math.min(want, stdinBytes.length - stdinAt));
+        const target = Number(a2);
+        if (take > 0) {
+            if (memory === null)
+                throw new Error('read into memory needs a live instance');
+            stdinBytes.copy(Buffer.from(memory.buffer), target, stdinAt, stdinAt + take);
+            stdinAt += take;
+        }
+        return BigInt(take);
+    }
     case 1: { /* write */
         const fd = Number(a1);
         const bytesOut = read(Number(a2), Number(a3));
@@ -194,18 +273,34 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
     case 60: /* exit */
     case 231: /* exit_group */
         throw new X64Exit(Number(a1));
+    case 158: /* arch_prctl: the module answers SET_FS/SET_GS itself */
+        return -22n;
     default:
         throw new Error(`unsupported syscall ${number}`);
     }
 }
 
-const imports = { linux: { syscall } };
-const hasStart = sections(bytes).some((section) => section.id === 8);
+/* The runtime's two diagnostics, byte for byte (wasm/x64_runtime.c): the soft
+ * MMU's "bad guest address" line ends the guest with 134, a trap with 132. */
+function badAddr(addr, width) {
+    throw new X64Diag(134,
+        `x64lang: bad guest address ${hex64(Number(addr))} width ${Number(width)}\n`);
+}
+
+function trap(where, reason) {
+    throw new X64Diag(132,
+        `x64lang: guest trap at ${hex64(Number(where))} reason ${Number(reason)} `
+        + `(${trapReasonText(Number(reason))})\n`);
+}
+
+const imports = {
+    linux: { syscall },
+    env: { __x64_bad_addr: badAddr, __x64_trap: trap },
+};
 let exitCode = 0;
 let failure = null;
 let instance = null;
 try {
-    /* With a start section the guest runs here; without one, run it below. */
     instance = new WebAssembly.Instance(module, imports);
     memory = instance.exports.memory;
     if (!hasStart) {
@@ -213,10 +308,19 @@ try {
         if (entry === undefined)
             usage(`${wasmPath}: no start section and no _start export`);
         entry();
+        /* The wrapper traps reason 1 if the entry returns, so reaching here
+         * means the module does not follow the ABI the tests assume. */
+        failure = new Error('the guest returned from _start without exiting');
     }
 } catch (error) {
     if (error instanceof X64Exit) {
+        /* A process status is eight bits wide: js/core.mjs's resultOf() does the
+         * same mask, and the kernel does it to the native run, so a guest that
+         * exits 1069 is observed as 45 everywhere. */
+        exitCode = error.code & 0xff;
+    } else if (error instanceof X64Diag) {
         exitCode = error.code;
+        errChunks.push(Buffer.from(error.text, 'utf8'));
     } else {
         failure = error;
     }
@@ -229,10 +333,12 @@ if (failure !== null) {
 
 const out = Buffer.concat(outChunks);
 const err = Buffer.concat(errChunks);
-if (err.length !== 0)
+if (err.length !== 0 && options.expectErr === null)
     process.stderr.write(err);
 if (options.saveOut !== null)
     writeFileSync(options.saveOut, out);
+if (options.saveErr !== null)
+    writeFileSync(options.saveErr, err);
 
 let failed = 0;
 function ok(text) {
@@ -249,20 +355,40 @@ if (exitCode === options.expectExit) {
     bad(`${wasmPath}: exit code ${exitCode}, want ${options.expectExit}`);
 }
 
-if (wantOut !== null) {
-    if (out.equals(wantOut)) {
-        ok(`${wasmPath}: stdout is byte-for-byte ${options.expectOut} (${out.length} bytes)`);
-    } else {
-        let at = 0;
-        while (at < Math.min(out.length, wantOut.length) && out[at] === wantOut[at])
-            at++;
-        bad(`${wasmPath}: stdout differs from ${options.expectOut} `
-            + `(got ${out.length} bytes, want ${wantOut.length})`);
-        console.log(`     first difference at byte ${at}`);
-        console.log(`     got  ${out.subarray(0, 64).toString('hex')}`);
-        console.log(`     want ${wantOut.subarray(0, 64).toString('hex')}`);
+function compare(label, got, want, path) {
+    if (got.equals(want)) {
+        ok(`${wasmPath}: ${label} is byte-for-byte ${path} (${got.length} bytes)`);
+        return;
+    }
+    let at = 0;
+    while (at < Math.min(got.length, want.length) && got[at] === want[at])
+        at++;
+    bad(`${wasmPath}: ${label} differs from ${path} `
+        + `(got ${got.length} bytes, want ${want.length})`);
+    console.log(`     first difference at byte ${at}`);
+    console.log(`     got  ${got.subarray(0, 64).toString('hex')}`);
+    console.log(`     want ${want.subarray(0, 64).toString('hex')}`);
+}
+
+if (options.saveMem !== null) {
+    if (memory === null)
+        usage('--save-mem needs a live instance');
+    writeFileSync(options.saveMem, Buffer.from(memory.buffer));
+}
+if (options.dumpMem !== null) {
+    const [base, len] = options.dumpMem.split(':').map(Number);
+    const view = Buffer.from(memory.buffer).subarray(base, base + len);
+    for (let at = 0; at < view.length; at += 16) {
+        const row = view.subarray(at, at + 16);
+        console.log(`${(base + at).toString(16).padStart(6, '0')}  `
+            + row.toString('hex').padEnd(32) + '  '
+            + row.toString('latin1').replace(/[^\x20-\x7e]/g, '.'));
     }
 }
+if (wantOut !== null)
+    compare('stdout', out, wantOut, options.expectOut);
+if (wantErr !== null)
+    compare('stderr', err, wantErr, options.expectErr);
 
 /* Report the host shape that was exercised, so a log shows which path ran. */
 ok(`${wasmPath}: host ran the guest `
