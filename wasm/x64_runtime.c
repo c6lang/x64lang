@@ -305,6 +305,28 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_GETTIMEOFDAY  96
 #define X64_NR_STATFS       137
 #define X64_NR_FSTATFS      138
+/* X4g metadata / link / priority numbers: the c6os adapter owns every one of
+ * them, so the runtime forwards the number instead of answering -ENOSYS from
+ * its own default arm (which is what made chown/fsync/link/readlink/mknod/
+ * nice/personality/rmdir/utimes look like "missing syscalls" to BusyBox). */
+#define X64_NR_UNAME         63
+#define X64_NR_FSYNC         74
+#define X64_NR_FDATASYNC     75
+#define X64_NR_RMDIR         84
+#define X64_NR_LINK          86
+#define X64_NR_READLINK      89
+#define X64_NR_CHOWN         92
+#define X64_NR_FCHOWN        93
+#define X64_NR_LCHOWN        94
+#define X64_NR_MKNOD        133
+#define X64_NR_PERSONALITY  135
+#define X64_NR_GETPRIORITY  140
+#define X64_NR_SETPRIORITY  141
+#define X64_NR_UTIMES       235
+#define X64_NR_MKNODAT      259
+#define X64_NR_FCHOWNAT     260
+#define X64_NR_FUTIMESAT    261
+#define X64_NR_LINKAT       265
 #define X64_NR_EXIT          60
 #define X64_NR_ARCH_PRCTL   158
 #define X64_NR_GETDENTS64   217
@@ -3681,6 +3703,153 @@ static i64 sys_utimensat(i64 dirfd, i64 path, i64 times, i64 flags)
     return __x64_linux_syscall(X64_NR_UTIMENSAT, dirfd, p, t, flags, 0, 0);
 }
 
+/* ---- X4g: link / metadata / priority forwarding -------------------------
+ * Every call below keeps the X4e contract: a path operand is walked byte by
+ * byte through x64_addr() (sys_path_len), its whole range is checked once, and
+ * only the resulting linear-memory offset reaches the host.  Output buffers
+ * (readlink's target, uname's utsname) go through x64_out_ptr()/x64_out_ok()
+ * so a COW page is copied before the host stores into it.  A number the host
+ * does not answer comes back as the host's own -ENOSYS: this block never
+ * fabricates a success. */
+#define X64_AT_FDCWD     (-100) /* AT_FDCWD, <fcntl.h> */
+#define X64_UTS_SIZE      390   /* six 65-byte fields, <sys/utsname.h> */
+#define X64_TIMEVAL_SIZE   16   /* { i64 tv_sec, i64 tv_usec } */
+#define X64_TIMEVAL2_SIZE  32   /* struct timeval[2] (utimes/futimesat) */
+
+/* readlink(89): the pre-readlinkat form BusyBox's ls/realpath/readlink use.
+ * Same shape as readlinkat with AT_FDCWD, but the buffer is the second
+ * argument. */
+static i64 sys_readlink_path(i64 path, i64 buf, i64 bufsiz)
+{
+    i64 n = sys_path_len(path);
+
+    if (n < 0)
+        return n;
+    if (bufsiz <= 0)
+        return X64_EINVAL;
+    x64_check_range(path, n + 1);
+    x64_check_range(buf, bufsiz);
+    if (buf == 0 || !x64_out_ok((u64)buf, (u64)bufsiz))
+        return X64_EFAULT;
+    return __x64_linux_syscall(X64_NR_READLINK,
+                               linux_offset(x64_addr(path, n + 1)),
+                               linux_offset(x64_out_ptr(buf, bufsiz)), bufsiz,
+                               0, 0, 0);
+}
+
+/* uname(63): a 390-byte out structure the host fills. */
+static i64 sys_uname_out(i64 uts)
+{
+    if (uts == 0)
+        return X64_EFAULT;
+    x64_check_range(uts, X64_UTS_SIZE);
+    if (!x64_out_ok((u64)uts, X64_UTS_SIZE))
+        return X64_EFAULT;
+    return __x64_linux_syscall(X64_NR_UNAME,
+                               linux_offset(x64_out_ptr(uts, X64_UTS_SIZE)),
+                               0, 0, 0, 0, 0);
+}
+
+/* link(86)/linkat(265): two path operands in one call. */
+static i64 sys_link_paths(i64 oldpath, i64 newpath)
+{
+    i64 po = sys_path_offset(oldpath);
+    i64 pn;
+
+    if (po < 0)
+        return po;
+    pn = sys_path_offset(newpath);
+    if (pn < 0)
+        return pn;
+    return __x64_linux_syscall(X64_NR_LINK, po, pn, 0, 0, 0, 0);
+}
+
+static i64 sys_linkat_paths(i64 olddirfd, i64 oldpath, i64 newdirfd,
+                            i64 newpath, i64 flags)
+{
+    i64 po = sys_path_offset(oldpath);
+    i64 pn;
+
+    if (po < 0)
+        return po;
+    pn = sys_path_offset(newpath);
+    if (pn < 0)
+        return pn;
+    return __x64_linux_syscall(X64_NR_LINKAT, olddirfd, po, newdirfd, pn, flags,
+                               0);
+}
+
+/* chown(92)/lchown(94) take a path, fchown(93) a descriptor, fchownat(260)
+ * both a dirfd and a path.  The numeric ids cross untouched: the host owns the
+ * identity model (and answers -EPERM where it has one). */
+static i64 sys_chown_path(i64 nr, i64 path, i64 owner, i64 group)
+{
+    i64 p = sys_path_offset(path);
+
+    if (p < 0)
+        return p;
+    return __x64_linux_syscall(nr, p, owner, group, 0, 0, 0);
+}
+
+static i64 sys_fchownat_path(i64 dirfd, i64 path, i64 owner, i64 group,
+                             i64 flags)
+{
+    i64 p = sys_path_offset(path);
+
+    if (p < 0)
+        return p;
+    return __x64_linux_syscall(X64_NR_FCHOWNAT, dirfd, p, owner, group, flags,
+                               0);
+}
+
+/* mknod(133)/mknodat(259): mkfifo/mknod both land here. */
+static i64 sys_mknod_path(i64 nr, i64 dirfd, i64 path, i64 mode, i64 dev)
+{
+    i64 p = sys_path_offset(path);
+
+    if (p < 0)
+        return p;
+    if (nr == X64_NR_MKNOD)
+        return __x64_linux_syscall(X64_NR_MKNOD, p, mode, dev, 0, 0, 0);
+    return __x64_linux_syscall(X64_NR_MKNODAT, dirfd, p, mode, dev, 0, 0);
+}
+
+/* getpriority(140)/setpriority(141): no pointer operands.  The value is real
+ * per-process state in the host; the guest scheduler simply has nothing to
+ * order, which is documented rather than faked. */
+static i64 sys_priority(i64 nr, i64 which, i64 who, i64 prio)
+{
+    return __x64_linux_syscall(nr, which, who, prio, 0, 0, 0);
+}
+
+/* utimes(235)/futimesat(261): struct timeval[2] follows the timespec rule --
+ * the pair is range-checked as one 32-byte out/in buffer. */
+static i64 sys_utimes_path(i64 nr, i64 dirfd, i64 path, i64 times)
+{
+    i64 p = sys_path_offset(path);
+    i64 t = 0;
+
+    if (p < 0)
+        return p;
+    if (times != 0) {
+        x64_check_range(times, X64_TIMEVAL2_SIZE);
+        t = linux_offset(x64_addr(times, X64_TIMEVAL2_SIZE));
+    }
+    if (nr == X64_NR_UTIMES)
+        return __x64_linux_syscall(X64_NR_UTIMES, p, t, 0, 0, 0, 0);
+    return __x64_linux_syscall(X64_NR_FUTIMESAT, dirfd, p, t, 0, 0, 0);
+}
+
+/* rmdir(84): the directory-removing sibling of unlink(87). */
+static i64 sys_rmdir_path(i64 path)
+{
+    i64 p = sys_path_offset(path);
+
+    if (p < 0)
+        return p;
+    return __x64_linux_syscall(X64_NR_RMDIR, p, 0, 0, 0, 0, 0);
+}
+
 static i64 sys_ioctl(i64 fd, i64 req, i64 arg)
 {
     i64 size;
@@ -4253,6 +4422,42 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return sys_mkdir_path(a1, a2);
     case X64_NR_UTIMENSAT:
         return sys_utimensat(a1, a2, a3, a4);
+    /* X4g: the link/metadata/priority numbers BusyBox applets 89/92/93/94/84/
+     * 86/265/133/259/74/75/140/141/135/235/261/63 reach.  Each one forwards
+     * to the canonical entry (adapter host functions) instead of the default
+     * -ENOSYS arm. */
+    case X64_NR_RMDIR:
+        return sys_rmdir_path(a1);
+    case X64_NR_LINK:
+        return sys_link_paths(a1, a2);
+    case X64_NR_LINKAT:
+        return sys_linkat_paths(a1, a2, a3, a4, a5);
+    case X64_NR_READLINK:
+        return sys_readlink_path(a1, a2, a3);
+    case X64_NR_CHOWN:
+    case X64_NR_LCHOWN:
+        return sys_chown_path(nr, a1, a2, a3);
+    case X64_NR_FCHOWN:
+        return __x64_linux_syscall(nr, a1, a2, a3, 0, 0, 0);
+    case X64_NR_FCHOWNAT:
+        return sys_fchownat_path(a1, a2, a3, a4, a5);
+    case X64_NR_FSYNC:
+    case X64_NR_FDATASYNC:
+    case X64_NR_PERSONALITY:
+        return __x64_linux_syscall(nr, a1, 0, 0, 0, 0, 0);
+    case X64_NR_MKNOD:
+        return sys_mknod_path(nr, (i64)X64_AT_FDCWD, a1, a2, a3);
+    case X64_NR_MKNODAT:
+        return sys_mknod_path(nr, a1, a2, a3, a4);
+    case X64_NR_GETPRIORITY:
+    case X64_NR_SETPRIORITY:
+        return sys_priority(nr, a1, a2, a3);
+    case X64_NR_UTIMES:
+        return sys_utimes_path(nr, (i64)X64_AT_FDCWD, a1, a2);
+    case X64_NR_FUTIMESAT:
+        return sys_utimes_path(nr, a1, a2, a3);
+    case X64_NR_UNAME:
+        return sys_uname_out(a1);
     case X64_NR_LSEEK:
         return __x64_linux_syscall(X64_NR_LSEEK, a1, a2, a3, 0, 0, 0);
     case X64_NR_SYSINFO:
