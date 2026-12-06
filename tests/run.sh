@@ -5444,9 +5444,150 @@ else
     bad "X64LANG_BACKEND=auto with --backend: rc=$d2_auto_both_rc"
 fi
 
+say "D5: --soft-mmu gives the direct backend a windowed address model"
+# The gap this closes: a guest names its stack near 0x7fffff..., its image at
+# 0x400000 and its mmap/brk windows in between, ~100 TiB apart, which no 1:1
+# wasm32 memory can hold. --soft-mmu translates every access through the emitted
+# window table instead, so the same ELF runs with the same guest addresses the
+# IR path and the runtime use. This leg pins the three claims that matter: the
+# artifact validates and runs, its stdout is byte-identical to the IR chain's own
+# module for the same ELF, and the 1:1 shape is untouched -- the same ELF without
+# the flag still lifts, still runs, and still has no mmap window (the guest sees
+# a host-offset stack and -ENOSYS from mmap), so the flag is what buys the model.
+d5_elf="$D2OUT/softmmu"
+d5_soft="$D2OUT/softmmu.soft.wasm"
+d5_flat="$D2OUT/softmmu.1to1.wasm"
+d5_ir="$D2OUT/softmmu.ir.wasm"
+if lock "$GCC" $FIXTURE_FLAGS tests/fixtures/softmmu.c -o "$d5_elf" \
+        >"$D2OUT/softmmu-build.log" 2>&1; then
+    ok "gcc built the soft-MMU differential fixture"
+else
+    cat "$D2OUT/softmmu-build.log"
+    bad "cannot build the soft-MMU differential fixture"
+fi
+if lock ./"$BUILD/x64lang" "$d5_elf" -o "$d5_soft" --backend=direct --soft-mmu \
+        --stats >"$D2OUT/softmmu.emit.out" 2>"$D2OUT/softmmu.emit.err"; then
+    ok "softmmu: --backend=direct --soft-mmu emitted $(wc -c <"$d5_soft") bytes"
+else
+    cat "$D2OUT/softmmu.emit.err"
+    bad "softmmu: --backend=direct --soft-mmu failed"
+fi
+if grep -qE '^x64lang: stats soft_mmu=1 windows=[1-9][0-9]* mem_pages=[1-9][0-9]* mem_bytes=[0-9]+$' \
+        "$D2OUT/softmmu.emit.err"; then
+    ok "softmmu: $(grep -E '^x64lang: stats soft_mmu=' "$D2OUT/softmmu.emit.err" | tail -1)"
+else
+    bad "softmmu: --stats did not report the soft-MMU window table"
+fi
+# --soft-mmu adds a line; it does not change the shape of the default one.
+if grep -qE "$d2_stats_re" "$D2OUT/softmmu.emit.err"; then
+    ok "softmmu: the default direct stats line is unchanged under --soft-mmu"
+else
+    bad "softmmu: --soft-mmu changed the default direct stats line"
+fi
+if lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+        "$d5_soft"; then
+    ok "softmmu: the windowed module passes WebAssembly.validate"
+else
+    bad "softmmu: WebAssembly.validate rejected the windowed module"
+fi
+if lock "$NODE" tests/direct_host.mjs "$d5_soft" --expect-exit 0 \
+        --save-out "$D2OUT/softmmu.soft.out" >"$D2OUT/softmmu.soft.log" 2>&1; then
+    ok "softmmu: the windowed module ran and exited 0"
+else
+    cat "$D2OUT/softmmu.soft.log"
+    bad "softmmu: the windowed module did not exit 0"
+fi
+# The guest's own report: its 4 KiB stack array is at a guest address above
+# 4 GiB (a host offset never is), and the mmap and brk windows round-trip.
+d5_out="$D2OUT/softmmu.soft.out"
+if grep -qx 'stack=ok high=yes sum=ok data=0123456789abcdef' "$d5_out" \
+        && grep -qx 'mmap=ok zero=yes sum=ok data=0123456789abcdef' "$d5_out" \
+        && grep -qx 'brk=ok grow=yes' "$d5_out"; then
+    ok "softmmu: the stack, mmap and brk windows all round-tripped"
+else
+    cat "$d5_out" 2>/dev/null
+    bad "softmmu: the guest did not see its windows"
+fi
+# The reference: the same ELF through the IR chain, byte for byte.
+if lock ./scripts/build-wasm.sh "$d5_elf" "$d5_ir" >"$D2OUT/softmmu.ir.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$d5_ir" --expect-exit 0 \
+            --save-out "$D2OUT/softmmu.ir.out" >"$D2OUT/softmmu.irrun.log" 2>&1; then
+        ok "softmmu: the IR chain's module exited 0"
+    else
+        cat "$D2OUT/softmmu.irrun.log"
+        bad "softmmu: the IR chain's module did not exit 0"
+    fi
+    if cmp -s "$d5_out" "$D2OUT/softmmu.ir.out"; then
+        ok "softmmu: direct --soft-mmu stdout is byte-identical to the IR chain's"
+    else
+        bad "softmmu: direct --soft-mmu and IR stdout differ"
+    fi
+else
+    cat "$D2OUT/softmmu.ir.log"
+    bad "softmmu: build-wasm.sh could not build the IR reference"
+fi
+# The 1:1 shape, unchanged: no --soft-mmu means no window table, a host-offset
+# stack and -ENOSYS for mmap/brk, which is exactly what the guest reports.
+if lock ./"$BUILD/x64lang" "$d5_elf" -o "$d5_flat" --backend=direct --stats \
+        >"$D2OUT/softmmu.flat.out" 2>"$D2OUT/softmmu.flat.err"; then
+    ok "softmmu: the same ELF still lifts without --soft-mmu (1:1 shape)"
+else
+    cat "$D2OUT/softmmu.flat.err"
+    bad "softmmu: the 1:1 shape failed to lift the fixture"
+fi
+if grep -q 'soft_mmu=' "$D2OUT/softmmu.flat.err"; then
+    bad "softmmu: the 1:1 shape reported a window table"
+else
+    ok "softmmu: the 1:1 shape emits no window table and no extra stats line"
+fi
+if lock "$NODE" tests/direct_host.mjs "$d5_flat" --expect-exit 0 \
+        --save-out "$D2OUT/softmmu.flat.out.txt" >"$D2OUT/softmmu.flat.log" 2>&1; then
+    ok "softmmu: the 1:1 module still runs the fixture"
+else
+    cat "$D2OUT/softmmu.flat.log"
+    bad "softmmu: the 1:1 module did not run the fixture"
+fi
+if grep -qx 'stack=ok high=no sum=ok data=0123456789abcdef' "$D2OUT/softmmu.flat.out.txt" \
+        && grep -qx 'mmap=fail' "$D2OUT/softmmu.flat.out.txt" \
+        && grep -qx 'brk=fail' "$D2OUT/softmmu.flat.out.txt"; then
+    ok "softmmu: the 1:1 shape has no guest stack window and no mmap/brk window"
+else
+    cat "$D2OUT/softmmu.flat.out.txt" 2>/dev/null
+    bad "softmmu: the 1:1 shape's guest report is not the expected one"
+fi
+if cmp -s "$d5_out" "$D2OUT/softmmu.flat.out.txt"; then
+    bad "softmmu: --soft-mmu changed nothing"
+else
+    ok "softmmu: --soft-mmu is what gives the guest its own address space"
+fi
+
+say "D2: --lift-all lifts the planned functions the reachable walk left out"
+# The flag names what it does: the reachable walk no longer decides which
+# functions are emitted, so a diagnostic in dead code is reported too. On a
+# program whose functions are all reachable the artifact is byte-identical to
+# the default one, which is the cheapest way to pin that the flag adds no bytes
+# of its own.
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --backend=direct --lift-all \
+        -o "$D2OUT/hello.liftall.wasm" --stats \
+        >"$D2OUT/hello.liftall.out" 2>"$D2OUT/hello.liftall.err"; then
+    ok "hello: --backend=direct --lift-all emitted the module"
+else
+    cat "$D2OUT/hello.liftall.err"
+    bad "hello: --backend=direct --lift-all failed"
+fi
+if grep -qE "$d2_stats_re" "$D2OUT/hello.liftall.err"; then
+    ok "hello: --lift-all keeps the direct stats line"
+else
+    bad "hello: --lift-all changed the direct stats line"
+fi
+if cmp -s "$D2OUT/hello.liftall.wasm" "$D2OUT/hello.wasm"; then
+    ok "hello: --lift-all is byte-identical when every function is reachable"
+else
+    bad "hello: --lift-all changed the artifact of a fully reachable program"
+fi
+
 say "D2: the direct backend refuses what it does not implement"
-for d2_bad in "--backend=bogus" "--backend" "--backend=direct --module" \
-        "--backend=direct --soft-mmu" "--backend=direct --lift-all"; do
+for d2_bad in "--backend=bogus" "--backend" "--backend=direct --module"; do
     # shellcheck disable=SC2086
     if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/refused.wasm" $d2_bad \
             >"$D2OUT/refused.out" 2>"$D2OUT/refused.err"; then
@@ -5474,7 +5615,10 @@ d2_missing=""
 for d2_t in "整程序发射：合成的 syscall 函数成为一个完整模块" \
         "整程序发射：子集外指令是按地址、字节和名字报的编译错误" \
         "覆盖表来自下发的分派表：mov 在覆盖内，sse 不在" \
-        "助记符名字表覆盖下发的每一个助记符"; do
+        "助记符名字表覆盖下发的每一个助记符" \
+        "软 MMU 窗口表：guest 基址排序、紧凑宿主偏移、栈行定位" \
+        "软 MMU 窗口表：重叠的窗口拒绝发射" \
+        "软 MMU 模块：一个窗口查找函数、一张表和一件可运行的工件"; do
     grep -q "^PASS: $d2_t" "$D2OUT/test-module.log" || d2_missing="$d2_missing [$d2_t]"
 done
 if [ -z "$d2_missing" ]; then

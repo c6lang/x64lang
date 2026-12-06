@@ -110,13 +110,89 @@ enum WConst {
     W_ARCH_SET_FS = 0x1002,
     W_SYS_ARCH_PRCTL = 158,
     /* The wasm index space: three imports, then the two in-module helpers, then
-     * one function per emitted guest function, then the start wrapper. */
+     * one function per emitted guest function, then the start wrapper. In
+     * --soft-mmu there is a third helper (the window lookup __w_xlate) between
+     * the two existing ones and the guest functions. */
     W_FN_SYSCALL = 0,
     W_FN_BAD_ADDR = 1,
     W_FN_TRAP = 2,
     W_FN_SYSCALL_HELPER = 3,
     W_FN_FLAGS_HELPER = 4,
+    /* Soft mode only: __w_xlate(addr, width) -> linear-memory offset. It sits
+     * at 5 in soft mode and guest functions start at 6; the default (1:1)
+     * shape is untouched and keeps W_FN_GUEST_BASE = 5. */
+    W_FN_XLATE = 5,
+    W_FN_GUEST_BASE_SOFT = 6,
     W_FN_GUEST_BASE = 5,
+};
+
+/* ---- the soft-MMU layout (--soft-mmu) ------------------------------------
+ *
+ * The direct module has no demand-paged arena: every guest window it accepts is
+ * backed by a contiguous run of linear memory at lift time. What the table
+ * carries is therefore the *backed* size -- the bytes an access may touch --
+ * and the guest geometry mirrors the IR path's (src/x64/lift.c6, X2d/X2m):
+ *
+ *   scratch  0x100 .. 0x1000        the backend's own state block, argv strings
+ *                                   and fault-list low page (host offset 0)
+ *   image    e->image_base          the program's PT_LOAD span
+ *   stack    x64.machine.stack_base 8 MiB + one pad page
+ *   heap     x64.link.HEAP_BASE     4 MiB (the plain window's size)
+ *   rt       x64.link.RT_BASE       64 KiB
+ *   tls      x64.link.TLS_BASE      1 MiB, only for a TLS-bearing program
+ *   mmap     x64.machine.soft_mmu_mmap_base()  16 MiB (the plain size)
+ *
+ * The IR path's *soft* sizes (128 MiB of brk, 1 GiB + guard of mmap) are address
+ * space it materialises page by page; a static wasm32 memory cannot, so the
+ * direct module backs the plain sizes. The consequence is bounded, not silent:
+ * an access past the backed bytes finds no row and traps with the same
+ * "bad guest address" diagnostic the IR path's guard page produces.
+ *
+ * The host offset of each row is assigned here, in guest-base order, from
+ * W_SOFT_IMAGE_HOST upward, so the module's linear memory is a compact image of
+ * the guest's windows instead of being the guest address space.
+ */
+enum WSoftC {
+    W_WIN_MAX = 16,
+    W_WIN_SCRATCH_BASE = 0x100,
+    W_WIN_SCRATCH_SIZE = 0xF00,
+    W_WIN_TABLE_HOST = 0x2000,      /* the table itself: no guest row names it */
+    W_WIN_IMAGE_HOST = 0x10000,
+    W_WIN_KIND_SCRATCH = 0,
+    W_WIN_KIND_IMAGE = 1,
+    W_WIN_KIND_RAM = 2,      /* stack, rt, tls: plain backed memory */
+    W_WIN_KIND_MMAP = 3,
+    W_WIN_KIND_BRK = 4,      /* the heap window sys_brk grows into */
+    /* The largest row count the emitted table can hold (x64.wasm.lower's
+     * WX_MAX_ROWS; the two must agree or wl_emit_xlate refuses). */
+    W_WIN_MAX_ROWS = 16,
+};
+
+/* The caller's build options: --soft-mmu, --lift-all, and the process windows
+ * the CLI resolved, so the backend never repeats x64.machine/x64.link's layout
+ * numbers (this module deliberately imports neither; it is unit-testable on its
+ * own). `rows` is read only when `on`, and rows[0] is not special: the stack row
+ * is the one whose base equals `stack_base`. */
+struct WSoft {
+    bool on;
+    bool lift_all;
+    u64 stack_base;
+    u32 nrows;
+    WWinRow rows[W_WIN_MAX];        /* host filled by wm_layout */
+};
+
+/* One resolved layout: the rows in guest-base order with their host offsets,
+ * the image row, and the memory size they need. */
+struct WMem {
+    bool soft;
+    u32 nwin;
+    WWinRow win[W_WIN_MAX];
+    u64 bytes;
+    u32 pages;
+    u64 image_host;
+    u64 stack_host;
+    u64 stack_top;                  /* guest rsp of the entry frame */
+    u32 table_host;
 };
 
 struct WFunc {
@@ -146,6 +222,10 @@ struct WDirectStats {
     u32 refuse_mnem[WL_MNEM_COUNT];  /* survey only: per-mnemonic refusals */
     u64 refuse_first;   /* survey only: address of the first refusal */
     char refuse_msg[192];
+    /* --soft-mmu: the window table this build emitted, for the stats line. */
+    u32 soft_mmu;
+    u32 windows;
+    u32 mem_pages;
 };
 
 /* The lowering's unsupported-instruction diagnostic for the instruction that
@@ -187,6 +267,116 @@ struct WImage {
 static u64 wm_stack_top(void)
 {
     return (u64)W_GUEST_PAGES * 65536ull - (u64)W_STACK_TOP_BIAS;
+}
+
+/* ---- the soft-MMU layout ----------------------------------------------- */
+
+/* Round up to the guest page size: every row's host offset is page aligned so
+ * one row can never share a page with the next one's guard. */
+static u64 wm_page_up(u64 v)
+{
+    return (v + 0xfffull) & 0xfffffffffffff000ull;
+}
+
+static void wm_win_add(WMem *mem, u64 base, u64 size, u64 host, u32 kind)
+{
+    if (mem->nwin >= (u32)W_WIN_MAX || size == 0)
+        return;
+    mem->win[mem->nwin].base = base;
+    mem->win[mem->nwin].size = size;
+    mem->win[mem->nwin].host = host;
+    mem->win[mem->nwin].kind = kind;
+    mem->nwin++;
+}
+
+/* Resolve the layout for one build: the rows, sorted by guest base (the order
+ * the lookup's "greatest base <= addr" rule needs), each with its compact host
+ * offset, plus the memory size they need.
+ *
+ * The image row is added here (only this module holds the ELF), the scratch row
+ * is always first (host offset 0: the state block at 0x100 and the argv strings
+ * at 0x200 are already linear-memory offsets in both shapes), and the process
+ * windows come from the CLI in WSoft.rows. An overlap is a refused build, never
+ * a silently shadowed row. */
+static void!error wm_layout(Elf *e, WSoft *soft, WMem *mem)
+{
+    mem->soft = soft->on;
+    mem->nwin = 0;
+    mem->bytes = (u64)W_GUEST_PAGES * 65536ull;
+    mem->pages = (u32)W_GUEST_PAGES;
+    mem->stack_top = wm_stack_top();
+    mem->image_host = 0;
+    mem->stack_host = 0;
+    mem->table_host = 0;
+    if (!soft->on)
+        return 0;
+    if (soft->nrows + 2u > (u32)W_WIN_MAX_ROWS)
+        return err(RANGE, "more guest windows than the soft-MMU table can hold");
+    wm_win_add(mem, (u64)W_WIN_SCRATCH_BASE, (u64)W_WIN_SCRATCH_SIZE, 0ull,
+               (u32)W_WIN_KIND_SCRATCH);
+    if (e != 0)
+        wm_win_add(mem, e->image_base, e->image_size, 0ull,
+                   (u32)W_WIN_KIND_IMAGE);
+    u32 i = 0;
+    while (i < soft->nrows) {
+        wm_win_add(mem, soft->rows[i].base, soft->rows[i].size, 0ull,
+                   soft->rows[i].kind);
+        i++;
+    }
+    /* Insertion sort by guest base: at most 16 rows, and it keeps the table's
+     * order a function of the input instead of of the CLI's spelling. */
+    i = 1;
+    while (i < mem->nwin) {
+        WWinRow v = mem->win[i];
+        u32 j = i;
+        while (j > 0 && mem->win[j - 1].base > v.base) {
+            mem->win[j] = mem->win[j - 1];
+            j--;
+        }
+        mem->win[j] = v;
+        i++;
+    }
+    /* Assign the host offsets and refuse an overlapping pair. */
+    u64 at = (u64)W_WIN_IMAGE_HOST;
+    i = 1;      /* row 0 is the scratch row and keeps host offset 0 */
+    while (i < mem->nwin) {
+        if (mem->win[i].base < mem->win[i - 1].base + mem->win[i - 1].size)
+            return err(RANGE, "two guest windows overlap in the soft-MMU table");
+        if (mem->win[i].base + mem->win[i].size < mem->win[i].base)
+            return err(RANGE, "a guest window wraps the address space");
+        mem->win[i].host = at;
+        at = wm_page_up(at + mem->win[i].size);
+        i++;
+    }
+    if (mem->win[0].base != (u64)W_WIN_SCRATCH_BASE)
+        return err(RANGE, "the scratch window is not the lowest guest row");
+    /* The stack row is the one the CLI named, and its host offset is where the
+     * initial stack image goes; rsp is the window's top, less the same 80-byte
+     * bias the 1:1 shape keeps so a 16-byte SSE read at the last argument bytes
+     * stays inside the window. */
+    i = 0;
+    while (i < mem->nwin) {
+        if (mem->win[i].kind != (u32)W_WIN_KIND_IMAGE
+                && soft->stack_base != 0
+                && mem->win[i].base == soft->stack_base) {
+            mem->stack_host = mem->win[i].host;
+            mem->stack_top = mem->win[i].base + mem->win[i].size
+                             - (u64)W_STACK_TOP_BIAS;
+        }
+        if (mem->win[i].kind == (u32)W_WIN_KIND_IMAGE)
+            mem->image_host = mem->win[i].host;
+        i++;
+    }
+    mem->table_host = (u32)W_WIN_TABLE_HOST;
+    /* wasm pages are 64 KiB: round the byte total up to one, or the last row's
+     * tail would be outside the memory the module declares. */
+    mem->bytes = (wm_page_up(at) + 0xffffull) & 0xffffffffffff0000ull;
+    if (mem->bytes == 0 || mem->bytes > 0xffffffffull)
+        return err(RANGE, "the soft-MMU layout does not fit wasm32 memory");
+    mem->pages = (u32)(mem->bytes / 65536ull);
+    if (mem->pages == 0)
+        mem->pages = 1;
+    return 0;
 }
 
 /* The executable section that contains `addr`, or 0. Not x64.elf.text_section:
@@ -371,12 +561,92 @@ static u8[:] wm_syscall_args(void)
     return view;
 }
 
+/* One row of the soft-MMU syscall pointer table: syscall number `nr`, the
+ * (1-based) argument that carries a guest buffer pointer, and the argument
+ * that carries the length (0: the access is a single byte, so the lookup only
+ * has to prove the start address is inside a window).
+ *
+ * This table is the direct backend's equivalent of the IR runtime's
+ * linux_offset() calls: on the IR path each sys_* implementation translates
+ * its own pointer arguments before they cross linux.syscall, so the import
+ * always sees linear-memory offsets. The direct module has to do the same
+ * translation, and a number that is not in this table therefore reaches the
+ * import with an untranslated guest address -- which is why the list is an
+ * explicit allowlist and why REMAINING in D5.md names the rest: a syscall
+ * whose pointer argument is missing here is a *wrong answer*, not a trap, so
+ * adding a number is a coverage task with a test, never a guess. */
+struct WSysPtr {
+    u16 nr;
+    u8 arg;         /* 1..6: the argument carrying the pointer */
+    u8 len_arg;     /* 0: constant width 1; else the argument carrying the length */
+};
+
+static const struct WSysPtr WM_SYS_PTR[] = {
+    {0, 2, 3},      /* read(fd, buf, count) */
+    {1, 2, 3},      /* write(fd, buf, count) */
+    {2, 1, 0},      /* open(path, flags, mode) */
+    {4, 2, 0},      /* stat(path, buf) */
+    {5, 2, 0},      /* fstat(fd, buf) */
+    {6, 2, 0},      /* lstat(path, buf) */
+    {16, 2, 0},     /* ioctl(fd, request, arg) */
+    {21, 1, 0},     /* access(path, mode) */
+    {79, 1, 0},     /* getcwd(buf, size) */
+    {82, 1, 0},     /* rename(old, new) */
+    {82, 2, 0},
+    {83, 1, 0},     /* mkdir(path, mode) */
+    {84, 1, 0},     /* rmdir(path) */
+    {87, 1, 0},     /* unlink(path) */
+    {89, 2, 0},     /* readlink(path, buf, size) */
+    {90, 1, 0},     /* chmod(path, mode) */
+    {92, 1, 0},     /* chown(path, owner, group) */
+    {96, 1, 0},     /* gettimeofday(tv, tz) */
+    {160, 1, 0},    /* setrlimit(resource, rlim) */
+    {228, 2, 0},    /* clock_gettime(clk, ts) */
+    {257, 2, 0},    /* openat(dirfd, path, flags, mode) */
+    {258, 1, 0},    /* mkdirat(dirfd, path, mode) */
+    {262, 3, 0},    /* newfstatat(dirfd, path, buf, flags) */
+    {318, 1, 2},    /* getrandom(buf, len, flags) */
+};
+
+#define WM_SYS_PTR_COUNT ((u32)(sizeof(WM_SYS_PTR) / sizeof(WM_SYS_PTR[0])))
+
+/* Translate the buffer arguments of one syscall with the window lookup. Each
+ * row is its own `nr == K` block, so a number with two pointers (rename) gets
+ * two statements and the table stays one flat list. */
+static void!error wm_syscall_xlate(WModule *m, u32 xlate)
+{
+    u32 k = 0;
+    while (k < WM_SYS_PTR_COUNT) {
+        const struct WSysPtr *row = &WM_SYS_PTR[k];
+        try w_op_local_get(m, 0);
+        try w_op_i64_const(m, (i64)row->nr);
+        try w_op(m, WOP_I64_EQ);
+        try w_op_if(m, WT_VOID);
+        try w_op_local_get(m, (u32)row->arg);
+        if (row->len_arg == 0) {
+            try w_op_i64_const(m, 1);
+        } else {
+            try w_op_local_get(m, (u32)row->len_arg);
+        }
+        try w_op_call(m, xlate);
+        try w_op_local_set(m, (u32)row->arg);
+        try w_op_end(m);
+        k++;
+    }
+    return 0;
+}
+
 /* __w_syscall(nr, a1..a6) -> i64: the seven-register linux convention, with
  * arch_prctl(ARCH_SET_FS/ARCH_SET_GS) answered from the module's own globals.
  * The IR chain's runtime does the same thing for the same reason: a segment base
  * is guest state the host must not have to model. Every other number is the
- * host's: the module does not filter, translate or drop a syscall. */
-static void!error wm_body_syscall_helper(WModule *m, u32 fn)
+ * host's: the module does not filter, translate or drop a syscall.
+ *
+ * In --soft-mmu the buffer arguments of the numbers in WM_SYS_PTR are
+ * translated first, because the imported linux.syscall takes linear-memory
+ * offsets on both backends: the IR runtime's linux_offset() and this call must
+ * present the same thing to the same import. */
+static void!error wm_body_syscall_helper(WModule *m, u32 fn, bool soft, u32 xlate)
 {
     try w_begin_body(m, fn, 0, 0);
     try w_op_local_get(m, 0);
@@ -405,6 +675,10 @@ static void!error wm_body_syscall_helper(WModule *m, u32 fn)
     try w_op_end(m);
     try w_op_return(m);
     try w_op_end(m);
+    /* --soft-mmu: guest buffer pointers -> linear-memory offsets, exactly where
+     * the IR runtime's per-number linux_offset() calls sit. */
+    if (soft)
+        try wm_syscall_xlate(m, xlate);
     /* everything else: the host's syscall, unchanged */
     u32 k = 0;
     while (k < 7) {
@@ -584,10 +858,12 @@ static void!error wm_body_wrapper(WModule *m, u32 fn, u32 entry_fn, u64 entry_en
 
 /* The Linux-shaped initial stack at rsp: argc, argv (NULL terminated), envp
  * (NULL terminated). The strings live at W_ARGV_BASE, which is where the
- * pointers point. */
-static void!error wm_initial_stack(WModule *m)
+ * pointers point. In --soft-mmu the block is written at the *host offset* of
+ * the guest rsp the entry frame starts with, so the same guest bytes come out
+ * of a window that is no longer identical to its address. */
+static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft)
 {
-    u64 top = wm_stack_top();
+    u64 top = mem->soft ? mem->stack_top : wm_stack_top();
     u8 block[64] = {0};
     u64 n = 0;
     u64 *qv = (u64 *)block;
@@ -599,7 +875,20 @@ static void!error wm_initial_stack(WModule *m)
     qv[n++] = (u64)W_ARGV_BASE + 16ull;     /* "FOO=bar" */
     qv[n++] = 0;
     u8[:] bytes = {block, n * 8ull};
-    try w_data(m, top, bytes);
+    u64 at = top;
+    if (mem->soft) {
+        u64 base = 0;
+        u32 i = 0;
+        while (i < mem->nwin) {
+            if (mem->win[i].kind != (u32)W_WIN_KIND_SCRATCH
+                    && soft->stack_base != 0
+                    && mem->win[i].base == soft->stack_base)
+                base = mem->win[i].base;
+            i++;
+        }
+        at = mem->stack_host + (top - base);
+    }
+    try w_data(m, at, bytes);
     static const char strings[] = "prog\0alpha\0beta\0FOO=bar\0";
     u8[:] sbytes = {(u8 *)strings, sizeof(strings) - 1ull};
     return w_data(m, (u64)W_ARGV_BASE, sbytes);
@@ -607,24 +896,45 @@ static void!error wm_initial_stack(WModule *m)
 
 /* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
  * zero-filled tail (p_memsz > p_filesz) needs no bytes: linear memory starts
- * zeroed, and a data segment only writes what the file actually carries. */
-static void!error wm_data_image(WModule *m, Elf *e)
+ * zeroed, and a data segment only writes what the file actually carries.
+ *
+ * In --soft-mmu the image is one window like any other, so the bytes go to the
+ * row's host offset plus the segment's displacement inside the image. */
+static void!error wm_data_image(WModule *m, Elf *e, WMem *mem)
 {
-    u64 limit = (u64)W_GUEST_PAGES * 65536ull;
+    u64 limit = mem->bytes;
     u32 i = 0;
     while (i < e->nseg) {
         Segment *s = &e->segs[i];
         if (s->type == (u32)x64.elf.PT_LOAD && s->filesz != 0) {
-            if (s->vaddr >= limit || s->filesz > limit - s->vaddr)
-                return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
-            if (s->vaddr < (u64)W_LOW_LIMIT)
+            u64 at = s->vaddr;
+            if (mem->soft) {
+                if (s->vaddr < e->image_base
+                        || s->vaddr - e->image_base > mem->bytes)
+                    return err(RANGE, "a PT_LOAD segment is outside the image window");
+                at = mem->image_host + (s->vaddr - e->image_base);
+            } else if (s->vaddr < (u64)W_LOW_LIMIT) {
                 return err(RANGE, "a PT_LOAD segment overlaps the backend's low-memory state");
+            }
+            if (at >= limit || s->filesz > limit - at)
+                return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
             u8[:] bytes = {e->raw + s->off, s->filesz};
-            try w_data(m, s->vaddr, bytes);
+            try w_data(m, at, bytes);
         }
         i++;
     }
     return 0;
+}
+
+/* The window table's initial content: one data segment at W_WIN_TABLE_HOST.
+ * The lowering reads the same bytes the host does, so the compiler's view of
+ * the windows and the loader's cannot drift. */
+static void!error wm_window_table(WModule *m, WMem *mem)
+{
+    u8 tbl[(usize)WX_HDR + (usize)WX_MAX_ROWS * (usize)WX_ROW] = {0};
+    wl_win_image(tbl, mem->nwin, mem->win);
+    u8[:] bytes = {tbl, (u64)WX_HDR + (u64)mem->nwin * (u64)WX_ROW};
+    return w_data(m, (u64)mem->table_host, bytes);
 }
 
 /* ---- one function ------------------------------------------------------ */
@@ -822,7 +1132,7 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
  * `unreachable` body instead of failing the build. The caller of a survey
  * throws the module away, so an incomplete body there is harmless. */
 int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
-                          u32 lifter_blocks, u64 entry, bool survey,
+                          u32 lifter_blocks, u64 entry, WSoft soft, bool survey,
                           WDirectStats *st)
 {
     if (nfn == 0)
@@ -855,15 +1165,28 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     wm_mark_reachable(img, stt, nfn, entry_slot) catch ex {
         return err(ex.id, ex.msg);
     };
+    /* The layout: the window table's rows, their host offsets and the memory
+     * size. In the default (1:1) shape this resolves to exactly the old
+     * numbers, W_GUEST_PAGES pages and the guest address as the offset. */
+    WMem mem = {0};
+    wm_layout(img->e, &soft, &mem) catch ex {
+        return err(ex.id, ex.msg);
+    };
     /* Index assignment: the three imports and two helpers occupy 0..4, then
-     * every function this build emits in address order, then the start
-     * wrapper. */
+     * (soft mode only) the window lookup at 5, then every function this build
+     * emits in address order, then the start wrapper. W_FN_GUEST_BASE_SOFT is
+     * that shift; the 1:1 shape keeps W_FN_GUEST_BASE and its exact numbering. */
+    u32 guest_base = soft.on ? (u32)W_FN_GUEST_BASE_SOFT : (u32)W_FN_GUEST_BASE;
     u32 nemit = 0;
     i = 0;
     while (i < nfn) {
-        bool want = survey ? 1 : stt[i].reach;
+        /* --lift-all emits every planned function, reachable or not, which is
+         * what makes a coverage survey of a whole binary possible; a function
+         * the plan marked `skip` (bytes that are not a function start) stays
+         * out either way. */
+        bool want = (survey || soft.lift_all) ? (stt[i].skip == 0) : stt[i].reach;
         if (want) {
-            stt[i].idx = (u32)W_FN_GUEST_BASE + nemit;
+            stt[i].idx = guest_base + nemit;
             nemit++;
         }
         i++;
@@ -879,7 +1202,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         i++;
     }
     st->nfn_reachable = nreach;
-    u32 wrapper = (u32)W_FN_GUEST_BASE + nemit;
+    u32 wrapper = guest_base + nemit;
 
     /* Types: (i64 x7) -> i64 for the syscall, (i64 x5) -> i64 for the flag
      * helper, (i64, i64) -> () for the two imports, () -> () for the rest.
@@ -896,6 +1219,11 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     try w_import(m, "env", "__x64_trap", trap_ty);
     try w_func(m, sys_ty);
     try w_func(m, flag_ty);
+    if (soft.on) {
+        /* __w_xlate(i64 addr, i64 width) -> i64 linear-memory offset */
+        u32 xlat_ty = try w_type(m, trap_args, 2, WT_I64);
+        try w_func(m, xlat_ty);
+    }
     i = 0;
     while (i < nfn) {
         if (stt[i].idx != 0)
@@ -903,14 +1231,28 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         i++;
     }
     try w_func(m, void_ty);
-    try w_memory(m, (u32)W_GUEST_PAGES, 0, 0);
-    /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect. */
+    try w_memory(m, mem.pages, 0, 0);
+    /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect, then
+     * (soft mode only) the one-entry window cache and the table address. */
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
+    if (soft.on) {
+        try w_global_i64(m, (i64)0, 1);
+        try w_global_i64(m, (i64)0, 1);
+        try w_global_i64(m, (i64)0, 1);
+        try w_global_i64(m, (i64)mem.table_host, 0);
+    }
     try w_export(m, "memory", WK_MEM, 0);
     try w_name_func(m, (u32)W_FN_SYSCALL_HELPER, "__w_syscall");
     try w_name_func(m, (u32)W_FN_FLAGS_HELPER, "__w_flags");
+    if (soft.on) {
+        /* The table's address is a constant of the module, but a host that
+         * serves mmap/brk needs to read the rows, and an exported global is
+         * cheaper and more explicit than re-deriving the constant. */
+        try w_name_func(m, (u32)W_FN_XLATE, "__w_xlate");
+        try w_export(m, "__w_win_table", WK_GLOBAL, (u32)WG_WIN_TABLE);
+    }
     try w_export(m, "_start", WK_FUNC, wrapper);
     try w_name_func(m, wrapper, "_start");
     WLower l = {0};
@@ -920,9 +1262,13 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.trap_import = (u32)W_FN_TRAP;
     l.syscall_helper = (u32)W_FN_SYSCALL_HELPER;
     l.flags_helper = (u32)W_FN_FLAGS_HELPER;
-    l.mem_limit = (u64)W_GUEST_PAGES * 65536ull;
-    l.stack_top = wm_stack_top();
+    l.mem_limit = mem.bytes;
+    l.stack_top = mem.soft ? mem.stack_top : wm_stack_top();
     l.state_base = (u64)W_STATE_BASE;
+    l.soft_mmu = soft.on;
+    l.xlate_helper = (u32)W_FN_XLATE;
+    l.win_table = (u64)mem.table_host;
+    l.win_count = mem.nwin;
     WFnEntry *tab = calloc((usize)nemit + 1, sizeof(WFnEntry));
     if (tab == 0)
         return err(OOM, "out of memory for the call table");
@@ -939,8 +1285,13 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     l.fns = tab;
     l.nfn = nt;
-    try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER);
+    try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
+                               (u32)W_FN_XLATE);
     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
+    /* Bodies go out in declaration order: __w_xlate is declared at index 5,
+     * after the two helpers and before the guest functions. */
+    if (soft.on)
+        try wl_emit_xlate(m, &l);
     u32 emitted = 0;
     i = 0;
     while (i < nfn) {
@@ -1023,24 +1374,30 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     try wm_body_wrapper(m, wrapper, stt[entry_slot].idx,
                         stt[entry_slot].addr + (u64)stt[entry_slot].size);
+    if (soft.on)
+        try wm_window_table(m, &mem);
     if (img->e != 0)
-        try wm_data_image(m, img->e);
-    try wm_initial_stack(m);
+        try wm_data_image(m, img->e, &mem);
+    try wm_initial_stack(m, &mem, &soft);
     st->insns = l.insns;
     st->syscalls = l.syscalls;
-    st->funcs = nemit + 3;      /* guest functions + two helpers + the wrapper */
+    st->funcs = nemit + 3 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
+    st->soft_mmu = soft.on ? 1 : 0;
+    st->windows = mem.nwin;
+    st->mem_pages = mem.pages;
     return 0;
 }
 
 /* The program plus its artifact: build into a fresh module, finish it, and hand
  * the caller a buffer it owns. */
 int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, u32 lifter_blocks,
-                           u64 entry, bool survey, WDirectStats *st, WBytes *out)
+                           u64 entry, WSoft soft, bool survey, WDirectStats *st,
+                           WBytes *out)
 {
     WModule m = {0};
     w_module_new(&m);
     defer w_module_free(&m);
-    try wm_program_into(&m, img, fns, nfn, lifter_blocks, entry, survey, st);
+    try wm_program_into(&m, img, fns, nfn, lifter_blocks, entry, soft, survey, st);
     if (survey)
         return 0;
     WBytes wasm = {0};
@@ -1062,13 +1419,13 @@ int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, u32 lifter_blocks,
 /* The ELF -> wasm entry point the CLI uses: one ET_EXEC image whose function
  * table the lifter already produced. */
 int!error wm_build(Elf *e, WFunc *fns, u32 nfn, u32 lifter_blocks, u64 entry,
-                   WDirectStats *st, WBytes *out)
+                   WSoft soft, WDirectStats *st, WBytes *out)
 {
     if (e->type != (u16)x64.elf.ET_EXEC)
         return err(SHAPE, "the direct backend lowers ET_EXEC images only");
     WImage img = {0};
     img.e = e;
-    return wm_build_program(&img, fns, nfn, lifter_blocks, entry, 0, st, out);
+    return wm_build_program(&img, fns, nfn, lifter_blocks, entry, soft, 0, st, out);
 }
 
 void wm_free(WBytes wasm)
@@ -1093,7 +1450,29 @@ static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
     f.addr = addr;
     f.size = code.len;
     WBytes out = {0};
-    wm_build_program(&img, &f, 1, lifter_blocks, entry, 0, st, &out) catch ex {
+    WSoft soft = {0};
+    wm_build_program(&img, &f, 1, lifter_blocks, entry, soft, 0, st, &out) catch ex {
+        if (msg != 0 && ex.msg != 0)
+            snprintf(msg, nmsg, "%s", ex.msg);
+        return (int)ex.id;
+    };
+    wm_free(out);
+    return 0;
+}
+
+/* The same blob builder with a --soft-mmu window set, so a test can assert the
+ * soft module's extra function, its table and its memory size without an ELF. */
+static int wm_t_build_soft(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
+                           WSoft *soft, char *msg, usize nmsg, WDirectStats *st)
+{
+    WImage img = {0};
+    img.blob = code;
+    img.base = addr;
+    WFunc f = {0};
+    f.addr = addr;
+    f.size = code.len;
+    WBytes out = {0};
+    wm_build_program(&img, &f, 1, lifter_blocks, entry, *soft, 0, st, &out) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
@@ -1174,4 +1553,122 @@ test "助记符名字表覆盖下发的每一个助记符" {
         return err(2, "an out-of-range mnemonic must read as unknown");
     if (strcmp(wl_mnem_name((int)WM_RET), "ret") != 0)
         return err(3, "ret is named");
+}
+
+test "软 MMU 窗口表：guest 基址排序、紧凑宿主偏移、栈行定位" {
+    /* Three process windows handed over out of order (heap, stack, mmap), the
+     * way the CLI builds them: the layout has to sort them by guest base, give
+     * each a page-aligned host offset in that order, and find the stack row the
+     * CLI named so rsp lands inside it. */
+    WSoft soft = {0};
+    soft.on = 1;
+    soft.stack_base = 0x7fffff010000ull;
+    soft.nrows = 3;
+    soft.rows[0].base = 0x04000000ull;
+    soft.rows[0].size = 0x1000ull;
+    soft.rows[0].kind = (u32)W_WIN_KIND_BRK;
+    soft.rows[1].base = 0x7fffff010000ull;
+    soft.rows[1].size = 0x801000ull;
+    soft.rows[1].kind = (u32)W_WIN_KIND_RAM;
+    soft.rows[2].base = 0x80000000ull;
+    soft.rows[2].size = 0x1000000ull;
+    soft.rows[2].kind = (u32)W_WIN_KIND_MMAP;
+    WMem mem = {0};
+    wm_layout(0, &soft, &mem) catch ex {
+        return err(1, ex.msg);
+    };
+    if (mem.nwin != 4)
+        return err(2, "the table is the scratch row plus the three process rows");
+    /* 0x80000000 is *below* the guest stack: the stack window is the highest
+     * row of the four, which is exactly why a 1:1 layout cannot hold them. */
+    if (mem.win[0].base != 0x100ull || mem.win[1].base != 0x04000000ull
+            || mem.win[2].base != 0x80000000ull
+            || mem.win[3].base != 0x7fffff010000ull)
+        return err(3, "the rows are not sorted by guest base");
+    if (mem.win[0].host != 0)
+        return err(4, "the backend's scratch row must map to linear offset 0");
+    if (mem.win[1].host != 0x10000ull)
+        return err(5, "the first backed row must start at W_WIN_IMAGE_HOST");
+    u32 i = 0;
+    while (i < mem.nwin) {
+        if ((mem.win[i].host & 0xfffull) != 0)
+            return err(6, "a host offset is not page aligned");
+        if (i > 0 && mem.win[i].host < mem.win[i - 1].host + mem.win[i - 1].size)
+            return err(7, "two rows share linear memory");
+        i++;
+    }
+    if (mem.stack_host != mem.win[3].host)
+        return err(8, "the stack row is not the one the CLI named");
+    if (mem.stack_top != 0x7fffff010000ull + 0x801000ull - 80ull)
+        return err(9, "rsp is not the stack window's top less the entry bias");
+    if (mem.pages == 0 || mem.bytes != (u64)mem.pages * 65536ull)
+        return err(10, "the memory size is not a whole number of wasm pages");
+    /* The serialized table: the header's u32 count, then row 0's little-endian
+     * base. This is the exact byte layout the emitted data segment carries. */
+    u8 image[(usize)WX_HDR + 4usize * (usize)WX_ROW] = {0};
+    wl_win_image(image, mem.nwin, mem.win);
+    if (image[0] != 4u || image[1] != 0u || image[2] != 0u || image[3] != 0u)
+        return err(11, "the table header does not carry the row count");
+    if (image[WX_HDR] != 0x00u || image[WX_HDR + 1] != 0x01u)
+        return err(12, "row 0's base is not little-endian 0x100");
+    if (image[WX_HDR + (usize)WX_HOST] != 0u)
+        return err(13, "row 0's host offset is not 0");
+}
+
+test "软 MMU 窗口表：重叠的窗口拒绝发射" {
+    WSoft soft = {0};
+    soft.on = 1;
+    soft.nrows = 2;
+    soft.rows[0].base = 0x400000ull;
+    soft.rows[0].size = 0x2000ull;
+    soft.rows[0].kind = (u32)W_WIN_KIND_RAM;
+    soft.rows[1].base = 0x401000ull;
+    soft.rows[1].size = 0x2000ull;
+    soft.rows[1].kind = (u32)W_WIN_KIND_RAM;
+    WMem mem = {0};
+    wm_layout(0, &soft, &mem) catch ex {
+        if (ex.id != (u32)RANGE)
+            return err(1, "overlapping windows did not fail with RANGE");
+        return 0;
+    };
+    return err(2, "two overlapping guest windows were accepted");
+}
+
+test "软 MMU 模块：一个窗口查找函数、一张表和一件可运行的工件" {
+    /* The same guest function built both ways: --soft-mmu adds exactly one
+     * function (__w_xlate), reports the table, and leaves the 1:1 shape's
+     * 453-page memory alone. */
+    u8 code[7] = {0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05};
+    u8[:] view = {code, 7};
+    WDirectStats flat = {0};
+    WDirectStats soft = {0};
+    char msg[192] = {0};
+    int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &flat);
+    if (rc != 0)
+        return err(1, msg[0] == 0 ? "the 1:1 module did not build" : msg);
+    if (flat.soft_mmu != 0 || flat.windows != 0)
+        return err(2, "the 1:1 module reported a window table");
+    if (flat.mem_pages != 453u)
+        return err(3, "the 1:1 module's memory is not the 453 pages D2 froze");
+    WSoft s = {0};
+    s.on = 1;
+    s.stack_base = 0x400000ull;
+    s.nrows = 1;
+    s.rows[0].base = 0x400000ull;
+    s.rows[0].size = 0x1000ull;
+    s.rows[0].kind = (u32)W_WIN_KIND_RAM;
+    msg[0] = 0;
+    rc = wm_t_build_soft(view, 0x401000, 0x401000, 1, &s, msg, sizeof(msg), &soft);
+    if (rc != 0)
+        return err(4, msg[0] == 0 ? "the soft-MMU module did not build" : msg);
+    if (soft.soft_mmu != 1)
+        return err(5, "the soft module did not report its mode");
+    if (soft.windows != 2)
+        return err(6, "the soft table is the scratch row plus the one row given");
+    if (soft.mem_pages == 0 || soft.mem_pages == flat.mem_pages)
+        return err(7, "the soft layout did not size its own memory");
+    if (soft.funcs != flat.funcs + 1)
+        return err(8, "the soft module is not the 1:1 module plus __w_xlate");
+    if (soft.insns != flat.insns)
+        return err(9, "the window lookup changed the lowered instruction count");
 }

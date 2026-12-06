@@ -17,6 +17,21 @@
  * fixtures use, the two diagnostics with the runtime's exact bytes and exit
  * statuses (134 and 132), and the comparisons the other wasm legs do.
  *
+ * A module built with --soft-mmu adds one export and one obligation:
+ *
+ *   __w_win_table: i32 global                     the window table's address
+ *
+ * The host reads that table (u32 count, u32 spare, then 24-byte rows of i64
+ * base, i64 size, i32 host, i32 kind) and serves mmap and brk *out of the rows*
+ * instead of out of a single linear address space: kind 4 is the brk window and
+ * kind 3 the mmap window, so every address the shim returns to the guest is a
+ * guest VA that the module's own translation maps back to the row's bytes. The
+ * module translates the pointer *arguments* of the syscalls it knows
+ * (__w_syscall), so the shim always receives linear-memory offsets; only the
+ * return value is a guest VA, exactly like the IR runtime's sys_mmap/sys_brk.
+ * A module without the export is the 1:1 shape and this host behaves exactly as
+ * it did before -- no table, no mmap, no brk.
+ *
  *   node tests/direct_host.mjs <file.wasm> --expect-exit N [--expect-out PATH]
  *        [--save-out PATH] [--save-err PATH] [--expect-err PATH] [--stdin PATH] [--stdin-text S]
  *
@@ -234,6 +249,38 @@ const errChunks = [];
 let memory = null;
 let stdinAt = 0;
 
+/* The --soft-mmu window table, read from the live instance. `mmap` and `brk`
+ * are the two rows the host allocates from; the rest (image, stack, rt, tls) are
+ * the module's business. */
+let wins = null;
+
+function loadWindows(instance) {
+    const table = instance.exports.__w_win_table;
+    if (table === undefined)
+        return null;
+    const at = Number(table.value);
+    const view = new DataView(memory.buffer);
+    const count = view.getUint32(at, true);
+    const rows = [];
+    for (let i = 0; i < count; i++) {
+        const row = at + 8 + i * 24;
+        rows.push({
+            base: view.getBigUint64(row, true),
+            size: view.getBigUint64(row + 8, true),
+            host: view.getUint32(row + 16, true),
+            kind: view.getUint32(row + 20, true),
+        });
+    }
+    const out = { rows, mmap: null, brk: null };
+    for (const row of rows) {
+        if (row.kind === 3)
+            out.mmap = { row, at: Number(row.host) };
+        else if (row.kind === 4)
+            out.brk = { row, used: 0n };
+    }
+    return out;
+}
+
 function read(addr, len) {
     if (memory !== null) {
         if (addr + len > memory.buffer.byteLength)
@@ -272,6 +319,44 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         sink.push(Buffer.from(bytesOut));
         return BigInt(bytesOut.length);
     }
+    case 9: { /* mmap: a bump allocation out of the mmap window */
+        /* No table: the 1:1 module has no mmap window at all, so the guest gets
+         * -ENOSYS -- the honest answer, and the observable difference the D5
+         * differential asserts. */
+        if (wins === null || wins.mmap === null)
+            return -38n;
+        const row = wins.mmap.row;
+        const want = Number(a2);
+        if (want <= 0)
+            return -22n;
+        let at = wins.mmap.at;
+        if (Number(a1) !== 0) {
+            const hint = BigInt(a1);
+            if (hint < row.base || hint >= row.base + row.size)
+                return -22n;                    /* outside the window */
+            at = Number(row.host) + Number(hint - row.base);
+        }
+        if (at + want > Number(row.host) + Number(row.size))
+            return -12n;                        /* -ENOMEM: the window is full */
+        Buffer.from(memory.buffer, at, want).fill(0);
+        wins.mmap.at = at + want;
+        return row.base + BigInt(at - Number(row.host));
+    }
+    case 10: /* mprotect: the table carries no permissions */
+    case 11: /* munmap: the bump allocator never reuses a run */
+        return wins === null ? -38n : 0n;
+    case 12: { /* brk: the heap window's used length, in guest addresses */
+        if (wins === null || wins.brk === null)
+            return -38n;
+        const row = wins.brk.row;
+        const want = BigInt(a1);
+        if (want !== 0n) {
+            if (want < row.base || want > row.base + row.size)
+                return row.base + wins.brk.used; /* the kernel keeps the break */
+            wins.brk.used = want - row.base;
+        }
+        return row.base + wins.brk.used;
+    }
     case 60: /* exit */
     case 231: /* exit_group */
         throw new X64Exit(Number(a1));
@@ -305,6 +390,7 @@ let instance = null;
 try {
     instance = new WebAssembly.Instance(module, imports);
     memory = instance.exports.memory;
+    wins = loadWindows(instance);
     if (!hasStart) {
         const entry = instance.exports._start;
         if (entry === undefined)

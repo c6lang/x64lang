@@ -14,6 +14,9 @@
  *   local  24      the materialised flag word (WL_FPK)
  *   local  25      the dispatcher's pc (WL_PC), used by blocks.c6's fallback
  *                  shape only
+ *   local  26      a third scratch slot (WL_TMP3) the soft-MMU fast path borrows
+ *                  for the window offset, so it can never clobber the store
+ *                  value wl_store parks in WL_TMP2
  *
  * Every write to a GPR keeps the local's high bits clear for widths below 8,
  * exactly like x86: a 32-bit write zero-extends, a 16/8-bit write preserves the
@@ -21,6 +24,20 @@
  * guest stack is not a wasm stack: rsp/rbp are ordinary locals holding guest
  * addresses (guest address -> linear-memory offset 1:1, so a guest store to
  * [rsp-8] is a wasm i64.store at rsp-8).
+ *
+ * **--soft-mmu: the guest address is not an offset.** In the default (D2)
+ * shape a guest address *is* a linear-memory offset, which is only true while
+ * everything the program names -- the image at 0x400000, the 8 MiB stack whose
+ * top is 0x7fffff810000, the brk and mmap windows -- fits in one wasm32 memory
+ * 1:1. A real guest (busybox) has those windows 100 TiB apart, so --soft-mmu
+ * replaces "offset == address" with the *window table*: an array in linear
+ * memory with one row per guest window (base, size, host offset, kind) that
+ * module.c6 fills from the same allocation the IR path and the runtime use.
+ * Every guest load/store then translates first, through an inline one-entry
+ * cache (base/size compare + offset add) and the in-module __w_xlate helper on
+ * a miss. Nothing else about the lowering changes: a miss still calls
+ * env.__x64_bad_addr(addr, width), so the frozen "x64lang: bad guest address
+ * 0x%016x width %d" line and exit 134 are byte-for-byte the IR path's.
  *
  * **Cross-function state.** A wasm call does not carry wasm locals, so the
  * guest register file is spilled to a fixed 136-byte state block in linear
@@ -176,7 +193,8 @@ enum WLayout {
     WL_FCF = 23,
     WL_FPK = 24,
     WL_PC = 25,
-    WL_NLOCALS = 26,
+    WL_TMP3 = 26,
+    WL_NLOCALS = 27,
 };
 
 /* The lazy flag state word: bits 0..7 are the kind, bits 8..15 the operand
@@ -232,6 +250,15 @@ struct WLower {
     u64 mem_limit;        /* linear memory size, the bad-address bound */
     u64 stack_top;        /* guest rsp for the process entry frame */
     u64 state_base;       /* guest address of the 16-GPR spill block */
+    /* --soft-mmu: translate every guest address through the emitted window
+     * table instead of treating it as a linear-memory offset. The three fields
+     * are the module's own emission data: the table lives at `win_table` in
+     * linear memory, has `win_count` rows, and `xlate_helper` is the in-module
+     * __w_xlate(addr, width) -> host offset the miss path calls. */
+    bool soft_mmu;
+    u32 xlate_helper;
+    u64 win_table;
+    u32 win_count;
     WFnEntry *fns;        /* sorted function table, for call targets */
     u32 nfn;
     /* Counters the stats line reports. */
@@ -250,6 +277,10 @@ void wl_init(WLower *l)
     l->mem_limit = 0;
     l->stack_top = 0;
     l->state_base = 0;
+    l->soft_mmu = 0;
+    l->xlate_helper = 0;
+    l->win_table = 0;
+    l->win_count = 0;
     l->fns = 0;
     l->nfn = 0;
     l->insns = 0;
@@ -470,12 +501,101 @@ static u32 wl_align(u8 size)
 /* The FS/GS base lives in a module global that the in-module __w_syscall
  * wrapper updates on arch_prctl: the guest can set it, and nothing else can,
  * so it is the guest's own base and never an invented zero. Global indices are
- * fixed by module.c6's declaration order. */
+ * fixed by module.c6's declaration order.
+ *
+ * WG_CUR_* is the soft-MMU one-entry window cache: the base/size/host-offset of
+ * the last window __w_xlate resolved. The inline fast path compares a guest
+ * address against it and, on a hit, adds the host offset -- the same
+ * compare-and-add the IR path's inline TLB probe performs. The module's window
+ * table is static for the life of the process (the direct backend has no
+ * runtime loader: --module/--rtld are refused), so a cached row can never go
+ * stale and no invalidation is needed. All three start at zero, and a zero-size
+ * window accepts nothing, so the first access always takes the helper.
+ *
+ * WG_WIN_TABLE (soft mode only, i32) is the linear-memory address of the table
+ * header, exported as `__w_win_table` so a host can locate the rows (the
+ * syscall shim needs the mmap row to hand out guest addresses). */
 enum WGlobal {
     WG_FS_BASE = 0,
     WG_GS_BASE = 1,
     WG_EXPECT = 2,     /* return address the caller pushed, 0 = host frame */
+    WG_CUR_BASE = 3,   /* soft mode: guest base of the cached window */
+    WG_CUR_SIZE = 4,   /* soft mode: bytes that window accepts */
+    WG_CUR_HOST = 5,   /* soft mode: the window's linear-memory offset */
+    WG_WIN_TABLE = 6,  /* soft mode: table header address (i32, exported) */
 };
+
+/* The emitted window table's shape, shared with module.c6's data segment:
+ *
+ *   +0   u32 count
+ *   +4   u32 spare (keeps the first row 8-byte aligned)
+ *   +8   row 0: i64 base, i64 size, i32 host, i32 kind
+ *   ...
+ *
+ * 24 bytes per row. `kind` is the host's: 0 backend scratch, 1 image, 2 RAM
+ * (stack/heap/rt/tls), 3 mmap. The lowering reads only base/size/host; kind
+ * exists so the host can find the window a syscall must allocate from. */
+enum WXlate {
+    WX_HDR = 8,
+    WX_ROW = 24,
+    WX_SIZE = 8,
+    WX_HOST = 16,
+    WX_MAX_ROWS = 16,
+};
+
+/* One row of the table, as module.c6 resolves it at lift time and as it is
+ * written into linear memory: the guest window [base, base + size), the
+ * linear-memory offset `host` it maps to, and the kind the host reads (0
+ * backend scratch, 1 image, 2 RAM, 3 mmap). */
+struct WWinRow {
+    u64 base;
+    u64 size;
+    u64 host;
+    u32 kind;
+};
+
+/* Write the table image (header + rows) into `out`, which must hold
+ * WX_HDR + n * WX_ROW bytes. The header carries the row count so the emitter
+ * and a host reading the module see one number. */
+void wl_win_image(u8 *out, u32 n, const WWinRow *rows)
+{
+    u8 *p = out;
+    u32 i = 0;
+    u32 k = 0;
+    while (k < WX_HDR) {
+        p[k] = 0;
+        k++;
+    }
+    p[0] = (u8)(n & 0xffu);
+    p[1] = (u8)((n >> 8) & 0xffu);
+    p[2] = (u8)((n >> 16) & 0xffu);
+    p[3] = (u8)((n >> 24) & 0xffu);
+    while (i < n) {
+        u8 *r = out + WX_HDR + (usize)i * (usize)WX_ROW;
+        u64 v[2] = {0, 0};
+        v[0] = rows[i].base;
+        v[1] = rows[i].size;
+        u32 f = 0;
+        while (f < 2) {
+            u32 b = 0;
+            while (b < 8) {
+                r[f * 8u + b] = (u8)((v[f] >> (b * 8u)) & 0xffull);
+                b++;
+            }
+            f++;
+        }
+        u32 host = (u32)rows[i].host;
+        r[WX_HOST + 0] = (u8)(host & 0xffu);
+        r[WX_HOST + 1] = (u8)((host >> 8) & 0xffu);
+        r[WX_HOST + 2] = (u8)((host >> 16) & 0xffu);
+        r[WX_HOST + 3] = (u8)((host >> 24) & 0xffu);
+        r[WX_HOST + 4] = (u8)(rows[i].kind & 0xffu);
+        r[WX_HOST + 5] = 0;
+        r[WX_HOST + 6] = 0;
+        r[WX_HOST + 7] = 0;
+        i++;
+    }
+}
 
 /* Push the guest effective address of a WKO_MEM operand as an i64.
  *
@@ -547,11 +667,72 @@ static void!error wl_guard_tmp(WModule *m, WLower *l, u8 width)
     return 0;
 }
 
+/* ---- the soft-MMU translation (--soft-mmu) -------------------------------
+ *
+ * Replaces the 1:1 range check above. The guest address in WL_TMP is turned
+ * into a linear-memory offset by the window table, in two steps:
+ *
+ *   inline fast path (one-entry cache, emitted at every access):
+ *       off  = addr - CUR_BASE
+ *       hit  = CUR_SIZE >= width && off <= CUR_SIZE - width   (unsigned)
+ *       hit ? CUR_HOST + off : __w_xlate(addr, width)
+ *
+ *   __w_xlate (the in-module helper module.c6 emits, called on a miss):
+ *       the row with the greatest base <= addr wins (the table is sorted by
+ *       base), then the *same* accept rule the IR path's @x64_win_find uses --
+ *       width > 0, width <= size, addr - base <= size - width, all unsigned --
+ *       so a hit is exactly "the whole access fits inside one window". A miss
+ *       calls env.__x64_bad_addr(addr, width) and never returns.
+ *
+ * The cache is only an optimisation: because the direct backend's table is
+ * built at lift time and never changes (no runtime loader on this path), a
+ * cached row can never contradict the table, and a cache miss always re-runs
+ * the full search. Width is a compile-time 1/2/4/8 here, so `width > 0` folds
+ * away; the dynamic-width form (syscall buffers) enters through __w_xlate. */
+static void!error wl_soft_xlate_tmp(WModule *m, WLower *l, u8 width)
+{
+    /* off = addr - CUR_BASE, parked in WL_TMP3: wl_store keeps the value it is
+     * about to store in WL_TMP2, so this slot must never be borrowed. */
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op_global_get(m, (u32)WG_CUR_BASE);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_set(m, (u32)WL_TMP3);
+    /* (CUR_SIZE >= width) & (off <= CUR_SIZE - width) */
+    try w_op_global_get(m, (u32)WG_CUR_SIZE);
+    try w_op_i64_const(m, (i64)width);
+    try w_op(m, WOP_I64_GE_U);
+    try w_op_local_get(m, (u32)WL_TMP3);
+    try w_op_global_get(m, (u32)WG_CUR_SIZE);
+    try w_op_i64_const(m, (i64)width);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_LE_U);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, (u8)WT_I64);
+    try w_op_local_get(m, (u32)WL_TMP3);
+    try w_op_global_get(m, (u32)WG_CUR_HOST);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_else(m);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op_i64_const(m, (i64)width);
+    try w_op_call(m, l->xlate_helper);
+    try w_op_end(m);
+    return w_op_local_set(m, (u32)WL_TMP);
+}
+
+/* The one entry point every access uses: the 1:1 range check in the default
+ * shape, the window translation in --soft-mmu. */
+static void!error wl_xlate_tmp(WModule *m, WLower *l, u8 width)
+{
+    if (!l->soft_mmu)
+        return wl_guard_tmp(m, l, width);
+    return wl_soft_xlate_tmp(m, l, width);
+}
+
 /* Range-check the address on top of the stack, leaving it in WL_TMP. */
 static void!error wl_guard(WModule *m, WLower *l, u8 width)
 {
     try w_op_local_set(m, (u32)WL_TMP);
-    return wl_guard_tmp(m, l, width);
+    return wl_xlate_tmp(m, l, width);
 }
 
 /* Load `size` bytes: the address is on the stack, the zero/sign-extended value
@@ -572,12 +753,156 @@ static void!error wl_load(WModule *m, WLower *l, u8 size, bool sign)
 static void!error wl_store(WModule *m, WLower *l, u8 size)
 {
     try w_op_local_set(m, (u32)WL_TMP2);
-    try wl_guard_tmp(m, l, size);
+    try wl_xlate_tmp(m, l, size);
     try w_op_local_get(m, (u32)WL_TMP);
     try w_op(m, WOP_I32_WRAP_I64);
     try w_op_local_get(m, (u32)WL_TMP2);
     try w_op_store(m, wl_store_opcode(size), wl_align(size), 0);
     return 0;
+}
+
+/* Load `size` bytes from the guest address already in WL_TMP.
+ *
+ * The read-modify-write forms (an ALU/inc/dec/neg with a memory destination)
+ * reach memory through here: the 1:1 shape has always trusted the range in
+ * that position (an out-of-range access is a wasm out-of-bounds trap, not the
+ * printed diagnostic), and that behaviour is unchanged. In --soft-mmu the
+ * translation is *not* optional there -- an untranslated guest address would
+ * read the wrong linear-memory bytes -- so the window lookup runs. */
+static void!error wl_mem_load_tmp(WModule *m, WLower *l, u8 size, bool sign)
+{
+    if (l->soft_mmu)
+        try wl_xlate_tmp(m, l, size);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op(m, WOP_I32_WRAP_I64);
+    return w_op_load(m, wl_load_opcode(size, sign), wl_align(size), 0);
+}
+
+/* Push the linear-memory address of row `index_local`'s field at `field`:
+ * table + WX_HDR + i * WX_ROW + field. */
+static void!error wl_row_ptr(WModule *m, WLower *l, u32 index_local, u32 field)
+{
+    try w_op_local_get(m, index_local);
+    try w_op_i64_const(m, (i64)WX_ROW);
+    try w_op(m, WOP_I64_MUL);
+    try w_op_i64_const(m, (i64)(l->win_table + (u64)WX_HDR + (u64)field));
+    try w_op(m, WOP_I64_ADD);
+    return w_op(m, WOP_I32_WRAP_I64);
+}
+
+/* The miss path of __w_xlate: the same env.__x64_bad_addr(addr, width) the IR
+ * path's @x64_addr calls, then a wasm unreachable. The diagnostic text and the
+ * exit status belong to the runtime, so they are the IR path's byte for byte. */
+static void!error wl_emit_xfail(WModule *m, WLower *l)
+{
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op_call(m, l->bad_addr_import);
+    return w_op_unreachable(m);
+}
+
+/* Emit the in-module window lookup __w_xlate(addr, width) -> offset.
+ *
+ * The algorithm is the IR path's @x64_win_find, step for step: the table is
+ * sorted by base, so the row with the greatest base <= addr is the only
+ * candidate; the accept rule is width > 0, width <= size and
+ * addr - base <= size - width, all unsigned, i.e. "the whole access fits in
+ * the window" with the subtraction wrapping on purpose. A miss is a diagnosed
+ * trap. On a hit the row is published to the inline cache (WG_CUR_*) and the
+ * caller's next access to the same window takes the fast path.
+ *
+ * The search is linear instead of the IR path's binary search: the table holds
+ * at most WX_MAX_ROWS rows, one code copy per module, and a linear scan keeps
+ * the helper small. The candidate rule is what keeps it equivalent -- not the
+ * scan order. */
+void!error wl_emit_xlate(WModule *m, WLower *l)
+{
+    if (!l->soft_mmu)
+        return 0;
+    if (l->win_count == 0 || l->win_count > (u32)WX_MAX_ROWS)
+        return err(SHAPE, "the soft-MMU window table has no usable geometry");
+    /* Locals 2..6: best, i, base, size, off. Params 0/1 are addr/width. */
+    WLocal locs[1] = {0};
+    locs[0].count = 5;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, l->xlate_helper, locs, 1);
+    /* best = -1; i = 0 */
+    try w_op_i64_const(m, -1);
+    try w_op_local_set(m, 2);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, 3);
+    try w_op_block(m, (u8)WT_VOID);
+    try w_op_loop(m, (u8)WT_VOID);
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, (i64)l->win_count);
+    try w_op(m, WOP_I64_GE_U);
+    try w_op_br_if(m, 1);
+    try wl_row_ptr(m, l, 3, 0);
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    try w_op_local_set(m, 4);
+    /* if (base <= addr) best = i  -- rows are sorted, so the last one wins. */
+    try w_op_local_get(m, 4);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_LE_U);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 3);
+    try w_op_local_set(m, 2);
+    try w_op_end(m);
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_local_set(m, 3);
+    try w_op_br(m, 0);
+    try w_op_end(m);
+    try w_op_end(m);
+    /* best == -1: every row starts above the address. */
+    try w_op_local_get(m, 2);
+    try w_op_i64_const(m, -1);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_emit_xfail(m, l);
+    try w_op_end(m);
+    /* base = table[best].base; size = table[best].size; off = addr - base */
+    try wl_row_ptr(m, l, 2, 0);
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    try w_op_local_set(m, 4);
+    try wl_row_ptr(m, l, 2, (u32)WX_SIZE);
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    try w_op_local_set(m, 5);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 4);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_set(m, 6);
+    /* (width > 0) & (width <= size) & (off <= size - width) */
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_GE_U);
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 5);
+    try w_op(m, WOP_I64_LE_U);
+    try w_op(m, WOP_I32_AND);
+    try w_op_local_get(m, 6);
+    try w_op_local_get(m, 5);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_LE_U);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 4);
+    try w_op_global_set(m, (u32)WG_CUR_BASE);
+    try w_op_local_get(m, 5);
+    try w_op_global_set(m, (u32)WG_CUR_SIZE);
+    try wl_row_ptr(m, l, 2, (u32)WX_HOST);
+    try w_op_load(m, WOP_I32_LOAD, 2, 0);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_global_set(m, (u32)WG_CUR_HOST);
+    try w_op_global_get(m, (u32)WG_CUR_HOST);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_return(m);
+    try w_op_end(m);
+    try wl_emit_xfail(m, l);
+    return w_end_body(m);
 }
 
 /* Emit an address into WL_TMP (a store already needs it there). */
@@ -893,9 +1218,7 @@ static void!error wl_alu(WModule *m, WLower *l, WInsn *ins, u32 op, u32 kind,
     if (mem) {
         try wl_set_rip(m, ins->addr);
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
-        try w_op_local_get(m, (u32)WL_TMP);
-        try w_op(m, WOP_I32_WRAP_I64);
-        try w_op_load(m, wl_load_opcode(size, 0), wl_align(size), 0);
+        try wl_mem_load_tmp(m, l, size, 0);
     } else {
         try wl_get_gpr(m, dst->reg);
     }
@@ -962,9 +1285,7 @@ static void!error wl_incdec(WModule *m, WLower *l, WInsn *ins, bool dec)
     if (mem) {
         try wl_set_rip(m, ins->addr);
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
-        try w_op_local_get(m, (u32)WL_TMP);
-        try w_op(m, WOP_I32_WRAP_I64);
-        try w_op_load(m, wl_load_opcode(size, 0), wl_align(size), 0);
+        try wl_mem_load_tmp(m, l, size, 0);
     } else {
         try wl_get_gpr(m, dst->reg);
     }
@@ -1006,9 +1327,7 @@ static void!error wl_neg(WModule *m, WLower *l, WInsn *ins)
     if (mem) {
         try wl_set_rip(m, ins->addr);
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
-        try w_op_local_get(m, (u32)WL_TMP);
-        try w_op(m, WOP_I32_WRAP_I64);
-        try w_op_load(m, wl_load_opcode(size, 0), wl_align(size), 0);
+        try wl_mem_load_tmp(m, l, size, 0);
     } else {
         try wl_get_gpr(m, dst->reg);
     }

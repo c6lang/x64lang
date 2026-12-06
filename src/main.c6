@@ -132,8 +132,12 @@ static void usage(void)
     printf("                   error, -o names the .wasm) or ir (the old LLVM-IR pipeline,\n");
     printf("                   -o names the .ll). X64LANG_BACKEND=<ir|direct> sets the\n");
     printf("                   default; there is no 'auto' and no silent fallback\n");
-    printf("  --soft-mmu       emit the opt-in software-MMU access path (requires a\n");
-    printf("                   runtime built with -DX64_SOFT_MMU=1)\n");
+    printf("  --soft-mmu       on --backend=ir: emit the opt-in software-MMU access\n");
+    printf("                   path (requires a runtime built with -DX64_SOFT_MMU=1);\n");
+    printf("                   on --backend=direct: translate every guest address\n");
+    printf("                   through the emitted window table instead of mapping\n");
+    printf("                   it 1:1 (D5), so a high stack, brk and mmap work in\n");
+    printf("                   one wasm32 memory\n");
     printf("  --rtld           emit the runtime-loader dispatch path: publish this\n");
     printf("                   module's dispatch table into the one shared, imported\n");
     printf("                   WebAssembly.Table and resolve a guest target it does not\n");
@@ -1253,6 +1257,57 @@ static int write_direct_path(const char *path, const u8 *p, u64 len)
     return 0;
 }
 
+/* --soft-mmu's process windows for the direct backend.
+ *
+ * The direct module has no runtime to materialise pages on demand, so every row
+ * it carries is backed by linear memory at lift time. The guest geometry is the
+ * IR path's (src/x64/lift.c6, X2d): the same stack base with one pad page, the
+ * same brk base, the *soft* mmap base, the reserved runtime window, and the
+ * static TLS row only for a TLS-bearing program. The sizes are where the two
+ * backends honestly differ: the IR path can name 128 MiB of brk and a 1 GiB
+ * mmap because its window is a reservation it maps on demand, while a static
+ * wasm32 memory has to back every byte it accepts, so the direct module backs
+ * the plain window sizes (HEAP_SIZE / MMAP_SIZE) and an access past them is a
+ * diagnosed bad address -- it fails closed, deterministically, and never
+ * silently hands out memory it does not have.
+ *
+ * The image row is not here: only x64.wasm.module holds the ELF, so it adds
+ * that row (and the backend's own low scratch row) itself. */
+static void direct_soft_windows(WSoft *soft, Linker *lk)
+{
+    u32 n = 0;
+    soft->on = 1;
+    soft->stack_base = x64.machine.stack_base();
+    soft->rows[n].base = x64.machine.stack_base();
+    soft->rows[n].size = (u64)STACK_SIZE + 4096ull;
+    soft->rows[n].host = 0;
+    soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
+    n++;
+    soft->rows[n].base = (u64)HEAP_BASE;
+    soft->rows[n].size = (u64)HEAP_SIZE;
+    soft->rows[n].host = 0;
+    soft->rows[n].kind = (u32)W_WIN_KIND_BRK;
+    n++;
+    soft->rows[n].base = x64.machine.soft_mmu_mmap_base();
+    soft->rows[n].size = (u64)MMAP_SIZE;
+    soft->rows[n].host = 0;
+    soft->rows[n].kind = (u32)W_WIN_KIND_MMAP;
+    n++;
+    soft->rows[n].base = (u64)RT_BASE;
+    soft->rows[n].size = (u64)RT_SIZE;
+    soft->rows[n].host = 0;
+    soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
+    n++;
+    if (lk != 0 && lk->tls_any) {
+        soft->rows[n].base = (u64)TLS_BASE;
+        soft->rows[n].size = (u64)TLS_SIZE;
+        soft->rows[n].host = 0;
+        soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
+        n++;
+    }
+    soft->nrows = n;
+}
+
 /* --backend=direct: ELF -> wasm32, with no LLVM IR and no clang in the path.
  *
  * The direct backend has its own artifact (a .wasm, not a .ll) and works from the
@@ -1279,12 +1334,8 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * flag and emitting something a loader cannot register. */
     if (c->program_module)
         return cli_error("--program-module is an IR-path link mode; the direct backend emits a self-contained module");
-    if (c->soft_mmu)
-        return cli_error("--soft-mmu only exists on the IR path; the direct backend maps guest addresses 1:1 (D5)");
     if (c->cache_dir != 0 || c->no_cache)
         return cli_error("the lift cache stores LLVM IR, not wasm");
-    if (c->lift_all)
-        return cli_error("--lift-all lifts unreachable functions; the direct backend emits the reachable set (D3)");
     Plan plan = {0};
     lift_plan(lk, c->input, 0, &plan) catch ex {
         return fail_input(c->input, "cannot plan the program", ex.msg);
@@ -1308,6 +1359,12 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     }
     WDirectStats st = {0};
     WBytes wasm = {0};
+    /* --soft-mmu: the window table, resolved here because this is the only
+     * place that holds both the linker's TLS decision and the guest geometry. */
+    WSoft soft = {0};
+    soft.lift_all = c->lift_all ? 1 : 0;
+    if (c->soft_mmu)
+        direct_soft_windows(&soft, lk);
     if (c->survey) {
         /* Survey: every function, refusals counted instead of fatal, no
          * artifact. The module is built and thrown away, so the numbers come
@@ -1315,11 +1372,12 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         WImage img = {0};
         img.e = e;
         wm_build_program(&img, fns, plan.nfunc, plan.nblocks,
-                         plan.entry, 1, &st, &wasm) catch ex {
+                         plan.entry, soft, 1, &st, &wasm) catch ex {
             return fail_input(c->input, "cannot survey the program", ex.msg);
         };
     } else {
-        wm_build(e, fns, plan.nfunc, plan.nblocks, plan.entry, &st, &wasm) catch ex {
+        wm_build(e, fns, plan.nfunc, plan.nblocks, plan.entry, soft, &st,
+                 &wasm) catch ex {
             /* An instruction the direct backend cannot encode is the expected
              * failure mode of the default path, and it has its own one-line
              * format: "<input>: <addr> [<bytes>] <insn> unsupported by the
@@ -1402,6 +1460,14 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
          * is the set of opcodes the backend can encode, not a list beside it. */
         fprintf(stderr, "x64lang: stats coverage=%u opcodes\n",
                 (unsigned)st.coverage);
+        /* The soft-MMU shape gets its own line: the frozen line above is the
+         * default shape's contract and must not grow or reorder a field. */
+        if (st.soft_mmu)
+            fprintf(stderr,
+                    "x64lang: stats soft_mmu=1 windows=%u mem_pages=%u "
+                    "mem_bytes=%llu\n", (unsigned)st.windows,
+                    (unsigned)st.mem_pages,
+                    (unsigned long long)st.mem_pages * 65536ull);
     }
     return 0;
 }
