@@ -20,6 +20,20 @@ enum LiftConst {
      * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
      * keeps a hostile section header from making one pass unbounded. */
     LF_MAX_DATA_SCAN = 16 * 1024 * 1024,
+    /* Relative-32 jump tables (lf_seed_rel32_tables). A PIE/DSO switch table
+     * stores one signed 32-bit offset per case instead of an absolute address,
+     * so nothing relocates it and no 8-byte word names a case label: the base
+     * exists only as a RIP-relative LEA in code. LF_MAX_REL32_BASES bounds the
+     * candidate bases collected from code (a static glibc image has ~49k
+     * data-pointing LEAs), LF_MAX_REL32_TABLE the entries read from one table,
+     * and LF_MAX_REL32_ENTRIES the seeds one module may add. A table ends at
+     * the next base found in the same section, because compilers emit the
+     * tables back to back (glibc's __strncmp_sse2/__strncmp_sse42 share one
+     * delta block); reading past that would reinterpret the next table's
+     * offsets against this base and invent targets. */
+    LF_MAX_REL32_BASES = 262144,
+    LF_MAX_REL32_TABLE = 4096,
+    LF_MAX_REL32_ENTRIES = 65536,
     /* Hard bound on one synthesised function. Such a function has no st_size,
      * so lf_synth_bounds walks its bytes from the seed to the first
      * architectural terminator (the same walk the zero-sized symbol rule uses,
@@ -180,6 +194,17 @@ struct PltAlias {
     u32 mod;
     u64 stub;                       /* guest address of the PLT stub */
     u64 slot;                       /* guest address of its IRELATIVE GOT slot */
+};
+
+/* The candidate relative-32 jump-table bases found in a module's code, held
+ * ascending and de-duplicated. lf_collect_rel32_bases fills it from the
+ * RIP-relative LEAs the byte scan finds; lf_seed_rel32_tables consumes it. It
+ * is a discovery-time scratch list, not part of Prog: nothing downstream of
+ * discovery reads it, so lift_program drops it with the pass. */
+struct LfBases {
+    u64 *v;                         /* ascending, unique guest addresses */
+    u32 n;
+    u32 cap;
 };
 
 /* One function skipped because its code uses an instruction the decoder

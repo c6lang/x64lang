@@ -266,6 +266,20 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_DUP2          33
 #define X64_NR_NANOSLEEP     35
 #define X64_NR_GETPID        39
+/* Single-user identity block.  The lifted uClibc/glibc wrappers of
+ * getuid()/geteuid()/getgid()/getegid()/getppid()/getgroups()/
+ * getresuid()/getresgid() used to fall into the default -ENOSYS arm below:
+ * the call never crossed the linux.syscall import, so the guest saw -38 as
+ * an unsigned uid (busybox `id -u` printed 4294967258).  Forward them to
+ * the canonical entry, which owns the answer (uid/gid 0). */
+#define X64_NR_GETUID       102
+#define X64_NR_GETGID       104
+#define X64_NR_GETEUID      107
+#define X64_NR_GETEGID      108
+#define X64_NR_GETPPID      110
+#define X64_NR_GETGROUPS    115
+#define X64_NR_GETRESUID    118
+#define X64_NR_GETRESGID    120
 #define X64_NR_CLONE         56
 #define X64_NR_FORK          57
 #define X64_NR_VFORK         58
@@ -4153,6 +4167,55 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
 #endif /* X64_ENABLE_FORK */
 #endif
 #ifdef X64_LINUX_ABI
+    /* Identity: the canonical entry owns the answer (this guest is the
+     * container's default user, uid/gid 0), so no number here fabricates a
+     * value.  getpid already has its own case above. */
+    case X64_NR_GETUID:
+    case X64_NR_GETGID:
+    case X64_NR_GETEUID:
+    case X64_NR_GETEGID:
+    case X64_NR_GETPPID:
+        return __x64_linux_syscall(nr, 0, 0, 0, 0, 0, 0);
+    case X64_NR_GETGROUPS: { /* getgroups(size, list) */
+        i64 off = 0;
+        if (a1 > 0) {
+            if (a1 > 65536ll)
+                return X64_EINVAL;
+            x64_check_range(a2, a1 * 4);
+            if (a2 == 0 || !x64_out_ok((u64)a2, (u64)(a1 * 4)))
+                return X64_EFAULT;
+            off = linux_offset(x64_out_ptr(a2, a1 * 4));
+        }
+        return __x64_linux_syscall(nr, a1, off, 0, 0, 0, 0);
+    }
+    case X64_NR_GETRESUID:
+    case X64_NR_GETRESGID: { /* three u32 out pointers, NULL allowed */
+        i64 p0 = a1;
+        i64 p1 = a2;
+        i64 p2 = a3;
+        i64 o0 = 0;
+        i64 o1 = 0;
+        i64 o2 = 0;
+        if (p0 != 0) {
+            x64_check_range(p0, 4);
+            if (!x64_out_ok((u64)p0, 4))
+                return X64_EFAULT;
+            o0 = linux_offset(x64_out_ptr(p0, 4));
+        }
+        if (p1 != 0) {
+            x64_check_range(p1, 4);
+            if (!x64_out_ok((u64)p1, 4))
+                return X64_EFAULT;
+            o1 = linux_offset(x64_out_ptr(p1, 4));
+        }
+        if (p2 != 0) {
+            x64_check_range(p2, 4);
+            if (!x64_out_ok((u64)p2, 4))
+                return X64_EFAULT;
+            o2 = linux_offset(x64_out_ptr(p2, 4));
+        }
+        return __x64_linux_syscall(nr, o0, o1, o2, 0, 0, 0);
+    }
     /* X4d: the BusyBox `uya-agent` builtin issues a host-private syscall;
      * route it through the single linux.syscall import so the host can run
      * the prebuilt agent module. */

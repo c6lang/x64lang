@@ -342,6 +342,15 @@ build_fixture callseed.c callseed
 # (a long straight line of arithmetic), so the seed must stop at its cap with a
 # clear error instead of decoding into the next function. See section 8q.
 build_fixture callseed_cap.c callseed_cap
+# jumptable / jumptable_bad: a relative-32 jump table, the PIE/DSO switch
+# shape uya-agent's __strncmp_sse2 dispatches through at 0x88325a (table at
+# 0xa12480): `lea table(%rip),%r10; movslq (%r10,%rdi,4),%rax; add %r10,%rax;
+# jmp *%rax` with signed 32-bit offsets from the table base. No absolute word
+# in .rodata and no branch names a case, so only the relative-32 scan can put
+# the labels in the dispatcher. jumptable_bad's entries point two bytes into an
+# instruction and must stay a reason-4 trap. See section 8r.
+build_fixture jumptable.c jumptable
+build_fixture jumptable_bad.c jumptable_bad
 if command -v objcopy >/dev/null; then
     lock cp "$FIXTURES/callseed" "$FIXTURES/callseed_stripped"
     if lock objcopy --strip-symbol=callseed_inner "$FIXTURES/callseed_stripped"; then
@@ -3746,6 +3755,166 @@ lifted=$callseed_lifted_rc"
     else
         bad "the callseed_cap_stripped fixture is missing"
     fi
+fi
+
+# --- 8r. jumptable: relative-32 table entries become dispatcher cases ------
+# A PIE/DSO switch table holds signed 32-bit offsets from the table base, so no
+# 8-byte word in .rodata names a case and no branch reaches one: uya-agent's
+# __strncmp_sse2 at 0x88325a dispatches through 0xa12480 this way and trapped
+# reason 4 at 0x8837c0. lf_seed_rel32_tables scans the LEA bases, follows the
+# entries into the executable segment and promotes them as block labels.
+say "jumptable: a relative-32 jump table seeds its case labels"
+if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable" -o "$BUILD/jumptable.ll" \
+        --stats >"$BUILD/jumptable.out" 2>"$BUILD/jumptable.err"; then
+    ok "lifted the relative-32 table: \
+$(grep -o 'functions=[0-9]* instructions=[0-9]* dispatcher=[0-9]*' \
+    "$BUILD/jumptable.err" | head -1)"
+else
+    bad "x64lang refused a relative-32 jump table: $(head -1 "$BUILD/jumptable.err")"
+fi
+jt_low=$(readelf -sW "$FIXTURES/jumptable" \
+    | awk '$4=="NOTYPE" && $8=="jt_low" {print $2; exit}')
+jt_high=$(readelf -sW "$FIXTURES/jumptable" \
+    | awk '$4=="NOTYPE" && $8=="jt_high" {print $2; exit}')
+jt_switch=$(readelf -sW "$FIXTURES/jumptable" \
+    | awk '$4=="FUNC" && $8=="jt_switch" {print $2; exit}')
+jt_tail=$(readelf -sW "$FIXTURES/jumptable" \
+    | awk '$4=="FUNC" && $8=="jt_tail" {print $2; exit}')
+if [ -n "$jt_low" ] && [ -n "$jt_high" ] \
+        && dispatch_has "$BUILD/jumptable.ll" "$((16#$jt_low))" \
+        && dispatch_has "$BUILD/jumptable.ll" "$((16#$jt_high))"; then
+    ok "the dispatcher includes both table targets 0x$jt_low and 0x$jt_high"
+else
+    bad "the dispatcher is missing a relative-32 table target"
+fi
+if ! grep -q "_sub_" "$BUILD/jumptable.ll"; then
+    ok "a table target inside a sized function was not seeded as a new function"
+else
+    bad "a mid-function table target became a separate lifted function"
+fi
+jt_switch_case=0
+if [ -n "$jt_switch" ] && [ -n "$jt_low" ] \
+        && awk -v f="define internal void @x64_${jt_switch}_jt_switch(ptr %st) {" \
+               -v c="i64 $((16#$jt_low)), label %L$((16#$jt_low))" \
+            'index($0,f)==1 {inf=1} inf&&index($0,c) {found=1} inf&&/^}/ {exit}
+             END{exit found?0:1}' "$BUILD/jumptable.ll"; then
+    jt_switch_case=1
+fi
+jt_tail_case=0
+if [ -n "$jt_tail" ] && [ -n "$jt_high" ] \
+        && awk -v f="define internal void @x64_${jt_tail}_jt_tail(ptr %st) {" \
+               -v c="i64 $((16#$jt_high)), label %L$((16#$jt_high))" \
+            'index($0,f)==1 {inf=1} inf&&index($0,c) {found=1} inf&&/^}/ {exit}
+             END{exit found?0:1}' "$BUILD/jumptable.ll"; then
+    jt_tail_case=1
+fi
+if [ "$jt_switch_case" -eq 1 ] && [ "$jt_tail_case" -eq 1 ]; then
+    ok "each containing function switches on %st.rip to its own table label"
+else
+    bad "a containing function has no resume case for its relative-32 label"
+fi
+if [ -f "$BUILD/jumptable.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/jumptable.ll" \
+            2>"$BUILD/jumptable.verify"; then
+        ok "LLVM verifier accepts jumptable.ll"
+    else
+        cat "$BUILD/jumptable.verify"
+        bad "jumptable.ll does not verify"
+    fi
+fi
+jt_native_rc=0
+"$FIXTURES/jumptable" || jt_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/jumptable.ll" \
+        "$BUILD/jumptable.native" >"$BUILD/jumptable-link.log" 2>&1; then
+    jt_lifted_rc=0
+    lock "$BUILD/jumptable.native" || jt_lifted_rc=$?
+    if [ "$jt_native_rc" -eq "$jt_lifted_rc" ] && [ "$jt_lifted_rc" -eq 95 ]; then
+        ok "the table transfers ran: native and lifted both exit 95"
+    else
+        bad "jumptable exit codes differ or are not 95: \
+native=$jt_native_rc lifted=$jt_lifted_rc"
+    fi
+else
+    cat "$BUILD/jumptable-link.log"
+    bad "build-wasm.sh --native failed on jumptable"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/jumptable.ll" "$BUILD/jumptable.wasm" \
+        >"$BUILD/jumptable-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/jumptable.wasm" \
+            --expect-exit 95 --expect-out "$EXPECTED/empty.out" \
+            --save-out "$BUILD/jumptable.wasm.out" \
+            >"$BUILD/jumptable.host.log" 2>&1; then
+        ok "wasm32 ran the table targets and exited 95"
+    else
+        cat "$BUILD/jumptable.host.log"
+        bad "wasm32 jumptable did not exit 95"
+    fi
+else
+    cat "$BUILD/jumptable-wasm.log"
+    bad "build-wasm.sh could not build jumptable.wasm"
+fi
+
+# --- 8r1. jumptable_bad: an entry into an instruction is never a block -----
+say "jumptable_bad: a table entry into an instruction is still a reason-4 trap"
+if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable_bad" \
+        -o "$BUILD/jumptable_bad.ll" --stats >"$BUILD/jumptable_bad.out" \
+        2>"$BUILD/jumptable_bad.err"; then
+    ok "lifted the relative-32 table without guessing a run-time target"
+else
+    bad "x64lang refused a valid relative-32 table: \
+$(head -1 "$BUILD/jumptable_bad.err")"
+fi
+jt_bad_label=$(readelf -sW "$FIXTURES/jumptable_bad" \
+    | awk '$4=="NOTYPE" && $8=="jt_bad_label" {print $2; exit}')
+jt_bad_hex=""
+[ -n "$jt_bad_label" ] && jt_bad_hex=$(printf '%016x' "$((16#$jt_bad_label + 2))")
+if [ -n "$jt_bad_hex" ] \
+        && ! grep -q "i64 $((16#$jt_bad_hex)), label %" "$BUILD/jumptable_bad.ll" \
+        && ! grep -q "L$((16#$jt_bad_hex))" "$BUILD/jumptable_bad.ll"; then
+    ok "no block case or label was invented for mid-instruction 0x$jt_bad_hex"
+else
+    bad "a mid-instruction table entry 0x${jt_bad_hex:-?} became a block leader"
+fi
+if [ -f "$BUILD/jumptable_bad.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/jumptable_bad.ll" \
+            2>"$BUILD/jumptable_bad.verify"; then
+        ok "LLVM verifier accepts jumptable_bad.ll"
+    else
+        cat "$BUILD/jumptable_bad.verify"
+        bad "jumptable_bad.ll does not verify"
+    fi
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/jumptable_bad.ll" \
+        "$BUILD/jumptable_bad.native" >"$BUILD/jumptable_bad-link.log" 2>&1; then
+    jt_bad_lifted_rc=0
+    lock "$BUILD/jumptable_bad.native" 2>"$BUILD/jumptable_bad.run.err" \
+        || jt_bad_lifted_rc=$?
+    if [ "$jt_bad_lifted_rc" -eq 132 ] && [ -n "$jt_bad_hex" ] \
+            && grep -q "guest trap at 0x$jt_bad_hex reason 4" \
+                    "$BUILD/jumptable_bad.run.err"; then
+        ok "the lifted run reported the exact unknown target 0x$jt_bad_hex (reason 4)"
+    else
+        bad "jumptable_bad did not report reason 4 at 0x${jt_bad_hex:-?}: \
+lifted=$jt_bad_lifted_rc $(head -1 "$BUILD/jumptable_bad.run.err")"
+    fi
+else
+    cat "$BUILD/jumptable_bad-link.log"
+    bad "build-wasm.sh --native failed on jumptable_bad"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/jumptable_bad.ll" \
+        "$BUILD/jumptable_bad.wasm" >"$BUILD/jumptable_bad-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/jumptable_bad.wasm" \
+            --expect-exit 132 \
+            --expect-err-regex "guest trap at 0x$jt_bad_hex reason 4" \
+            >"$BUILD/jumptable_bad.host.log" 2>&1; then
+        ok "wasm32 reported the same reason-4 trap at 0x$jt_bad_hex"
+    else
+        cat "$BUILD/jumptable_bad.host.log"
+        bad "wasm32 jumptable_bad did not report reason 4"
+    fi
+else
+    cat "$BUILD/jumptable_bad-wasm.log"
+    bad "build-wasm.sh could not build jumptable_bad.wasm"
 fi
 
 # --- 9. unsupported input is refused, with an address ---------------------
