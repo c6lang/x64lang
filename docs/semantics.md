@@ -1621,6 +1621,28 @@ M0 之前那轮可行性研究留下一课（原文未随仓库迁入，结论�
 用 `opt -passes=verify` 检查 IR 形状；`tests/run.sh` 里的 volatile 断言就是这条
 规则的回归测试。
 
+### 9.1 默认后端：直出 wasm（`--backend=direct`）
+
+`x64lang` 默认不再产出 LLVM IR，而是直接 x86-64 → wasm32 编码
+（`src/x64/wasm/`），`-o` 写的是 `.wasm`。`--stats` 打 `backend=direct`、
+`direct_functions=`、`direct_insns=`、`unsupported_insns=`（成功时恒为 0），
+另有 `coverage=<n> opcodes` 一行：覆盖表就是 `x64.wasm.lower` 的分派表本身，
+不手写名单，所以新增/删除一条分派就会改这个数。
+
+覆盖表外的指令是硬错误（没有 auto，没有静默回退到 IR 管线）：退出码非 0，
+stderr 恰好一行
+
+```
+<input>: <addr> [<opcode bytes>] <insn> unsupported by the direct backend
+```
+
+且不写输出文件（模块完整后才 rename 到位）。旧管线保留为显式的
+`--backend=ir`，产物逐字节不变；`X64LANG_BACKEND` 只接受 `ir` / `direct`，
+`auto` 是用例错误（退出 2）。只对 IR 管线有意义的开关（`--lib`、`--lift-all`、
+`--dump-ir`、`--module`、`--program-module`、`--rtld`、`--table-base`、
+`--soft-mmu`、提升缓存）必须显式配 `--backend=ir`，直出后端按名字拒绝它们，
+不会静默忽略。
+
 ## 10. 64 位客址 → 32 位宿主（wasm32）
 
 - 客址始终是 `i64` 上的算术；`x64_addr` 用 `sub` + `icmp ult i64` 判断窗口，

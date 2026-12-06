@@ -198,6 +198,11 @@ build_fixture fsgs.c fsgs
 # built like every other fixture (no special flags): the prefix bytes are in
 # inline asm, so what gcc does around them does not matter.
 build_fixture segpfx.c segpfx
+# sseref: one reachable SSE instruction (xorps) the direct backend has no
+# lowering for. The default path must refuse it with address, opcode bytes and
+# mnemonic, so this fixture is the default-mode error path's own input
+# (README.md, "Default backend: direct wasm32").
+build_fixture sseref.c sseref
 # callstack: the guest call/ret stack ABI in hand-written call sites. Built
 # like every other fixture; the probes are inline asm, so gcc's own prologues
 # cannot paper over a missing push or pop.
@@ -493,7 +498,7 @@ say "dispatcher: @__x64_call is a sorted table plus a binary search, never a swi
 # is pinned by the nullcall, ifunc, midind, callstack and lift-all legs, which
 # compare the lifted run against the native one; the frozen reason-4 miss is
 # pinned by nullcall_live, badcall and midind_bad.
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/dispatch.ll" --stats \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" -o "$BUILD/dispatch.ll" --stats \
         >"$BUILD/dispatch.out" 2>"$BUILD/dispatch.err"; then
     ok "lifted hello for the dispatcher shape check"
 else
@@ -545,12 +550,12 @@ if lock ./"$BUILD/x64lang" --version | grep -q '^x64lang 0\.4\.0-m3$'; then
 else
     bad "--version is wrong"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-symbols | grep -q ' _start$'; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" --dump-symbols | grep -q ' _start$'; then
     ok "--dump-symbols lists _start"
 else
     bad "--dump-symbols does not list _start"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-ir >"$BUILD/dump-ir.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" --dump-ir >"$BUILD/dump-ir.ll" \
         2>"$BUILD/dump-ir.err"; then
     if grep -q 'define i64 @_start' "$BUILD/dump-ir.ll"; then
         ok "--dump-ir prints the lifted module to stdout and exits 0"
@@ -560,7 +565,7 @@ if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-ir >"$BUILD/dump-ir.ll" \
 else
     bad "--dump-ir failed on hello: $(cat "$BUILD/dump-ir.err")"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/hello.ll" --stats \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" -o "$BUILD/hello.ll" --stats \
         2>"$BUILD/stats.log"; then
     stats_pat='^x64lang: stats functions=[0-9]+ instructions=[0-9]+ syscalls=2 traps=0'
     stats_pat="$stats_pat( modules=[0-9]+ relocs=[0-9]+ exports=[0-9]+ dispatcher=[0-9]+)?$"
@@ -572,14 +577,14 @@ if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/hello.ll" --stats \
 else
     bad "--stats failed on hello: $(cat "$BUILD/stats.log")"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --dump-ir -o "$BUILD/dump-both.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" --dump-ir -o "$BUILD/dump-both.ll" \
         >"$BUILD/dump-stdout.ll" 2>/dev/null \
         && cmp -s "$BUILD/dump-stdout.ll" "$BUILD/dump-both.ll"; then
     ok "--dump-ir and -o emitted the same module"
 else
     bad "--dump-ir and -o disagree or the command failed"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" >/dev/null 2>&1; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" >/dev/null 2>&1; then
     bad "an input without -o or --dump-ir must be a usage error"
 else
     ok "an input without -o or --dump-ir is a usage error"
@@ -598,7 +603,7 @@ fi
 
 # --- 3. hello: lift, link with the real runtime, run ----------------------
 say "hello: lift -> the real runtime on native -> compare stdout"
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$BUILD/hello.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/hello" -o "$BUILD/hello.ll"; then
     ok "lifted hello"
 else
     bad "x64lang failed on hello"
@@ -633,7 +638,7 @@ fi
 
 # --- 4. sumloop: a call, a loop, flags, and an exit code -------------------
 say "sumloop: lift -> native reference -> compare exit codes"
-if lock ./"$BUILD/x64lang" "$FIXTURES/sumloop" -o "$BUILD/sumloop.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/sumloop" -o "$BUILD/sumloop.ll"; then
     ok "lifted sumloop"
 else
     bad "x64lang failed on sumloop"
@@ -672,7 +677,7 @@ fi
 
 # --- 4b. aluops: wide operands and flags ----------------------------------
 say "aluops: 8/32/64-bit ALU, flags and cdqe, compared with native"
-if lock ./"$BUILD/x64lang" "$FIXTURES/aluops" -o "$BUILD/aluops.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/aluops" -o "$BUILD/aluops.ll"; then
     ok "lifted aluops"
 else
     bad "x64lang failed on aluops"
@@ -719,7 +724,7 @@ fi
 # the contract: a wrong width, a dropped upper-48 merge or a flag taken from
 # the wrong bit shows up as a byte difference, not as an expected string.
 say "wide16: 0x66 16-bit operands, compared with native"
-if lock ./"$BUILD/x64lang" "$FIXTURES/wide16" -o "$BUILD/wide16.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/wide16" -o "$BUILD/wide16.ll"; then
     ok "lifted wide16"
 else
     bad "x64lang failed on wide16"
@@ -778,7 +783,7 @@ fi
 # hand-written expectation; the native run also folds "no form changed a flag"
 # into its own record (flagdiff:00).
 say "cdqo: 0x98/0x99 sign extensions, compared with native"
-if lock ./"$BUILD/x64lang" "$FIXTURES/cdqo" -o "$BUILD/cdqo.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/cdqo" -o "$BUILD/cdqo.ll"; then
     ok "lifted cdqo"
 else
     bad "x64lang failed on cdqo"
@@ -836,7 +841,7 @@ fi
 # mmap-then-set pattern -- and prints one line per check, so the lifted run is
 # compared byte for byte with the same ELF executed natively.
 say "fsgs: FS/GS segment bases, arch_prctl and the 0x64/0x65 overrides"
-if lock ./"$BUILD/x64lang" "$FIXTURES/fsgs" -o "$BUILD/fsgs.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/fsgs" -o "$BUILD/fsgs.ll"; then
     ok "lifted fsgs"
 else
     bad "x64lang failed on fsgs"
@@ -906,7 +911,7 @@ fi
 # native and lifted runs are compared byte for byte and the `want` column
 # states the architecture's answer independently of either run.
 say "segpfx: CS/DS/ES/SS consumed with no base, FS/GS bases and combinations"
-if lock ./"$BUILD/x64lang" "$FIXTURES/segpfx" -o "$BUILD/segpfx.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/segpfx" -o "$BUILD/segpfx.ll"; then
     ok "lifted segpfx"
 else
     bad "x64lang failed on segpfx"
@@ -976,7 +981,7 @@ fi
 # returns with `ret imm16`, and an indirect jump into the middle of a function
 # that must not be treated as a fresh symbol entry.
 say "callstack: direct, nested, indirect, tail, ret-imm16 and mid-entry frames"
-if lock ./"$BUILD/x64lang" "$FIXTURES/callstack" -o "$BUILD/callstack.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/callstack" -o "$BUILD/callstack.ll"; then
     ok "lifted callstack"
 else
     bad "x64lang failed on callstack"
@@ -1091,7 +1096,7 @@ done
 
 # --- 6. multi: mutual calls and three non-exit syscalls -------------------
 say "multi: statistics of the multi-function lift"
-if lock ./"$BUILD/x64lang" "$FIXTURES/multi" -o "$BUILD/multi.ll" --stats \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/multi" -o "$BUILD/multi.ll" --stats \
         2>"$BUILD/multi.stats.log"; then
     ok "lifted multi"
 else
@@ -1167,7 +1172,7 @@ if [ -n "$sym_line" ] && [ "${sym_size:-0}" -gt 0 ] && [ "${sym_ndx:-}" = "$text
 else
     bad "dead_sse is not a sized STT_FUNC in .text: ${sym_line:-<missing>}"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/reachable" -o "$BUILD/reachable.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/reachable" -o "$BUILD/reachable.ll"; then
     ok "lifted reachable despite the dead SSE function"
 else
     bad "x64lang failed on reachable"
@@ -1237,7 +1242,7 @@ fi
 
 # --- 8. badaddr: outside every window traps identically on both engines ---
 say "badaddr: a store outside every window must trap with address and width"
-if lock ./"$BUILD/x64lang" "$FIXTURES/badaddr" -o "$BUILD/badaddr.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/badaddr" -o "$BUILD/badaddr.ll"; then
     ok "lifted badaddr"
 else
     bad "x64lang failed on badaddr"
@@ -1307,7 +1312,7 @@ fi
 # dispatcher's reason-4 trap must fire (exit 132) -- never a lift-time error,
 # and never a silent nop. See docs/semantics.md §12.3/§12.4.
 say "nullcall: a reloc-free call 0 is the reason-4 trap, dead or live"
-if lock ./"$BUILD/x64lang" "$FIXTURES/nullcall_dead" -o "$BUILD/nullcall_dead.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/nullcall_dead" -o "$BUILD/nullcall_dead.ll"; then
     ok "lifted nullcall_dead (a dead null call is not a lift error)"
 else
     bad "x64lang failed on nullcall_dead"
@@ -1380,7 +1385,7 @@ if [ -f "$BUILD/nullcall_dead.wasm" ] && [ -f "$BUILD/nullcall_dead.gcc.out" ]; 
         bad "the wasm32 nullcall_dead leg failed"
     fi
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/nullcall_live" -o "$BUILD/nullcall_live.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/nullcall_live" -o "$BUILD/nullcall_live.ll"; then
     ok "lifted nullcall_live"
 else
     bad "x64lang failed on nullcall_live"
@@ -1441,7 +1446,7 @@ fi
 # differ by one, so a slot that kept the .plt stub or the resolver's own
 # address prints the wrong byte instead of passing by accident.
 say "ifunc: R_X86_64_IRELATIVE resolved by the guest resolver"
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc2" -o "$BUILD/ifunc2.ll" --lift-all; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc2" -o "$BUILD/ifunc2.ll" --lift-all; then
     ok "lifted ifunc2 (mode 2, --lift-all)"
 else
     bad "x64lang failed on ifunc2"
@@ -1470,7 +1475,7 @@ if command -v opt >/dev/null; then
         bad "ifunc2.ll does not verify"
     fi
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc" -o "$BUILD/ifunc.ll" --lift-all; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc" -o "$BUILD/ifunc.ll" --lift-all; then
     ok "lifted ifunc (mode 1, --lift-all)"
 else
     bad "x64lang failed on ifunc"
@@ -1479,7 +1484,7 @@ fi
 # to "load the GOT slot + dispatch the value + ret void", never to a direct
 # call of the resolver or of an implementation; the native oracle comparison
 # below then proves the slot really was resolved before the jump ran.
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_tail" -o "$BUILD/ifunc_tail.ll" --lift-all; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc_tail" -o "$BUILD/ifunc_tail.ll" --lift-all; then
     ok "lifted ifunc_tail (mode 1, tail jmp through the IFUNC slot, --lift-all)"
 else
     bad "x64lang failed on ifunc_tail"
@@ -1541,7 +1546,7 @@ done
 impl_one=$(nm "$FIXTURES/ifunc2" | awk '$3=="impl_one"{print $1}')
 impl_two=$(nm "$FIXTURES/ifunc2" | awk '$3=="impl_two"{print $1}')
 impl_two_dec=$((16#${impl_two:-0}))
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc2" -o "$BUILD/ifunc2_noreach.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc2" -o "$BUILD/ifunc2_noreach.ll" \
         --stats >"$BUILD/ifunc2_noreach.lift.out" \
         2>"$BUILD/ifunc2_noreach.lift.err"; then
     ok "lifted ifunc2 without --lift-all"
@@ -1595,7 +1600,7 @@ if [ -n "$ifunc_ptr_plt" ]; then
 else
     bad "cannot read the .plt address from the ifunc_ptr fixture"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_ptr" -o "$BUILD/ifunc_ptr.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc_ptr" -o "$BUILD/ifunc_ptr.ll" \
         --stats >"$BUILD/ifunc_ptr.lift.out" 2>"$BUILD/ifunc_ptr.lift.err"; then
     ok "lifted ifunc_ptr: \
 $(grep -o 'dispatcher=[0-9]*' "$BUILD/ifunc_ptr.lift.err" | head -1)"
@@ -1676,7 +1681,7 @@ if [ -n "${ptr_skip_avx:-}" ] && [ -n "${ptr_skip_plt:-}" ]; then
 else
     bad "cannot read impl_avx or the .plt address from ifunc_ptr_skip"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_ptr_skip" -o "$BUILD/ifunc_ptr_skip.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc_ptr_skip" -o "$BUILD/ifunc_ptr_skip.ll" \
         --stats >"$BUILD/ifunc_ptr_skip.lift.out" \
         2>"$BUILD/ifunc_ptr_skip.lift.err"; then
     ok "lifted ifunc_ptr_skip: \
@@ -1742,7 +1747,7 @@ if [ -n "${skip_avx:-}" ]; then
 else
     bad "cannot read impl_avx from the ifunc_skip fixture"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_skip" -o "$BUILD/ifunc_skip.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/ifunc_skip" -o "$BUILD/ifunc_skip.ll" \
         --stats >"$BUILD/ifunc_skip.lift.out" \
         2>"$BUILD/ifunc_skip.lift.err"; then
     ok "lifted ifunc_skip without --lift-all: \
@@ -1822,7 +1827,7 @@ if [ -n "${sr_helper:-}" ] \
 else
     bad "startref_helper is not a sized STT_FUNC in the startref fixture"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/startref" -o "$BUILD/startref.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/startref" -o "$BUILD/startref.ll" \
         --stats >"$BUILD/startref.out" 2>"$BUILD/startref.err"; then
     ok "lifted startref without --lift-all: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/startref.err" | head -1)"
@@ -1897,7 +1902,7 @@ if [ -n "${sr_data:-}" ]; then
 else
     bad "cannot read startref_data from the startref_data fixture"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/startref_data" -o "$BUILD/startref_data.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/startref_data" -o "$BUILD/startref_data.ll" \
         --stats >"$BUILD/startref_data.out" 2>"$BUILD/startref_data.err"; then
     ok "lifted startref_data: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/startref_data.err" | head -1)"
@@ -1965,7 +1970,7 @@ if [ -n "${af_cb:-}" ] \
 else
     bad "addrfunc_cb is not a sized STT_FUNC in the addrfunc fixture"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc" -o "$BUILD/addrfunc.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/addrfunc" -o "$BUILD/addrfunc.ll" \
         --stats >"$BUILD/addrfunc.out" 2>"$BUILD/addrfunc.err"; then
     ok "lifted addrfunc without --lift-all: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/addrfunc.err" | head -1)"
@@ -2045,7 +2050,7 @@ if [ -n "${af_data:-}" ] && [ "$af_data_flags" = "AX" ]; then
 else
     bad "addrfunc_data is not an OBJECT in an executable section"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc_data" -o "$BUILD/addrfunc_data.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/addrfunc_data" -o "$BUILD/addrfunc_data.ll" \
         --stats >"$BUILD/addrfunc_data.out" 2>"$BUILD/addrfunc_data.err"; then
     ok "lifted addrfunc_data: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/addrfunc_data.err" | head -1)"
@@ -2111,7 +2116,7 @@ if [ -n "${aa_cb:-}" ]; then
 else
     bad "cannot read addrfunc_cb from the addrfunc_avx fixture"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc_avx" -o "$BUILD/addrfunc_avx.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/addrfunc_avx" -o "$BUILD/addrfunc_avx.ll" \
         --stats >"$BUILD/addrfunc_avx.out" 2>"$BUILD/addrfunc_avx.err"; then
     ok "lifted addrfunc_avx without --lift-all: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/addrfunc_avx.err" | head -1), \
@@ -2163,7 +2168,7 @@ ad_cb=$(nm "$FIXTURES/addrfunc_avx_direct" | awk '$3=="addrfunc_cb"{print $1}')
 ad_cb_hex=$(printf '%016x' "$((16#${ad_cb:-0}))")
 rm -f "$BUILD/addrfunc_avx_direct.ll"
 ad_rc=0
-lock ./"$BUILD/x64lang" "$FIXTURES/addrfunc_avx_direct" \
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/addrfunc_avx_direct" \
     -o "$BUILD/addrfunc_avx_direct.ll" --stats \
     >"$BUILD/addrfunc_avx_direct.out" 2>"$BUILD/addrfunc_avx_direct.err" || ad_rc=$?
 if [ "$ad_rc" -ne 0 ] && [ "$ad_rc" -ne 132 ] \
@@ -2199,7 +2204,7 @@ if [ -n "${vt_cb:-}" ] && [ -n "${vt_data:-}" ] \
 else
     bad "the vtable fixture lacks vtable_cb/vtable_data or the .data.rel.ro table"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/vtable" -o "$BUILD/vtable.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/vtable" -o "$BUILD/vtable.ll" \
         --stats >"$BUILD/vtable.out" 2>"$BUILD/vtable.err"; then
     ok "lifted vtable without --lift-all: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/vtable.err" | head -1)"
@@ -2288,7 +2293,7 @@ else
     bad "cannot read op_sse2/op_avx from the funcptr fixture"
 fi
 for one in funcptr funcptr_skip; do
-    if lock ./"$BUILD/x64lang" "$FIXTURES/$one" --lift-all -o "$BUILD/$one.ll" \
+    if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/$one" --lift-all -o "$BUILD/$one.ll" \
             --stats >"$BUILD/$one.out" 2>"$BUILD/$one.err"; then
         ok "lifted $one with --lift-all: $(grep -o 'functions=[0-9]* instructions=[0-9]*' \
 "$BUILD/$one.err" | head -1)"
@@ -2328,7 +2333,7 @@ else
 op_avx 0x$fp_avx_hex)"
 fi
 # The skip must not hide a hard error: every other lift failure keeps aborting.
-if lock ./"$BUILD/x64lang" "$FIXTURES/badop" --lift-all -o "$BUILD/badop_all.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/badop" --lift-all -o "$BUILD/badop_all.ll" \
         2>"$BUILD/badop_all.err"; then
     bad "under --lift-all x64lang accepted a non-CPU-feature bad opcode"
 else
@@ -2400,7 +2405,7 @@ fi
 # its ret and records the exact end (9 bytes here), so the lift must succeed and
 # the lifted run must return from _fini and exit like the native binary.
 say "fini_zero: a zero-sized .fini entry is bounded by decoding to its ret"
-if lock ./"$BUILD/x64lang" "$FIXTURES/fini_zero" -o "$BUILD/fini_zero.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/fini_zero" -o "$BUILD/fini_zero.ll" \
         --stats >"$BUILD/fini_zero.out" 2>"$BUILD/fini_zero.err"; then
     ok "lifted the zero-sized _fini: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/fini_zero.err" | head -1)"
@@ -2437,7 +2442,7 @@ fi
 # No ret/hlt inside `.fini` means the end cannot be verified. The lift must
 # refuse it with a diagnostic naming the symbol, and must not leave a .ll.
 say "fini_bad: a zero-sized .fini without ret/hlt must be refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/fini_bad" -o "$BUILD/fini_bad.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/fini_bad" -o "$BUILD/fini_bad.ll" \
         2>"$BUILD/fini_bad.err"; then
     bad "x64lang accepted a .fini whose end cannot be verified"
 else
@@ -2463,7 +2468,7 @@ fi
 # walks both arrays explicitly (the -nostdlib crt1.o job), so the native,
 # lifted-native and wasm32 runs must all print "ISF" and exit 0.
 say "init_array: static .init_array/.fini_array and zero-sized .text stubs"
-if lock ./"$BUILD/x64lang" "$FIXTURES/init_array" -o "$BUILD/init_array.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/init_array" -o "$BUILD/init_array.ll" \
         --stats >"$BUILD/init_array.out" 2>"$BUILD/init_array.err"; then
     ok "lifted the static init/fini arrays: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/init_array.err" | head -1)"
@@ -2529,7 +2534,7 @@ fi
 
 # --- 8d3. malformed static arrays stay deterministic hard errors -----------
 say "init_bad: a .init_array whose size is not a multiple of 8 is refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/init_bad" -o "$BUILD/init_bad.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/init_bad" -o "$BUILD/init_bad.ll" \
         2>"$BUILD/init_bad.err"; then
     bad "x64lang accepted a .init_array with a partial entry"
 else
@@ -2546,7 +2551,7 @@ else
     ok "init_bad wrote no .ll"
 fi
 say "init_many: a .init_array over LF_INITFN_MAX is refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/init_many" -o "$BUILD/init_many.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/init_many" -o "$BUILD/init_many.ll" \
         2>"$BUILD/init_many.err"; then
     bad "x64lang accepted a .init_array with more than 128 entries"
 else
@@ -2558,7 +2563,7 @@ $(head -1 "$BUILD/init_many.err")"
     fi
 fi
 say "init_oob: a .fini_array slot outside the image is refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/init_oob" -o "$BUILD/init_oob.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/init_oob" -o "$BUILD/init_oob.ll" \
         2>"$BUILD/init_oob.err"; then
     bad "x64lang accepted a .fini_array entry outside every module"
 else
@@ -2581,7 +2586,7 @@ fi
 # block's ret must return to the caller: the native and lifted runs both have
 # to exit 42.
 say "midjump: a mid-function direct-jump target is its own lifted entry"
-if lock ./"$BUILD/x64lang" "$FIXTURES/midjump" -o "$BUILD/midjump.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/midjump" -o "$BUILD/midjump.ll" \
         --stats >"$BUILD/midjump.out" 2>"$BUILD/midjump.err"; then
     ok "lifted the mid-function target: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/midjump.err" | head -1)"
@@ -2638,7 +2643,7 @@ fi
 # lifter must refuse it (naming the exact address and bytes) instead of lifting
 # from a middle-of-instruction address, and it must leave no .ll behind.
 say "midjump_bad: a mid-instruction direct-jump target must be refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/midjump_bad" -o "$BUILD/midjump_bad.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/midjump_bad" -o "$BUILD/midjump_bad.ll" \
         2>"$BUILD/midjump_bad.err"; then
     bad "x64lang accepted a target that is not an instruction boundary"
 else
@@ -2668,7 +2673,7 @@ fi
 # a real edge. The native and lifted runs must both exit 42, which is only true
 # if every taken and fall-through call reached the right block.
 say "midjcc: a conditional branch into another function's middle keeps both successors"
-if lock ./"$BUILD/x64lang" "$FIXTURES/midjcc" -o "$BUILD/midjcc.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/midjcc" -o "$BUILD/midjcc.ll" \
         --stats >"$BUILD/midjcc.out" 2>"$BUILD/midjcc.err"; then
     ok "lifted the conditional mid-function targets: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/midjcc.err" | head -1)"
@@ -2744,7 +2749,7 @@ fi
 # bytes) instead of lifting from a middle-of-instruction address, and it must
 # leave no .ll behind.
 say "midjcc_bad: a mid-instruction conditional-branch target must be refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/midjcc_bad" -o "$BUILD/midjcc_bad.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/midjcc_bad" -o "$BUILD/midjcc_bad.ll" \
         2>"$BUILD/midjcc_bad.err"; then
     bad "x64lang accepted a conditional target that is not an instruction boundary"
 else
@@ -2778,7 +2783,7 @@ fi
 # native and lifted runs must both exit 42, and the module may contain exactly
 # one atomic RMW -- the one on the fall-through.
 say "lockskip: a jcc over a LOCK prefix seeds the prefix-skipped entry"
-if lock ./"$BUILD/x64lang" "$FIXTURES/lockskip" -o "$BUILD/lockskip.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/lockskip" -o "$BUILD/lockskip.ll" \
         --stats >"$BUILD/lockskip.out" 2>"$BUILD/lockskip.err"; then
     ok "lifted the prefix-skipped target: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/lockskip.err" | head -1)"
@@ -2856,7 +2861,7 @@ fi
 # bytes, must leave no .ll behind, and must never seed a function from the
 # middle of the displacement.
 say "lockskip_bad: a jcc into a LOCK instruction's displacement must be refused"
-if lock ./"$BUILD/x64lang" "$FIXTURES/lockskip_bad" -o "$BUILD/lockskip_bad.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/lockskip_bad" -o "$BUILD/lockskip_bad.ll" \
         2>"$BUILD/lockskip_bad.err"; then
     bad "x64lang accepted a target inside a LOCK instruction's displacement"
 else
@@ -2894,7 +2899,7 @@ fi
 # run stops at the exact reason-4 trap while the native binary really executes
 # the middle of the instruction.
 say "midind: an indirect jump/call to a mid-function local label"
-if lock ./"$BUILD/x64lang" "$FIXTURES/midind" -o "$BUILD/midind.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/midind" -o "$BUILD/midind.ll" \
         --stats >"$BUILD/midind.out" 2>"$BUILD/midind.err"; then
     ok "lifted the indirect mid-function targets: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]* dispatcher=[0-9]*' \
@@ -2975,7 +2980,7 @@ else
 fi
 
 say "midind_bad: a mid-instruction indirect target is still a reason-4 trap"
-if lock ./"$BUILD/x64lang" "$FIXTURES/midind_bad" -o "$BUILD/midind_bad.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/midind_bad" -o "$BUILD/midind_bad.ll" \
         --stats >"$BUILD/midind_bad.out" 2>"$BUILD/midind_bad.err"; then
     ok "lifted the indirect shape without guessing the run-time target"
 else
@@ -3040,7 +3045,7 @@ fi
 # status is the behavioral oracle: 15 + 10 + 12 only when every loop ran and
 # no cold prologue ran.
 say "backedge: a first instruction that is a branch target still lifts and verifies"
-if lock ./"$BUILD/x64lang" "$FIXTURES/backedge" -o "$BUILD/backedge.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/backedge" -o "$BUILD/backedge.ll" \
         --stats >"$BUILD/backedge.out" 2>"$BUILD/backedge.err"; then
     ok "lifted the back-edge entries: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]*' "$BUILD/backedge.err" | head -1)"
@@ -3118,7 +3123,7 @@ fi
 # prints the host's leaves and is deliberately NOT the reference here; the
 # reference is tests/expected/cpuid.out.
 say "cpuid: the lifted run answers the documented model, not the host CPU"
-if lock ./"$BUILD/x64lang" "$FIXTURES/cpuid" -o "$BUILD/cpuid.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/cpuid" -o "$BUILD/cpuid.ll" \
         --stats >"$BUILD/cpuid.out" 2>"$BUILD/cpuid.err"; then
     ok "lifted the cpuid fixture: \
 $(grep -o 'instructions=[0-9]*' "$BUILD/cpuid.err" | head -1)"
@@ -3161,7 +3166,7 @@ if [ "$i128_ref_rc" -eq 0 ] && [ -s "$BUILD/i128.gcc.out" ] \
 else
     bad "gcc reference for i128: exit $i128_ref_rc or a FAIL line"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/i128" -o "$BUILD/i128.ll"; then
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/i128" -o "$BUILD/i128.ll"; then
     ok "lifted i128"
 else
     bad "x64lang failed on i128"
@@ -3238,7 +3243,7 @@ else
     bad "gcc reference for fences: exit $fences_ref_rc, \
 ${fences_records:-0} record(s), want 9 and exit 42"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/fences" -o "$BUILD/fences.ll" --stats \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/fences" -o "$BUILD/fences.ll" --stats \
         2>"$BUILD/fences.stats.log"; then
     fences_ir=$(grep -c '^  fence seq_cst$' "$BUILD/fences.ll")
     if [ "${fences_ir:-0}" -eq 9 ]; then
@@ -3317,7 +3322,7 @@ else
     bad "gcc reference for movnti: exit $movnti_ref_rc, ${movnti_records:-0} record(s), \
 or a store landed at the wrong width, address or flag state"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/movnti" -o "$BUILD/movnti.ll" --stats \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/movnti" -o "$BUILD/movnti.ll" --stats \
         2>"$BUILD/movnti.stats.log"; then
     if grep -q 'traps=0' "$BUILD/movnti.stats.log"; then
         ok "the six movnti stores lift with no trap and no dropped instruction"
@@ -3406,7 +3411,7 @@ if [ -n "${x87gap_addr:-}" ] && [ -n "${x87gap_op:-}" ] \
 else
     bad "cannot read gap_unmodelled/gap_fpmin and their refusing opcodes from x87gap"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/x87gap" --lift-all -o "$BUILD/x87gap.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/x87gap" --lift-all -o "$BUILD/x87gap.ll" \
         --stats >"$BUILD/x87gap.lift.out" 2>"$BUILD/x87gap.lift.err"; then
     ok "lifted x87gap with --lift-all: \
 $(grep -o 'skipped=[0-9]*' "$BUILD/x87gap.lift.err" | head -1)"
@@ -3461,7 +3466,7 @@ for pair in x87gap_call:gap_unmodelled x87gap_call_fp:gap_fpmin; do
     one_sym=${pair##*:}
     one_addr=$(nm "$FIXTURES/$one" | awk -v s="$one_sym" '$3==s{print $1}')
     one_hex=$(printf '%016x' "$((16#${one_addr:-0}))")
-    if lock ./"$BUILD/x64lang" "$FIXTURES/$one" --lift-all \
+    if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/$one" --lift-all \
             -o "$BUILD/$one.ll" 2>"$BUILD/$one.lift.err" \
             && lock ./scripts/build-wasm.sh --native "$BUILD/$one.ll" \
                     "$BUILD/$one.native" >"$BUILD/$one-native.log" 2>&1; then
@@ -3486,7 +3491,7 @@ done
 # LOCK in front of one of these opcodes keeps its hard error and produces no
 # skip row.
 x87lock_rc=0
-lock ./"$BUILD/x64lang" "$FIXTURES/x87lock" --lift-all -o "$BUILD/x87lock.ll" \
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/x87lock" --lift-all -o "$BUILD/x87lock.ll" \
     --stats >"$BUILD/x87lock.lift.out" 2>"$BUILD/x87lock.lift.err" || x87lock_rc=$?
 if [ "$x87lock_rc" -ne 0 ] && grep -q '\[f0 0f 5d c1\]' "$BUILD/x87lock.lift.err" \
         && ! grep -q '^x64lang: skipped ' "$BUILD/x87lock.lift.err"; then
@@ -3497,7 +3502,7 @@ else
 $(head -1 "$BUILD/x87lock.lift.err" 2>/dev/null)"
 fi
 x87gap_entry_rc=0
-lock ./"$BUILD/x64lang" "$FIXTURES/x87gap_entry" --lift-all \
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/x87gap_entry" --lift-all \
     -o "$BUILD/x87gap_entry.ll" --stats >"$BUILD/x87gap_entry.lift.out" \
     2>"$BUILD/x87gap_entry.lift.err" || x87gap_entry_rc=$?
 if [ "$x87gap_entry_rc" -ne 0 ] \
@@ -3522,7 +3527,7 @@ fi
 # which is only possible if the load widened into 80 bits.
 say "x87arith: the modelled x87 conversions and arithmetic agree with the FPU"
 x87arith_lift_rc=0
-lock ./"$BUILD/x64lang" "$FIXTURES/x87arith" -o "$BUILD/x87arith.ll" --stats \
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/x87arith" -o "$BUILD/x87arith.ll" --stats \
     >"$BUILD/x87arith.lift.out" 2>"$BUILD/x87arith.lift.err" || x87arith_lift_rc=$?
 if [ "$x87arith_lift_rc" -eq 0 ] \
         && ! grep -q '^x64lang: skipped ' "$BUILD/x87arith.lift.err" \
@@ -3633,7 +3638,7 @@ if [ "$mprotect_ref_rc" -eq 0 ] && [ "${mprotect_records:-0}" -eq 12 ] \
 else
     bad "gcc reference for mprotect: exit $mprotect_ref_rc, ${mprotect_records:-0} record(s), or a value differs"
 fi
-if lock ./"$BUILD/x64lang" "$FIXTURES/mprotect" -o "$BUILD/mprotect.ll" --stats \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/mprotect" -o "$BUILD/mprotect.ll" --stats \
         2>"$BUILD/mprotect.stats.log"; then
     mprotect_stats=$(tail -1 "$BUILD/mprotect.stats.log")
     if printf '%s\n' "$mprotect_stats" | grep -q 'traps=0'; then
@@ -3738,7 +3743,7 @@ if [ "$callseed_ok" -eq 1 ]; then
     callseed_call="call void @x64_${callseed_hex}_sub_${callseed_hex}(ptr %st)"
     callseed_named="define internal void @x64_${callseed_hex}_callseed_inner(ptr %st)"
 
-    if lock ./"$BUILD/x64lang" "$FIXTURES/callseed" -o "$BUILD/callseed.ll" --stats \
+    if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/callseed" -o "$BUILD/callseed.ll" --stats \
             2>"$BUILD/callseed.stats"; then
         if grep -qF "$callseed_named" "$BUILD/callseed.ll" \
                 && ! grep -q "_sub_" "$BUILD/callseed.ll"; then
@@ -3750,7 +3755,7 @@ if [ "$callseed_ok" -eq 1 ]; then
         bad "x64lang failed on the unstripped callseed: $(tail -1 "$BUILD/callseed.stats")"
     fi
 
-    if lock ./"$BUILD/x64lang" "$FIXTURES/callseed_stripped" -o "$BUILD/callseed_stripped.ll" \
+    if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/callseed_stripped" -o "$BUILD/callseed_stripped.ll" \
             --stats 2>"$BUILD/callseed_stripped.stats"; then
         ok "the symbol-less direct call target lifted"
     else
@@ -3828,7 +3833,7 @@ lifted=$callseed_lifted_rc"
     # that names the seed and the cap, never guess a size and never decode on
     # into whatever follows.
     if [ -f "$FIXTURES/callseed_cap_stripped" ]; then
-        if lock ./"$BUILD/x64lang" "$FIXTURES/callseed_cap_stripped" \
+        if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/callseed_cap_stripped" \
                 -o "$BUILD/callseed_cap.ll" 2>"$BUILD/callseed_cap.err"; then
             bad "a terminator-less synthesized seed must be a hard error"
         elif grep -q 'synthesized seed sub_' "$BUILD/callseed_cap.err" \
@@ -3850,7 +3855,7 @@ fi
 # reason 4 at 0x8837c0. lf_seed_rel32_tables scans the LEA bases, follows the
 # entries into the executable segment and promotes them as block labels.
 say "jumptable: a relative-32 jump table seeds its case labels"
-if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable" -o "$BUILD/jumptable.ll" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/jumptable" -o "$BUILD/jumptable.ll" \
         --stats >"$BUILD/jumptable.out" 2>"$BUILD/jumptable.err"; then
     ok "lifted the relative-32 table: \
 $(grep -o 'functions=[0-9]* instructions=[0-9]* dispatcher=[0-9]*' \
@@ -3942,7 +3947,7 @@ fi
 
 # --- 8r1. jumptable_bad: an entry into an instruction is never a block -----
 say "jumptable_bad: a table entry into an instruction is still a reason-4 trap"
-if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable_bad" \
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/jumptable_bad" \
         -o "$BUILD/jumptable_bad.ll" --stats >"$BUILD/jumptable_bad.out" \
         2>"$BUILD/jumptable_bad.err"; then
     ok "lifted the relative-32 table without guessing a run-time target"
@@ -4008,7 +4013,7 @@ say "badop: an opcode outside the subset must be a hard error"
 start_addr=$(nm "$FIXTURES/badop" | awk '$3=="_start"{print $1}')
 if [ -n "${start_addr:-}" ]; then
     padded=$(printf '%016x' "0x$start_addr")
-    if lock ./"$BUILD/x64lang" "$FIXTURES/badop" -o "$BUILD/badop.ll" \
+    if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/badop" -o "$BUILD/badop.ll" \
             2>"$BUILD/badop.err"; then
         bad "x64lang accepted an unsupported opcode"
     else
@@ -4247,7 +4252,7 @@ m2_readelf_check dlopen -sW 'UND (dlopen|dlsym|dlclose)' \
     "undefined dlopen/dlsym/dlclose (the runtime trampolines bind them)"
 
 # --- shared M2 helpers -----------------------------------------------------
-m2_lift() { lock ./"$BUILD/x64lang" "$@"; }
+m2_lift() { lock ./"$BUILD/x64lang" --backend=ir "$@"; }
 
 # m2_run <executable> <tag>: save the native run's stdout and stderr and set
 # m2_rc to the shell status (the exit code, or 128 + signal for a signal).
@@ -4836,7 +4841,7 @@ $(grep -E '^x64lang: stats ' "$M2OUT/cli.stats" | tail -1)"
 else
     bad "--stats is missing modules/relocs/exports/dispatcher"
 fi
-m2_dump=$(lock ./"$BUILD/x64lang" "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+m2_dump=$(lock ./"$BUILD/x64lang" --backend=ir "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
     --dump-symbols 2>/dev/null)
 if printf '%s\n' "$m2_dump" | grep -q '^\[main_add\] ' \
         && printf '%s\n' "$m2_dump" | grep -q '^\[libadd\.so\] '; then
@@ -4860,7 +4865,13 @@ fi
 say "D2: the direct backend emits, validates and runs the four fixtures"
 D2OUT="$BUILD/d2"
 mkdir -p "$D2OUT"
-d2_stats_re='^x64lang: stats backend=direct funcs=[0-9]+ blocks=[0-9]+ instructions=[0-9]+ syscalls=[0-9]+ bytes=[0-9]+ structured=[0-9]+ dispatcher=[0-9]+ reachable=[0-9]+ plan=[0-9]+$'
+# Several legs below assert that a path was NOT written (the default path's .ll,
+# the refused sseref.wasm, the usage-error auto.wasm). A stale artifact from an
+# earlier run of this suite would therefore fail an otherwise-correct build, so
+# clear those paths before the first leg that writes them.
+rm -f "$D2OUT/default.wasm" "$D2OUT/default.ll" \
+      "$D2OUT/sseref.wasm" "$D2OUT/auto.wasm"
+d2_stats_re='^x64lang: stats backend=direct funcs=[0-9]+ blocks=[0-9]+ instructions=[0-9]+ syscalls=[0-9]+ bytes=[0-9]+ structured=[0-9]+ dispatcher=[0-9]+ reachable=[0-9]+ plan=[0-9]+ direct_functions=[0-9]+ direct_insns=[0-9]+ unsupported_insns=0$'
 printf 'ping' >"$D2OUT/stdin-ping.txt"
 : >"$D2OUT/stdin-empty.txt"
 
@@ -4880,7 +4891,7 @@ d2_case() {
         return 1
     fi
     if grep -qE "$d2_stats_re" "$D2OUT/$name.emit.err"; then
-        ok "$name: $(grep -E '^x64lang: stats ' "$D2OUT/$name.emit.err" | tail -1)"
+        ok "$name: $(grep -E '^x64lang: stats backend=' "$D2OUT/$name.emit.err" | tail -1)"
     else
         cat "$D2OUT/$name.emit.err"
         bad "$name: --stats did not print the direct stats line"
@@ -4968,7 +4979,7 @@ else
 fi
 
 say "D2: the block model's buckets add up"
-d2_stats=$(grep -E '^x64lang: stats ' "$D2OUT/args.emit.err" | tail -1)
+d2_stats=$(grep -E '^x64lang: stats backend=' "$D2OUT/args.emit.err" | tail -1)
 d2_struct=$(printf '%s\n' "$d2_stats" | sed -n 's/.*structured=\([0-9]*\).*/\1/p')
 d2_disp=$(printf '%s\n' "$d2_stats" | sed -n 's/.*dispatcher=\([0-9]*\).*/\1/p')
 d2_reach=$(printf '%s\n' "$d2_stats" | sed -n 's/.*reachable=\([0-9]*\).*/\1/p')
@@ -4983,7 +4994,7 @@ if [ -n "$d2_reach" ] && [ -n "$d2_plan" ] && [ "$d2_reach" -le "$d2_plan" ]; th
 else
     bad "args: reachable is larger than the lifter's plan ($d2_stats)"
 fi
-d2_noskip=$(grep -E '^x64lang: stats ' "$D2OUT/sumloop.emit.err" | tail -1)
+d2_noskip=$(grep -E '^x64lang: stats backend=' "$D2OUT/sumloop.emit.err" | tail -1)
 d2_sd=$(printf '%s\n' "$d2_noskip" | sed -n 's/.*structured=\([0-9]*\).*/\1/p')
 if [ -n "$d2_sd" ] && [ "$d2_sd" -gt 1 ]; then
     ok "sumloop: $d2_sd structured functions, so the loop did not fall back to the dispatcher"
@@ -5009,21 +5020,135 @@ else
     bad "--survey failed on args"
 fi
 
-say "D2: an absent --backend still writes the same LLVM IR"
-if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/default.ll" \
-        && lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/explicit-ir.ll" --backend=ir; then
-    if cmp -s "$D2OUT/default.ll" "$D2OUT/explicit-ir.ll"; then
-        ok "no --backend and --backend=ir produce byte-identical IR"
+say "D2: no --backend is the direct backend"
+# The default is the direct wasm32 emitter (README.md, "Default backend").
+# --stats must say so, the artifact must be a wasm module, and the counters the
+# new line carries must agree with each other.
+rm -f "$D2OUT/default.wasm"
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/default.wasm" --stats \
+        >"$D2OUT/default.out" 2>"$D2OUT/default.err"; then
+    if grep -qE "$d2_stats_re" "$D2OUT/default.err"; then
+        ok "no --backend reports the direct stats line: \
+$(grep -E '^x64lang: stats backend=' "$D2OUT/default.err" | head -1)"
     else
-        bad "no --backend and --backend=ir produce different IR"
+        cat "$D2OUT/default.err"
+        bad "no --backend did not report backend=direct with unsupported_insns=0"
     fi
-    if [ -f "$BUILD/dispatch.ll" ] && cmp -s "$D2OUT/default.ll" "$BUILD/dispatch.ll"; then
-        ok "the default path's IR is byte-identical to the dispatcher leg's hello.ll"
+    if grep -qE '^x64lang: stats coverage=[0-9]+ opcodes$' "$D2OUT/default.err"; then
+        ok "no --backend reports the coverage table: \
+$(grep -E '^x64lang: stats coverage=' "$D2OUT/default.err")"
     else
-        bad "the default path's IR differs from the dispatcher leg's"
+        cat "$D2OUT/default.err"
+        bad "the coverage line is missing or malformed"
+    fi
+    if [ "$(od -An -tx1 -N4 "$D2OUT/default.wasm" | tr -d ' \n')" = 0061736d ]; then
+        ok "the default artifact starts with the wasm magic"
+    else
+        bad "the default artifact is not a wasm module"
+    fi
+    if [ ! -e "$D2OUT/default.ll" ]; then
+        ok "the default path wrote no .ll"
+    else
+        bad "the default path wrote an .ll"
     fi
 else
-    bad "x64lang could not write hello.ll with and without --backend=ir"
+    cat "$D2OUT/default.err"
+    bad "no --backend could not emit hello.wasm"
+fi
+
+say "D2: --backend=ir is the explicit old pipeline and its bytes are unchanged"
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/explicit-ir.ll" --backend=ir 2>/dev/null \
+        && lock env X64LANG_BACKEND=ir ./"$BUILD/x64lang" "$FIXTURES/hello" \
+                -o "$D2OUT/env-ir.ll" 2>/dev/null; then
+    if cmp -s "$D2OUT/explicit-ir.ll" "$D2OUT/env-ir.ll"; then
+        ok "X64LANG_BACKEND=ir selects the same IR as --backend=ir"
+    else
+        bad "--backend=ir and X64LANG_BACKEND=ir produce different IR"
+    fi
+    if head -1 "$D2OUT/explicit-ir.ll" | grep -q '^; x64lang M2'; then
+        ok "--backend=ir still writes LLVM IR, not wasm"
+    else
+        bad "--backend=ir wrote something that is not the lifted IR"
+    fi
+    if [ -f "$BUILD/dispatch.ll" ] && cmp -s "$D2OUT/explicit-ir.ll" "$BUILD/dispatch.ll"; then
+        ok "--backend=ir's hello.ll is byte-identical to the dispatcher leg's IR"
+    else
+        bad "--backend=ir's hello.ll differs from the dispatcher leg's IR"
+    fi
+    # The flag outranks the environment: the variable only supplies a default.
+    if lock env X64LANG_BACKEND=ir ./"$BUILD/x64lang" "$FIXTURES/hello" \
+            -o "$D2OUT/flag-wins.wasm" --backend=direct 2>/dev/null \
+            && [ "$(od -An -tx1 -N4 "$D2OUT/flag-wins.wasm" | tr -d ' \n')" = 0061736d ]; then
+        ok "--backend=direct outranks X64LANG_BACKEND=ir"
+    else
+        bad "--backend=direct did not outrank X64LANG_BACKEND=ir"
+    fi
+else
+    bad "x64lang could not write hello.ll with --backend=ir"
+fi
+
+say "D2: an instruction the direct backend cannot lower is a hard error"
+# tests/fixtures/sseref.c is one reachable `xorps %xmm0,%xmm0` (0f 57 c0): the
+# decoder models it and the direct lowering has no row for it, so the default
+# path must fail with the documented one-line diagnostic and write no artifact.
+rm -f "$D2OUT/sseref.wasm"
+d2_unsup_rc=0
+lock ./"$BUILD/x64lang" "$FIXTURES/sseref" -o "$D2OUT/sseref.wasm" --stats \
+    >"$D2OUT/sseref.out" 2>"$D2OUT/sseref.err" || d2_unsup_rc=$?
+if grep -qE \
+        "^$FIXTURES/sseref: 0x[0-9a-f]{16} \[([0-9a-f]{2} )*[0-9a-f]{2}\] [a-z0-9_]+ unsupported by the direct backend$" \
+        "$D2OUT/sseref.err"; then
+    ok "sseref: the diagnostic carries the address, the opcode bytes and the mnemonic"
+else
+    cat "$D2OUT/sseref.err"
+    bad "sseref: unexpected unsupported-instruction diagnostic"
+fi
+if [ "$d2_unsup_rc" -ne 0 ]; then
+    ok "sseref: the default path exits $d2_unsup_rc, not 0"
+else
+    bad "sseref: the default path accepted an unsupported instruction"
+fi
+if [ ! -e "$D2OUT/sseref.wasm" ]; then
+    ok "sseref: no output file was written"
+else
+    bad "sseref: a partial output file survived the refusal"
+fi
+if [ "$(grep -c 'unsupported by the direct backend' "$D2OUT/sseref.err")" -eq 1 ]; then
+    ok "sseref: the diagnostic is emitted exactly once"
+else
+    bad "sseref: the diagnostic is not emitted exactly once"
+fi
+
+say "D2: 'auto' is a usage error, never a silent fallback"
+d2_auto_rc=0
+lock env X64LANG_BACKEND=auto ./"$BUILD/x64lang" "$FIXTURES/hello" \
+    -o "$D2OUT/auto.wasm" >"$D2OUT/auto.out" 2>"$D2OUT/auto.err" || d2_auto_rc=$?
+if [ "$d2_auto_rc" -eq 2 ] && [ ! -e "$D2OUT/auto.wasm" ] \
+        && grep -q 'X64LANG_BACKEND=auto was removed' "$D2OUT/auto.err"; then
+    ok "X64LANG_BACKEND=auto exits 2: $(head -1 "$D2OUT/auto.err")"
+else
+    bad "X64LANG_BACKEND=auto: rc=$d2_auto_rc, $(head -1 "$D2OUT/auto.err" 2>/dev/null)"
+fi
+d2_auto_flag_rc=0
+lock ./"$BUILD/x64lang" "$FIXTURES/hello" -o "$D2OUT/auto.wasm" --backend=auto \
+    >"$D2OUT/auto.out" 2>"$D2OUT/auto.err" || d2_auto_flag_rc=$?
+if [ "$d2_auto_flag_rc" -eq 2 ] && [ ! -e "$D2OUT/auto.wasm" ] \
+        && grep -q -- '--backend=auto was removed' "$D2OUT/auto.err"; then
+    ok "--backend=auto exits 2: $(head -1 "$D2OUT/auto.err")"
+else
+    bad "--backend=auto: rc=$d2_auto_flag_rc, $(head -1 "$D2OUT/auto.err" 2>/dev/null)"
+fi
+# A stale exported auto must fail even when an explicit --backend overrides the
+# default: the variable is a mode name, and "auto" is not one.
+d2_auto_both_rc=0
+lock env X64LANG_BACKEND=auto ./"$BUILD/x64lang" "$FIXTURES/hello" \
+    -o "$D2OUT/auto.wasm" --backend=direct \
+    >"$D2OUT/auto.out" 2>"$D2OUT/auto.err" || d2_auto_both_rc=$?
+if [ "$d2_auto_both_rc" -eq 2 ] && [ ! -e "$D2OUT/auto.wasm" ] \
+        && grep -q 'X64LANG_BACKEND=auto was removed' "$D2OUT/auto.err"; then
+    ok "X64LANG_BACKEND=auto fails even with an explicit --backend"
+else
+    bad "X64LANG_BACKEND=auto with --backend: rc=$d2_auto_both_rc"
 fi
 
 say "D2: the direct backend refuses what it does not implement"
@@ -5054,7 +5179,8 @@ fi
 lock "$C6C" -I src -test src/x64/wasm/module.c6 >"$D2OUT/test-module.log" 2>&1
 d2_missing=""
 for d2_t in "整程序发射：合成的 syscall 函数成为一个完整模块" \
-        "整程序发射：子集外指令是按名字和地址报的编译错误" \
+        "整程序发射：子集外指令是按地址、字节和名字报的编译错误" \
+        "覆盖表来自下发的分派表：mov 在覆盖内，sse 不在" \
         "助记符名字表覆盖下发的每一个助记符"; do
     grep -q "^PASS: $d2_t" "$D2OUT/test-module.log" || d2_missing="$d2_missing [$d2_t]"
 done
@@ -5580,7 +5706,7 @@ m3_rsp_ready=0
 if lock "$GCC" $FIXTURE_FLAGS -DM3_DUMP_RSP tests/fixtures/m3/args.c \
         -o "$M3_RSP" >"$M3LOG/L36-gcc.log" 2>&1; then
     ok "L36 gcc built the -DM3_DUMP_RSP args fixture"
-    if lock ./"$BUILD/x64lang" "$M3_RSP" -o "$M3_RSP.ll" \
+    if lock ./"$BUILD/x64lang" --backend=ir "$M3_RSP" -o "$M3_RSP.ll" \
             >"$M3LOG/L36-lift.log" 2>&1 \
             && lock ./scripts/build-wasm.sh "$M3_RSP.ll" "$M3_RSP.wasm" \
                 >"$M3LOG/L36-wasm.log" 2>&1 \

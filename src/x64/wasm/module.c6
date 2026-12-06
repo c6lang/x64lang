@@ -141,10 +141,26 @@ struct WDirectStats {
     u32 nfn_refused;    /* survey only: functions the lowering refused */
     u32 nblocks_lift;   /* block-level records the lifter itself kept */
     u32 nblocks_model;  /* blocks in x64.wasm.blocks' own split */
+    u32 coverage;       /* decoder mnemonics the lowering dispatches on */
+    u32 unsupported;    /* instructions refused; a build that returns 0 has none */
     u32 refuse_mnem[WL_MNEM_COUNT];  /* survey only: per-mnemonic refusals */
     u64 refuse_first;   /* survey only: address of the first refusal */
     char refuse_msg[192];
 };
+
+/* The lowering's unsupported-instruction diagnostic for the instruction that
+ * ended this build, or "". x64.wasm.lower formats the address, the opcode bytes
+ * and the mnemonic (README.md, "Default backend: direct wasm32"); it owns the
+ * buffer, and
+ * module.c6 only keeps a pointer to the line for the CLI to print once. A
+ * pointer, not a copy, because c6's `err()` message is bounded at 64 bytes and
+ * the refusal line is longer than that. */
+static const char *g_unsupported = 0;
+
+const char *wm_unsupported_line(void)
+{
+    return g_unsupported != 0 ? g_unsupported : "";
+}
 
 struct WFnState {
     u64 addr;
@@ -635,9 +651,10 @@ static void!error wm_views(WFnState *f, WInsn **out)
  * resolves an indirect target at run time; a disagreement is therefore expected
  * exactly where the guest has a jump table, and the stats report how often it
  * happens instead of pretending the two models are the same one. */
-/* The mnemonic a refusal message names, for the survey's histogram: the message
- * is the one wl_unsupported builds ("unsupported instruction 'add' (...) at
- * ..."), so matching it against the name table is a lookup, not a guess. */
+/* The mnemonic a refusal message names, for the survey's histogram. The message
+ * is wl_unsupported's ("<addr> [<bytes>] <name> unsupported by the direct
+ * backend"), so matching " <name> unsupported" against the name table is a
+ * lookup, not a guess. */
 static u32 wm_refuse_mnem(const char *msg)
 {
     u32 k = 0;
@@ -645,7 +662,7 @@ static u32 wm_refuse_mnem(const char *msg)
         const char *name = wl_mnem_name((int)k);
         if (name != 0 && name[0] != 0) {
             char pat[64] = {0};
-            snprintf(pat, sizeof(pat), "'%s'", name);
+            snprintf(pat, sizeof(pat), " %s unsupported", name);
             if (strstr(msg, pat) != 0)
                 return k;
         }
@@ -829,6 +846,9 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     st->nfn_total = nfn;
     st->nblocks_lift = lifter_blocks;
+    g_unsupported = 0;
+    wl_refusal_reset();
+    st->coverage = wl_coverage();
     u32 entry_slot = wm_fn_slot(stt, nfn, entry);
     if (entry_slot == (u32)WBN_NONE)
         return err(SHAPE, "the ELF entry point is not a function start");
@@ -966,6 +986,15 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
                 st->refuse_first = f->addr;
             if (emsg[0] != 0)
                 snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s", emsg);
+            /* The instruction the direct backend cannot encode: remember x64.wasm.
+             * lower's own line so the CLI can print "<input>: <line>" once. The
+             * accessor is empty when the body failed for a reason that is not an
+             * instruction refusal, which keeps the generic diagnostic. */
+            const char *refused = wl_unsupported_line();
+            if (refused[0] != 0) {
+                st->unsupported++;
+                g_unsupported = refused;
+            }
             if (!survey)
                 return err((u32)erc, emsg[0] == 0 ? "the lowering refused a function" : emsg);
         }
@@ -1095,9 +1124,10 @@ test "整程序发射：合成的 syscall 函数成为一个完整模块" {
         return err(6, "nothing was refused");
 }
 
-test "整程序发射：子集外指令是按名字和地址报的编译错误" {
+test "整程序发射：子集外指令是按地址、字节和名字报的编译错误" {
     /* d8 c1 is x87 `fadd %st(1)`, which the decoder models and the direct
-     * backend does not lower. The refusal has to name both, never skip them. */
+     * backend does not lower. The refusal has to name all three, never skip
+     * them, and be the line wm_unsupported_line() hands the CLI. */
     u8 code[2] = {0xd8, 0xc1};
     u8[:] view = {code, 2};
     WDirectStats st = {0};
@@ -1107,8 +1137,30 @@ test "整程序发射：子集外指令是按名字和地址报的编译错误" 
         return err(1, "an unlowered instruction was accepted");
     if (strstr(msg, "0x0000000000401000") == 0)
         return err(2, "the refusal does not carry the instruction's address");
-    if (strstr(msg, "unsupported instruction") == 0)
-        return err(3, "the refusal is not the unsupported-instruction diagnostic");
+    if (strstr(msg, "[d8 c1]") == 0)
+        return err(3, "the refusal does not carry the opcode bytes");
+    if (strstr(msg, "x87 unsupported") == 0)
+        return err(4, "the refusal is not the direct backend's diagnostic");
+    /* The CLI reads the full line back from the lowering's own buffer: c6's
+     * err() message is bounded at 64 bytes, and a refusal whose encoding plus
+     * mnemonic is longer (the CLI prefixes the input path too) would be cut. */
+    const char *line = wm_unsupported_line();
+    if (strcmp(line,
+               "0x0000000000401000 [d8 c1] x87 unsupported by the direct backend")
+            != 0)
+        return err(5, "the CLI line is not the lowering's diagnostic");
+    if (st.unsupported != 1)
+        return err(6, "the refusal was not counted as one unsupported instruction");
+}
+
+test "覆盖表来自下发的分派表：mov 在覆盖内，sse 不在" {
+    if (wl_coverage() == 0)
+        return err(1, "the dispatch table has no rows");
+    if (!wl_covers((int)WM_MOV) || !wl_covers((int)WM_SYSCALL)
+            || !wl_covers((int)WM_JMP))
+        return err(2, "a lowered mnemonic is missing from the coverage table");
+    if (wl_covers((int)WM_SSE))
+        return err(3, "sse has no lowering but the coverage table claims it");
 }
 
 test "助记符名字表覆盖下发的每一个助记符" {

@@ -80,7 +80,7 @@ FIXTURE_FLAGS="-nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
 lift_and_link() {
     local elf=$1
     local tag=$2
-    if ! lock "$X64LANG" "$elf" -o "$tag.ll" >"$tag.lift.log" 2>&1; then
+    if ! lock "$X64LANG" --backend=ir "$elf" -o "$tag.ll" >"$tag.lift.log" 2>&1; then
         bad "x64lang failed on $elf: $(tail -2 "$tag.lift.log")"
         return 1
     fi

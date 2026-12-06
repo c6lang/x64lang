@@ -115,7 +115,7 @@ MAIN_SUB=$FIX/main_sub
 LIB=$FIX/libadd.so
 
 # The lift under test, with every invocation serialised like the other tests.
-lift() { lock "$X64LANG" "$@"; }
+lift() { lock "$X64LANG" --backend=ir "$@"; }
 
 # key_part <file>: the module digest as it appears in a key line
 # ("build-id:<hex>" or "sha256:<hex>").

@@ -222,7 +222,7 @@ for fixture in hello sumloop; do
         bad "gcc could not build the $fixture fixture"
     fi
     lift_rc=0
-    lock ./build/x64lang "$WORK/$fixture" -o "$WORK/$fixture.ll" \
+    lock ./build/x64lang --backend=ir "$WORK/$fixture" -o "$WORK/$fixture.ll" \
         >"$WORK/$fixture.lift.log" 2>&1 || lift_rc=$?
     if [ "$lift_rc" -eq 0 ]; then
         ok "build/x64lang lifted $fixture to one shared IR file"

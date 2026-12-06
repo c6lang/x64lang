@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-/* tests/direct_host.mjs — run one --backend=direct .wasm through a minimal host.
+/* tests/direct_host.mjs — run one direct-backend .wasm through a minimal host.
  *
- * The direct backend's module imports exactly three things and exports its guest
- * memory as `memory`:
+ * The direct wasm32 backend is the default (`x64lang app -o app.wasm`;
+ * --backend=ir is the explicit LLVM-IR escape hatch), so this host runs the
+ * artifact the bare command produces. The direct backend's module imports
+ * exactly three things and exports its guest memory as `memory`:
  *
  *   linux.syscall(nr: i64, a1..a6: i64) -> i64    the ABI
  *                                                 scripts/build-wasm.sh

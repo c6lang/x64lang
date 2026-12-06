@@ -105,7 +105,7 @@ else
     bad "cannot build tests/fixtures/hello.c"
     finish
 fi
-if lock ./build/x64lang "$WORK/hello" -o "$WORK/hello.ll" 2>"$WORK/lift.log"; then
+if lock ./build/x64lang --backend=ir "$WORK/hello" -o "$WORK/hello.ll" 2>"$WORK/lift.log"; then
     ok "lifted the fixture to build/win-table/hello.ll"
 else
     cat "$WORK/lift.log"

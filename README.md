@@ -176,9 +176,10 @@ Each limit is an error or a trap, never a silent guess:
 
 ```sh
 ./build.sh                                  # c6c -> build/x64lang (alias: build/x64lift)
-./build/x64lang app -o app.ll               # deterministic LLVM IR
-./build/x64lang app --lib dist/libdep.so -o app.ll --stats
-./build/x64lang app --lib dist/libplug.so --lift-all -o app.ll
+./build/x64lang app -o app.wasm             # default: the direct wasm32 backend
+./build/x64lang app -o app.ll --backend=ir  # the explicit LLVM-IR pipeline
+./build/x64lang app --lib dist/libdep.so -o app.ll --backend=ir --stats
+./build/x64lang app --lib dist/libplug.so --lift-all -o app.ll --backend=ir
 ./scripts/build-wasm.sh app app.wasm --lib dist/libdep.so
 node tests/run_host.mjs app.wasm --expect-exit N
 ./tests/run.sh                              # the M1+M2+M3+M4 acceptance gate
@@ -347,13 +348,13 @@ import { X64Exit, X64TrapError, X64HostError } from 'x64lang/api';
 $ ./build/x64lang --version
 x64lang 0.4.0-m3
 
-$ ./build/x64lang main_add --lib libadd.so --dump-symbols
+$ ./build/x64lang main_add --lib libadd.so --dump-symbols --backend=ir
 [main_add] image base=0x0000000000000000 size=0x5000 entry=0x0000000000001020 ...
 [main_add] symbol  0x0000000000001020 size=29     _start
 [libadd.so] image base=0x0000000000000000 size=0x1000 entry=0x0000000000000000 ...
 ...
 
-$ ./build/x64lang main_add --lib libadd.so -o main_add.ll --stats
+$ ./build/x64lang main_add --lib libadd.so -o main_add.ll --backend=ir --stats
 x64lang: wrote main_add.ll (26536 bytes of LLVM IR)
 x64lang: stats functions=4 instructions=15 syscalls=1 traps=0 modules=2 \
 relocs=2 exports=3 dispatcher=4
@@ -361,6 +362,34 @@ relocs=2 exports=3 dispatcher=4
 $ ./scripts/build-wasm.sh --native main_add main_add.native --lib libadd.so
 $ ./scripts/build-wasm.sh main_add main_add.wasm --lib libadd.so
 ```
+
+### Default backend: direct wasm32
+
+`x64lang` emits wasm32 directly from the decoded x86-64 by default
+(`src/x64/wasm/`); `-o` names the `.wasm`. The set of instructions it can encode
+is the dispatch table in `src/x64/wasm/lower.c6`, and that table is also the
+coverage number `--stats` reports (`coverage=<n> opcodes`, plus
+`backend=direct`, `direct_functions=`, `direct_insns=` and
+`unsupported_insns=`, always 0 on a successful run). An instruction outside the
+table is a hard error -- no auto mode, no silent fallback to the IR pipeline:
+
+```sh
+$ ./build/x64lang app -o app.wasm
+app: 0x0000000000401010 [0f 57 c0] sse unsupported by the direct backend
+$ echo $?
+1
+```
+
+The line is emitted once per run, names the decoder's address, every opcode byte
+and the mnemonic, and no output file is written (not even a partial one: the
+module is renamed into place only after it is complete). `--backend=ir` selects
+the old lift -> LLVM IR -> clang pipeline explicitly and its bytes are
+unchanged; `X64LANG_BACKEND=<ir|direct>` sets the default when the flag is
+absent, accepts only those two values, and `auto` is a usage error (exit 2).
+IR-path-only options (`--lib`, `--lift-all`, `--dump-ir`, `--module`,
+`--program-module`, `--rtld`, `--table-base`, `--soft-mmu`, the lift cache) must
+be combined with `--backend=ir`; the direct backend refuses them by name rather
+than ignoring them.
 
 The CLI takes exactly one positional input (the main program); DSOs are given
 with repeatable `--lib <path>` or resolved through repeatable

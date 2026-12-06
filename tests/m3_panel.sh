@@ -305,12 +305,12 @@ PANEL_RESET_MJS_EOF
 
 
 say "L4: lift hello twice and check the IR tables"
-if lock ./build/x64lang "$WORK/hello" -o "$WORK/hello.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/hello" -o "$WORK/hello.ll"; then
     ok "lifted hello"
 else
     bad "x64lang failed on hello"
 fi
-if lock ./build/x64lang "$WORK/hello" -o "$WORK/hello-2.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/hello" -o "$WORK/hello-2.ll"; then
     ok "lifted hello a second time"
 else
     bad "the second hello lift failed"
@@ -370,7 +370,7 @@ fi
 # function symbol is appended (docs/m3-design.md §6.5).
 # ---------------------------------------------------------------------------
 say "L1: badop appends the symbol without changing the decoder text"
-if lock ./build/x64lang "$WORK/badop" -o "$WORK/badop.ll" \
+if lock ./build/x64lang --backend=ir "$WORK/badop" -o "$WORK/badop.ll" \
         2>"$WORK/badop.err"; then
     bad "x64lang accepted the unsupported opcode"
 else

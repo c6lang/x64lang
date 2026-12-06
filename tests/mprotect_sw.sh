@@ -61,7 +61,7 @@ for m in 0 1 2 3 4 5 6 7 8; do
         bad "gcc failed for mode $m"
         continue
     fi
-    if "$BUILD/x64lang" "$native" -o "$WORK/mprotect-sw-$m.ll" \
+    if "$BUILD/x64lang" --backend=ir "$native" -o "$WORK/mprotect-sw-$m.ll" \
             >"$WORK/mode-$m.lift.log" 2>&1; then
         ok "x64lang lifted mode $m"
     else

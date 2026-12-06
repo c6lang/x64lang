@@ -110,22 +110,22 @@ if [ "$FAILED" -ne 0 ]; then
     finish
 fi
 
-if lock ./build/x64lang "$WORK/args" -o "$WORK/args.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/args" -o "$WORK/args.ll"; then
     ok "lifted the args fixture"
 else
     bad "x64lang failed on the args fixture"
 fi
-if lock ./build/x64lang "$WORK/rsp" -o "$WORK/rsp.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/rsp" -o "$WORK/rsp.ll"; then
     ok "lifted the rsp fixture"
 else
     bad "x64lang failed on the rsp fixture"
 fi
-if lock ./build/x64lang "$WORK/auxv" -o "$WORK/auxv.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/auxv" -o "$WORK/auxv.ll"; then
     ok "lifted the auxv fixture"
 else
     bad "x64lang failed on the auxv fixture"
 fi
-if lock ./build/x64lang "$WORK/startup" -o "$WORK/startup.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/startup" -o "$WORK/startup.ll"; then
     ok "lifted the startup fixture"
 else
     bad "x64lang failed on the startup fixture"
@@ -351,7 +351,7 @@ if lock "$GCC" $FIXTURE_FLAGS tests/fixtures/hello.c -o "$WORK/hello"; then
 else
     bad "cannot build the hello fixture"
 fi
-if lock ./build/x64lang "$WORK/hello" -o "$WORK/hello.ll"; then
+if lock ./build/x64lang --backend=ir "$WORK/hello" -o "$WORK/hello.ll"; then
     ok "lifted hello for the legacy leg"
 else
     bad "x64lang failed on hello"

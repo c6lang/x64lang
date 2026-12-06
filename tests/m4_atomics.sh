@@ -156,7 +156,7 @@ else
 fi
 
 lift_rc=0
-lock ./build/x64lang "$WORK/atomics" -o "$WORK/atomics.ll" \
+lock ./build/x64lang --backend=ir "$WORK/atomics" -o "$WORK/atomics.ll" \
     >"$WORK/atomics.lift.log" 2>&1 || lift_rc=$?
 if [ "$lift_rc" -eq 0 ]; then
     ok "build/x64lang lifted atomics to one shared IR file"

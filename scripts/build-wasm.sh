@@ -185,7 +185,7 @@ join_bucket() {
 run_lift() {
     split_bucket
     # shellcheck disable=SC2086
-    "$ROOT/build/x64lang" "$INPUT" -o "$TMP_LL" $LIFT_ARGS
+    "$ROOT/build/x64lang" --backend=ir "$INPUT" -o "$TMP_LL" $LIFT_ARGS
     join_bucket
 }
 

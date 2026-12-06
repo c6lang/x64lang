@@ -311,27 +311,57 @@ const char *wl_mnem_name(int mnem)
     return s;
 }
 
-/* "unsupported instruction 'add' (48 01 c3) at 0x0000000000401010". The raw
- * bytes are the actual opcode, so a name that drifts from the enum still
- * leaves the diagnostic actionable. */
+/* "0x0000000000401010 [48 01 c3] add unsupported by the direct backend".
+ *
+ * The direct backend's one refusal diagnostic (README.md, "Default backend:
+ * direct wasm32"): the address the decoder reports, every byte of the encoding,
+ * space-separated, and the mnemonic the decoder named the instruction with.
+ * The CLI prefixes the input path, so the line a user sees is
+ *
+ *   build/fixtures/sseref: 0x0000000000401000 [0f 57 c0] sse unsupported by
+ *   the direct backend
+ *
+ * The bytes are the actual opcode, so a name that drifts from the enum still
+ * leaves the diagnostic actionable. Every byte is printed (an x86 instruction
+ * is at most 15), and a decoder value with no name reads "unknown".
+ *
+ * The line lives in a file-static buffer because c6's err() message is bounded
+ * at 64 bytes and this one is longer; module.c6 and the CLI read it back through
+ * wl_unsupported_line(). */
+static char g_refusal[WL_MSG];
+static bool g_have_refusal;
+
+/* The last refusal line wl_unsupported built, or "". Empty means no instruction
+ * was refused, so the caller keeps its generic diagnostic. */
+const char *wl_unsupported_line(void)
+{
+    return g_have_refusal ? g_refusal : "";
+}
+
+/* Start a build with no refusal recorded: a unit test or a second module build
+ * in one process must not inherit the previous build's line. */
+void wl_refusal_reset(void)
+{
+    g_have_refusal = 0;
+    g_refusal[0] = 0;
+}
+
 static char *wl_unsupported(WInsn *ins)
 {
-    static char msg[WL_MSG];
-    usize at = (usize)snprintf(msg, sizeof(msg), "unsupported instruction '%s'",
-                               wl_mnem_name(ins->mnem));
+    g_have_refusal = 1;
+    usize at = (usize)snprintf(g_refusal, sizeof(g_refusal), "0x%016llx [",
+                               (unsigned long long)ins->addr);
     u32 n = 0;
-    while (n < ins->raw.len && n < 8 && at + 4 < sizeof(msg)) {
-        u8 b = ins->raw.data[n];
-        at += (usize)snprintf(msg + at, sizeof(msg) - at, n == 0 ? " (%02x" : " %02x",
-                                 (unsigned)b);
+    while (n < ins->raw.len && at + 4 < sizeof(g_refusal)) {
+        at += (usize)snprintf(g_refusal + at, sizeof(g_refusal) - at,
+                              n == 0 ? "%02x" : " %02x",
+                              (unsigned)ins->raw.data[n]);
         n++;
     }
-    if (n != 0 && at + 2 < sizeof(msg)) {
-        at += (usize)snprintf(msg + at, sizeof(msg) - at, ")");
-    }
-    snprintf(msg + at, sizeof(msg) - at, " at 0x%016llx",
-             (unsigned long long)ins->addr);
-    return msg;
+    snprintf(g_refusal + at, sizeof(g_refusal) - at,
+             "] %s unsupported by the direct backend",
+             wl_mnem_name(ins->mnem));
+    return g_refusal;
 }
 
 /* The locals declaration vector module.c6 hands to w_begin_body: one run of
@@ -1340,85 +1370,158 @@ void!error wl_prologue(WModule *m, WLower *l, u64 entry)
     return 0;
 }
 
+/* The lowering's dispatch table: one row per decoder mnemonic the direct
+ * backend can encode. wl_insn looks the mnemonic up here and switches on the
+ * row's kind; wl_coverage()/wl_covers() read the same table. The coverage the
+ * CLI reports (--stats coverage=<n> opcodes) is therefore the dispatch itself:
+ * adding an opcode means adding the row its case used to be, and the count, the
+ * lookup and the stats line cannot drift from what is really lowered. A
+ * mnemonic with no row is the hard refusal wl_unsupported formats
+ * (no auto, no silent IR fallback).
+ *
+ * `op`/`flag`/`write` carry the per-mnemonic modifier a handler takes (the
+ * group-1 ALU op, its flag kind and whether the destination is written; the
+ * widen's sign; the inc/dec direction), so one kind serves every row that
+ * shares a handler. The control-flow rows are in the table because the backend
+ * encodes them -- x64.wasm.blocks turns them into block labels -- even though
+ * wl_insn never lowers one. */
+enum WDKind {
+    WD_NONE = 0,
+    WD_MOV, WD_LEA, WD_WIDEN, WD_SIGN, WD_ALU, WD_INCDEC, WD_NEG,
+    WD_SETCC, WD_CMOVCC, WD_PUSH, WD_POP, WD_LEAVE, WD_CALL, WD_RET,
+    WD_SYSCALL, WD_CMC, WD_NOP, WD_TRAP_UD, WD_TRAP_PRIV, WD_CFLOW,
+};
+
+struct WDRow {
+    u8 mnem;        /* the decoder's Mnem value */
+    u8 kind;        /* enum WDKind: the handler the row dispatches to */
+    u16 op;         /* WD_ALU: the wasm op */
+    u16 flag;       /* WD_ALU: FK_* */
+    u8 write;       /* WD_ALU store / WD_INCDEC dec / WD_WIDEN sign-extend */
+};
+
+static const struct WDRow WD_ROWS[] = {
+    /* mov/lea */
+    {WM_MOV, WD_MOV, 0, 0, 0},
+    {WM_LEA, WD_LEA, 0, 0, 0},
+    /* widening moves */
+    {WM_MOVZX, WD_WIDEN, 0, 0, 0},
+    {WM_MOVSX, WD_WIDEN, 0, 0, 1},
+    {WM_MOVSXD, WD_WIDEN, 0, 0, 1},
+    /* the implicit-width extensions */
+    {WM_CDQE, WD_SIGN, 0, 0, 0},
+    {WM_CDQ, WD_SIGN, 0, 0, 0},
+    {WM_CWDE, WD_SIGN, 0, 0, 0},
+    {WM_CBW, WD_SIGN, 0, 0, 0},
+    /* group-1 ALU: wasm op, flag kind, store */
+    {WM_ADD, WD_ALU, WOP_I64_ADD, FK_ADD, 1},
+    {WM_SUB, WD_ALU, WOP_I64_SUB, FK_SUB, 1},
+    {WM_AND, WD_ALU, WOP_I64_AND, FK_LOGIC, 1},
+    {WM_OR, WD_ALU, WOP_I64_OR, FK_LOGIC, 1},
+    {WM_XOR, WD_ALU, WOP_I64_XOR, FK_LOGIC, 1},
+    {WM_CMP, WD_ALU, WOP_I64_SUB, FK_SUB, 0},
+    {WM_TEST, WD_ALU, WOP_I64_AND, FK_LOGIC, 0},
+    /* inc/dec carry CF in; `write` is the direction */
+    {WM_INC, WD_INCDEC, 0, 0, 0},
+    {WM_DEC, WD_INCDEC, 0, 0, 1},
+    {WM_NEG, WD_NEG, 0, 0, 0},
+    {WM_SETCC, WD_SETCC, 0, 0, 0},
+    {WM_CMOVCC, WD_CMOVCC, 0, 0, 0},
+    {WM_PUSH, WD_PUSH, 0, 0, 0},
+    {WM_PUSH_IMM, WD_PUSH, 0, 0, 0},
+    {WM_PUSH_RM, WD_PUSH, 0, 0, 0},
+    {WM_POP, WD_POP, 0, 0, 0},
+    {WM_POP_RM, WD_POP, 0, 0, 0},
+    {WM_LEAVE, WD_LEAVE, 0, 0, 0},
+    {WM_CALL, WD_CALL, 0, 0, 0},
+    {WM_RET, WD_RET, 0, 0, 0},
+    {WM_RET_IMM, WD_RET, 0, 0, 0},
+    {WM_SYSCALL, WD_SYSCALL, 0, 0, 0},
+    {WM_CMC, WD_CMC, 0, 0, 0},
+    {WM_NOP, WD_NOP, 0, 0, 0},
+    {WM_UD2, WD_TRAP_UD, 0, 0, 0},
+    {WM_INT3, WD_TRAP_UD, 0, 0, 0},
+    {WM_HLT, WD_TRAP_PRIV, 0, 0, 0},
+    /* x64.wasm.blocks owns these: a branch is a block label, not an op. */
+    {WM_JMP, WD_CFLOW, 0, 0, 0},
+    {WM_JCC, WD_CFLOW, 0, 0, 0},
+    {WM_JMP_IND, WD_CFLOW, 0, 0, 0},
+};
+
+#define WD_COUNT ((u32)(sizeof(WD_ROWS) / sizeof(WD_ROWS[0])))
+
+/* The row for one decoder mnemonic, or -1 when the direct backend has none. */
+static int wd_find(int mnem)
+{
+    u32 i = 0;
+    while (i < WD_COUNT) {
+        if ((int)WD_ROWS[i].mnem == mnem)
+            return (int)i;
+        i++;
+    }
+    return -1;
+}
+
+/* How many decoder mnemonics the direct backend encodes: the dispatch table's
+ * own row count, so --stats reports the dispatch, not a number kept beside it. */
+u32 wl_coverage(void)
+{
+    return WD_COUNT;
+}
+
+/* Whether the direct backend encodes this decoder mnemonic. The dispatch
+ * answers, so a row added or removed changes this automatically. */
+bool wl_covers(int mnem)
+{
+    return wd_find(mnem) >= 0;
+}
+
 /* One decoded instruction, minus the control flow blocks.c6 owns (jcc, jmp,
  * jmp indirect: those need the block labels). */
 void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
 {
-    switch (ins->mnem) {
-    case WM_MOV:
+    int row = wd_find(ins->mnem);
+    if (row < 0)
+        return err(UNSUPPORTED, wl_unsupported(ins));
+    switch (WD_ROWS[row].kind) {
+    case WD_MOV:
         try wl_mov(m, l, ins);
         break;
-    case WM_LEA:
+    case WD_LEA:
         try wl_lea(m, ins);
         break;
-    case WM_MOVZX:
-        try wl_widen(m, l, ins, 0);
+    case WD_WIDEN:
+        try wl_widen(m, l, ins, WD_ROWS[row].write != 0);
         break;
-    case WM_MOVSX:
-    case WM_MOVSXD:
-        try wl_widen(m, l, ins, 1);
-        break;
-    case WM_CDQE:
-    case WM_CDQ:
-    case WM_CWDE:
-    case WM_CBW:
+    case WD_SIGN:
         try wl_sign_extend(m, ins);
         break;
-    case WM_ADD:
-        try wl_alu(m, l, ins, WOP_I64_ADD, (u32)FK_ADD, 1);
+    case WD_ALU:
+        try wl_alu(m, l, ins, (u32)WD_ROWS[row].op, (u32)WD_ROWS[row].flag,
+                   WD_ROWS[row].write != 0);
         break;
-    case WM_SUB:
-        try wl_alu(m, l, ins, WOP_I64_SUB, (u32)FK_SUB, 1);
+    case WD_INCDEC:
+        try wl_incdec(m, l, ins, WD_ROWS[row].write != 0);
         break;
-    case WM_AND:
-        try wl_alu(m, l, ins, WOP_I64_AND, (u32)FK_LOGIC, 1);
-        break;
-    case WM_OR:
-        try wl_alu(m, l, ins, WOP_I64_OR, (u32)FK_LOGIC, 1);
-        break;
-    case WM_XOR:
-        try wl_alu(m, l, ins, WOP_I64_XOR, (u32)FK_LOGIC, 1);
-        break;
-    case WM_CMP:
-        try wl_alu(m, l, ins, WOP_I64_SUB, (u32)FK_SUB, 0);
-        break;
-    case WM_TEST:
-        try wl_alu(m, l, ins, WOP_I64_AND, (u32)FK_LOGIC, 0);
-        break;
-    case WM_INC:
-        try wl_incdec(m, l, ins, 0);
-        break;
-    case WM_DEC:
-        try wl_incdec(m, l, ins, 1);
-        break;
-    case WM_NEG:
+    case WD_NEG:
         try wl_neg(m, l, ins);
         break;
-    case WM_SETCC:
+    case WD_SETCC:
         try wl_setcc(m, l, ins);
         break;
-    case WM_CMOVCC:
+    case WD_CMOVCC:
         try wl_cmovcc(m, l, ins);
         break;
-    case WM_PUSH:
+    case WD_PUSH:
         try wl_push(m, l, ins, &ins->dst);
         break;
-    case WM_PUSH_IMM:
-        try wl_push(m, l, ins, &ins->dst);
-        break;
-    case WM_PUSH_RM:
-        try wl_push(m, l, ins, &ins->dst);
-        break;
-    case WM_POP:
+    case WD_POP:
         try wl_pop(m, l, ins, &ins->dst);
         break;
-    case WM_POP_RM:
-        try wl_pop(m, l, ins, &ins->dst);
-        break;
-    case WM_LEAVE:
+    case WD_LEAVE:
         try wl_leave(m, l, ins);
         break;
-    case WM_CALL: {
+    case WD_CALL: {
         if (ins->dst.kind != (int)WKO_REL)
             return err(UNSUPPORTED, wl_unsupported(ins));
         u32 callee = wl_find_fn(l, (u64)ins->dst.disp);
@@ -1427,34 +1530,30 @@ void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
         try wl_call(m, l, ins, callee);
         break;
     }
-    case WM_RET:
-    case WM_RET_IMM:
+    case WD_RET:
         try wl_ret(m, l, ins);
         break;
-    case WM_SYSCALL:
+    case WD_SYSCALL:
         try wl_syscall(m, l, ins);
         break;
-    case WM_CMC:
+    case WD_CMC:
         try wl_cmc(m, l);
         break;
-    case WM_NOP:
+    case WD_NOP:
         /* 90, 0f 1f /0 and the endbr64 no-op are all decoded as WM_NOP: no
          * state, no flags, no memory. Nothing to emit. */
         break;
-    case WM_UD2:
-    case WM_INT3:
+    case WD_TRAP_UD:
         /* An explicit trap: the guest asked for #UD/#BP, which is the IR
          * chain's reason 3. */
         try wl_set_rip(m, ins->addr);
         try wl_trap(m, l, (u32)WT_UD);
         break;
-    case WM_HLT:
+    case WD_TRAP_PRIV:
         try wl_set_rip(m, ins->addr);
         try wl_trap(m, l, (u32)WT_PRIV);
         break;
-    case WM_JMP:
-    case WM_JCC:
-    case WM_JMP_IND:
+    case WD_CFLOW:
         /* Owned by x64.wasm.blocks: a branch is a block label, not an op. */
         return err(SHAPE, "control flow is lowered by the block model");
     default:
