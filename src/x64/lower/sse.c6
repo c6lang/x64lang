@@ -11,6 +11,9 @@ module x64.lower;
  *     or `float` with no fast-math flags, so they keep IEEE-754 semantics
  *     (rounding, signed zero, infinities and NaNs) exactly;
  *   - the conversions are `sitofp`, `fpext`, `fptrunc` and `fptosi`;
+ *   - the round-to-int pair (`0f 2d`) is the only instruction here that reads
+ *     MXCSR: its rounding is selected by MXCSR.RC before the integer range
+ *     test, while the truncating pair (`0f 2c`) always rounds toward zero;
  *   - the compares are `fcmp`, and the ZF/PF/CF they commit are the
  *     architectural table (unordered sets all three).
  *
@@ -474,6 +477,151 @@ static void!error sse_cvtt(Lifter *l, Insn *ins, const char *sty, bool wide)
         try x64.machine.line(l, " i32 -2147483648");
         r = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(r)} = sext i32 {r_tmp(s)} to i64");
+    }
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r);
+}
+
+/* cvtsd2si/cvtss2si (0f 2d). Same integer-indefinite convention as
+ * sse_cvtt, but the value is rounded first: unlike cvtt, hardware rounds
+ * *before* the range test, so 2147483647.6 with round-to-nearest is the
+ * indefinite result rather than 2147483647. The rounding mode is MXCSR.RC
+ * (bits 13..14 of the live word this model keeps in state member 10):
+ *
+ *   00 round to nearest, ties to even   01 round down (toward -inf)
+ *   10 round up (toward +inf)           11 truncate toward zero
+ *
+ * `t` is the truncation toward zero and `f = x - (double)t` its exact
+ * fractional part (for |x| >= 2^52/2^24 in double/float x is already an
+ * integer, so f is 0 there and no mode can move it). RC=00 is the reset
+ * MXCSR value and the mode every other instruction in this subset assumes;
+ * the other three are the same select chain, not a separate FP path.
+ *
+ * The input is first tested against the i64 range because LLVM's fptosi is
+ * poison outside it; like sse_cvtt, the poisoned value is only an unchosen
+ * select operand, so the final select yields the architectural result.
+ *
+ * Not modelled, exactly as in every other SSE FP form here: the MXCSR sticky
+ * exception flags (0f 2d raises #P when the conversion is inexact or
+ * out of range), FTZ/DAZ, and the masked-exception arithmetic. The value model
+ * carries neither exceptions nor denormal flushing, so the conversion returns
+ * the architectural value and never touches the status bits. */
+static void!error sse_cvt_round(Lifter *l, Insn *ins, const char *sty, bool wide)
+{
+    u32 a = 0;
+    if (sty[0] == 'd')
+        a = try sse_ld_f64(l, ins, &ins->src);
+    else
+        a = try sse_ld_f32(l, ins, &ins->src);
+
+    /* Truncate, then split x into t + f. Both are exact for an in-range x;
+     * for an out-of-range x they are poison and are only ever selected away. */
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = fptosi {sty} {r_tmp(a)} to i64");
+    u32 tf = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tf)} = sitofp i64 {r_tmp(t)} to {sty}");
+    u32 f = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(f)} = fsub {sty} {r_tmp(a)}, {r_tmp(tf)}");
+
+    u32 plus = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(plus)} = add i64 {r_tmp(t)}, 1");
+    u32 minus = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(minus)} = sub i64 {r_tmp(t)}, 1");
+    u32 fneg = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(fneg)} = fcmp olt {sty} {r_tmp(f)}, 0.0");
+    u32 fpos = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(fpos)} = fcmp ogt {sty} {r_tmp(f)}, 0.0");
+
+    /* RC=01 floor: subtract one only when the fraction is negative. */
+    u32 rdn = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rdn)} = select i1 {r_tmp(fneg)}, i64 {r_tmp(minus)},");
+    try x64.machine.line(l, f" i64 {r_tmp(t)}");
+    /* RC=10 ceil: add one only when the fraction is positive. */
+    u32 rup = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rup)} = select i1 {r_tmp(fpos)}, i64 {r_tmp(plus)},");
+    try x64.machine.line(l, f" i64 {r_tmp(t)}");
+
+    /* RC=00 nearest, ties to even: move when |f| > 0.5, and when |f| == 0.5
+     * only if t is odd (so the even neighbour wins the tie). The sign of f
+     * picks the direction, exactly as floor/ceil do. */
+    u32 far = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(far)} = fcmp ogt {sty} {r_tmp(f)}, 0.5");
+    u32 near = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(near)} = fcmp olt {sty} {r_tmp(f)}, -0.5");
+    u32 mag = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(mag)} = or i1 {r_tmp(far)}, {r_tmp(near)}");
+    u32 ph = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ph)} = fcmp oeq {sty} {r_tmp(f)}, 0.5");
+    u32 nh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(nh)} = fcmp oeq {sty} {r_tmp(f)}, -0.5");
+    u32 tie = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tie)} = or i1 {r_tmp(ph)}, {r_tmp(nh)}");
+    u32 low = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(low)} = and i64 {r_tmp(t)}, 1");
+    u32 odd = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(odd)} = icmp ne i64 {r_tmp(low)}, 0");
+    u32 tieup = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tieup)} = and i1 {r_tmp(tie)}, {r_tmp(odd)}");
+    u32 inc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(inc)} = or i1 {r_tmp(mag)}, {r_tmp(tieup)}");
+    u32 dir = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(dir)} = select i1 {r_tmp(fneg)}, i64 {r_tmp(minus)},");
+    try x64.machine.line(l, f" i64 {r_tmp(plus)}");
+    u32 rne = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rne)} = select i1 {r_tmp(inc)}, i64 {r_tmp(dir)},");
+    try x64.machine.line(l, f" i64 {r_tmp(t)}");
+
+    /* MXCSR.RC selects. The chain defaults to the truncation (RC=11), so a
+     * word with both bits set and any reserved-bit pattern keeps it. */
+    u32 mx = try x64.machine.mxcsr_get(l);
+    u32 rc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rc)} = and i64 {r_tmp(mx)}, 24576");
+    u32 use_dn = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(use_dn)} = icmp eq i64 {r_tmp(rc)}, 8192");
+    u32 use_up = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(use_up)} = icmp eq i64 {r_tmp(rc)}, 16384");
+    u32 use_ne = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(use_ne)} = icmp eq i64 {r_tmp(rc)}, 0");
+    u32 v = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(v)} = select i1 {r_tmp(use_dn)}, i64 {r_tmp(rdn)},");
+    try x64.machine.line(l, f" i64 {r_tmp(t)}");
+    u32 v2 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(v2)} = select i1 {r_tmp(use_up)}, i64 {r_tmp(rup)},");
+    try x64.machine.line(l, f" i64 {r_tmp(v)}");
+    u32 v3 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(v3)} = select i1 {r_tmp(use_ne)}, i64 {r_tmp(rne)},");
+    try x64.machine.line(l, f" i64 {r_tmp(v2)}");
+
+    /* The range test runs on the rounded value, as the architecture does. */
+    u32 ge = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ge)} = fcmp oge {sty} {r_tmp(a)}, -9223372036854775808.0");
+    u32 lt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(lt)} = fcmp olt {sty} {r_tmp(a)}, 9223372036854775808.0");
+    u32 in64 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(in64)} = and i1 {r_tmp(ge)}, {r_tmp(lt)}");
+    u32 r = 0;
+    if (wide) {
+        r = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(r)} = select i1 {r_tmp(in64)}, i64 {r_tmp(v3)},");
+        try x64.machine.line(l, " i64 -9223372036854775808");
+    } else {
+        u32 sge = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sge)} = icmp sge i64 {r_tmp(v3)}, -2147483648");
+        u32 slt = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(slt)} = icmp slt i64 {r_tmp(v3)}, 2147483648");
+        u32 in32 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(in32)} = and i1 {r_tmp(sge)}, {r_tmp(slt)}");
+        /* A value outside i64 is poison above, so the final answer is false
+         * there without looking at in32. */
+        u32 ok = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(ok)} = select i1 {r_tmp(in64)}, i1 {r_tmp(in32)},");
+        try x64.machine.line(l, " i1 false");
+        u32 tr = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(tr)} = trunc i64 {r_tmp(v3)} to i32");
+        u32 sel = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(ok)}, i32 {r_tmp(tr)},");
+        try x64.machine.line(l, " i32 -2147483648");
+        r = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(r)} = sext i32 {r_tmp(sel)} to i64");
     }
     try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r);
 }
@@ -1012,6 +1160,12 @@ void!error emit_sse(Lifter *l, Insn *ins)
         return 0;
     case SS_CVTTSD2SI:
         try sse_cvtt(l, ins, "double", ins->dst.size == 8);
+        return 0;
+    case SS_CVTSS2SI:
+        try sse_cvt_round(l, ins, "float", ins->dst.size == 8);
+        return 0;
+    case SS_CVTSD2SI:
+        try sse_cvt_round(l, ins, "double", ins->dst.size == 8);
         return 0;
 
     /* ---- Compares. comis and ucomis commit the same flags; they differ only

@@ -536,13 +536,32 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         out->sse_op = px == SP_F3 ? SS_CVTSI2SS : SS_CVTSI2SD;
         return 1;
     case 0x2c:
-        /* cvttss2si / cvttsd2si: the destination is a GPR (4 bytes, or 8
-         * under REX.W), the source an XMM or memory scalar. */
+    case 0x2d:
+        /* cvttss2si/cvttsd2si (0f 2c, truncate toward zero) and
+         * cvtss2si/cvtsd2si (0f 2d, round per MXCSR.RC). The F2/F3 mandatory
+         * prefix is part of the opcode and selects the scalar width; the
+         * destination is a GPR (4 bytes, or 8 under REX.W, extended by REX.R)
+         * and the source is an XMM or a memory scalar (4 bytes with F3, 8
+         * with F2, never widened by REX.W).
+         *
+         * Without F2/F3 the same opcode byte is the MMX conversion
+         * cvttps2pi/cvtps2pi (and under 0x66 cvttpd2pi/cvtpd2pi). This model
+         * has no MMX file, so those spellings are refused by name -- the
+         * prefix is never dropped to decode them as the SSE2 form -- which is
+         * the #UD answer for a guest that reaches one. */
         if (px != SP_F3 && px != SP_F2)
-            return 0;
+            return err(OPCODE, diag.at_insn(op2 == 0x2c
+                    ? "0f 2c without F2/F3 is the MMX cvttps2pi/cvttpd2pi "
+                      "(#UD: no MMX file in this model)"
+                    : "0f 2d without F2/F3 is the MMX cvtps2pi/cvtpd2pi "
+                      "(#UD: no MMX file in this model)",
+                    out->addr, consumed(c)));
         try read_rm_xmm_or(c, rex, px == SP_F3 ? 4 : 8, &out->src, &reg);
         op_reg(&out->dst, reg, (rex & 0x08) != 0 ? 8 : 4);
-        out->sse_op = px == SP_F3 ? SS_CVTTSS2SI : SS_CVTTSD2SI;
+        if (op2 == 0x2c)
+            out->sse_op = px == SP_F3 ? SS_CVTTSS2SI : SS_CVTTSD2SI;
+        else
+            out->sse_op = px == SP_F3 ? SS_CVTSS2SI : SS_CVTSD2SI;
         return 1;
     case 0x2e:
     case 0x2f:

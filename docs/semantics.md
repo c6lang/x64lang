@@ -769,10 +769,18 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
   `0x1f80`（六个异常全屏蔽、就近舍入、FZ/DAZ 关）。它不能靠
   `zeroinitializer`（0 会把六个异常全打开），由驱动的 `lf_emit_fp_reset`
   显式写入。`ldmxcsr` 原样存、`stmxcsr` 原样还，save→改→restore 是恒等。
-- **不假装异常语义**：模型不实现任何被 MXCSR 控制的浮点运算——本子集里没有
-  一条 SSE 下降读它，宿主 FP 环境也从不被触碰；它只是一枚可存可取的字。这
-  正是被调查客户机的用法：`stmxcsr` 保存、调用可能改舍入模式的 callee、
-  `ldmxcsr` 还原（阻塞点就是 `__unordtf2` 里的 `stmxcsr 0x2c(%rsp)`）。
+- **不假装异常语义**：MXCSR 的粘性异常位与屏蔽位不驱动任何运算，宿主 FP 环境
+  也从不被触碰；模型只读它的**舍入控制位 13–14**，唯一的读者是 SSE2 的
+  `cvtsd2si`/`cvtss2si`（`0f 2d`）——它们按 RC=00 就近偶数、01 向下、10 向上、
+  11 截断舍入，**先舍入再查整数范围**（所以 `2^31-0.4` 在向上舍入下得到整数不定
+  值），写出 GPR。截断形式 `cvttsd2si`/`cvttss2si`（`0f 2c`）恒向零舍入，不读
+  MXCSR。这正是被调查客户机的用法：`stmxcsr` 保存、调用可能改舍入模式的
+  callee、`ldmxcsr` 还原（阻塞点就是 `__unordtf2` 里的 `stmxcsr 0x2c(%rsp)`）。
+- **`0f 2c`/`0f 2d` 的前缀就是操作码**：F2 选 double、F3 选 float，`REX.W` 只把
+  目的 GPR 加宽到 64 位（源仍是 m64/m32，不随 REX.W 加宽）。没有 F2/F3 的同一
+  字节是 MMX 的 `cvttps2pi`/`cvtps2pi`（`0x66` 下是 `cvttpd2pi`/`cvtpd2pi`）；
+  本模型没有 MMX 寄存器堆，所以这些拼写按名字拒绝并带字节（等价于硬件对不在
+  子集内的编码的 `#UD`），绝不丢前缀去当 SSE 形式解码。
 - **已知差距（有意，不假装）**：MXCSR 的高 16 位在架构上是保留位，硬件
   `ldmxcsr` 遇到非零保留位会 `#GP`（实测 bit 16..31 每一位都是 SIGSEGV）。
   模型**原样保留**这个字：既不静默清位、也不编造一个 trap——§8 的 reason 表
@@ -788,7 +796,11 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
   `@x64_addr`/`@x64_store_addr` 宽度 4、FS 加成员 3 的段基址、`0x67` 截断到
   32 位"；`tests/fixtures/mxcsr.c` 在 native 与提升程序之间逐字节比较 13 条
   记录（复位值、六个定义字段各自往返、block 与 around-call 的 save/restore、
-  fxsave 的 mxcsr 字段与 fxrstor 的复原）。
+  fxsave 的 mxcsr 字段与 fxrstor 的复原）。`tests/fixtures/cvtround.c` 另行把
+  `0f 2c`/`0f 2d` 的 50 条记录（两种目的宽度、寄存器与内存源、四种 RC 模式、
+  NaN/±∞/`1e30`/`2^63` 与"舍入后才越界"的边界）在 native 与提升程序之间逐字节
+  对比，两条 `stmxcsr`/`ldmxcsr` 记录证明舍入模式来自在线 MXCSR 字而不是写死的
+  就近偶数。
 
 ### 2.12.2 `lfence` / `mfence` / `sfence`（`0f ae /5,/6,/7`，`mod = 3`）
 

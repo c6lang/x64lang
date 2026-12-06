@@ -350,7 +350,7 @@ test "SSE 的转换是 sitofp/fpext/fptrunc，且宽度按编码取" {
     return 0;
 }
 
-test "SSE 的 cvtt* 先做范围检查再 fptosi，越界与 NaN 得整数不定值" {
+test "SSE 的 cvt*2si：cvtt 截断、cvt 按 MXCSR.RC 舍入，然后才查范围" {
     u8 a[4] = {0xf2, 0x0f, 0x2c, 0xc1};         /* cvttsd2si %xmm1,%eax */
     u8[:] av = {a, 4};
     int rc = sse_case(av, "= fcmp oge double %t", "= fptosi double %t", "i32 -2147483648", 10);
@@ -361,6 +361,39 @@ test "SSE 的 cvtt* 先做范围检查再 fptosi，越界与 NaN 得整数不定
     rc = sse_case(qv, "-9223372036854775808.0", "9223372036854775808.0", "= fptosi double %t", 20);
     if (rc != 0)
         return err(rc, "64 位形式的边界是 ±2^63");
+    /* The truncating form must not read MXCSR.RC: it always rounds toward zero
+     * whatever the control word says. */
+    rc = sse_absent(av, "24576", 30);
+    if (rc != 0)
+        return err(rc, "cvttsd2si 是截断形式，不能读 MXCSR.RC");
+    /* f2 0f 2d c1 = cvtsd2si %xmm1,%eax. This one truncates to i64, takes the
+     * exact fraction, builds nearest/floor/ceil, selects on MXCSR.RC (0x6000)
+     * and only then applies the integer-range test, so all four steps have to
+     * be visible in the emitted IR. */
+    u8 r[4] = {0xf2, 0x0f, 0x2d, 0xc1};
+    u8[:] rv = {r, 4};
+    rc = sse_case(rv, "= fptosi double %t", "= sitofp i64 %t", "= fsub double %t", 40);
+    if (rc != 0)
+        return err(rc, "cvtsd2si 必须先截断再取精确小数部分");
+    rc = sse_case(rv, "24576", "= fcmp oeq double %t", "= fcmp ogt double %t", 50);
+    if (rc != 0)
+        return err(rc, "RC=00 的就近舍入必须按 ±0.5 分界并读 MXCSR 的 0x6000 位");
+    rc = sse_case(rv, "= fcmp oge double %t", "i32 -2147483648", "= select i1", 60);
+    if (rc != 0)
+        return err(rc, "舍入后的结果再查 2^31 边界并给 0x80000000");
+    /* f3 0f 2d c0 = cvtss2si %xmm0,%eax: the same chain on float. */
+    u8 f[4] = {0xf3, 0x0f, 0x2d, 0xc0};
+    u8[:] fv = {f, 4};
+    rc = sse_case(fv, "= fptosi float %t", "= fsub float %t", "24576", 70);
+    if (rc != 0)
+        return err(rc, "cvtss2si 是 float 宽度上的同一条舍入链");
+    /* f2 48 0f 2d c1 = cvtsd2si %xmm1,%rax: the 64-bit destination writes the
+     * full i64 indefinite value. */
+    u8 w[5] = {0xf2, 0x48, 0x0f, 0x2d, 0xc1};
+    u8[:] wv = {w, 5};
+    rc = sse_case(wv, "i64 -9223372036854775808", "store i64", "24576", 80);
+    if (rc != 0)
+        return err(rc, "REX.W 的 cvtsd2si 写 64 位并不定值是 0x8000000000000000");
     return 0;
 }
 

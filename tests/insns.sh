@@ -285,6 +285,15 @@ differential insns "M1" tests/fixtures/insns.c
 # --- 1b. the SSE/SSE2 differential ----------------------------------------
 differential sse "M6 SSE" tests/fixtures/sse.c
 
+# --- 1b0. the SSE2 float -> int differential ------------------------------
+# 0f 2c (cvttsd2si/cvttss2si, truncate) and 0f 2d (cvtsd2si/cvtss2si, round
+# per MXCSR.RC) at 32 and 64 bits, from an XMM register and from memory. The
+# RC records save/load/restore MXCSR with stmxcsr/ldmxcsr, so a lifter that
+# hard-wired round-to-nearest would disagree on the down/up/truncate rows, and
+# a lifter that range-checked before rounding would disagree on 2^31-0.4 under
+# round-up.
+differential cvtround "SSE2 cvt-to-int" tests/fixtures/cvtround.c
+
 # --- 1b1. the SSE bitwise xor differential --------------------------------
 # 0f 57 / 66 0f 57 in both operand forms. The fixture prints all 16 result
 # bytes, so the "low" and "high" data sets prove that both 64-bit halves are
