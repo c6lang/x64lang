@@ -376,8 +376,11 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         return 1;
     case 0x71:
     case 0x72: {
-        /* 66 0f 71 /2 ib psrlw, 66 0f 72 /2 ib psrld. Register-only groups
-         * with an imm8 count; REX.B extends the destination XMM. */
+        /* The word and dword shift-by-immediate groups: 66 0f 71 /2,/4,/6 ib
+         * psrlw/psraw/psllw and 66 0f 72 /2,/4,/6 ib psrld/psrad/pslld.
+         * Register-only groups with an imm8 count; REX.B extends the
+         * destination XMM. The shift direction and the lane width are the only
+         * differences, and both are exact integer operations. */
         if (px != SP_66)
             return 0;
         u8 modrm = try sse_modrm(c);
@@ -385,20 +388,40 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         if ((modrm >> 6) != 3)
             return err(OPCODE, diag.at_insn("66 0f 71/72 needs a register operand",
                                             out->addr, consumed(c)));
-        if (digit != 2)
-            return err(OPCODE, diag.at_insn(op2 == 0x71
-                                            ? "unsupported 66 0f 71 group member (only /2 psrlw)"
-                                            : "unsupported 66 0f 72 group member (only /2 psrld)",
-                                            out->addr, consumed(c)));
+        u8 sop = 0;
+        if (op2 == 0x71) {
+            if (digit == 2)
+                sop = SS_PSRLW_IMM;
+            else if (digit == 4)
+                sop = SS_PSRAW_IMM;
+            else if (digit == 6)
+                sop = SS_PSLLW_IMM;
+            else
+                return err(OPCODE, diag.at_insn("unsupported 66 0f 71 group member "
+                                                "(only /2 psrlw, /4 psraw and /6 psllw)",
+                                                out->addr, consumed(c)));
+        } else {
+            if (digit == 2)
+                sop = SS_PSRLD_IMM;
+            else if (digit == 4)
+                sop = SS_PSRAD_IMM;
+            else if (digit == 6)
+                sop = SS_PSLLD_IMM;
+            else
+                return err(OPCODE, diag.at_insn("unsupported 66 0f 72 group member "
+                                                "(only /2 psrld, /4 psrad and /6 pslld)",
+                                                out->addr, consumed(c)));
+        }
         try cur_byte(c);
         u8 xmm = (u8)((modrm & 7) | ((rex & 0x01) != 0 ? 8 : 0));
         op_xmm(&out->dst, xmm);
         op_imm(&out->aux, try cur_byte(c), 1);
-        out->sse_op = op2 == 0x71 ? SS_PSRLW_IMM : SS_PSRLD_IMM;
+        out->sse_op = sop;
         return 1;
     }
     case 0x73: {
-        /* 66 0f 73 /3 psrldq, /7 pslldq. A group: the reg field is the opcode
+        /* The qword and whole-register byte shifts: 66 0f 73 /2 psrlq,
+         * /3 psrldq, /6 psllq, /7 pslldq. A group: the reg field is the opcode
          * extension, so it is read from the raw ModRM byte and REX.R must not
          * turn it into a register number. mod must be 3 (there is no memory
          * form). */
@@ -409,15 +432,25 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         if ((modrm >> 6) != 3)
             return err(OPCODE, diag.at_insn("66 0f 73 needs a register operand",
                                             out->addr, consumed(c)));
-        if (digit != 3 && digit != 7)
+        u8 sop = 0;
+        if (digit == 2)
+            sop = SS_PSRLQ_IMM;
+        else if (digit == 3)
+            sop = SS_PSRLDQ;
+        else if (digit == 6)
+            sop = SS_PSLLQ_IMM;
+        else if (digit == 7)
+            sop = SS_PSLLDQ;
+        else
             return err(OPCODE, diag.at_insn("unsupported 66 0f 73 group member "
-                                            "(only /3 psrldq and /7 pslldq)",
+                                            "(only /2 psrlq, /3 psrldq, /6 psllq "
+                                            "and /7 pslldq)",
                                             out->addr, consumed(c)));
         try cur_byte(c);
         u8 xmm = (u8)((modrm & 7) | ((rex & 0x01) != 0 ? 8 : 0));
         op_xmm(&out->dst, xmm);
         op_imm(&out->aux, try cur_byte(c), 1);
-        out->sse_op = digit == 3 ? SS_PSRLDQ : SS_PSLLDQ;
+        out->sse_op = sop;
         return 1;
     }
     case 0xd7:
@@ -659,9 +692,17 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             op_imm(&out->aux, st, 1);
             return 0;
         }
-        if (op == 0xdb && digit == 6)
-            return x87_refuse_tail(c, "x87 fucomi-not-a-pop variant (db f0..f7) is not "
-                                      "in this subset");
+        if (op == 0xdb && digit == 6) {
+            /* db f0+i fcomi %st(i),%st: the same compare into EFLAGS as
+             * fucomi above, but a QNaN operand also raises #IA. That
+             * difference is visible in the status word (the model records IE
+             * there, see x87_fucomi), so this is its own form instead of an
+             * alias: the lifter shares the comparison and passes the QNaN
+             * rule in. */
+            out->x87_op = X87_FCOMI;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
         if (op == 0xdd && digit == 3) {
             out->x87_op = X87_FSTP_ST;
             op_imm(&out->aux, st, 1);
@@ -676,8 +717,12 @@ static void!error x87_insn(Cur *c, Insn *out, u8 op, u8 rex)
             op_imm(&out->aux, st, 1);
             return 0;
         }
-        if (op == 0xdf && digit == 6)
-            return x87_refuse_tail(c, "x87 fcomip (df f0..f7) is not in this subset");
+        if (op == 0xdf && digit == 6) {
+            /* df f0+i fcomip %st(i),%st: fcomi plus the pop. */
+            out->x87_op = X87_FCOMIP;
+            op_imm(&out->aux, st, 1);
+            return 0;
+        }
         if (op == 0xd8 || op == 0xdc) {
             out->x87_op = X87_ARITH_REG;
             op_imm(&out->aux, modrm, 1);
@@ -1568,6 +1613,41 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             op_reg(&out->dst, (u8)((op2 & 7) | ((rex & 1) != 0 ? 8 : 0)), op_size(prefix66, rex));
             goto finish;
         }
+        if (op2 == 0xc3) {
+            /* movnti r/m, r: ModRM.reg is the source GPR, the r/m operand a
+             * memory destination -- 4 bytes by default, 8 under REX.W. The
+             * "nt" is a cache hint and nothing more: architecturally the
+             * instruction is a plain store, so no flag, no alignment fault and
+             * no fence is recorded here, and the lifter lowers it as a store.
+             *
+             * Everything this arm refuses is #UD on hardware (probed there, so
+             * refusing is exact rather than approximate): 0x66 has no 16-bit
+             * form, ModRM.mod = 3 asks for a register destination that a store
+             * does not have, and 0xf0 has no read-modify-write to make atomic.
+             * The LOCK case is caught by the dispatch epilogue like every other
+             * non-lockable form; 0x66 and mod = 3 are named here, because the
+             * epilogue cannot tell them apart from a valid store. A prefix is
+             * never silently dropped.
+             *
+             * This is the GPR member of the 0f c0..c3 row. The neighbouring
+             * 0f c6 (unprefixed shufps) is an SSE instruction the SSE table
+             * does not claim and the whole-image survey skips by name; it is
+             * not this arm's business. */
+            if (prefix66)
+                return err(PREFIX, diag.at_insn("66 before movnti (no 16-bit form)",
+                                               vaddr, consumed(&c)));
+            u8 size = (rex & 0x08) != 0 ? 8 : 4;
+            u8 reg = 0;
+            Operand rm = {0};
+            try read_rm(&c, rex, size, &rm, &reg);
+            if (rm.kind != K_MEM)
+                return err(MODRM, diag.at_insn("movnti with a register destination "
+                                               "(mod=3)", vaddr, consumed(&c)));
+            out->mnem = M_MOVNTI;
+            out->dst = rm;
+            op_reg(&out->src, reg, size);
+            goto finish;
+        }
         if (op2 == 0x63) {
             /* 0f 63 is PACKSSWB (an MMX instruction), never MOVSXD: the
              * sign-extending load this subset lifts is the *one-byte* 0x63.
@@ -2013,6 +2093,14 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     if (op == 0xfd) {
         /* std: set DF. */
         out->mnem = M_STD;
+        goto finish;
+    }
+    if (op == 0xf5) {
+        /* cmc: complement CF. The carry-flag idioms around multi-precision
+         * subtraction (sbb after a carry test) need the real assignment, so it
+         * is a flag update like cld/std -- but only CF, which is why the lifter
+         * goes through flags_set_cf instead of a whole-flags commit. */
+        out->mnem = M_CMC;
         goto finish;
     }
     if (op == 0xcc) {

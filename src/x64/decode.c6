@@ -626,6 +626,33 @@ enum Mnem {
      *                emits one `fence seq_cst` and nothing else. */
     M_LFENCE = 105,
     M_SFENCE = 106,
+    /* The non-temporal store, appended for the same reason as every block
+     * above.
+     *
+     * Operand conventions for the lifter (fields of `struct Insn`):
+     *   M_MOVNTI     dst = r/m, always K_MEM -- ModRM.mod = 3 is #UD and the
+     *                decoder refuses it, there is no register form of a store
+     *                -- and src = K_REG (ModRM.reg), both at the operand size:
+     *                4 by default, 8 with REX.W. There is no 16-bit form (0x66
+     *                is #UD, probed on the host), no immediate, so aux stays
+     *                K_NONE, and `locked` is always 0 (0xf0 on a store is #UD;
+     *                the dispatch epilogue rejects it as non-lockable).
+     *
+     *                "Non-temporal" is a cache hint, not semantics: the
+     *                instruction is architecturally a plain store of the
+     *                source at the operand width. It writes no flag, raises no
+     *                alignment fault (an unaligned target is legal), and in
+     *                this single-threaded model the only thing that could
+     *                order it is sfence, which is already lowered to
+     *                `fence seq_cst`. The lifter therefore takes the ordinary
+     *                store path, exactly like the memory-destination half of
+     *                MOV, and invents nothing for the hint. */
+    M_MOVNTI = 107,
+    /* The one flag-complement instruction in the subset: 0xf5 cmc (complement
+     * CF, nothing else). Like M_CLD/M_STD it has no operands, ignores a REX
+     * prefix and touches exactly one flag bit, which the lifter preserves
+     * through flags_set_cf. */
+    M_CMC = 108,
 };
 
 /* The SSE/SSE2 instructions this decoder models. The list is exactly what the
@@ -762,6 +789,17 @@ enum SseOp {
     SS_PSRLD_IMM = 83,   /* 66 0f 72 /2 ib psrld xmm, imm8 */
     SS_PMULUDQ = 84,     /* 66 0f f4 pmuludq xmm, xmm/m128 */
     SS_PCMPGTD = 85,     /* 66 0f 66 pcmpgtd xmm, xmm/m128 */
+    /* The rest of the SSE2 shift-by-immediate group. A survey needed only the
+     * logical right shifts; a real static busybox also emits the left and
+     * arithmetic directions. Each is an exact integer shift on the destination
+     * lanes -- no rounding, no flags -- and the count is the architectural one
+     * (at or above the lane width every bit shifts out; see sse_shift_imm). */
+    SS_PSRAW_IMM = 86,   /* 66 0f 71 /4 ib psraw xmm, imm8 */
+    SS_PSLLW_IMM = 87,   /* 66 0f 71 /6 ib psllw xmm, imm8 */
+    SS_PSRAD_IMM = 88,   /* 66 0f 72 /4 ib psrad xmm, imm8 */
+    SS_PSLLD_IMM = 89,   /* 66 0f 72 /6 ib pslld xmm, imm8 */
+    SS_PSRLQ_IMM = 90,   /* 66 0f 73 /2 ib psrlq xmm, imm8 */
+    SS_PSLLQ_IMM = 91,   /* 66 0f 73 /6 ib psllq xmm, imm8 */
 };
 
 /* Mandatory-prefix class of an SSE encoding. */
@@ -828,6 +866,17 @@ enum X87Op {
     X87_ARITH_REG = 20, /* da/de mod=3 faddp/fmulp/... (trap if run) */
     X87_INT_MEM = 21,   /* db /0../3, df /4../7 integer load/store (trap if run) */
     X87_FPARITH_MEM = 22, /* d8/dc /0../7 floating arithmetic m32fp (trap if run) */
+    /* fcomi/fcomip, appended for the same reason as every block above.
+     *
+     * Decoded apart from fucomi/fucomip because the two encodings differ
+     * observably in the status word, not in the flags: on a QNaN operand
+     * fcomi/fcomip raise #IA (IE set), while fucomi/fucomip only raise it for
+     * a signaling NaN or an empty stack. The flag result is identical
+     * (unordered sets ZF=PF=CF=1), which is why the lifter shares one
+     * comparison and passes the QNaN-IE difference as a flag. Neither form
+     * pops for the `db` spelling; the `df` spellings pop. */
+    X87_FCOMI = 23,     /* db f0+i  fcomi %st(i),%st */
+    X87_FCOMIP = 24,    /* df f0+i  fcomip %st(i),%st */
 };
 
 /* Operand form. `K_REL` is a control-flow target already resolved to an

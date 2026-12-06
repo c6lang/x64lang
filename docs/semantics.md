@@ -445,6 +445,9 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
   `conflicting 0xf2/0xf3 rep prefixes`。
 - **`cld`/`std`**：只改 DF，保留 CF/PF/ZF/SF/OF 原值（是一段
   `rflags & ~DF` / `rflags | DF` 的掩码读改写，不是 §3 的五位合并）。
+- **`cmc`**（`f5`）：只反转 CF，保留 PF/ZF/SF/OF 原值（位 0 的异或读改写，
+  和 `cld`/`std` 一样不是 §3 的五位合并）。它没有操作数，所以 `REX` 在它上面
+  与 `f4`（`hlt`）一样被消费而忽略，不报错。
 
 ### 2.9 `0x66`（操作数大小覆盖，16 位操作数）
 
@@ -648,6 +651,8 @@ CF-only 提交与 `atomicrmw` 形状。
 | `db /7` | `fstpt m80` | 10 字节原样出栈，然后 pop |
 | `db e8+i` | `fucomi %st(i)` | CF/ZF/PF 与状态字 IE/DE/SF，见下 |
 | `df e8+i` | `fucomip %st(i)` | 同上，再 pop 一次 |
+| `db f0+i` | `fcomi %st(i)` | 同 `fucomi`，但 qNaN 也置 IE，见下 |
+| `df f0+i` | `fcomip %st(i)` | 同上，再 pop 一次 |
 | `dd d8+i` | `fstp %st(i)` | i≠0 先拷到 ST(i)（tag 取分类）再 pop |
 | `df e0` | `fnstsw %ax` | 状态字进 AX，RAX 高 48 位不动 |
 | `0f ae /0` | `fxsave m512` | 见下（要求 16 字节对齐，否则 reason 6） |
@@ -701,6 +706,12 @@ undefined，本实现选择清掉 SF/OF）。比较用的是 80 位编码的"幅
 qNaN 不置 IE。空栈不 fault（没有 `#MF`）。sNaN 的判定必须先确认"是 NaN"
 （指数全 1 且尾数在整数位以下非零），否则无穷会被误判成 sNaN 而白置 IE——
 这是差分测试抓到的第一个模型错误。
+
+**`fcomi`/`fcomip`**：比较结果与 `fucomi`/`fucomip` 完全相同（同一条
+CF/ZF/PF 规则、同一条 80 位幅值比较、同一次 `fnstsw` 可观测量）——这两个是
+"安静比较"，区别只在状态字：`fcomi` 对 **qNaN** 也置 IE，而 `fucomi` 只在
+sNaN 上置 IE。所以模型里 `fcomi` = `fucomi` 多或进一个 qNaN-IE 项，没有第二套
+比较逻辑。
 
 **`fxsave`/`fxrstor`**：
 
@@ -1050,6 +1061,53 @@ trap。区别只有逻辑运算本身：`and i128` 而不是 `xor i128`。`f2 0f
   值）不变，且 CF/ZF/SF/OF 在两套初值下都不变。宿主 CPU 没有 CET，native
   行为依赖硬件，所以不比较 native 值（与 §2.17 的 `rdssp` 同一处理方式）。
 
+### 2.19 SSE2 的移位立即数组（`66 0f 71` / `66 0f 72` / `66 0f 73`）
+
+| 编码 | 指令 | lane |
+| --- | --- | --- |
+| `66 0f 71 /2` | `psrlw $imm8` | 8 × i16，逻辑右移 |
+| `66 0f 71 /4` | `psraw $imm8` | 8 × i16，算术右移 |
+| `66 0f 71 /6` | `psllw $imm8` | 8 × i16，逻辑左移 |
+| `66 0f 72 /2` | `psrld $imm8` | 4 × i32 |
+| `66 0f 72 /4` | `psrad $imm8` | 4 × i32 |
+| `66 0f 72 /6` | `pslld $imm8` | 4 × i32 |
+| `66 0f 73 /2` | `psrlq $imm8` | 2 × i64 |
+| `66 0f 73 /3` | `psrldq $imm8` | 整寄存器 16 字节 |
+| `66 0f 73 /6` | `psllq $imm8` | 2 × i64 |
+| `66 0f 73 /7` | `pslldq $imm8` | 整寄存器 16 字节 |
+
+- 计数是 imm8，而且**不按 lane 宽度掩码**（§3.2 那套「计数按宽度取模」是
+  标量移位的规则，这里不适用）：`imm8 >= lane 宽度` 时每个 bit 都移出，
+  逻辑移位得 0，算术移位由符号位填满整条 lane。所以 `psrlq $64` 是 0，
+  不是「原值」也不是「按 64 取模后再移」。
+- 下降方式：按 lane 的 `lshr`/`ashr`/`shl`，位移量是 `min(imm8, W-1)`；
+  `imm8 >= W` 且不是 `ashr` 时再与 `zeroinitializer` 相与（`ashr` 的 `min`
+  已经给出符号填满）。常数计数因此只走一条路径，不会因为「移位量等于宽度」
+  而落进 LLVM 的 poison 语义。
+- `psrldq`/`pslldq` 是整寄存器的字节移位：把 XMM 当 i128 做 `lshr`/`shl`
+  `n*8`；`n >= 16` 直接给 0（不发射 `shl i128 ..., 128`），`n = 0` 就是
+  一次寄存器自拷贝。
+- 组里没列出的 `/digit`（`71 /0,/1,/3,/5,/7`、`72 /0,/1,/3,/5,/7`、
+  `73 /0,/1,/4,/5`）与 `mod != 3` 都是带名字的硬错误，不按相邻成员猜；
+  `0x66` 是这个组的必要条件，没有它就是 MMX 域的形式，报
+  `unsupported two-byte opcode` 硬错误。
+
+### 2.20 `movnti`（`0f c3`）
+
+`movnti r32/r64, m32/m64`：把通用寄存器原样写进内存的**普通存储**，
+`REX.W` 选 8 字节，否则 4 字节。
+
+- 没有 64 位以下的其它宽度：没有 16 位编码（`0x66` 形式是 `#UD`，报
+  `PREFIX` 硬错误），也没有 `movnti r/m, r` 的方向。
+- 目的地只能是内存：`mod = 3` 是 `#UD`（存储没有寄存器目的地），报
+  `MODRM` 硬错误。
+- 不改任何 flags；不改 XMM/MMX 状态；**没有对齐要求**（§8 的 reason 6
+  只属于 `movaps`/`movapd`/`movdqa`/`movntdq`）。
+- `lock` 前缀是 `#UD`（存储没有可原子化的读改写），报 `PREFIX` 硬错误。
+- 下降方式与 `mov` 的内存目的地完全同一条路径（一个 store），所以
+  `movnti` 与 `mov` 的差别只有「不读目的地、不碰 flags」这两点——
+  非临时性写回在单线程模型里不可观测，不额外建模。
+
 ## 3. flags
 
 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的
@@ -1352,7 +1410,8 @@ ring 3 是特权指令，硬件给 `#GP(0)` 而不是 `#UD`，Linux 把它投递
 的 SIGILL 谎报成 `#GP` 的 SIGSEGV）。**M6 起** 需要对齐的打包 SSE
 访存（`movaps`/`movapd`/`movdqa`/`movntdq`）发射 reason 6：地址先按客户机
 的 16 字节规则检查，不对就 trap，而不是让 IR 的 `align 16` 变成未定义行为。
-`movups`/`movdqu` 与所有标量形式没有这个检查。客户机调用栈 ABI 落地后，
+`movups`/`movdqu`、所有标量形式与 `movnti`（§2.20：普通的 32/64 位整数
+存储，硬件没有对齐要求）没有这个检查。客户机调用栈 ABI 落地后，
 每个从函数符号入口进入的 guest 帧先检查 `%rsp` 的 8 字节对齐（reason 7），
 `ret` 再核对 `[rsp]` 与调用点记录的返回地址（reason 8）；两者都是确定性
 trap，绝不通过掩码 `%rsp` 掩盖坏帧。仍然没有解释器回退。
@@ -1622,7 +1681,9 @@ x64lang: libpacked.so: DT_RELR is not supported; rebuild with -z nopack-relative
   的 `STT_FUNC`，不按符号名或已知地址特判，也不猜返回值。候选代码里的直接分支
   仍按 §1 的规则成为种子（候选标记随边传播）；
 - 候选代码若用尚未实现的 CPU-feature 编码（`c4`/`c5`/`62` 的 VEX/EVEX/AVX，
-  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）无法提升，可达模式
+  以及 `0f ae` 的扩展状态/缓存形式、`0f 38`/`0f 3a` 映射）、未建模的 x87 FP
+  形式（`flds`/`fstps`/`fild`/`fistp` 与 m32/m64 算术，§2.12）或 SSE 的
+  打包/未实现的 FP 算术（`0f 5d` `minps` 等；解码器只认 `add`/`mul`/`sub`/`div` 的标量形式）无法提升，可达模式
   只跳过该候选并打印确定
   的 `x64lang: skipped <name> at <addr> ...` 诊断；IR 头也有 `; skipped` 行，
   `--stats` 计 `skipped=<n>`。其它提升错误仍是硬错误；被跳过的候选没有

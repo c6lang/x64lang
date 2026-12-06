@@ -521,10 +521,39 @@ enum LfBoundMode {
  * boundary, a decode that leaves the bound, or no terminator at all is a hard
  * error naming the entry, the address and the section. Both callers share this
  * one decoder, so a synthesised entry is bounded by the same rules as a
- * zero-sized symbol. */
+ * zero-sized symbol. The one exception is a body that fails on an encoding in a
+ * class the --lift-all survey may skip (lf_skip_feature): that is reported
+ * through `gap` instead of raised, and lf_synth_seed registers the address as a
+ * skipped seed. A NULL `gap` (the symbol-bound caller) always raises. */
+typedef struct SkipGap {
+    const char *feature;            /* static name, or NULL */
+    u64 where;                      /* guest address of the opcode bytes */
+    u8 nbytes;
+    u8 bytes[8];
+} SkipGap;
+
+/* Defined with the skip classification far below; a synthesised seed consults it
+ * while bounding its body, which happens long before that section. */
+static const char *lf_skip_feature(u8[:] code, u64 op, int eid);
+static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
+                                 const char *feature, u8 *bytes, u8 nbytes);
+
+/* Errors the classification may look at: an unknown opcode (the CPU-feature and
+ * x87 classes), or the mandatory-prefix gate the SSE FP arithmetic opcodes
+ * share -- there the prefix selects the only form the decoder implements, and a
+ * spelling it does not claim is reported as a prefix error, not an opcode one.
+ * Every other error (truncation, a bad ModRM, LOCK misuse) stays hard, and
+ * lf_skip_feature still has to name the exact encoding before anything is
+ * skipped. */
+static bool lf_skip_error(int id)
+{
+    return id == (int)x64.decode.OPCODE || id == (int)x64.decode.PREFIX;
+}
+
 static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
                                   const char *desc, const char *bound_what,
-                                  u32 mode, u32 insn_max, u64 *size)
+                                  u32 mode, u32 insn_max, u64 *size,
+                                  SkipGap *gap)
 {
     Elf *e = m->elf;
     if (!x64.elf.has_bytes(e, sec)) {
@@ -556,6 +585,28 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
         Insn ins = {0};
         ins.fixup = x64.machine.fixup_none();
         decode(code, off + pos, start + pos, &ins) catch ex {
+            if (gap != 0 && lf_skip_error(ex.id)) {
+                /* A class the --lift-all survey may leave out: hand it back
+                 * instead of failing the walk. The opcode offset skips the
+                 * legacy prefixes the decoder already consumed, exactly like
+                 * lf_skip_scan does, so the row points at the encoding byte. */
+                u64 op = off + pos;
+                while (op < code.len && lf_legacy_prefix(code[op]))
+                    op++;
+                const char *feat = op < code.len ? lf_skip_feature(code, op, ex.id) : 0;
+                if (feat != 0) {
+                    gap->feature = feat;
+                    gap->where = start + (op - off);
+                    u8 n = 0;
+                    while (n < 8 && op + (u64)n < code.len) {
+                        gap->bytes[n] = code[op + (u64)n];
+                        n++;
+                    }
+                    gap->nbytes = n;
+                    *size = 0;
+                    return 0;
+                }
+            }
             char bytes[32] = {0};
             lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
             snprintf(lf_msg, sizeof(lf_msg),
@@ -643,7 +694,7 @@ static void!error lf_bound_zero_text_entry(LiftMod *m, Symbol *s, Section *sec,
     snprintf(desc, sizeof(desc), "zero-sized %s at 0x%016llx", sym, s->value);
     u64 end = lf_zero_func_bound(m->elf, s, sec);
     try lf_bound_linear(m, s->value, sec, end, desc, "symbol bound",
-                        (u32)LF_BOUND_SYMBOL, 0, size);
+                        (u32)LF_BOUND_SYMBOL, 0, size, 0);
     return 0;
 }
 
@@ -986,9 +1037,11 @@ static u64 lf_next_func_vaddr(Elf *e, Section *sec, u64 vaddr)
  * `insn_max` instructions, whichever comes first, so a seed that never reaches
  * a terminator (a noreturn call as the last instruction, or a jump table the
  * decoder walks into) is a hard error naming the address and the cap instead of
- * a size invented from data. */
+ * a size invented from data. `gap` turns a body that fails on a skippable class
+ * (lf_skip_feature) into a report for the caller: size 0 and the opcode filled
+ * in, never an error. */
 static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_max,
-                                  u64 *size)
+                                  u64 *size, SkipGap *gap)
 {
     if (!lf_has_abs(m, abs)) {
         snprintf(lf_msg, sizeof(lf_msg),
@@ -1024,7 +1077,7 @@ static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_ma
     snprintf(desc, sizeof(desc), "synthesized seed sub_%016llx at 0x%016llx",
              (unsigned long long)abs, (unsigned long long)vaddr);
     try lf_bound_linear(m, vaddr, sec, end, desc, "decode cap",
-                        (u32)LF_BOUND_SYNTH, insn_max, size);
+                        (u32)LF_BOUND_SYNTH, insn_max, size, gap);
     return 0;
 }
 
@@ -1063,9 +1116,32 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
     if (p->l->insn_cap != 0 && byte_cap > (u64)p->l->insn_cap)
         byte_cap = (u64)p->l->insn_cap;
     u64 size = 0;
-    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size);
+    SkipGap gap = {0};
+    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, &gap);
     char name[MAX_NAME] = {0};
     snprintf(name, sizeof(name), "sub_%016llx", (unsigned long long)abs);
+    if (size == 0 && gap.feature != 0) {
+        /* The body cannot be bounded at all: its first non-decoding byte is an
+         * encoding in a class the survey may skip. In a reachable lift (and for
+         * the entry, which is never skipped) that stays the decoder's hard
+         * error, so re-walk without the classification and let it raise. Under
+         * --lift-all the seed itself becomes a skipped row: the address is
+         * registered so no later pass retries it, and a call to it is the
+         * reason-4 trap a skipped function always is. */
+        if ((!p->lift_all && !cand) || (m->id == 0 && abs == p->l->entry)) {
+            try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, 0);
+            return 0;
+        }
+        try lf_add_func_named(p, m, name, abs, 0);
+        Func *skipped = lf_func_in(p, mod, abs);
+        if (skipped != 0) {
+            if (cand)
+                skipped->cand = 1;
+            try lf_record_skip(p, m, skipped, gap.where, gap.feature, gap.bytes,
+                               gap.nbytes);
+        }
+        return 1;
+    }
     try lf_add_func_named(p, m, name, abs, size);
     Func *f = lf_func_in(p, mod, abs);
     if (f != 0 && cand)
@@ -1729,6 +1805,27 @@ static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
  *     genuinely unimplemented SSE1 encoding, not a mis-bounded function: the
  *     alternative -- decoding it as shufpd by analogy -- would execute a
  *     different instruction.
+ *   - the x87 escape opcodes 0xd8..0xdf: this is a *semantics* gap rather than
+ *     a CPU feature -- the FPU model is arithmetic-free on purpose (it carries
+ *     the register moves, the compares, fldt/fstpt, the environment and
+ *     control words, fxam and fxsave/fxrstor; docs/semantics.md 2.12) and
+ *     refuses every form that would need 80-bit rounding or a floating-point
+ *     memory conversion: flds/fstps/fild/fistp and the m32/m64 arithmetic
+ *     forms. The refusals are exact -- the decoder names the form and the
+ *     bytes -- so they are classified here as "x87 FP (unmodelled)" instead of
+ *     failing a whole-image survey, which is what musl's float printf path
+ *     needs. A supported x87 form decodes and never reaches this classifier,
+ *     because it only runs after a decode failure.
+ *   - the SSE FP arithmetic family on the 0f map: 0f 51/58/59/5a/5c/5d/5e/5f
+ *     (sqrt, add, mul, cvt, sub, min, div, max). The decoder implements the
+ *     scalar ss/sd spellings of add/mul/sub/div and the two width conversions —
+ *     those lower to the model's own FP value operations — and refuses the
+ *     packed ps/pd spellings, sqrt, min and max, which would need the same
+ *     rounding and NaN rules the FPU model deliberately does not carry. Because
+ *     the prefix picks the only form that decodes, a refusal there is a prefix
+ *     error, so lf_skip_error also admits PREFIX for this class; the classifier
+ *     additionally requires a mandatory 0x66/0xf2/0xf3 byte, so a LOCKed or
+ *     otherwise malformed spelling of the same opcode stays a hard error.
  *
  * `--lift-all` is exactly that survey mode: a seeded function that fails to
  * lift *only* because its first non-decoding instruction is one of those
@@ -1740,12 +1837,16 @@ static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
  * is invented and no skipped function is ever executed. */
 
 /* The static name of the encoding the failing opcode bytes open, or NULL.
- * Only the encodings the decoder rejects as "not implemented CPU feature" are
- * listed; a random unsupported byte is not one of them. `op` is the offset of
+ * Only the encodings the decoder rejects as "not implemented CPU feature", the
+ * x87 forms the arithmetic-free FPU model refuses by name, and the SSE FP
+ * arithmetic family are listed; a random unsupported byte is not one of them.
+ * `op` is the offset of
  * the first opcode byte inside `code`; the ModRM byte is read for the 0f ae
  * group, because its supported member is selected per row/digit and must never
- * be turned into a skip. */
-static const char *lf_skip_feature(u8[:] code, u64 op)
+ * be turned into a skip. `eid` is the decoder's error id: the x87 class is only
+ * ever an OPCODE refusal, and the SSE FP class admits PREFIX only with a
+ * mandatory prefix byte in front of the 0f map. */
+static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
 {
     if (op >= code.len)
         return 0;
@@ -1756,11 +1857,45 @@ static const char *lf_skip_feature(u8[:] code, u64 op)
         return "VEX2/AVX";
     if (b0 == 0x62)
         return "EVEX/AVX-512";
+    /* The x87 escapes: in 64-bit mode 0xd8..0xdf can only be the FPU group (the
+     * one-byte BCD/AAA opcodes those bytes spell in legacy modes are invalid
+     * here), and every member this decoder refuses is a missing-semantics
+     * form, not a mis-bounded function. A supported x87 form decodes, so it
+     * never reaches this classifier. */
+    if (b0 >= 0xd8 && b0 <= 0xdf)
+        return eid == (int)x64.decode.OPCODE ? "x87 FP (unmodelled)" : 0;
     if (b0 != 0x0f)
         return 0;
     if (op + 1 >= code.len)
         return 0;
     u8 b1 = code[op + 1];
+    /* The SSE FP arithmetic family: sqrt, add, mul, cvt, sub, min, div, max.
+     * The scalar ss/sd spellings of add/mul/sub/div and the two width
+     * conversions decode and lower; the packed ps/pd spellings, sqrt, min and
+     * max do not, and would need the rounding/NaN rules the FP value model does
+     * not carry. A refusal is reported as a prefix error when the mandatory
+     * prefix picked the unimplemented spelling, so this class admits PREFIX --
+     * but only when a 0x66/0xf2/0xf3 byte really sits in front of the 0f map
+     * (a REX between them is allowed). A LOCKed or otherwise malformed spelling
+     * of the same opcode therefore keeps its hard error. */
+    if (b1 == 0x51 || b1 == 0x58 || b1 == 0x59 || b1 == 0x5a || b1 == 0x5c
+        || b1 == 0x5d || b1 == 0x5e || b1 == 0x5f) {
+        u64 back = op;
+        while (back > 0 && code[back - 1] >= 0x40 && code[back - 1] <= 0x4f)
+            back--;
+        bool mand = back > 0
+                    && (code[back - 1] == 0x66 || code[back - 1] == 0xf2
+                        || code[back - 1] == 0xf3);
+        /* A LOCK in front of the map is not a missing-feature spelling of the
+         * opcode: every one of these forms is #UD when locked, so it keeps its
+         * hard error. The decoder consumes that byte, which is why the recorded
+         * row would otherwise start at the 0f and look unprefixed. */
+        if (back > 0 && code[back - 1] == 0xf0)
+            return 0;
+        if (eid == (int)x64.decode.OPCODE || mand)
+            return "SSE FP arithmetic (unmodelled)";
+        return 0;
+    }
     /* The mandatory-prefix SIMD escape maps exist only for the CPU feature
      * extensions this front end models a subset of. A 0f 0b (ud2), 0f 05
      * (syscall) or 0f 31 (rdtsc) never lands here: those decode. */
@@ -1837,16 +1972,16 @@ static const char *lf_skip_scan(LiftMod *m, Func *f, u64 *where, u8 *bytes,
         Insn ins = {0};
         ins.fixup = x64.machine.fixup_none();
         decode(code, off + pos, f->addr + pos, &ins) catch ex {
-            /* Only an unknown opcode can be a CPU-feature encoding; a prefix
-             * error, a truncation or a bad ModRM stays a hard error. */
-            if (ex.id != (int)x64.decode.OPCODE)
+            /* Only the two error ids lf_skip_error admits can name a skipped
+             * class; a truncation or a bad ModRM stays a hard error. */
+            if (!lf_skip_error(ex.id))
                 return 0;
             u64 op = off + pos;
             while (op < code.len && lf_legacy_prefix(code[op]))
                 op++;
             if (op >= code.len)
                 return 0;
-            const char *feat = lf_skip_feature(code, op);
+            const char *feat = lf_skip_feature(code, op, ex.id);
             if (feat == 0)
                 return 0;
             *where = f->addr + (op - off);
@@ -1872,6 +2007,16 @@ static const char *lf_skip_scan(LiftMod *m, Func *f, u64 *where, u8 *bytes,
 static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
                                  const char *feature, u8 *bytes, u8 nbytes)
 {
+    /* One row per address: a seed can be named by more than one pass, and a
+     * duplicate row would be a second line in the report for one function. */
+    u32 dup = 0;
+    while (dup < p->nskips) {
+        if (p->skips[dup].mod == m->id && p->skips[dup].addr == f->addr) {
+            f->skip = 1;
+            return 0;
+        }
+        dup++;
+    }
     if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
         return err(x64.machine.TOO_MANY,
                    diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));

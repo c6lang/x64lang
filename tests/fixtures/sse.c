@@ -20,6 +20,10 @@
  *     integer-indefinite result of an out-of-range conversion;
  *   - comisd/ucomisd commit exactly ZF/PF/CF, dumped as a 3-bit field, with
  *     the unordered NaN case setting all three.
+ *   - the SSE2 shift-by-immediate group in every direction (word, dword, qword
+ *     and whole-register), including the counts 0, the lane width and above it,
+ *     where every bit shifts out -- a lifter that masked the count by the lane
+ *     width would disagree at exactly those records.
  *
  * build: gcc -nostdlib -static -no-pie -O1 -fcf-protection=none
  */
@@ -520,7 +524,83 @@ static unsigned long t_hps_store(unsigned char *dst)
     return hsum(dst);
 }
 
+/* ---- the SSE2 shift-by-immediate group ----------------------------------
+ *
+ * These forms carry their count as an imm8, so the count here is a
+ * compile-time constant and the fixture pins the *architectural* rule rather
+ * than a masked one: a count at or above the lane width shifts every bit out --
+ * zero for the logical left and right shifts, the sign bit for the arithmetic
+ * ones -- it is not taken modulo the width (a masking lifter returns the input
+ * unchanged for count == width, which the 16/32/64 records catch).
+ *
+ * The bytes after `66 0f` are passed in as constants, so the encoding under
+ * test is fixed here and not chosen by the assembler: op2 is the group opcode
+ * (0x71 word, 0x72 dword, 0x73 qword/whole-register) and modrm is
+ * 0xc0 | digit<<3 | 0 (destination xmm0). The lane pattern is deliberately
+ * asymmetric, with a set sign bit in each lane class, so an arithmetic shift
+ * that borrowed bits from a neighbouring lane would show up in the record. */
+/* One record: the imm8 count is a literal here, so the bytes are constants and
+ * the assembler emits exactly the encoding under test. The tag is
+ * `<name>_<imm>`, which is why the records below read as one line each. */
+#define SHIFT_ONE(name, op2, modrm, imm)                                       \
+    do {                                                                       \
+        unsigned long in[2] __attribute__((aligned(16)));                      \
+        unsigned long out[2] __attribute__((aligned(16)));                     \
+        in[0] = 0x0706050403020180UL;                                          \
+        in[1] = 0x8f8e8d8c8b8a8901UL;                                          \
+        out[0] = 0;                                                            \
+        out[1] = 0;                                                            \
+        __asm__ volatile ("movdqu %[v], %%xmm0\n\t"                            \
+                          ".byte 0x66, 0x0f, %c[o], %c[m], %c[i]\n\t"          \
+                          "movdqu %%xmm0, %[r]\n\t"                            \
+                          : [r] "=m"(out)                                      \
+                          : [v] "m"(in), [o] "i"(op2), [m] "i"(modrm),         \
+                            [i] "i"(imm)                                       \
+                          : "xmm0", "memory");                                 \
+        orec(name "_" #imm, out[0], out[1], 2);                                \
+    } while (0)
+
 /* ---- main ---------------------------------------------------------------- */
+
+/* `name_<imm>` into a caller buffer: the record tags are built from the count
+ * so the table below stays one line per encoding. */
+static void shift_tag(char *tag, const char *name, unsigned int imm)
+{
+    unsigned int k = 0;
+    while (name[k] != 0) {
+        tag[k] = name[k];
+        k = k + 1;
+    }
+    tag[k] = '_';
+    k = k + 1;
+    char d[4];
+    int n = 0;
+    if (imm == 0)
+        d[n++] = '0';
+    while (imm != 0) {
+        d[n++] = (char)('0' + (int)(imm % 10));
+        imm = imm / 10;
+    }
+    while (n > 0) {
+        n = n - 1;
+        tag[k] = d[n];
+        k = k + 1;
+    }
+    tag[k] = 0;
+}
+
+#define SHIFT_SET(name, op2, modrm, ...)                                      \
+    do {                                                                      \
+        unsigned int cs[8] = {__VA_ARGS__};                                   \
+        unsigned int ci = 0;                                                  \
+        unsigned int cn = (unsigned int)(sizeof(cs) / sizeof(cs[0]));         \
+        while (ci < cn) {                                                     \
+            char tag[40];                                                     \
+            shift_tag(tag, name, cs[ci]);                                     \
+            t_shift_rec(tag, op2, modrm, cs[ci]);                             \
+            ci = ci + 1;                                                      \
+        }                                                                     \
+    } while (0)
 
 void _start(void)
 {
@@ -575,6 +655,69 @@ void _start(void)
     orec("cmp_inf", t_cmp(1.0 / 0.0, 1.0), 0, 1);
     orec("comis_eq", t_cmp_comis(2.5, 2.5), 0, 1);
     orec("comis_nan", t_cmp_comis(__builtin_nan(""), 2.5), 0, 1);
+
+    /* The shift-by-immediate group. Counts 0, the lane width and the counts
+     * just above it are the interesting ones: width is where a masking lifter
+     * differs from the architecture, and width+1 where a clamp to width-1
+     * would differ from a correct zero/sign fill. */
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 0);
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 1);
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 7);
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 15);
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 16);
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 17);
+    SHIFT_ONE("psrlw", 0x71, 0xd0, 255);
+    SHIFT_ONE("psraw", 0x71, 0xe0, 1);
+    SHIFT_ONE("psraw", 0x71, 0xe0, 7);
+    SHIFT_ONE("psraw", 0x71, 0xe0, 15);
+    SHIFT_ONE("psraw", 0x71, 0xe0, 16);
+    SHIFT_ONE("psraw", 0x71, 0xe0, 255);
+    SHIFT_ONE("psllw", 0x71, 0xf0, 0);
+    SHIFT_ONE("psllw", 0x71, 0xf0, 1);
+    SHIFT_ONE("psllw", 0x71, 0xf0, 15);
+    SHIFT_ONE("psllw", 0x71, 0xf0, 16);
+    SHIFT_ONE("psllw", 0x71, 0xf0, 255);
+    SHIFT_ONE("psrld", 0x72, 0xd0, 0);
+    SHIFT_ONE("psrld", 0x72, 0xd0, 1);
+    SHIFT_ONE("psrld", 0x72, 0xd0, 15);
+    SHIFT_ONE("psrld", 0x72, 0xd0, 31);
+    SHIFT_ONE("psrld", 0x72, 0xd0, 32);
+    SHIFT_ONE("psrld", 0x72, 0xd0, 255);
+    SHIFT_ONE("psrad", 0x72, 0xe0, 1);
+    SHIFT_ONE("psrad", 0x72, 0xe0, 15);
+    SHIFT_ONE("psrad", 0x72, 0xe0, 31);
+    SHIFT_ONE("psrad", 0x72, 0xe0, 32);
+    SHIFT_ONE("psrad", 0x72, 0xe0, 255);
+    SHIFT_ONE("pslld", 0x72, 0xf0, 0);
+    SHIFT_ONE("pslld", 0x72, 0xf0, 1);
+    SHIFT_ONE("pslld", 0x72, 0xf0, 31);
+    SHIFT_ONE("pslld", 0x72, 0xf0, 32);
+    SHIFT_ONE("pslld", 0x72, 0xf0, 33);
+    SHIFT_ONE("pslld", 0x72, 0xf0, 255);
+    SHIFT_ONE("psrlq", 0x73, 0xd0, 0);
+    SHIFT_ONE("psrlq", 0x73, 0xd0, 1);
+    SHIFT_ONE("psrlq", 0x73, 0xd0, 63);
+    SHIFT_ONE("psrlq", 0x73, 0xd0, 64);
+    SHIFT_ONE("psrlq", 0x73, 0xd0, 65);
+    SHIFT_ONE("psrlq", 0x73, 0xd0, 255);
+    SHIFT_ONE("psllq", 0x73, 0xf0, 0);
+    SHIFT_ONE("psllq", 0x73, 0xf0, 1);
+    SHIFT_ONE("psllq", 0x73, 0xf0, 63);
+    SHIFT_ONE("psllq", 0x73, 0xf0, 64);
+    SHIFT_ONE("psllq", 0x73, 0xf0, 255);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 0);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 1);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 8);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 15);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 16);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 17);
+    SHIFT_ONE("psrldq", 0x73, 0xd8, 255);
+    SHIFT_ONE("pslldq", 0x73, 0xf8, 0);
+    SHIFT_ONE("pslldq", 0x73, 0xf8, 1);
+    SHIFT_ONE("pslldq", 0x73, 0xf8, 8);
+    SHIFT_ONE("pslldq", 0x73, 0xf8, 15);
+    SHIFT_ONE("pslldq", 0x73, 0xf8, 16);
+    SHIFT_ONE("pslldq", 0x73, 0xf8, 255);
 
     {
         long status = (long)(chk & 0xffUL);

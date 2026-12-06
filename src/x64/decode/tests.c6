@@ -475,3 +475,199 @@ test "shld/shrd 的 imm8 与 cl 形式、宽度和源寄存器" {
     };
     return err(22, "a missing shld imm8 must not decode");
 }
+
+test "0f c3 是 MOVNTI：宽度、REX 扩展与 #UD 形式" {
+    /* 0f c3 07 = movnti %eax,(%rdi): a 32-bit store, ModRM.reg is the source
+     * GPR and the r/m operand names the destination. */
+    u8 b32[] = {0x0f, 0xc3, 0x07};
+    u8[:] v32 = {b32, 3};
+    Insn i32 = {0};
+    x64.decode.decode(v32, 0, 0x401000, &i32) catch ex {
+        return err(1, "0f c3 07 must decode as movnti");
+    };
+    if (i32.len != 3 || i32.mnem != (int)x64.decode.M_MOVNTI)
+        return err(2, "0f c3 is a three-byte movnti");
+    if (i32.dst.kind != (int)x64.decode.K_MEM || i32.dst.reg != RDI
+        || i32.dst.size != 4)
+        return err(3, "the destination is the 32-bit [rdi] memory operand");
+    if (i32.src.kind != (int)x64.decode.K_REG || i32.src.reg != RAX
+        || i32.src.size != 4 || i32.src.file != 0)
+        return err(4, "the source is the 32-bit GPR in ModRM.reg");
+    if (i32.locked != 0 || i32.aux.kind != (int)x64.decode.K_NONE)
+        return err(5, "movnti is never locked and has no immediate");
+
+    /* 48 0f c3 07 = movnti %rax,(%rdi): REX.W widens both operands to 64
+     * bits. */
+    u8 b64[] = {0x48, 0x0f, 0xc3, 0x07};
+    u8[:] v64 = {b64, 4};
+    Insn i64 = {0};
+    x64.decode.decode(v64, 0, 0x401000, &i64) catch ex {
+        return err(6, "48 0f c3 07 must decode");
+    };
+    if (i64.len != 4 || i64.dst.size != 8 || i64.src.size != 8
+        || i64.dst.kind != (int)x64.decode.K_MEM)
+        return err(7, "REX.W makes movnti an 8-byte store");
+
+    /* 0f c3 4f 08 = movnti %eax,0x8(%rdi): the disp8 stays on the memory
+     * operand, so the effective address is decoded like any other store. */
+    u8 bd[] = {0x0f, 0xc3, 0x4f, 0x08};
+    u8[:] vd = {bd, 4};
+    Insn id = {0};
+    x64.decode.decode(vd, 0, 0x401000, &id) catch ex {
+        return err(8, "0f c3 4f 08 must decode");
+    };
+    if (id.len != 4 || id.dst.kind != (int)x64.decode.K_MEM
+        || id.dst.disp != 8 || id.dst.size != 4)
+        return err(9, "the memory destination must keep its disp8");
+
+    /* 44 0f c3 07: REX.R extends the source register to r8d, not the base. */
+    u8 br[] = {0x44, 0x0f, 0xc3, 0x07};
+    u8[:] vr = {br, 4};
+    Insn ir = {0};
+    x64.decode.decode(vr, 0, 0x401000, &ir) catch ex {
+        return err(10, "44 0f c3 07 must decode");
+    };
+    if (ir.src.reg != (u8)8 || ir.dst.reg != RDI || ir.src.size != 4)
+        return err(11, "REX.R must extend only the ModRM.reg source");
+
+    /* 41 0f c3 07: REX.B extends the base register of the destination. */
+    u8 bb[] = {0x41, 0x0f, 0xc3, 0x07};
+    u8[:] vb = {bb, 4};
+    Insn ib = {0};
+    x64.decode.decode(vb, 0, 0x401000, &ib) catch ex {
+        return err(12, "41 0f c3 07 must decode");
+    };
+    if (ib.dst.reg != (u8)15 || ib.src.reg != RAX)
+        return err(13, "REX.B must extend only the memory base");
+    return 0;
+}
+
+test "66 0f c3 是 #UD，而不是十六位 MOVNTI" {
+    /* The 0x66 spelling SIGILLs on hardware: MOVNTI has no 16-bit form. The
+     * decoder must keep the prefix error and name the instruction, never drop
+     * the prefix and store 32 bits. */
+    u8 b66[] = {0x66, 0x0f, 0xc3, 0x07};
+    u8[:] v66 = {b66, 4};
+    Insn i66 = {0};
+    x64.decode.decode(v66, 0, 0x401000, &i66) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
+            || strstr(ex.msg, "movnti") == 0)
+            return err(1, "66 0f c3 must be a PREFIX error naming movnti");
+        if (strstr(ex.msg, "0x0000000000401000") == 0)
+            return err(2, "the 0x66 diagnostic must carry the address");
+        return 0;
+    };
+    return err(3, "66 0f c3 must not decode");
+}
+
+test "0f c3 /r with mod=3 是 #UD（没有寄存器目的形式）" {
+    /* A store has no register destination: 0f c3 c0 SIGILLs on hardware, so
+     * the decoder refuses it instead of inventing a register write. */
+    u8 bmod[] = {0x0f, 0xc3, 0xc0};
+    u8[:] vmod = {bmod, 3};
+    Insn imod = {0};
+    x64.decode.decode(vmod, 0, 0x401000, &imod) catch ex {
+        if (ex.id != (int)x64.decode.MODRM || ex.msg == 0
+            || strstr(ex.msg, "(mod=3)") == 0)
+            return err(1, "0f c3 c0 must be a MODRM error naming mod=3");
+        return 0;
+    };
+    return err(2, "0f c3 c0 must not decode as a register store");
+}
+
+test "0f c3 的 LOCK 形式是 #UD" {
+    /* f0 0f c3 07: hardware raises #UD (a store has nothing to make atomic),
+     * so the dispatch epilogue must refuse it instead of lifting a locked
+     * store. */
+    u8 bl[] = {0xf0, 0x0f, 0xc3, 0x07};
+    u8[:] vl = {bl, 4};
+    Insn il = {0};
+    x64.decode.decode(vl, 0, 0x401000, &il) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
+            || strstr(ex.msg, "lock prefix") == 0)
+            return err(1, "f0 0f c3 must be a PREFIX error naming the lock");
+        return 0;
+    };
+    return err(2, "a locked movnti must not decode");
+}
+
+test "66 0f 71/72/73 移位组：三个方向、REX.B 与非法成员" {
+    /* 66 0f 72 f6 01 = pslld $1,%xmm6: the dword shift-left the old table
+     * refused ("only /2 psrld"), which a real static busybox emits. */
+    u8 b1[] = {0x66, 0x0f, 0x72, 0xf6, 0x01};
+    u8[:] v1 = {b1, 5};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "pslld imm8 must decode");
+    };
+    if (i1.mnem != (int)x64.decode.M_SSE
+        || i1.sse_op != (int)x64.decode.SS_PSLLD_IMM)
+        return err(2, "66 0f 72 /6 is SS_PSLLD_IMM");
+    if (i1.dst.kind != (int)x64.decode.K_REG || i1.dst.reg != 6
+        || i1.aux.kind != (int)x64.decode.K_IMM || i1.aux.imm != 1)
+        return err(3, "pslld must name xmm6 and the count 1");
+    /* 66 0f 71 e4 04 = psraw $4,%xmm4 (the arithmetic direction). */
+    u8 b2[] = {0x66, 0x0f, 0x71, 0xe4, 0x04};
+    u8[:] v2 = {b2, 5};
+    Insn i2 = {0};
+    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
+        return err(4, "psraw imm8 must decode");
+    };
+    if (i2.sse_op != (int)x64.decode.SS_PSRAW_IMM || i2.dst.reg != 4
+        || i2.aux.imm != 4)
+        return err(5, "66 0f 71 /4 is SS_PSRAW_IMM");
+    /* 66 0f 73 d1 3f = psrlq $63,%xmm1: the qword member that shares the
+     * group with the byte shifts. */
+    u8 b3[] = {0x66, 0x0f, 0x73, 0xd1, 0x3f};
+    u8[:] v3 = {b3, 5};
+    Insn i3 = {0};
+    x64.decode.decode(v3, 0, 0x401000, &i3) catch ex {
+        return err(6, "psrlq imm8 must decode");
+    };
+    if (i3.sse_op != (int)x64.decode.SS_PSRLQ_IMM || i3.dst.reg != 1
+        || i3.aux.imm != 63)
+        return err(7, "66 0f 73 /2 is SS_PSRLQ_IMM");
+    /* REX.B extends the destination: 66 41 0f 72 f6 01 = pslld $1,%xmm14. */
+    u8 b4[] = {0x66, 0x41, 0x0f, 0x72, 0xf6, 0x01};
+    u8[:] v4 = {b4, 6};
+    Insn i4 = {0};
+    x64.decode.decode(v4, 0, 0x401000, &i4) catch ex {
+        return err(8, "pslld with REX.B must decode");
+    };
+    if (i4.dst.reg != 14 || i4.len != 6)
+        return err(9, "REX.B must extend the destination XMM");
+    /* The unused digits stay exact errors, not silent neighbours. */
+    u8 b5[] = {0x66, 0x0f, 0x72, 0xc8, 0x01};                /* 0f 72 /1 */
+    u8[:] v5 = {b5, 5};
+    Insn i5 = {0};
+    x64.decode.decode(v5, 0, 0x401000, &i5) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "only /2 psrld") == 0)
+            return err(10, "0f 72 /1 must be an OPCODE error listing the members");
+        return 0;
+    };
+    return err(11, "0f 72 /1 must not decode");
+}
+
+test "f5 是 cmc：单字节、无操作数、REX 被忽略" {
+    u8 b1[] = {0xf5};
+    u8[:] v1 = {b1, 1};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "f5 must decode as cmc");
+    };
+    if (i1.mnem != (int)x64.decode.M_CMC || i1.len != 1)
+        return err(2, "f5 is a one-byte M_CMC");
+    if (i1.dst.kind != (int)x64.decode.K_NONE
+        || i1.aux.kind != (int)x64.decode.K_NONE || i1.locked != 0)
+        return err(3, "cmc has no operands");
+    /* 48 f5: REX is architecturally ignored on a form with nothing to extend,
+     * exactly like 48 f4 (hlt). */
+    u8 b2[] = {0x48, 0xf5};
+    u8[:] v2 = {b2, 2};
+    Insn i2 = {0};
+    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
+        return err(4, "48 f5 must decode as cmc");
+    };
+    if (i2.mnem != (int)x64.decode.M_CMC || i2.len != 2)
+        return err(5, "REX before cmc is consumed, not an error");
+}

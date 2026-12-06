@@ -105,6 +105,53 @@ static unsigned long t_setcc_all(unsigned long a, unsigned long b, unsigned long
     return lo;
 }
 
+/* cmc: complement CF and nothing else. The same sixteen setcc reads the flags
+ * after one (and after two, which must land back where it started), so any
+ * other flag bit the lifter clobbered -- or a CF it forgot to invert -- shows
+ * up in the packed record. */
+static unsigned long t_cmc_all(unsigned long a, unsigned long b,
+                               unsigned long *hip, int twice)
+{
+    unsigned char r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0;
+    unsigned char r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+    if (twice != 0) {
+        __asm__ volatile (
+            "cmpq %[b], %[a]\n\t"
+            ".byte 0xf5\n\t"
+            ".byte 0xf5\n\t"
+            "seto %0\n\tsetno %1\n\tsetb %2\n\tsetae %3\n\tsete %4\n\tsetne %5\n\tsetbe %6\n\tseta %7\n\t"
+            "sets %8\n\tsetns %9\n\tsetp %10\n\tsetnp %11\n\tsetl %12\n\tsetge %13\n\tsetle %14\n\tsetg %15\n\t"
+            : "=m"(r0), "=m"(r1), "=m"(r2), "=m"(r3), "=m"(r4),
+              "=m"(r5), "=m"(r6), "=m"(r7), "=m"(r8), "=m"(r9),
+              "=m"(r10), "=m"(r11), "=m"(r12), "=m"(r13),
+              "=m"(r14), "=m"(r15)
+            : [a]"r"(a), [b]"r"(b)
+            : "cc");
+    } else {
+        __asm__ volatile (
+            "cmpq %[b], %[a]\n\t"
+            ".byte 0xf5\n\t"
+            "seto %0\n\tsetno %1\n\tsetb %2\n\tsetae %3\n\tsete %4\n\tsetne %5\n\tsetbe %6\n\tseta %7\n\t"
+            "sets %8\n\tsetns %9\n\tsetp %10\n\tsetnp %11\n\tsetl %12\n\tsetge %13\n\tsetle %14\n\tsetg %15\n\t"
+            : "=m"(r0), "=m"(r1), "=m"(r2), "=m"(r3), "=m"(r4),
+              "=m"(r5), "=m"(r6), "=m"(r7), "=m"(r8), "=m"(r9),
+              "=m"(r10), "=m"(r11), "=m"(r12), "=m"(r13),
+              "=m"(r14), "=m"(r15)
+            : [a]"r"(a), [b]"r"(b)
+            : "cc");
+    }
+    unsigned long lo = (unsigned long)r0 | ((unsigned long)r1 << 8)
+                     | ((unsigned long)r2 << 16) | ((unsigned long)r3 << 24)
+                     | ((unsigned long)r4 << 32) | ((unsigned long)r5 << 40)
+                     | ((unsigned long)r6 << 48) | ((unsigned long)r7 << 56);
+    unsigned long hi = (unsigned long)r8 | ((unsigned long)r9 << 8)
+                     | ((unsigned long)r10 << 16) | ((unsigned long)r11 << 24)
+                     | ((unsigned long)r12 << 32) | ((unsigned long)r13 << 40)
+                     | ((unsigned long)r14 << 48) | ((unsigned long)r15 << 56);
+    *hip = hi;
+    return lo;
+}
+
 /* ---- jcc: one real branch per condition --------------------------------- */
 
 /* r starts at 0; when the condition holds the branch skips `mov $1`, so the
@@ -306,9 +353,22 @@ void _start(void)
         unsigned long cm = cmov_mask(a, b);
         orec("pair", a, b, 2);
         orec("scc", lo, hi, 2);
+        {
+            unsigned long chi = 0;
+            unsigned long clo = t_cmc_all(a, b, &chi, 0);
+            orec("cmc", clo, chi, 2);
+        }
         orec("jcc", jm, 0, 1);
         orec("cmv", cm, 0, 1);
         i = i + 1;
+    }
+
+    /* cmc twice: the second one must restore exactly the flags the first
+     * complemented, which a "set CF" or a flags_commit-style rewrite would not. */
+    {
+        unsigned long chi = 0;
+        unsigned long clo = t_cmc_all(0, 1, &chi, 2);
+        orec("cmc2", clo, chi, 2);
     }
 
     /* JRCXZ: the default address size is RCX, 0x67 selects ECX, and 0x66/REX

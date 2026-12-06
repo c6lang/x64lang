@@ -259,6 +259,28 @@ static void cmp_case(const char *tag, unsigned long ym, unsigned int ys,
     orec(tag, flagbits(), sw & 0xffffUL);
 }
 
+/* db f0+i / df f0+i  fcomi / fcomip: the same comparison as fucomi/fucomip
+ * with the same five flags, but a *quiet* NaN also raises #IA here, where
+ * fucomi leaves the status word alone for one. The record shape is identical,
+ * so the differential compares the one bit that distinguishes the encodings
+ * (IE = 0x01 in the status word) as well as the flags. */
+static void fcm_case(const char *tag, unsigned long ym, unsigned int ys,
+                     unsigned long xm, unsigned int xs, int pop)
+{
+    unsigned long sw = 0;
+    setv(ym, ys);
+    x87_fldt();
+    setv(xm, xs);
+    x87_fldt();
+    if (pop != 0)
+        __asm__ volatile ("fcomip %%st(1),%%st\n\t" XF5 "fnstsw %%ax"
+                          : [sw] "=a"(sw), XFOUT : "0"(0UL) : "cc", "memory");
+    else
+        __asm__ volatile ("fcomi %%st(1),%%st\n\t" XF5 "fnstsw %%ax"
+                          : [sw] "=a"(sw), XFOUT : "0"(0UL) : "cc", "memory");
+    orec(tag, flagbits(), sw & 0xffffUL);
+}
+
 /* One fxam case: load the value, ask, record the status word with TOP masked
  * out (TOP is not part of the answer) and the low byte (the exception flags,
  * which fxam must not set). */
@@ -500,6 +522,36 @@ void _start(void)
                           : [sw] "=a"(sw), XFOUT : "0"(0UL) : "cc", "memory");
         orec("fcm_empty", flagbits(), sw & 0xffffUL);
     }
+
+    /* ---- fcomi/fcomip: fucomi's flags, plus IE on a quiet NaN ----------
+     *
+     * The two encodings are separate in the decoder, so they are separate
+     * records here: the flags must match fucomi's exactly, and the status word
+     * must gain IE for a QNaN, which fucomi does not set. */
+    x87_reset();
+    fcm_case("fcomi_11", V_ONE, V_ONE, 0);
+    x87_reset();
+    fcm_case("fcomi_qnan", V_QNAN, V_ONE, 0);
+    x87_reset();
+    fcm_case("fcomi_snan", V_SNAN, V_ONE, 0);
+    x87_reset();
+    fcm_case("fcomi_den", V_DENORM, V_ONE, 0);
+    x87_reset();
+    fcm_case("fcomip_11", V_ONE, V_ONE, 1);
+    x87_reset();
+    fcm_case("fcomip_qnan", V_QNAN, V_ONE, 1);
+    /* fcomi changes no TOP; fcomip pops exactly once -- the same pair the
+     * fucomi records above pin, repeated for the fcomi spellings. */
+    x87_reset();
+    x87_push_one();
+    x87_push_zero();
+    __asm__ volatile ("fcomi %%st(1),%%st" : : : "memory");
+    dump_env("fcomi_no");
+    x87_reset();
+    x87_push_one();
+    x87_push_zero();
+    __asm__ volatile ("fcomip %%st(1),%%st" : : : "memory");
+    dump_env("fcomi_yes");
 
     /* ---- the control word: store, load, and the masking rule ---------
      *

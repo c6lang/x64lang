@@ -297,8 +297,13 @@ static void!error x87_fxam(Lifter *l)
  * three, ordered sets PF = 0), SF and OF are cleared, and the x87 status word
  * gains IE for a signaling NaN or an empty register, SF for an empty register
  * and DE for a denormal operand -- each probed on the surveyed hardware.
- * fucomip then pops. */
-static void!error x87_fucomi(Lifter *l, Insn *ins, bool pop)
+ * fucomip then pops.
+ *
+ * db f0+i / df f0+i  fcomi / fcomip are the same comparison and the same
+ * flags. They differ in exactly one status-word bit: fcomi also sets IE for a
+ * *quiet* NaN, which `qnan_ie` selects. Sharing the body keeps the two
+ * encodings from drifting apart in the part that is identical. */
+static void!error x87_fucomi(Lifter *l, Insn *ins, bool pop, bool qnan_ie)
 {
     X87Cur x = {0};
     try x87_cur(l, &x);
@@ -353,6 +358,12 @@ static void!error x87_fucomi(Lifter *l, Insn *ins, bool pop)
     /* Status word: IE for a signaling NaN or an empty stack, SF for an empty
      * stack, DE for a denormal operand. Nothing else is touched. */
     u32 bad = try x87_or(l, try x87_or(l, snan0, snani), bent);
+    if (qnan_ie) {
+        /* fcomi/fcomip: a QNaN is invalid too, so IE covers every NaN. The
+         * flags above do not change -- unordered is unordered either way. */
+        u32 bq = try x87_or(l, bnan0, bnani);
+        bad = try x87_or(l, bad, bq);
+    }
     u32 bde = try x87_or(l, bden0, bdeni);
     u32 sw1 = try x87_sw_or(l, x.sw, bad, 1);
     u32 sw2 = try x87_sw_or(l, sw1, bent, 64);
@@ -720,10 +731,20 @@ void!error emit_x87(Lifter *l, Insn *ins)
         try x87_fxam(l);
         return 0;
     case X87_FUCOMI:
-        try x87_fucomi(l, ins, 0);
+        try x87_fucomi(l, ins, 0, 0);
         return 0;
     case X87_FUCOMIP:
-        try x87_fucomi(l, ins, 1);
+        try x87_fucomi(l, ins, 1, 0);
+        return 0;
+    case X87_FCOMI:
+        /* fcomi: the fucomi comparison, but a QNaN operand raises #IA too.
+         * The model never traps on x87 exceptions (docs/semantics.md 2.12
+         * point 3), it records them in the status word, so the difference is
+         * one more IE source and nothing else. */
+        try x87_fucomi(l, ins, 0, 1);
+        return 0;
+    case X87_FCOMIP:
+        try x87_fucomi(l, ins, 1, 1);
         return 0;
     case X87_FSTP_ST:
         try x87_fstp_st(l, ins);
@@ -764,7 +785,15 @@ void!error emit_x87(Lifter *l, Insn *ins)
 void!error emit_insn(Lifter *l, Insn *ins)
 {
     switch (ins->mnem) {
-    case M_MOV: {
+    case M_MOV:
+    case M_MOVNTI: {
+        /* MOVNTI (0f c3) is a plain store with a cache hint attached. The
+         * decoder has already made the width exact (4, or 8 with REX.W) and
+         * guaranteed that the destination is memory, so the hint is the only
+         * difference from MOV's store half -- and the hint has no counterpart
+         * in the IR. Inventing one (a volatile access, a fence, an
+         * alignment assumption) would change what the guest can observe;
+         * dropping it changes nothing. */
         u32 v = try x64.machine.operand_val(l, ins, &ins->src);
         try x64.machine.store_operand(l, ins, &ins->dst, v);
         return 0;
@@ -1022,6 +1051,15 @@ void!error emit_insn(Lifter *l, Insn *ins)
     case M_STD:
         try emit_df(l, 1);
         return 0;
+    case M_CMC: {
+        /* CF = !CF, with every other rflags bit left as it was: flags_set_cf
+         * owns exactly bit 0. */
+        u32 cf = try x64.machine.flag_bit(l, 1);
+        u32 ncf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ncf)} = xor i1 {r_tmp(cf)}, true");
+        try x64.machine.flags_set_cf(l, ncf);
+        return 0;
+    }
     case M_NOP:
         return 0;
     case M_JMP: {

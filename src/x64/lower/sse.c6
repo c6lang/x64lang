@@ -254,25 +254,42 @@ static u32!error sse_ld_f32(Lifter *l, Insn *ins, Operand *op)
     return t;
 }
 
-/* dst = dst >> imm over `ty` lanes with `width`-bit elements. */
+/* Shift every lane of the destination by the imm8 count of the SSE2
+ * shift-by-immediate group. `ir_op` is lshr, ashr or shl. The count is the
+ * architectural one, not a masked one: at or above the lane width every bit
+ * shifts out, so a logical shift is all zero and an arithmetic one is all sign
+ * bits. LLVM makes a shift by the full width poison, so the imm is handled
+ * where it is known to be a constant -- the wide cases are emitted as their
+ * exact result and everything else as a shift by min(imm, width - 1). */
 static void!error sse_shift_imm(Lifter *l, Insn *ins, const char *ty, u8 lanes,
-                                u8 width)
+                                u8 width, const char *ir_op)
 {
-    u64 n = ins->aux.imm & (u64)(width - 1);
+    u64 imm = ins->aux.imm;
     u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
     u32 av = try bits_to(l, a, ty);
     u32 rv = x64.machine.tnew(l);
-    try ir.put(l->out, f"  {r_tmp(rv)} = lshr {ty} {r_tmp(av)},");
+    if (imm >= (u64)width && ir_op[0] != 'a') {
+        /* Logical shift by the full width or more: every lane is zero. ANDing
+         * with zeroinitializer says exactly that, at the same lane type. */
+        try x64.machine.line(l, f"  {r_tmp(rv)} = and {ty} {r_tmp(av)}, zeroinitializer");
+        u32 out = try bits_from(l, rv, ty);
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
+    u64 n = imm >= (u64)width ? (u64)width - 1 : imm;
+    try ir.put(l->out, f"  {r_tmp(rv)} = {ir_op} {ty} {r_tmp(av)},");
     try ir.put(l->out, " <");
     u8 i = 0;
     while (i < lanes) {
         try ir.put(l->out, i == 0 ? "" : ", ");
-        try ir.put(l->out, width == 16 ? f"i16 {r_u64(n)}" : f"i32 {r_u64(n)}");
+        try ir.put(l->out, width == 64 ? f"i64 {r_u64(n)}"
+                      : width == 16 ? f"i16 {r_u64(n)}" : f"i32 {r_u64(n)}");
         i++;
     }
     try x64.machine.line(l, ">");
     u32 out = try bits_from(l, rv, ty);
     try x64.machine.store_xmm(l, ins->dst.reg, out);
+    return 0;
 }
 
 /* dst = dst OP src over `ty` lanes, dst and src both 128 bits. */
@@ -779,8 +796,14 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_PMINSW: try sse_lane_minmax(l, ins, "<8 x i16>", "<8 x i1>", "slt", 1); return 0;
     case SS_PSRLW: try sse_lane_bin(l, ins, "<8 x i16>", "lshr"); return 0;
     case SS_PSRLD: try sse_lane_bin(l, ins, "<4 x i32>", "lshr"); return 0;
-    case SS_PSRLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16); return 0;
-    case SS_PSRLD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32); return 0;
+    case SS_PSRLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "lshr"); return 0;
+    case SS_PSRAW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "ashr"); return 0;
+    case SS_PSLLW_IMM: try sse_shift_imm(l, ins, "<8 x i16>", 8, 16, "shl"); return 0;
+    case SS_PSRLD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32, "lshr"); return 0;
+    case SS_PSRAD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32, "ashr"); return 0;
+    case SS_PSLLD_IMM: try sse_shift_imm(l, ins, "<4 x i32>", 4, 32, "shl"); return 0;
+    case SS_PSRLQ_IMM: try sse_shift_imm(l, ins, "<2 x i64>", 2, 64, "lshr"); return 0;
+    case SS_PSLLQ_IMM: try sse_shift_imm(l, ins, "<2 x i64>", 2, 64, "shl"); return 0;
     case SS_PUNPCKLBW:
         try sse_unpack(l, ins, "<16 x i8>", "<16 x i32>", MASK_PUNPCKLBW);
         return 0;

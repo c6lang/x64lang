@@ -374,6 +374,27 @@ build_fixture i128.c i128
 # reload after it. Section 8m requires the native, lifted-native and wasm32
 # runs to agree byte-for-byte and to keep the fixed exit status.
 build_fixture fences.c fences
+# movnti: 0f c3, the non-temporal GPR store. Raw .byte sequences keep the six
+# encodings (32/64-bit, disp8, unaligned, REX.R source, REX.B base) independent
+# of what gcc emits, and the fixture prints the bytes the store left behind plus
+# the five flags it must not touch. Section 8m2 requires native, lifted-native
+# and wasm32 to agree; before this opcode was decoded the lift failed with
+# "unsupported two-byte opcode 0x0f c3" and a stripped static busybox (musl's
+# memset streams its large-size path through movnti) could not be lifted at all.
+build_fixture movnti.c movnti
+# x87gap: an x87 body the arithmetic-free FPU model refuses (flds/fstps m32 as
+# raw bytes, so the encoding does not depend on gcc's choice of x87 form).
+# Under --lift-all the function must be recorded skipped with the feature name
+# "x87 FP (unmodelled)", left out of the lifted module, and a call into it must
+# trap reason 4 at its address -- while a supported x87 form (or any other
+# instruction) keeps its hard error. The entry variant puts the same bytes in
+# _start, which may never be skipped: that lift must stay a hard failure.
+# Section 8m3 pins all three.
+build_fixture x87gap.c x87gap
+build_fixture x87gap.c x87gap_call -DX87GAP_CALL=1
+build_fixture x87gap.c x87gap_call_fp -DX87GAP_CALL_FP=1
+build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
+build_fixture x87lock.c x87lock
 # mprotect: x86-64 syscall 10. The runtime validates the arguments and keeps a
 # software page-permission table; read/write access is checked at every guest
 # load/store (docs/semantics.md §6/§7). This non-faulting fixture stores
@@ -3249,6 +3270,232 @@ if lock ./scripts/build-wasm.sh "$FIXTURES/fences" "$BUILD/fences.wasm" \
 else
     cat "$BUILD/fences-wasm.log"
     bad "build-wasm.sh could not build fences.wasm"
+fi
+
+# --- 8m2. movnti (0f c3): a non-temporal store is an ordinary store ---------
+# The decoder used to refuse 0f c3 outright, so a real stripped static busybox
+# could not be lifted: musl's memset streams its large-size path through movnti
+# and every function that calls memset carries it. architecturally the "nt" is a
+# cache hint only -- the instruction is a plain store at the encoded width (4, or
+# 8 with REX.W), it writes no flag, it has no alignment requirement, and there
+# is no register destination (ModRM.mod = 3 is #UD, pinned by the decoder unit
+# tests along with the #UD 0x66 and LOCK spellings, which a fixture cannot
+# execute). The fixture's six records cover exactly those properties.
+say "movnti: a non-temporal store agrees on native, lifted native and wasm32"
+# First prove the fixture really contains the instruction six times: without
+# this, a lift that silently ignored the opcode would still look green.
+if [ "$(objdump -d "$FIXTURES/movnti" 2>/dev/null | grep -cE '^ +[0-9a-f]+:.*\bmovnti\b')" -eq 6 ]; then
+    ok "the movnti fixture carries 6 movnti instructions (32/64-bit, disp8, REX)"
+else
+    bad "the movnti fixture does not carry the 6 expected movnti encodings"
+fi
+movnti_ref_rc=0
+lock "$FIXTURES/movnti" >"$BUILD/movnti.gcc.out" 2>"$BUILD/movnti.gcc.err" \
+    || movnti_ref_rc=$?
+movnti_records=$(grep -c '^store' "$BUILD/movnti.gcc.out" 2>/dev/null)
+if [ "$movnti_ref_rc" -eq 42 ] && [ "${movnti_records:-0}" -eq 6 ] \
+        && grep -qx 'store32:0000000000000010 a5a5a5a511223344 a5a5a5a5a5a5a5a5' \
+            "$BUILD/movnti.gcc.out" \
+        && grep -qx 'store64:0000000000000010 1122334455667788 a5a5a5a5a5a5a5a5' \
+            "$BUILD/movnti.gcc.out" \
+        && grep -qx 'store32_unaligned:0000000000000010 a5a5a511223344a5 a5a5a5a5a5a5a5a5' \
+            "$BUILD/movnti.gcc.out"; then
+    ok "gcc reference: 6 movnti records, exact 4/8-byte widths and untouched flags"
+else
+    bad "gcc reference for movnti: exit $movnti_ref_rc, ${movnti_records:-0} record(s), \
+or a store landed at the wrong width, address or flag state"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/movnti" -o "$BUILD/movnti.ll" --stats \
+        2>"$BUILD/movnti.stats.log"; then
+    if grep -q 'traps=0' "$BUILD/movnti.stats.log"; then
+        ok "the six movnti stores lift with no trap and no dropped instruction"
+    else
+        bad "the lifted movnti IR reports a trap: $(tail -1 "$BUILD/movnti.stats.log")"
+    fi
+else
+    bad "x64lang failed on movnti: $(tail -1 "$BUILD/movnti.stats.log")"
+fi
+if command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/movnti.ll" \
+            2>"$BUILD/movnti.verify"; then
+        ok "opt -passes=verify accepts the lifted movnti IR"
+    else
+        cat "$BUILD/movnti.verify"
+        bad "the movnti .ll does not verify"
+    fi
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/movnti.ll" "$BUILD/movnti.native" \
+        >"$BUILD/movnti-link.log" 2>&1; then
+    movnti_lifted_rc=0
+    lock "$BUILD/movnti.native" >"$BUILD/movnti.native.out" \
+        2>"$BUILD/movnti.native.err" || movnti_lifted_rc=$?
+    if [ "$movnti_lifted_rc" -eq 42 ] \
+            && cmp -s "$BUILD/movnti.native.out" "$BUILD/movnti.gcc.out"; then
+        ok "lifted native movnti: exit 42 and the gcc stdout"
+    else
+        bad "lifted native movnti: exit $movnti_lifted_rc, want 42, or stdout differs"
+    fi
+else
+    cat "$BUILD/movnti-link.log"
+    bad "build-wasm.sh --native failed on the lifted movnti IR"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/movnti" "$BUILD/movnti.wasm" \
+        >"$BUILD/movnti-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/movnti.wasm" --expect-exit 42 \
+            --expect-out "$BUILD/movnti.gcc.out" \
+            --save-out "$BUILD/movnti.wasm.out"; then
+        ok "wasm32 movnti: exit 42 and the native bytes"
+    else
+        bad "the wasm32 movnti leg failed"
+    fi
+    if [ -f "$BUILD/movnti.native.out" ] \
+            && cmp -s "$BUILD/movnti.native.out" "$BUILD/movnti.wasm.out"; then
+        ok "wasm32 stdout is byte-for-byte the lifted native stdout"
+    else
+        bad "wasm32 and lifted native movnti stdout differ"
+    fi
+else
+    cat "$BUILD/movnti-wasm.log"
+    bad "build-wasm.sh could not build movnti.wasm"
+fi
+
+# --- 8m3. the encodings the model refuses are skipped by name --------------
+# Two classes are classified for a whole-image survey: the x87 forms that would
+# need 80-bit FP arithmetic or a float memory conversion (the FPU model is
+# arithmetic-free on purpose), and the SSE FP arithmetic family (min/max/sqrt
+# and the packed ss/sd neighbours) whose scalar spellings are the only ones the
+# decoder claims. Both refusals are exact, so --lift-all records each function
+# skipped with its address and bytes, leaves it out of the lifted module, and a
+# call into it is the dispatcher's reason-4 trap. The flip side is pinned too:
+# the entry function is never skipped, so the same bytes in _start stay a hard
+# error. Every non-x87 or non-classified decode error keeps its hard meaning --
+# the badop legs above and below pin that, and the classifier only runs after a
+# decode failure.
+say "x87gap: refused x87 and SSE-FP bodies are skipped by name, not fatal to the image"
+x87gap_addr=$(nm "$FIXTURES/x87gap" | awk '$3=="gap_unmodelled"{print $1}')
+x87gap_hex=$(printf '%016x' "$((16#${x87gap_addr:-0}))")
+# Every skip row must point at the refusing opcode, not at the function start:
+# both fixtures open with instructions that decode, so a row naming the function
+# address would mean the classifier guessed instead of decoding.
+x87gap_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
+    /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_unmodelled>:/); next }
+    infn && /flds/ { print $1; exit }' | tr -d ':')
+x87gap_op_hex=$(printf '%016x' "$((16#${x87gap_op:-0}))")
+x87gap_fp=$(nm "$FIXTURES/x87gap" | awk '$3=="gap_fpmin"{print $1}')
+x87gap_fp_hex=$(printf '%016x' "$((16#${x87gap_fp:-0}))")
+x87gap_fp_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
+    /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_fpmin>:/); next }
+    infn && /minsd/ { print $1; exit }' | tr -d ':')
+# The recorded address of an SSE refusal is the 0f byte, i.e. the instruction
+# start plus the mandatory prefix byte the decoder consumed before the map.
+x87gap_fp_op_hex=$(printf '%016x' "$(( 16#${x87gap_fp_op:-0} + 1 ))")
+if [ -n "${x87gap_addr:-}" ] && [ -n "${x87gap_op:-}" ] \
+        && [ -n "${x87gap_fp:-}" ] && [ -n "${x87gap_fp_op:-}" ]; then
+    ok "x87gap names gap_unmodelled at 0x$x87gap_hex (flds at 0x$x87gap_op_hex) and gap_fpmin at 0x$x87gap_fp_hex (the 0f 5d at 0x$x87gap_fp_op_hex)"
+else
+    bad "cannot read gap_unmodelled/gap_fpmin and their refusing opcodes from x87gap"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/x87gap" --lift-all -o "$BUILD/x87gap.ll" \
+        --stats >"$BUILD/x87gap.lift.out" 2>"$BUILD/x87gap.lift.err"; then
+    ok "lifted x87gap with --lift-all: \
+$(grep -o 'skipped=[0-9]*' "$BUILD/x87gap.lift.err" | head -1)"
+else
+    bad "x64lang refused x87gap under --lift-all: $(head -1 "$BUILD/x87gap.lift.err")"
+fi
+if grep -q 'skipped=2' "$BUILD/x87gap.lift.err" \
+        && [ "$(grep -c '^x64lang: skipped ' "$BUILD/x87gap.lift.err")" -eq 2 ] \
+        && grep -qE "^x64lang: skipped gap_unmodelled at 0x$x87gap_hex .*x87 FP \(unmodelled\) at 0x$x87gap_op_hex \[d9 00" \
+                "$BUILD/x87gap.lift.err" \
+        && grep -qE "^x64lang: skipped gap_fpmin at 0x$x87gap_fp_hex .*SSE FP arithmetic \(unmodelled\) at 0x$x87gap_fp_op_hex \[0f 5d c1" \
+                "$BUILD/x87gap.lift.err"; then
+    ok "both classes are reported at the refusing opcode: \
+$(grep '^x64lang: skipped ' "$BUILD/x87gap.lift.err" | tail -1)"
+else
+    bad "the skip report does not name both classes at their opcodes: \
+$(head -3 "$BUILD/x87gap.lift.err")"
+fi
+if [ "$(grep -c '^; skipped ' "$BUILD/x87gap.ll")" -eq 2 ] \
+        && grep -q 'x87 FP (unmodelled)' "$BUILD/x87gap.ll" \
+        && grep -q 'SSE FP arithmetic (unmodelled)' "$BUILD/x87gap.ll"; then
+    ok "the lifted module records both skipped functions in its header"
+else
+    bad "the lifted module does not carry the two skipped rows"
+fi
+x87gap_ref_rc=0
+lock "$FIXTURES/x87gap" >"$BUILD/x87gap.gcc.out" 2>"$BUILD/x87gap.gcc.err" \
+    || x87gap_ref_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/x87gap.ll" "$BUILD/x87gap.native" \
+        >"$BUILD/x87gap-native.log" 2>&1; then
+    ok "linked the lifted x87gap"
+else
+    cat "$BUILD/x87gap-native.log"
+    bad "build-wasm.sh --native could not link x87gap.ll"
+fi
+if [ -x "$BUILD/x87gap.native" ]; then
+    x87gap_lift_rc=0
+    lock "$BUILD/x87gap.native" >"$BUILD/x87gap.native.out" \
+        2>"$BUILD/x87gap.native.err" || x87gap_lift_rc=$?
+    if [ "$x87gap_lift_rc" -eq "$x87gap_ref_rc" ] \
+            && cmp -s "$BUILD/x87gap.gcc.out" "$BUILD/x87gap.native.out"; then
+        ok "the lifted x87gap exits $x87gap_lift_rc with byte-for-byte the native stdout"
+    else
+        bad "the lifted x87gap differs: lifted rc=$x87gap_lift_rc native rc=$x87gap_ref_rc"
+    fi
+fi
+# A call into either skipped body is the dispatcher's reason-4 trap at that
+# address: no guessed body, no silent no-op. The native builds print their
+# total (41 for the plain build, 7 and 4 for the two call builds).
+for pair in x87gap_call:gap_unmodelled x87gap_call_fp:gap_fpmin; do
+    one=${pair%%:*}
+    one_sym=${pair##*:}
+    one_addr=$(nm "$FIXTURES/$one" | awk -v s="$one_sym" '$3==s{print $1}')
+    one_hex=$(printf '%016x' "$((16#${one_addr:-0}))")
+    if lock ./"$BUILD/x64lang" "$FIXTURES/$one" --lift-all \
+            -o "$BUILD/$one.ll" 2>"$BUILD/$one.lift.err" \
+            && lock ./scripts/build-wasm.sh --native "$BUILD/$one.ll" \
+                    "$BUILD/$one.native" >"$BUILD/$one-native.log" 2>&1; then
+        one_rc=0
+        lock "$BUILD/$one.native" >/dev/null 2>"$BUILD/$one.err" || one_rc=$?
+        if [ "$one_rc" -eq 132 ] \
+                && grep -qE "guest trap at 0x0*${one_addr} reason 4" "$BUILD/$one.err"; then
+            ok "a call to the skipped body of $one traps reason 4 at 0x$one_hex: \
+$(head -1 "$BUILD/$one.err")"
+        else
+            bad "the skipped body of $one did not trap reason 4 at 0x$one_hex: \
+rc=$one_rc $(head -1 "$BUILD/$one.err" 2>/dev/null)"
+        fi
+    else
+        bad "x64lang or the link failed for $one: \
+$(head -1 "$BUILD/$one.lift.err" 2>/dev/null)"
+    fi
+done
+# The entry function is never skippable: the identical bytes in _start must be a
+# hard error that carries the decoder's own diagnostic and no skip row.
+# The classifier must not swallow a form that is #UD for a different reason: a
+# LOCK in front of one of these opcodes keeps its hard error and produces no
+# skip row.
+x87lock_rc=0
+lock ./"$BUILD/x64lang" "$FIXTURES/x87lock" --lift-all -o "$BUILD/x87lock.ll" \
+    --stats >"$BUILD/x87lock.lift.out" 2>"$BUILD/x87lock.lift.err" || x87lock_rc=$?
+if [ "$x87lock_rc" -ne 0 ] && grep -q '0x0f 5d' "$BUILD/x87lock.lift.err" \
+        && ! grep -q '^x64lang: skipped ' "$BUILD/x87lock.lift.err"; then
+    ok "a LOCKed minps stays a hard error, not a skip: \
+$(head -1 "$BUILD/x87lock.lift.err")"
+else
+    bad "a LOCKed minps was classified as a skip: rc=$x87lock_rc \
+$(head -1 "$BUILD/x87lock.lift.err" 2>/dev/null)"
+fi
+x87gap_entry_rc=0
+lock ./"$BUILD/x64lang" "$FIXTURES/x87gap_entry" --lift-all \
+    -o "$BUILD/x87gap_entry.ll" --stats >"$BUILD/x87gap_entry.lift.out" \
+    2>"$BUILD/x87gap_entry.lift.err" || x87gap_entry_rc=$?
+if [ "$x87gap_entry_rc" -ne 0 ] \
+        && grep -q 'x87 fld/fst/fstp m32' "$BUILD/x87gap_entry.lift.err" \
+        && ! grep -q '^x64lang: skipped ' "$BUILD/x87gap_entry.lift.err"; then
+    ok "the entry function is never skipped: $(head -1 "$BUILD/x87gap_entry.lift.err")"
+else
+    bad "the x87 refusal in _start was not a hard error: rc=$x87gap_entry_rc \
+$(head -1 "$BUILD/x87gap_entry.lift.err" 2>/dev/null)"
 fi
 
 # --- 8n. mprotect: validation and the non-faulting transitions -------------
