@@ -3,6 +3,59 @@ module x64.lift;
 
 /* ---- dispatcher, trampolines and _start ---------------------------------- */
 
+/* The one storage class the dispatcher's three parallel tables use. See the
+ * comment on lf_emit_dispatch_tables: --module/--rtld publishes them into the
+ * shared image for a runtime loader, every other mode keeps them private. */
+static const char *lf_disp_storage(void)
+{
+    return x64.link.rtld_table() ? "global" : "private constant";
+}
+
+/* Fixed capacity of the --rtld address -> table-slot map, one row per guest
+ * address the loader can dispatch. Each row is two i64 words, so the map costs
+ * LF_RTLD_SLOT_CAP * 16 bytes of the shared image (16 KiB * 16 = 256 KiB for
+ * the default 16384). It is a fixed array rather than a growing one because
+ * wasm has no reallocating global array here: the loader writes rows in
+ * place, so the capacity is the contract and an overflow is the loader's
+ * error, never a silent truncation. docs/wasm.md §2.6 records the number. */
+#define LF_RTLD_SLOT_CAP 16384
+
+/* --rtld: the runtime map. Three objects the *loader* fills at dlopen time,
+ * through the shared linear memory, before anything can call into the module
+ * that was just instantiated:
+ *
+ *   @x64_rtld_slot_addr[k]  guest address of a function in another module,
+ *                           strictly ascending for k < @x64_rtld_slot_count.
+ *   @x64_rtld_slot_slot[k]  that function's slot in the shared, imported
+ *                           WebAssembly.Table.
+ *   @x64_rtld_slot_count    number of valid rows (0 = nothing loaded yet).
+ *
+ * All three are ordinary memory objects with external linkage, which is what
+ * makes them writable by the host and visible to the module: the loader
+ * obtains their linear-memory offsets from the module's exported wasm globals
+ * (`--export-if-defined=x64_rtld_slot_*` in the --rtld link) and stores into
+ * the shared `Memory`. Nothing here is a wasm global, so no `WebAssembly.
+ * Global` import is needed and the map survives in the data segment like every
+ * other runtime table. */
+static void!error lf_emit_rtld_map(Lifter *l)
+{
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; --rtld: guest address -> shared-table slot, filled by the runtime loader");
+    try x64.machine.line(l, "; at dlopen time (docs/wasm.md §2.6). Rows below the count are the only");
+    try x64.machine.line(l, "; cross-instance targets @__x64_call can reach; anything else traps.");
+    /* c6c does not macro-expand inside an f-string interpolation, so the
+     * capacity is materialised once and the strings only format it. */
+    u32 cap = (u32)LF_RTLD_SLOT_CAP;
+    try ir.put(l->out, "@x64_rtld_slot_addr = global [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)cap)} x i64]");
+    try x64.machine.line(l, " zeroinitializer, align 8");
+    try ir.put(l->out, "@x64_rtld_slot_slot = global [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)cap)} x i64]");
+    try x64.machine.line(l, " zeroinitializer, align 8");
+    try x64.machine.line(l, "@x64_rtld_slot_count = global i64 0, align 8");
+    return 0;
+}
+
 /* The three parallel tables behind @__x64_call, one row per dispatched guest
  * address:
  *
@@ -32,7 +85,17 @@ module x64.lift;
  * direct call to that one function. That is only correct while every indirect
  * call happens to name the lowest dispatched address; a second target (for
  * example the startup-reference seed) then recurses into the entry function
- * instead of reaching its own body. Volatile keeps the indexed table lookup. */
+ * instead of reaching its own body. Volatile keeps the indexed table lookup.
+ *
+ * --module / --rtld (docs/x64lang-runtime-loader.md item 2): the same three
+ * rows are the module's published window in the one shared, imported function
+ * table. A runtime loader reads them out of the shared image -- @x64_dispatch_
+ * addr[i] is the guest address, @x64_dispatch_fn[i] is the table slot the
+ * linker put that function in -- and copies the pairs into the main module's
+ * @x64_rtld_slot_* map. They must therefore be named data with external
+ * linkage in that mode (`global`), not `private constant`: a private symbol
+ * cannot be exported and LLVM is free to fold or drop it. The default mode
+ * keeps the original spelling byte for byte. */
 static void!error lf_emit_dispatch_tables(Prog *p, Lifter *l)
 {
     u32 n = p->ndisp;
@@ -58,12 +121,20 @@ static void!error lf_emit_dispatch_tables(Prog *p, Lifter *l)
     if (n == 0) {
         /* A program with no dispatched address still has to emit a legal
          * module; use the empty spelling the other tables use. */
-        try x64.machine.line(l, "@x64_dispatch_addr = private constant [0 x i64] zeroinitializer, align 8");
-        try x64.machine.line(l, "@x64_dispatch_fn = private constant [0 x ptr] zeroinitializer, align 8");
-        try x64.machine.line(l, "@x64_dispatch_kind = private constant [0 x i8] zeroinitializer, align 1");
+        try ir.put(l->out, "@x64_dispatch_addr = ");
+        try ir.put(l->out, lf_disp_storage());
+        try x64.machine.line(l, " [0 x i64] zeroinitializer, align 8");
+        try ir.put(l->out, "@x64_dispatch_fn = ");
+        try ir.put(l->out, lf_disp_storage());
+        try x64.machine.line(l, " [0 x ptr] zeroinitializer, align 8");
+        try ir.put(l->out, "@x64_dispatch_kind = ");
+        try ir.put(l->out, lf_disp_storage());
+        try x64.machine.line(l, " [0 x i8] zeroinitializer, align 1");
         return 0;
     }
-    try ir.put(l->out, "@x64_dispatch_addr = private constant [");
+    try ir.put(l->out, "@x64_dispatch_addr = ");
+    try ir.put(l->out, lf_disp_storage());
+    try ir.put(l->out, " [");
     try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
     try x64.machine.line(l, "");
     i = 0;
@@ -75,7 +146,9 @@ static void!error lf_emit_dispatch_tables(Prog *p, Lifter *l)
         i++;
     }
     try x64.machine.line(l, "], align 8");
-    try ir.put(l->out, "@x64_dispatch_fn = private constant [");
+    try ir.put(l->out, "@x64_dispatch_fn = ");
+    try ir.put(l->out, lf_disp_storage());
+    try ir.put(l->out, " [");
     try ir.put(l->out, f"{ir.ref_u64((u64)n)} x ptr] [");
     try x64.machine.line(l, "");
     i = 0;
@@ -88,7 +161,9 @@ static void!error lf_emit_dispatch_tables(Prog *p, Lifter *l)
         i++;
     }
     try x64.machine.line(l, "], align 8");
-    try ir.put(l->out, "@x64_dispatch_kind = private constant [");
+    try ir.put(l->out, "@x64_dispatch_kind = ");
+    try ir.put(l->out, lf_disp_storage());
+    try ir.put(l->out, " [");
     try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i8] [");
     try x64.machine.line(l, "");
     i = 0;
@@ -109,6 +184,8 @@ static void!error lf_emit_dispatcher(Prog *p)
     u32 n = p->ndisp;
     l->fr.tmp = 0;
     try lf_emit_dispatch_tables(p, l);
+    if (x64.link.rtld_table())
+        try lf_emit_rtld_map(l);
     try x64.machine.line(l, "");
     try x64.machine.line(l, "; guest indirect branch -> the lifted function, block-level entry or");
     try x64.machine.line(l, "; runtime trampoline at that address, found by a binary search over");
@@ -116,7 +193,12 @@ static void!error lf_emit_dispatcher(Prog *p)
     try x64.machine.line(l, "; the guest call would leave it -- and calls the owning function, which");
     try x64.machine.line(l, "; reads it in its entry block and resumes at the matching guest label; a");
     try x64.machine.line(l, "; runtime trampoline has no guest body, so its row pops the frame instead.");
-    try x64.machine.line(l, "; Anything else is a reason-4 trap.");
+    if (x64.link.rtld_table()) {
+        try x64.machine.line(l, "; --rtld: a target that is not local is looked up in the loader's map and");
+        try x64.machine.line(l, "; called through the shared imported table; anything else is a reason-4 trap.");
+    } else {
+        try x64.machine.line(l, "; Anything else is a reason-4 trap.");
+    }
     try x64.machine.line(l, "define void @__x64_call(i64 %target, ptr %st) {");
     try x64.machine.line(l, "entry:");
     u32 rip = x64.machine.tnew(l);
@@ -210,6 +292,91 @@ static void!error lf_emit_dispatcher(Prog *p)
         try x64.machine.line(l, "  ret void");
     }
     try x64.machine.line(l, "unknown:");
+    if (x64.link.rtld_table()) {
+        /* --rtld: the address is not one this module lifts, so it belongs to a
+         * module the runtime loader instantiated into the one shared function
+         * table. Ask the loader-filled map, and call the slot through the
+         * imported table with the uniform lifted signature `(i32)->void`
+         * (`ptr %st` on wasm32). Everything about the guest frame is identical
+         * to the local `lifted:` path -- the target goes into %st.rip first so
+         * the callee's entry switch resumes at the right block, and the callee
+         * pops the frame itself -- which is why an indirect call and an
+         * indirect jmp behave the same across the module boundary.
+         *
+         * The map is sorted and unique, so it takes the same binary search as
+         * the local table; there is no fallback to a guess. A target that is
+         * in neither table is still a reason-4 trap at the same address, so an
+         * unloaded DSO fails exactly like an unknown local target does. */
+        try x64.machine.line(l, "  ; --rtld: not a local address, so try the loader's cross-module map.");
+        u32 mcount = x64.machine.tnew(l);
+        /* The map capacity is a compile-time constant; llvm needs the array
+         * type to name the row, so it is a local like every other value. */
+        u32 mcap = (u32)LF_RTLD_SLOT_CAP;
+        u32 mempty = x64.machine.tnew(l);
+        u32 mlo = x64.machine.tnew(l);
+        u32 mhi = x64.machine.tnew(l);
+        u32 mmore = x64.machine.tnew(l);
+        u32 msum = x64.machine.tnew(l);
+        u32 mmid = x64.machine.tnew(l);
+        u32 msap = x64.machine.tnew(l);
+        u32 maddr = x64.machine.tnew(l);
+        u32 mhit = x64.machine.tnew(l);
+        u32 mbelow = x64.machine.tnew(l);
+        u32 minc = x64.machine.tnew(l);
+        u32 mnlo = x64.machine.tnew(l);
+        u32 mnhi = x64.machine.tnew(l);
+        u32 mssp = x64.machine.tnew(l);
+        u32 mslot = x64.machine.tnew(l);
+        u32 midx = x64.machine.tnew(l);
+        u32 mfp = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(mcount)} = load volatile i64, ptr @x64_rtld_slot_count, align 8");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mempty)} = icmp eq i64 {ir.ref_tmp(mcount)}, 0");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(mempty)}, label %rtldmiss,");
+        try x64.machine.line(l, " label %rtldsearch");
+        try x64.machine.line(l, "rtldsearch:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mlo)} = phi i64 [ 0, %unknown ],");
+        try x64.machine.line(l, f" [ {ir.ref_tmp(mnlo)}, %rtldcont ]");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mhi)} = phi i64 [ {ir.ref_tmp(mcount)}, %unknown ],");
+        try x64.machine.line(l, f" [ {ir.ref_tmp(mnhi)}, %rtldcont ]");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mmore)} = icmp ult i64 {ir.ref_tmp(mlo)}, {ir.ref_tmp(mhi)}");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(mmore)}, label %rtldprobe, label %rtldmiss");
+        try x64.machine.line(l, "rtldprobe:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(msum)} = add i64 {ir.ref_tmp(mlo)}, {ir.ref_tmp(mhi)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mmid)} = lshr i64 {ir.ref_tmp(msum)}, 1");
+        try ir.put(l->out, f"  {ir.ref_tmp(msap)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)mcap)} x i64],");
+        try ir.put(l->out, " ptr @x64_rtld_slot_addr, i64 0,");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(mmid)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(maddr)} = load volatile i64, ptr {ir.ref_tmp(msap)}, align 8");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mhit)} = icmp eq i64 {ir.ref_tmp(maddr)}, %target");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mbelow)} = icmp ult i64 {ir.ref_tmp(maddr)}, %target");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(mhit)}, label %rtldfound, label %rtldcont");
+        try x64.machine.line(l, "rtldcont:");
+        try x64.machine.line(l, f"  {ir.ref_tmp(minc)} = add i64 {ir.ref_tmp(mmid)}, 1");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mnlo)} = select i1 {ir.ref_tmp(mbelow)},");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(minc)}, i64 {ir.ref_tmp(mlo)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mnhi)} = select i1 {ir.ref_tmp(mbelow)},");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(mhi)}, i64 {ir.ref_tmp(mmid)}");
+        try x64.machine.line(l, "  br label %rtldsearch");
+        try x64.machine.line(l, "rtldfound:");
+        try ir.put(l->out, f"  {ir.ref_tmp(mssp)} = getelementptr [");
+        try ir.put(l->out, f"{ir.ref_u64((u64)mcap)} x i64],");
+        try ir.put(l->out, " ptr @x64_rtld_slot_slot, i64 0,");
+        try x64.machine.line(l, f" i64 {ir.ref_tmp(mmid)}");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mslot)} = load volatile i64, ptr {ir.ref_tmp(mssp)}, align 8");
+        /* A table index is i32 on wasm32; the map keeps it in an i64 row so one
+         * row size covers every published value. */
+        try x64.machine.line(l, f"  {ir.ref_tmp(midx)} = trunc i64 {ir.ref_tmp(mslot)} to i32");
+        try x64.machine.line(l, f"  {ir.ref_tmp(mfp)} = inttoptr i32 {ir.ref_tmp(midx)} to ptr");
+        try x64.machine.line(l, f"  store i64 %target, ptr {ir.ref_tmp(rip)}");
+        try x64.machine.line(l, f"  call void {ir.ref_tmp(mfp)}(ptr %st)");
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "rtldmiss:");
+        try x64.machine.line(l, "  call void @__x64_trap(i64 %target, i64 4)");
+        try x64.machine.line(l, "  unreachable");
+        try x64.machine.line(l, "}");
+        return 0;
+    }
     try x64.machine.line(l, "  call void @__x64_trap(i64 %target, i64 4)");
     try x64.machine.line(l, "  unreachable");
     try x64.machine.line(l, "}");
@@ -402,7 +569,21 @@ static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
     Lifter *l = p->l;
     char name[MAX_NAME] = {0};
     x64.machine.func_ir_name(name, MAX_NAME, m->id, p->nmod, f->addr, f->name);
-    try ir.put(l->out, "define internal void @");
+    /* --module: every lifted body is a candidate entry point of the shared
+     * function table, so it must survive the optimiser. An `internal` body that
+     * nothing in this module calls is dead as far as LLVM is concerned: clang
+     * -Oz deletes it before wasm-ld ever sees the elem segment, and the
+     * published slot then silently points at nothing (measured: a module-mode
+     * link of libadd.so collapsed from 160 KiB to 134 bytes). External linkage
+     * keeps the body, and the dispatch array's `ptr @<name>` entry is what puts
+     * it in the table. The whole-program lift keeps `internal`: those bodies
+     * are referenced by the local dispatcher and must not become global
+     * symbols of a program that also carries DSOs. */
+    if (x64.link.module_mode()) {
+        try ir.put(l->out, "define void @");
+    } else {
+        try ir.put(l->out, "define internal void @");
+    }
     try ir.put(l->out, name);
     try x64.machine.line(l, "(ptr %st) {");
     l->fr.tmp = 0;
@@ -658,7 +839,14 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     Lifter l = {0};
     try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
     p->lift_all = lift_all;
-    try lf_collect_entry(p);
+    /* --module: a DSO has no process entry (e_entry is 0 for a shared object)
+     * and must not be required to have one. Discovery starts from the
+     * exported/symbol-table functions instead, and no @_start is emitted:
+     * the runtime loader decides what to call. */
+    if (x64.link.module_mode())
+        p->l->entry = 0;
+    else
+        try lf_collect_entry(p);
     try lf_discover(p, lift_all);
     try lf_finish_funcs(p);
     lf_finish_skips(p);
@@ -672,6 +860,8 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_build_dispatch(p);
     try lf_emit_globals(p, &p->mods[0], main_path);
     try lf_emit_metadata(p);
+    if (x64.link.module_mode())
+        try lf_emit_module_meta(p);
     try lf_emit_diag_table(p);
     try lf_emit_program_abi(p);
     try lf_emit_blobs(p);
@@ -686,6 +876,8 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_emit_apply_relocs(p);
     try lf_emit_apply_ifuncs(p);
     try lf_emit_dispatcher(p);
+    if (x64.link.module_mode())
+        try lf_emit_import_stubs(p);
     try lf_emit_plt_aliases(p);
     u32 rt = 0;
     while (rt < 4) {
@@ -698,7 +890,11 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_emit_init_program(p, 0);
     try lf_emit_init_program(p, 1);
     try lf_emit_functions(p);
-    try lf_emit_start(p);
+    /* @_start is the process entry: it loads the image, applies relocations,
+     * builds the Linux initial stack and runs the guest entry. A --module is
+     * linked by the runtime loader instead, so it exports no entry. */
+    if (!x64.link.module_mode())
+        try lf_emit_start(p);
     if (stats != 0) {
         stats->functions = l.stats.functions;
         stats->instructions = l.stats.instructions;
@@ -710,6 +906,11 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
         stats->dispatcher = (u64)p->ndisp;
         stats->init_null = (u64)p->init_null;
         stats->ifuncs = (u64)p->nifunc;
+        /* --module: imports are the undefined-symbol rows; needed is the
+         * module's own DT_NEEDED count (the libraries a loader must bring in
+         * first), not the subset this front end happened to find. */
+        stats->imports = (u64)x64.link.link_import_count(p->lk);
+        stats->needed = (u64)p->mods[0].mod->nneeded_names;
     }
     return 0;
 }

@@ -1,0 +1,300 @@
+/* src/x64/lift/module.c6 -- part of x64.lift: --module mode metadata and the
+ * IR-level import placeholders. */
+module x64.lift;
+
+/* ---- --module mode: module metadata and IR-level imports ------------------
+ *
+ * `--module` lifts one DSO as a self-contained unit instead of lifting a whole
+ * program. The translated code and its runtime interface are unchanged; what the
+ * mode adds is the two data structures a future runtime loader consumes, and it
+ * replaces the whole-program lift's hard UNDEF/MISSING errors with rows:
+ *
+ *   @x64_module_*  what the module is: soname, image base and size, the three
+ *                  section totals a loader maps (executable, file-backed
+ *                  writable, zero-fill), the DT_NEEDED names and the init/fini
+ *                  arrays. It is the header a loader links a module by.
+ *   @x64_import_*  one row per undefined symbol the module's relocations name:
+ *                  its spelling, .dynsym index, relocation offset, R_X86_64_*
+ *                  type, addend and binding, plus the address of the emitted
+ *                  `@x64_import_stub_<i>` placeholder. Nothing is guessed: the
+ *                  relocation sites are emitted with value 0 and the rows say
+ *                  exactly which name has to fill them.
+ *
+ * The exported-symbol table (@x64_sym_*) and the data-relocation rows
+ * (@x64_reloc_*) are emitted by the ordinary path and keep their shape in both
+ * modes, so a loader reads exports, relocs and imports from the same tables it
+ * already knows. Everything in this file is dead code in the whole-program lift.
+ */
+
+/* The one ELF section flag x64.elf does not export (SHF_WRITE = 1). Named here
+ * so the totals below read as flags, not as magic numbers. */
+#define LF_SHF_WRITE 1
+
+/* Read-only twin of x64.lift's lf_emit_ptr_array/lf_emit_u64_array: the module
+ * metadata is data a loader reads and never writes, so it is emitted as
+ * `constant` and LLVM may fold it. The shared helpers stay `global` because
+ * the whole-program tables they emit are unchanged by this mode. */
+static void!error lf_mod_ptr_array(Lifter *l, const char *gname,
+                                   const char *cprefix, u32 n)
+{
+    if (n == 0) {
+        try ir.put(l->out, gname);
+        try ir.put(l->out, " = constant [0 x ptr] zeroinitializer, align 8\n");
+        return 0;
+    }
+    try ir.put(l->out, gname);
+    try ir.put(l->out, " = constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x ptr] [");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "ptr @");
+        try ir.put(l->out, cprefix);
+        try ir.put(l->out, "_");
+        try ir.put(l->out, f"{ir.ref_u64((u64)i)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+static void!error lf_mod_u64_array(Lifter *l, const char *gname,
+                                   const u64 *vals, u32 n)
+{
+    if (n == 0) {
+        try ir.put(l->out, gname);
+        try ir.put(l->out, " = constant [0 x i64] zeroinitializer, align 8\n");
+        return 0;
+    }
+    try ir.put(l->out, gname);
+    try ir.put(l->out, " = constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64] [");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i64 ");
+        try ir.put(l->out, f"{ir.ref_u64(vals[i])}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+/* Emit the module header. `p->mods[0]` is the module being lifted: any --lib
+ * inputs are its static environment and keep their ordinary @x64_mod_* rows,
+ * but the metadata below describes the one module this IR translates. */
+static void!error lf_emit_module_meta(Prog *p)
+{
+    Lifter *l = p->l;
+    Module *m = p->mods[0].mod;
+    Elf *e = p->mods[0].elf;
+    LiftMod *lm = &p->mods[0];
+    u32 nimp = x64.link.link_import_count(p->lk);
+    u32 nmiss = x64.link.link_missing_needed_count(p->lk);
+    u64 base = m->base;
+    u64 img = e->image_size;
+    u64 text = 0;
+    u64 data = 0;
+    u64 bss = 0;
+    const char *soname = m->soname[0] != 0 ? m->soname : m->name;
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *s = &e->secs[i];
+        i++;
+        if ((s->flags & (u64)SHF_ALLOC) == 0 || s->size == 0)
+            continue;
+        if ((s->flags & (u64)SHF_EXEC) != 0) {
+            text += s->size;
+            continue;
+        }
+        if ((s->flags & (u64)LF_SHF_WRITE) == 0)
+            continue;
+        if (s->type == (u32)SHT_NOBITS)
+            bss += s->size;
+        else
+            data += s->size;
+    }
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; --module: the module header a runtime loader maps and links by.");
+    try lf_emit_str_const(l, "x64_module_soname_str", 0, soname);
+    try x64.machine.line(l, "@x64_module_soname = constant ptr @x64_module_soname_str_0, align 8");
+    try x64.machine.line(l, f"@x64_module_base = constant i64 {ir.ref_u64(base)}, align 8");
+    try x64.machine.line(l, f"@x64_module_size = constant i64 {ir.ref_u64(img)}, align 8");
+    try x64.machine.line(l, f"@x64_module_text_size = constant i64 {ir.ref_u64(text)}, align 8");
+    try x64.machine.line(l, f"@x64_module_data_size = constant i64 {ir.ref_u64(data)}, align 8");
+    try x64.machine.line(l, f"@x64_module_bss_size = constant i64 {ir.ref_u64(bss)}, align 8");
+    /* DT_NEEDED, in file order: the libraries the loader must bring in first.
+     * The subset this front end could not find is emitted separately instead of
+     * failing the lift (the whole-program mode still fails on it). */
+    try x64.machine.line(l, f"@x64_module_needed_count = constant i64 {ir.ref_u64((u64)m->nneeded_names)}, align 8");
+    i = 0;
+    while (i < m->nneeded_names) {
+        try lf_emit_str_const(l, "x64_module_needed_str", i, m->needed_names[i]);
+        i++;
+    }
+    try lf_mod_ptr_array(l, "@x64_module_needed", "x64_module_needed_str",
+                          m->nneeded_names);
+    try x64.machine.line(l, f"@x64_module_needed_missing_count = constant i64 {ir.ref_u64((u64)nmiss)}, align 8");
+    i = 0;
+    while (i < nmiss) {
+        const char *nm = x64.link.link_missing_needed_at(p->lk, i);
+        try lf_emit_str_const(l, "x64_module_needed_missing_str", i,
+                              nm != 0 ? nm : "");
+        i++;
+    }
+    try lf_mod_ptr_array(l, "@x64_module_needed_missing",
+                          "x64_module_needed_missing_str", nmiss);
+    /* DT_INIT_ARRAY / DT_FINI_ARRAY as guest addresses: the loader runs them
+     * through @x64_init_module / @x64_fini_module, which already take the module
+     * id, so no new calling convention is needed. */
+    try x64.machine.line(l, f"@x64_module_init_count = constant i64 {ir.ref_u64((u64)lm->ninit)}, align 8");
+    try lf_mod_u64_array(l, "@x64_module_init_array", lm->init_array, lm->ninit);
+    try x64.machine.line(l, f"@x64_module_fini_count = constant i64 {ir.ref_u64((u64)lm->nfini)}, align 8");
+    try lf_mod_u64_array(l, "@x64_module_fini_array", lm->fini_array, lm->nfini);
+
+    /* The shared-table window (docs/x64lang-runtime-loader.md item 2). The
+     * module is linked with `wasm-ld --import-table --table-base=<base>`, so
+     * its elem segment fills slots [base, base+count) of the host's one table;
+     * @x64_dispatch_addr[i] / @x64_dispatch_fn[i] are exactly the (guest
+     * address -> slot) pairs that window holds, in the same row order. A loader
+     * copies those pairs into the main module's @x64_rtld_slot_addr/_slot map
+     * and can check that every slot it publishes is inside this window.
+     * `base` is what the build recipe passed to `--table-base`; 0 means the
+     * recipe did not declare one and the loader must derive it itself. */
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; --module: this module's window in the shared imported function table.");
+    try ir.put(l->out, "@x64_module_table_base = constant i64 ");
+    try ir.put(l->out, f"{ir.ref_u64(x64.link.table_base())}");
+    try x64.machine.line(l, ", align 8");
+    try ir.put(l->out, "@x64_module_table_count = constant i64 ");
+    try ir.put(l->out, f"{ir.ref_u64((u64)p->ndisp)}");
+    try x64.machine.line(l, ", align 8");
+    try x64.machine.line(l, "@x64_module_table_addrs = constant ptr @x64_dispatch_addr, align 8");
+    try x64.machine.line(l, "@x64_module_table_slots = constant ptr @x64_dispatch_fn, align 8");
+    try x64.machine.line(l, "@x64_module_table_kinds = constant ptr @x64_dispatch_kind, align 8");
+
+    /* The import table. Parallel arrays, the same shape @x64_reloc_* uses:
+     * name[i] is resolved by the loader, and rows i is filled at
+     * offset[i]/type[i] with width implied by the type. bind[i] keeps
+     * STB_GLOBAL/STB_WEAK distinguishable, which is the one difference a
+     * loader has to honour (a missing weak import is 0, not an error). */
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; --module: undefined symbols the runtime loader resolves. One row per");
+    try x64.machine.line(l, "; relocation that needs an outside definition; @x64_import_stub_<i> is");
+    try x64.machine.line(l, "; the placeholder the call site points at.");
+    try x64.machine.line(l, f"@x64_import_count = constant i64 {ir.ref_u64((u64)nimp)}, align 8");
+    u64 *tmp = 0;
+    if (nimp != 0) {
+        tmp = calloc((usize)nimp, sizeof(u64));
+        if (tmp == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the import table"));
+    }
+    defer free(tmp);
+    i = 0;
+    while (i < nimp) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        try lf_emit_str_const(l, "x64_import_name", i, r->name);
+        i++;
+    }
+    try lf_mod_ptr_array(l, "@x64_import_names", "x64_import_name", nimp);
+    i = 0;
+    while (i < nimp) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        tmp[i] = (u64)r->sym;
+        i++;
+    }
+    try lf_mod_u64_array(l, "@x64_import_sym", tmp, nimp);
+    i = 0;
+    while (i < nimp) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        tmp[i] = r->offset;
+        i++;
+    }
+    try lf_mod_u64_array(l, "@x64_import_offset", tmp, nimp);
+    i = 0;
+    while (i < nimp) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        tmp[i] = r->addend;
+        i++;
+    }
+    try lf_mod_u64_array(l, "@x64_import_addend", tmp, nimp);
+    /* i32 relocation types and i8 bindings: the widths the ELF table itself
+     * uses, so a loader can compare a row against a Rela entry directly. */
+    try ir.put(l->out, "@x64_import_type = constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)nimp)} x i32] [");
+    i = 0;
+    while (i < nimp) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        u64 ty = (u64)r->type;
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i32 ");
+        try ir.put(l->out, f"{ir.ref_u64(ty)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 4");
+    try ir.put(l->out, "@x64_import_bind = constant [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)nimp)} x i8] [");
+    i = 0;
+    while (i < nimp) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        u64 bi = (u64)r->bind;
+        if (i != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, "i8 ");
+        try ir.put(l->out, f"{ir.ref_u64(bi)}");
+        i++;
+    }
+    try x64.machine.line(l, "], align 8");
+    /* The one writable table: a loader that binds lazily may replace a row with
+     * the resolved address, so it stays `global` while every other module table
+     * above is read-only. */
+    try lf_emit_ptr_array(l, "@x64_import_stub", "x64_import_stub", nimp);
+    return 0;
+}
+
+/* One placeholder per import row, `@x64_import_stub_<i>(ptr %st)`: ask the
+ * loader for the address, trap (reason 4, the runtime's existing "unknown
+ * control-flow target") while it is still 0, and otherwise dispatch it through
+ * @__x64_call. That is exactly the shape an indirect guest call takes, so the
+ * call site keeps the guest frame it pushed and the resolved function returns to
+ * the right place; no new calling convention is invented for imports. */
+static void!error lf_emit_import_stubs(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 n = x64.link.link_import_count(p->lk);
+    u32 i = 0;
+    while (i < n) {
+        ImportRef *r = x64.link.link_import_at(p->lk, i);
+        char cmt[256] = {0};
+        snprintf(cmt, sizeof(cmt),
+                 "; import %u: %s at relocation 0x%016llx (type %u, bind %u)",
+                 (unsigned)i, r->name, (unsigned long long)r->offset,
+                 (unsigned)r->type, (unsigned)r->bind);
+        l->fr.tmp = 0;
+        try x64.machine.line(l, "");
+        try x64.machine.line(l, cmt);
+        try ir.put(l->out, "define internal void @x64_import_stub_");
+        try ir.put(l->out, f"{ir.ref_u64((u64)i)}");
+        try x64.machine.line(l, "(ptr %st) {");
+        try x64.machine.line(l, "entry:");
+        u32 a = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {ir.ref_tmp(a)} = call i64 @__x64_rtld_import(i64 ");
+        try x64.machine.line(l, f"{ir.ref_u64((u64)i)})");
+        u32 z = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(z)} = icmp eq i64 {ir.ref_tmp(a)}, 0");
+        try x64.machine.line(l, f"  br i1 {ir.ref_tmp(z)}, label %unresolved, label %resolved");
+        try x64.machine.line(l, "unresolved:");
+        try x64.machine.line(l, "  call void @__x64_trap(i64 0, i64 4)");
+        try x64.machine.line(l, "  unreachable");
+        try x64.machine.line(l, "resolved:");
+        try x64.machine.line(l, f"  call void @__x64_call(i64 {ir.ref_tmp(a)}, ptr %st)");
+        try x64.machine.line(l, "  ret void");
+        try x64.machine.line(l, "}");
+        i++;
+    }
+    return 0;
+}

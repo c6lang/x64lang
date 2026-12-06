@@ -54,6 +54,20 @@ X64_WASM_OPT=${X64_WASM_OPT:--Oz}
 NATIVE=0
 LINUX_ABI=0
 SOFT_MMU=0
+# --module / --rtld: the runtime-loader link (imported memory + table).
+MODULE=0
+RTLD=0
+# Tuning for that link. The defaults are the documented values in
+# docs/wasm.md §2.6: a 1 MiB data window, a table window starting at slot 4096,
+# and a 64 MiB shared image (the --rtld map alone costs 256 KiB).
+TABLE_BASE=4096
+GLOBAL_BASE=1048576
+INIT_MEM=67108864
+MAX_MEM=67108864
+# Whether any of the four was given on the command line: they only reach the
+# runtime-loader link, so passing one without --module/--rtld is refused
+# instead of silently doing nothing.
+LOADER_TUNED=0
 TARGET=
 TARGET_SET=
 INPUT=
@@ -75,12 +89,38 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
        scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm>
                              [extra cc flags...]
        scripts/build-wasm.sh --soft-mmu <input.elf> <output> [extra cc flags...]
+       scripts/build-wasm.sh --module <input.so> <output.wasm>
+                             [--table-base <n>] [--global-base <n>]
+                             [--initial-memory <n>] [--max-memory <n>]
+       scripts/build-wasm.sh --rtld <input.elf> <output.wasm>
+                             [--table-base <n>] [--global-base <n>]
+                             [--initial-memory <n>] [--max-memory <n>]
 
   <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file
   <output>      wasm32 module (default) or native executable (--native)
   --linux-abi   wasm32-only variant with one import: linux.syscall
                 (replaces the ten env.__x64_host_* services; needs no host)
   --soft-mmu    opt-in software-MMU build (page tables, mprotect, COW)
+  --module      lift <input.so> as one runtime-loadable module: --module --rtld
+                to the lifter, then a wasm32 link that imports the shared memory
+                and the shared function table (--import-memory --import-table),
+                reserves this module's table window with --table-base and
+                publishes x64_dispatch_*/x64_rtld_slot_*/@x64_module_* for the
+                loader (docs/wasm.md §2.6)
+  --rtld        the same imported-table link for a whole program: --rtld to the
+                lifter, so a guest target that lives in another module is
+                dispatched through the shared table at runtime
+  --table-base <n>
+                this module's first slot in the shared table (decimal); passed
+                to both the lifter (metadata) and `wasm-ld --table-base=`
+                (default 4096). Windows must not overlap: a module's window is
+                its own dispatch count wide
+  --global-base <n>
+                first byte of this module's data window (decimal, default
+                1048576); `wasm-ld --global-base=`
+  --initial-memory <n>, --max-memory <n>
+                the shared image size every module declares (decimal bytes,
+                default 67108864); all modules must declare the same pair
   --target <triple>
                 cross-link the native reference (needs --native), e.g.
                 aarch64-linux-gnu or riscv64-linux-gnu
@@ -148,6 +188,34 @@ while [ $# -gt 0 ]; do
     --soft-mmu)
         SOFT_MMU=1
         shift
+        ;;
+    --module)
+        MODULE=1
+        shift
+        ;;
+    --rtld)
+        RTLD=1
+        shift
+        ;;
+    --table-base|--global-base|--initial-memory|--max-memory)
+        if [ $# -lt 2 ]; then
+            echo "build-wasm.sh: $1 needs a decimal number" >&2
+            exit 2
+        fi
+        case $2 in
+        ''|*[!0-9]*)
+            echo "build-wasm.sh: $1 needs a decimal number, got '$2'" >&2
+            exit 2
+            ;;
+        esac
+        case $1 in
+        --table-base) TABLE_BASE=$2 ;;
+        --global-base) GLOBAL_BASE=$2 ;;
+        --initial-memory) INIT_MEM=$2 ;;
+        --max-memory) MAX_MEM=$2 ;;
+        esac
+        LOADER_TUNED=1
+        shift 2
         ;;
     --target)
         if [ $# -lt 2 ]; then
@@ -221,6 +289,55 @@ if [ "$SOFT_MMU" -eq 1 ]; then
 "
     LIFT_ARGS="$LIFT_ARGS--soft-mmu
 "
+fi
+
+# The runtime-loader link is a wasm32 contract: the lifted dispatcher resolves a
+# cross-instance target by loading a table index out of the shared image and
+# calling the imported table, and it publishes this module's window into that
+# same table. A native link has neither, so the combination is refused instead
+# of producing something that is not the program the caller asked for.
+if [ "$NATIVE" -eq 1 ] && { [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; }; then
+    echo "build-wasm.sh: --module/--rtld are wasm32-only and cannot be combined with --native" >&2
+    exit 2
+fi
+if [ "$LOADER_TUNED" -eq 1 ] && [ "$MODULE" -eq 0 ] && [ "$RTLD" -eq 0 ]; then
+    echo "build-wasm.sh: --table-base/--global-base/--initial-memory/--max-memory only apply to --module/--rtld" >&2
+    exit 2
+fi
+if [ "$MODULE" -eq 1 ]; then
+    LIFT_ARGS="$LIFT_ARGS--module
+"
+fi
+if [ "$RTLD" -eq 1 ]; then
+    LIFT_ARGS="$LIFT_ARGS--rtld
+"
+fi
+if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; then
+    # The lifter records the window in @x64_module_table_base; wasm-ld places
+    # the elem segment with the same number. Two sources, one value.
+    add_lift --table-base "$TABLE_BASE"
+    # The guest half of the runtime loader (docs/x64lang-runtime-loader.md
+    # items 5/6). Both flags need it and for different reasons: a --module lift
+    # makes every @x64_import_stub_<n> call @__x64_rtld_import (item 3/4), and
+    # --rtld lifts the dispatch path that asks the same map for a cross-module
+    # target (item 2). --module implies --rtld in the lifter, so the shell flag
+    # for the link is the same one: -DX64_RTLD=1 plus wasm/x64_rtld.c. A build
+    # with neither flag links neither and stays byte-identical.
+    add_cc -DX64_RTLD=1
+    EXTRA_C="$EXTRA_C$ROOT/wasm/x64_rtld.c
+"
+    # The registration API is what the host calls from inside
+    # env.__x64_host_load_module to hand the instantiated module back to the
+    # guest's append path; the probes let a page test read the loader state
+    # without a debug build. export-if-defined keeps a build that does not link
+    # wasm/x64_rtld.c byte-identical, so these are only added here.
+    add_cc "-Wl,--export-if-defined=x64_rtld_register_module"
+    add_cc "-Wl,--export-if-defined=x64_rtld_register_export"
+    add_cc "-Wl,--export-if-defined=x64_rtld_finish_module"
+    add_cc "-Wl,--export-if-defined=x64_rtld_stat"
+    add_cc "-Wl,--export-if-defined=x64_rtld_at_base"
+    add_cc "-Wl,--export-if-defined=x64_slot_lookup"
+    add_cc "-Wl,--export-if-defined=__x64_rtld_import"
 fi
 
 if [ "$NPOS" -lt 2 ]; then
@@ -297,6 +414,42 @@ fi
 # the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
 # do not reference them. X64_WASM_OPT carries the optimisation level exactly as
 # one argument: the default is -Oz, and an explicit value is never re-split.
+if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; then
+    # The runtime-loader link (docs/wasm.md §2.6): the host owns the one Memory
+    # and the one Table, so both are imported and neither is exported; this
+    # module's data window is fixed by --global-base and its function window by
+    # --table-base, so the elem segment lands where the loader expects it. Every
+    # module of one process must declare the same --initial-memory/--max-memory,
+    # otherwise a small host memory fails the import. The exports are what the
+    # loader reads: the dispatcher entry, the module's published dispatch rows,
+    # the runtime map, and the @x64_module_* header.
+    run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
+        -Wl,--no-entry -Wl,--import-memory -Wl,--import-table \
+        -Wl,--initial-memory="$INIT_MEM" -Wl,--max-memory="$MAX_MEM" \
+        -Wl,--global-base="$GLOBAL_BASE" -Wl,--table-base="$TABLE_BASE" \
+        -Wl,--allow-undefined \
+        -Wl,--export-if-defined=_start \
+        -Wl,--export-if-defined=__x64_call \
+        -Wl,--export-if-defined=x64_runtime_abi \
+        -Wl,--export-if-defined=x64_last_trap \
+        -Wl,--export-if-defined=x64_last_trap_module \
+        -Wl,--export-if-defined=x64_last_trap_offset \
+        -Wl,--export-if-defined=x64_program_abi \
+        -Wl,--export-if-defined=x64_mod_names \
+        -Wl,--export-if-defined=x64_dispatch_addr \
+        -Wl,--export-if-defined=x64_dispatch_fn \
+        -Wl,--export-if-defined=x64_dispatch_kind \
+        -Wl,--export-if-defined=x64_rtld_slot_addr \
+        -Wl,--export-if-defined=x64_rtld_slot_slot \
+        -Wl,--export-if-defined=x64_rtld_slot_count \
+        -Wl,--export-if-defined=x64_module_base \
+        -Wl,--export-if-defined=x64_module_size \
+        -Wl,--export-if-defined=x64_module_table_base \
+        -Wl,--export-if-defined=x64_module_table_count \
+        -Wl,--export-if-defined=x64_module_table_addrs \
+        -Wl,--export-if-defined=x64_module_table_slots \
+        -Wl,--export-if-defined=x64_module_table_kinds
+else
 run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
     -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
     -Wl,--export=x64_runtime_abi -Wl,--export=x64_last_trap \
@@ -304,6 +457,7 @@ run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
     -Wl,--export-if-defined=x64_program_abi \
     -Wl,--export-if-defined=x64_mod_names \
     -Wl,--allow-undefined
+fi
 
 if ! command -v sha256sum >/dev/null 2>&1; then
     echo "build-wasm.sh: sha256sum not found" >&2

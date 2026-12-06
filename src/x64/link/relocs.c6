@@ -96,6 +96,20 @@ static void!error lk_symbol(Linker *lk, u32 mid, Reloc *r, SymbolView *view, u64
             *addr = 0;
             return;
         }
+        /* --module: a DSO is lifted on its own, against an interface it does
+         * not carry. The undefined symbol becomes an import row (name, symbol
+         * index, relocation offset, binding) for the future runtime loader
+         * instead of a hard UNDEF error; the whole-program lift keeps the
+         * diagnostic below byte for byte. */
+        if (lk_module_mode) {
+            try lk_import_add(lk, mid, r->offset, r->type, sname, (u32)r->sym,
+                              r->addend, s->bind);
+            view->sym = 0;
+            view->mod = LINK_IMPORT_NONE;
+            view->addr = 0;
+            *addr = 0;
+            return;
+        }
         lk_undef_msg(m, r, sname);
         return err(UNDEF, g_msg);
     }
@@ -187,6 +201,43 @@ static void!error lk_tls_def(Linker *lk, u32 mid, Reloc *r, u32 *def, u64 *tls_v
 }
 
 /* ---- relocation values (5.2) --------------------------------------------- */
+
+/* The value a relocation writes when its symbol is an import (--module mode):
+ * nothing yet. The future loader resolves the row and patches the site, so the
+ * lifter emits 0 with the same width and kind the defined case would have used.
+ * A relocation type this table does not know stays a hard error: an import
+ * never widens the supported relocation set. */
+static void!error lk_import_shape(Module *m, Reloc *r, u32 type, u64 *value,
+                                  u8 *width, u8 *kind)
+{
+    switch (type) {
+    case LR_64:
+    case LR_GLOB_DAT:
+    case LR_JUMP_SLOT:
+    case LR_PC64:
+        *value = 0;
+        *width = 8;
+        *kind = (u8)RK_DATA;
+        return 0;
+    case LR_PC32:
+    case LR_PLT32:
+        *value = 0;
+        *width = 4;
+        *kind = lk_in_exec(m, r->offset) ? (u8)RK_CODE_FIXUP : (u8)RK_DATA;
+        return 0;
+    case LR_32:
+    case LR_32S:
+        *value = 0;
+        *width = 4;
+        *kind = (u8)RK_DATA;
+        return 0;
+    default:
+        snprintf(g_msg, sizeof(g_msg),
+                 "%s: relocation %s at 0x%016llx names an undefined symbol and "
+                 "has no import form", m->name, lk_type_name(type), r->offset);
+        return err(RELOC, g_msg);
+    }
+}
 
 /* Compute S + A - P for a GOTPCREL encoding that is already final, then prove
  * it points at a GOT slot some dynamic relocation fills (5.2). The instruction
@@ -377,6 +428,17 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
         return err(ex.id, ex.msg == 0 ? "cannot resolve the relocation symbol" : ex.msg);
     };
     if (v.sym == 0) {
+        if (v.mod == LINK_IMPORT_NONE) {
+            /* --module: the symbol is an import. Record the site and emit the
+             * placeholder value the loader will overwrite. */
+            if (view != 0) {
+                view->mod = 0;
+                view->sym = 0;
+                view->addr = 0;
+            }
+            try lk_import_shape(m, r, type, value, width, kind);
+            return 0;
+        }
         lk_undef_msg(m, r, "(none)");
         return err(UNDEF, g_msg);
     }

@@ -253,6 +253,64 @@ JS 忽略记录。字节只在 `where` 落在模块窗口内时读，最多 16 �
 仍小于 `IMAGE_MAX`）。旧 IR 没有表时 weak 地址为
 0，查找返回空，不崩溃。
 
+### 2.6 跨实例派发（共享导入函数表）
+
+一个进程里只有**一个** `WebAssembly.Memory` 和**一个** `WebAssembly.Table`，
+由宿主创建；每个模块都 import 它们，谁也不 export 自己的：
+
+| 侧 | 名字 | 说明 |
+| --- | --- | --- |
+| import | `env.memory` | 全进程唯一的线性内存；所有模块声明同一个 `--initial-memory/--max-memory`，否则宿主的 memory 会 import 失败 |
+| import | `env.__indirect_function_table` | 全进程唯一的函数表；`wasm-ld --import-table` 就用这个名字 |
+| export | `__x64_call` | `(i64 target, i32 st) -> void`，宿主与 `@__x64_call` 的唯一入口（链接时 `--export-if-defined=__x64_call`，否则它被当作内部符号删掉） |
+| export | `x64_dispatch_addr` / `x64_dispatch_fn` / `x64_dispatch_kind` | 本模块的派发行（地址升序、唯一），`fn` 是**表槽号**，`kind` 0=提升函数 1=runtime trampoline |
+| export | `x64_rtld_slot_addr` / `x64_rtld_slot_slot` / `x64_rtld_slot_count` | 跨实例映射表（loader 填），见下 |
+| export | `x64_module_table_base` / `x64_module_table_count` | 本模块的槽位窗口与行数（也可从 `x64_module_table_addrs/_slots/_kinds` 直接读行） |
+
+**统一签名。** 每个提升函数体都是 `(i32) -> void`，参数是指向 `%st` 的
+wasm32 指针（`ptr %st` → i32）；模块模式下它是 `define void @<name>(ptr %st)`，
+**不是** `internal`——内部函数会被 wasm-ld 的 DCE 删掉，链接结果里既没有函数
+体也没有 elem 段。`call_indirect` 用到的就是这个签名，所以跨模块调用不需要
+任何 per-函数 类型信息；签名不同的槽（例如 `int (i32)`）会让 `call_indirect`
+trap，而不是悄悄返回错值。
+
+**槽位分配。** `--table-base=<N>` 决定本模块 elem 段的起始槽，槽号 =
+`N + 行号`（行号即 `@x64_dispatch_addr` 升序的序号）；`wasm-ld` 把 0 号槽
+夹到 1（空指针），所以 0 永远不可调用。窗口由 loader 负责不重叠，粒度是一个
+模块的派发行数：`--table-base` 给 `4096 * (module_id + 1)` 这类值即可；同一个
+`N` 也传给提升器（`--table-base`），写进 `@x64_module_table_base`，两边一个值、
+一处来源。只有地址被取用（进 elem 段）的函数才有槽，所以为函数指针数组加
+`__attribute__((used))` 是必要的。
+
+**映射表与装载顺序。** 提升器为每个模块发射
+
+```llvm
+@x64_rtld_slot_addr = global [16384 x i64]      ; 客户机地址，严格升序
+@x64_rtld_slot_slot = global [16384 x i64]      ; 对应表槽号
+@x64_rtld_slot_count = global i64 0             ; 有效行数
+```
+
+容量 16384 行（256 KiB，wasm32 上 16 字节一行）。宿主先实例化主模块
+（`--rtld`），再实例化被装载的模块；后者实例化完成后，宿主把它的
+`x64_dispatch_addr/_fn` 行写进映射表并把 `count` 加一，`dlclose` 就是把对应
+行清零（count 减一）。地址发现不需要猜：导出的数据符号在 wasm 里是一个
+“值是线性内存偏移”的 global，宿主 `DataView` 读该偏移处的 i64/i32 即可。
+
+**派发。** `@__x64_call` 先走本地二分（`@x64_dispatch_addr`，常量数组，快路
+不变）；未命中再在映射表上二分：命中 → 取槽号（i64 截 i32）→
+`inttoptr i32 -> ptr` → `store i64 %target, ptr %st.rip` →
+`call void %fp(ptr %st)` → `ret void`；两处都未命中仍然是
+`@__x64_trap(target, 4)`，reason 4 = `unknown control-flow target`，退出 132。
+**表里有函数但映射表没有行，一样是 reason 4**——绑定一个地址的是映射表，不是
+表本身。
+
+配方：`scripts/build-wasm.sh --module <dso.so>` / `--rtld <prog>`
+（`--table-base`/`--global-base`/`--initial-memory`/`--max-memory` 可调，默认
+4096 / 1048576 / 67108864 / 67108864），并把上面全部符号
+`--export-if-defined` 出去。证明：`tests/m4_table_dispatch.sh`
+（真 `--module` 模块 + 第二个同 import 的模块 + 真 `--rtld` 程序的
+27 条断言：装载前 reason 4、装载后取值、`table.get` 非空、签名不匹配 trap）。
+
 ## 3. 系统调用
 
 `long long __x64_syscall(void *st, long long nr, long long a1..a6)` 的第一个
@@ -764,6 +822,8 @@ scripts/build-wasm.sh <input.elf> <output.wasm>        # 提升 + wasm32 链接
 scripts/build-wasm.sh <input.elf> <output.wasm> --lib <dep.so>   # M2 程序模型
 scripts/build-wasm.sh --native <input.elf> <output>    # 同一 IR + runtime 的 native 参考
 scripts/build-wasm.sh <input.ll> <output.wasm>         # 已经是 IR，跳过提升（测试用）
+scripts/build-wasm.sh --module <dso.so> <output.wasm>  # 运行时可装载模块（§2.6）
+scripts/build-wasm.sh --rtld <program> <output.wasm>   # 整程序，导入 memory/table（§2.6）
 ```
 
 实际命令（wasm32）：

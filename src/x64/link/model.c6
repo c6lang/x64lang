@@ -356,5 +356,116 @@ void link_release(Linker *lk)
     }
     lk->nmod = 0;
     lk->nscope = 0;
+    if (lk->imports != 0)
+        free(lk->imports);
+    lk->imports = 0;
+    lk->nimports = 0;
+    lk->capimports = 0;
+    lk->nmissing_needed = 0;
+    lk->nmissing_total = 0;
+}
+
+/* ---- --module mode import table ----------------------------------------- */
+
+/* Add one import row, or return the existing row for the same relocation.
+ * `name` is the undefined symbol's own spelling, copied: the row outlives no
+ * ELF view of its own, so it must not point into .dynstr. Rows are bounded by
+ * the relocations the input carries; growth doubles from 16. */
+static u32!error lk_import_add(Linker *lk, u32 mod, u64 offset, u32 type,
+                               const char *name, u32 sym, i64 addend, u8 bind)
+{
+    u32 i = 0;
+    while (i < lk->nimports) {
+        ImportRef *r = &lk->imports[i];
+        if (r->mod == mod && r->offset == offset && r->type == type)
+            return i;
+        i++;
+    }
+    if (lk->nimports >= lk->capimports) {
+        u32 cap = lk->capimports == 0 ? 16 : lk->capimports * 2;
+        ImportRef *grown = realloc(lk->imports, (usize)cap * sizeof(ImportRef));
+        if (grown == 0)
+            return err(OOM, "out of memory for the import table");
+        lk->imports = grown;
+        lk->capimports = cap;
+    }
+    ImportRef *r = &lk->imports[lk->nimports];
+    memset(r, 0, sizeof(ImportRef));
+    if (name != 0)
+        lk_copy(r->name, LINK_NAME_MAX, name);
+    r->mod = mod;
+    r->sym = sym;
+    r->offset = offset;
+    r->addend = (u64)addend;
+    r->type = type;
+    r->bind = bind;
+    lk->nimports++;
+    return lk->nimports - 1;
+}
+
+/* Remember one DT_NEEDED name --module mode could not find. The stored list is
+ * bounded (one row per module slot, the most a program can name), while
+ * nmissing_total still counts every name so --stats stays honest for a DSO that
+ * needs more libraries than the table holds. */
+static void!error lk_missing_needed_add(Linker *lk, const char *name)
+{
+    u32 i = 0;
+    while (i < lk->nmissing_needed) {
+        if (strcmp(lk->missing_needed[i], name) == 0)
+            return 0;
+        i++;
+    }
+    if (lk->nmissing_total < 0xffffffffu)
+        lk->nmissing_total++;
+    if (lk->nmissing_needed < (u32)MODULE_MAX) {
+        lk_copy(lk->missing_needed[lk->nmissing_needed], LINK_NAME_MAX, name);
+        lk->nmissing_needed++;
+    }
+    return 0;
+}
+
+/* Public read side: x64.lift emits the IR import table and the module stats
+ * line from these rows. */
+u32 link_import_count(Linker *lk)
+{
+    return lk == 0 ? 0 : lk->nimports;
+}
+
+ImportRef *link_import_at(Linker *lk, u32 idx)
+{
+    if (lk == 0 || idx >= lk->nimports)
+        return 0;
+    return &lk->imports[idx];
+}
+
+/* The import index of one relocation, when that relocation resolved to an
+ * import. The pre-scan calls this immediately after reloc_value() recorded the
+ * row; an absent row therefore means the relocation did not need a loader. */
+bool link_import_find(Linker *lk, u32 mod, u64 offset, u32 type, u32 *out)
+{
+    u32 i = 0;
+    if (lk == 0 || out == 0)
+        return 0;
+    while (i < lk->nimports) {
+        ImportRef *r = &lk->imports[i];
+        if (r->mod == mod && r->offset == offset && r->type == type) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+u32 link_missing_needed_count(Linker *lk)
+{
+    return lk == 0 ? 0 : lk->nmissing_total;
+}
+
+const char *link_missing_needed_at(Linker *lk, u32 idx)
+{
+    if (lk == 0 || idx >= lk->nmissing_needed)
+        return 0;
+    return lk->missing_needed[idx];
 }
 

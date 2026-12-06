@@ -15,49 +15,39 @@ module x64.lift;
  * which emits @x64_stack and the software-MMU window row before including
  * this file. */
 
-/* One window of @x64_addr: `off = addr - base` wraps on purpose, so the
- * unsigned bounds test below is exactly "the whole access fits in the window".
- * `ok` is the in-window block and `next` is where a miss continues.
+/* ---- the runtime guest window table --------------------------------------
  *
- * `probe` switches the hit block from "return the host pointer" to "return 1",
- * which is what @x64_probe needs; the arithmetic and the bounds rule are the
- * same statements either way, so a probe hit is exactly an @x64_addr hit. */
-static void!error lf_emit_window(Lifter *l, const char *mem, u64 base, u64 size,
-                                 const char *ok, const char *next, bool probe)
-{
-    u32 off = x64.machine.tnew(l);
-    try x64.machine.line(l, f"  {ir.ref_tmp(off)} = sub i64 %addr, {ir.ref_u64(base)}");
-    u32 nz = x64.machine.tnew(l);
-    try x64.machine.line(l, f"  {ir.ref_tmp(nz)} = icmp ugt i64 %width, 0");
-    u32 wok = x64.machine.tnew(l);
-    try x64.machine.line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 %width, {ir.ref_u64(size)}");
-    u32 both = x64.machine.tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(both)} = and i1 {ir.ref_tmp(nz)},");
-    try x64.machine.line(l, f" {ir.ref_tmp(wok)}");
-    u32 lim = x64.machine.tnew(l);
-    try x64.machine.line(l, f"  {ir.ref_tmp(lim)} = sub i64 {ir.ref_u64(size)}, %width");
-    u32 offok = x64.machine.tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)},");
-    try x64.machine.line(l, f" {ir.ref_tmp(lim)}");
-    u32 valid = x64.machine.tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(valid)} = and i1 {ir.ref_tmp(both)},");
-    try x64.machine.line(l, f" {ir.ref_tmp(offok)}");
-    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(valid)}, label %{ok}, label %{next}");
-    try x64.machine.line(l, f"{ok}:");
-    if (probe) {
-        try x64.machine.line(l, "  ret i64 1");
-        return 0;
-    }
-    u32 ptr = x64.machine.tnew(l);
-    try ir.put(l->out, f"  {ir.ref_tmp(ptr)} = getelementptr [{ir.ref_u64(size)} x i8],");
-    try x64.machine.line(l, f" ptr @{mem}, i64 0, i64 {ir.ref_tmp(off)}");
-    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(ptr)}");
-    return 0;
-}
+ * @x64_addr and @x64_probe used to be a compile-time if-chain over the windows
+ * lf_window_row() names.  A module instantiated *after* the lift (the runtime
+ * loader's dlopen path, docs/x64lang-runtime-loader.md work item 1) has no row
+ * in such a chain, so the window set is data now:
+ *
+ *   @x64_win_count  i64                  rows in use
+ *   @x64_win_base   [LF_WIN_MAX x i64]   first guest address of the window
+ *   @x64_win_size   [LF_WIN_MAX x i64]   bytes the window accepts
+ *   @x64_win_ptr    [LF_WIN_MAX x ptr]   backing memory the row maps to
+ *
+ * The lifter still fills the first rows from lf_window_row() -- sorted by base
+ * so a lookup can be a binary search -- and @x64_win_add() lets the runtime
+ * loader append the window of a late module.  Both lookups consult the live
+ * table, so a row added through @x64_win_add() is immediately addressable.
+ *
+ * LF_WIN_MAX is 32: the whole-program lift needs at most 16 modules + stack +
+ * heap + mmap + rt + TLS = 21 rows, and the remaining rows are headroom for
+ * modules the runtime loader maps after the lift.  Rows past @x64_win_count
+ * are unused slots (all-zero base/size and a null pointer).
+ *
+ * The accept rule is exactly the if-chain's: width > 0, width <= size and
+ * addr - base <= size - width, all unsigned, i.e. "the whole access fits in
+ * the window" with the subtraction wrapping on purpose.  The windows of the
+ * whole-program layout are disjoint, so ordering them by base cannot change
+ * which row owns an address. */
+enum WinTable { LF_WIN_MAX = 32 };
 
 /* One row of the guest window table: the global holding the bytes, its guest
- * base and its size. @x64_addr, @x64_probe and the SMC checks all read this
- * one table in this one order. */
+ * base and its size.  The lifter turns these rows into the initial content of
+ * @x64_win_base/_size/_ptr; the runtime loader adds a row past them with
+ * @x64_win_add. */
 static void lf_window_row(Prog *p, u32 k, char *glob, usize cap, u64 *base, u64 *size)
 {
     if (k < p->nmod) {
@@ -84,9 +74,9 @@ static void lf_window_row(Prog *p, u32 k, char *glob, usize cap, u64 *base, u64 
         *base = (u64)RT_BASE;
         *size = (u64)RT_SIZE;
     } else {
-        /* The static TLS window, present only for a TLS-bearing program and
-         * always the last row, so the rows above keep their positions and a
-         * TLS-free lift emits the identical chain (docs/m2-design.md §13). */
+        /* The static TLS window: present only for a TLS-bearing program, and
+         * always the last lf_window_row() index (the emitter sorts by base).
+         * A TLS-free lift has no such row at all (docs/m2-design.md §13). */
         snprintf(glob, cap, "x64_tls");
         *base = (u64)x64.link.TLS_BASE;
         *size = (u64)x64.link.TLS_SIZE;
@@ -102,10 +92,319 @@ static u32 lf_window_count(Prog *p)
     return p->nmod + 4;
 }
 
+/* Guest base of row `k`, for the sort below.  lf_window_row() stays the one
+ * place that knows how a row is built. */
+static u64 lf_window_base(Prog *p, u32 k)
+{
+    char glob[24] = {0};
+    u64 base = 0;
+    u64 size = 0;
+    lf_window_row(p, k, glob, sizeof(glob), &base, &size);
+    return base;
+}
+
+/* Fill `order` with the row indices sorted by guest base.  The table is built
+ * once per lift and holds at most LF_WIN_MAX rows, so an insertion sort is
+ * enough; it is stable, so two rows with the same base keep the order
+ * lf_window_row() produced (the if-chain's old first-match order). */
+static void lf_win_order(Prog *p, u32 *order, u32 total)
+{
+    u32 i = 0;
+    while (i < total) {
+        order[i] = i;
+        i++;
+    }
+    i = 1;
+    while (i < total) {
+        u32 v = order[i];
+        u64 vb = lf_window_base(p, v);
+        u32 j = i;
+        while (j > 0) {
+            if (lf_window_base(p, order[j - 1]) <= vb)
+                break;
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = v;
+        i++;
+    }
+}
+
+/* Emit @x64_win_*: the initial rows from lf_window_row(), sorted by base, and
+ * the unused slots up to LF_WIN_MAX.  The arrays are `global` (mutable), never
+ * `constant`, because @x64_win_add stores a late module's row after the lift. */
+static void!error lf_emit_window_table(Prog *p)
+{
+    Lifter *l = p->l;
+    u32 total = lf_window_count(p);
+    u32 order[LF_WIN_MAX] = {0};
+    lf_win_order(p, order, total);
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; runtime guest window table: sorted by base, mutable so the");
+    try x64.machine.line(l, "; runtime loader can add a late module with @x64_win_add.");
+    try x64.machine.line(l, f"@x64_win_count = global i64 {(int)total}, align 8");
+    u32 k = 0;
+    try ir.put(l->out, f"@x64_win_base = global [{ir.ref_u64((u64)LF_WIN_MAX)} x i64] [");
+    while (k < (u32)LF_WIN_MAX) {
+        char glob[24] = {0};
+        u64 base = 0;
+        u64 size = 0;
+        if (k < total)
+            lf_window_row(p, order[k], glob, sizeof(glob), &base, &size);
+        if (k != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, f"i64 {ir.ref_u64(base)}");
+        k++;
+    }
+    try x64.machine.line(l, "], align 8");
+    k = 0;
+    try ir.put(l->out, f"@x64_win_size = global [{ir.ref_u64((u64)LF_WIN_MAX)} x i64] [");
+    while (k < (u32)LF_WIN_MAX) {
+        char glob[24] = {0};
+        u64 base = 0;
+        u64 size = 0;
+        if (k < total)
+            lf_window_row(p, order[k], glob, sizeof(glob), &base, &size);
+        if (k != 0)
+            try ir.put(l->out, ", ");
+        try ir.put(l->out, f"i64 {ir.ref_u64(size)}");
+        k++;
+    }
+    try x64.machine.line(l, "], align 8");
+    k = 0;
+    try ir.put(l->out, f"@x64_win_ptr = global [{ir.ref_u64((u64)LF_WIN_MAX)} x ptr] [");
+    while (k < (u32)LF_WIN_MAX) {
+        char glob[24] = {0};
+        u64 base = 0;
+        u64 size = 0;
+        if (k < total) {
+            lf_window_row(p, order[k], glob, sizeof(glob), &base, &size);
+            try ir.put(l->out, "ptr @");
+            try ir.put(l->out, glob);
+        } else {
+            try ir.put(l->out, "ptr null");
+        }
+        if (k + 1 < (u32)LF_WIN_MAX)
+            try ir.put(l->out, ", ");
+        k++;
+    }
+    try x64.machine.line(l, "], align 8");
+    return 0;
+}
+
+/* @x64_win_add(base, ptr, size) -> row index, or -1.
+ *
+ * The runtime loader calls this when it maps a module after the lift.  Rows
+ * stay sorted by base, so the new row is inserted at its place (the rows after
+ * it shift up one slot) and the binary search in @x64_addr/@x64_probe keeps
+ * working.  A zero-size window and a base + size that wraps i64 are refused:
+ * the accept rule reads `off <= size - width`, which only means "the whole
+ * access fits" while base + size does not overflow, and a zero-size row could
+ * never accept an access.  A full table returns -1 as well. */
+static void!error lf_emit_win_add(Lifter *l)
+{
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; add a guest window: the row's index, or -1 when invalid/full.");
+    try x64.machine.line(l, "define i64 @x64_win_add(i64 %base, i64 %ptr, i64 %size) {");
+    try x64.machine.line(l, "entry:");
+    u32 e0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(e0)} = icmp eq i64 %size, 0");
+    u32 e1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(e1)} = add i64 %base, %size");
+    u32 e2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(e2)} = icmp ult i64 {ir.ref_tmp(e1)}, %base");
+    u32 e3 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(e3)} = or i1 {ir.ref_tmp(e0)}, {ir.ref_tmp(e2)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(e3)}, label %wfail, label %wcap");
+    try x64.machine.line(l, "wcap:");
+    u32 cnt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(cnt)} = load i64, ptr @x64_win_count, align 8");
+    u32 full = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(full)} = icmp uge i64 {ir.ref_tmp(cnt)},");
+    try x64.machine.line(l, f" {ir.ref_u64((u64)LF_WIN_MAX)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(full)}, label %wfail, label %wfind");
+    try x64.machine.line(l, "wfind:");
+    u32 i = x64.machine.tnew(l);
+    u32 in = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(i)} = phi i64 [ 0, %wcap ], [ {ir.ref_tmp(in)}, %wnext ]");
+    u32 eq = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(eq)} = icmp eq i64 {ir.ref_tmp(i)}, {ir.ref_tmp(cnt)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(eq)}, label %wpos, label %wcmp");
+    try x64.machine.line(l, "wcmp:");
+    u32 bp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(bp)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0,");
+    try x64.machine.line(l, f" i64 {ir.ref_tmp(i)}");
+    u32 bv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(bv)} = load i64, ptr {ir.ref_tmp(bp)}, align 8");
+    u32 gt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(gt)} = icmp ugt i64 {ir.ref_tmp(bv)}, %base");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(gt)}, label %wpos, label %wnext");
+    try x64.machine.line(l, "wnext:");
+    try x64.machine.line(l, f"  {ir.ref_tmp(in)} = add i64 {ir.ref_tmp(i)}, 1");
+    try x64.machine.line(l, f"  br label %wfind");
+    try x64.machine.line(l, "wpos:");
+    u32 pos = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(pos)} = phi i64 [ {ir.ref_tmp(i)}, %wfind ],");
+    try x64.machine.line(l, f" [ {ir.ref_tmp(i)}, %wcmp ]");
+    try x64.machine.line(l, f"  br label %wshift");
+    try x64.machine.line(l, "wshift:");
+    u32 j = x64.machine.tnew(l);
+    u32 jm1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(j)} = phi i64 [ {ir.ref_tmp(cnt)}, %wpos ],");
+    try x64.machine.line(l, f" [ {ir.ref_tmp(jm1)}, %wmove ]");
+    u32 at = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(at)} = icmp ule i64 {ir.ref_tmp(j)}, {ir.ref_tmp(pos)}");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(at)}, label %wstore, label %wmove");
+    try x64.machine.line(l, "wmove:");
+    try x64.machine.line(l, f"  {ir.ref_tmp(jm1)} = sub i64 {ir.ref_tmp(j)}, 1");
+    /* base[j] = base[j-1] */
+    u32 sb = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sb)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0, i64 {ir.ref_tmp(jm1)}");
+    try x64.machine.line(l, "");
+    u32 vb = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(vb)} = load i64, ptr {ir.ref_tmp(sb)}, align 8");
+    u32 db = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(db)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0, i64 {ir.ref_tmp(j)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(vb)}, ptr {ir.ref_tmp(db)}, align 8");
+    /* size[j] = size[j-1] */
+    u32 ss = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ss)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_size, i64 0, i64 {ir.ref_tmp(jm1)}");
+    try x64.machine.line(l, "");
+    u32 vs = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(vs)} = load i64, ptr {ir.ref_tmp(ss)}, align 8");
+    u32 ds = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ds)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_size, i64 0, i64 {ir.ref_tmp(j)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(vs)}, ptr {ir.ref_tmp(ds)}, align 8");
+    /* ptr[j] = ptr[j-1] */
+    u32 sp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(sp)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x ptr], ptr @x64_win_ptr, i64 0, i64 {ir.ref_tmp(jm1)}");
+    try x64.machine.line(l, "");
+    u32 vp = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(vp)} = load ptr, ptr {ir.ref_tmp(sp)}, align 8");
+    u32 dp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(dp)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x ptr], ptr @x64_win_ptr, i64 0, i64 {ir.ref_tmp(j)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store ptr {ir.ref_tmp(vp)}, ptr {ir.ref_tmp(dp)}, align 8");
+    try x64.machine.line(l, f"  br label %wshift");
+    try x64.machine.line(l, "wstore:");
+    u32 nb = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(nb)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0, i64 {ir.ref_tmp(pos)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store i64 %base, ptr {ir.ref_tmp(nb)}, align 8");
+    u32 ns = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(ns)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_size, i64 0, i64 {ir.ref_tmp(pos)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store i64 %size, ptr {ir.ref_tmp(ns)}, align 8");
+    u32 hp = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(hp)} = inttoptr i64 %ptr to ptr");
+    u32 np = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(np)} = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x ptr], ptr @x64_win_ptr, i64 0, i64 {ir.ref_tmp(pos)}");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, f"  store ptr {ir.ref_tmp(hp)}, ptr {ir.ref_tmp(np)}, align 8");
+    u32 nc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(nc)} = add i64 {ir.ref_tmp(cnt)}, 1");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(nc)}, ptr @x64_win_count, align 8");
+    try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(pos)}");
+    try x64.machine.line(l, "wfail:");
+    try x64.machine.line(l, "  ret i64 -1");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
+/* @x64_win_find(addr, width) -> host pointer, or null on a miss.
+ *
+ * The single copy of the lookup that @x64_addr and @x64_probe share, so the
+ * binary search exists once in the artifact instead of twice.  Binary search
+ * for the row with the greatest base <= addr (the table is sorted by base),
+ * then the old if-chain's accept rule: width > 0, width <= size and
+ * addr - base <= size - width, all unsigned.  The candidate is the only row
+ * whose base <= addr, so for the disjoint whole-program windows this is the
+ * row the old first-match chain accepted, and a late row added by
+ * @x64_win_add takes part in the same search.  A null result can never be a
+ * hit: every row the lifter emits is backed by a global, and the loader that
+ * calls @x64_win_add passes the pointer it just mapped, so the wrappers use
+ * null as the miss marker.  (A row added with a null pointer would make
+ * @x64_addr diagnose every access in it -- a trap, never a returned null.) */
+static void!error lf_emit_win_find(Lifter *l)
+{
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; the window lookup @x64_addr and @x64_probe share.");
+    try x64.machine.line(l, "define internal ptr @x64_win_find(i64 %addr, i64 %width) noinline {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  %cnt = load i64, ptr @x64_win_count, align 8");
+    try x64.machine.line(l, "  %any = icmp ne i64 %cnt, 0");
+    try x64.machine.line(l, "  br i1 %any, label %wsearch, label %wmiss");
+    try x64.machine.line(l, "wsearch:");
+    try x64.machine.line(l, "  %lo = phi i64 [ 0, %entry ], [ %lonext, %wstep ]");
+    try x64.machine.line(l, "  %hi = phi i64 [ %cnt, %entry ], [ %hinext, %wstep ]");
+    try x64.machine.line(l, "  %more = icmp ult i64 %lo, %hi");
+    try x64.machine.line(l, "  br i1 %more, label %wstep, label %wcand");
+    try x64.machine.line(l, "wstep:");
+    try x64.machine.line(l, "  %sum = add i64 %lo, %hi");
+    try x64.machine.line(l, "  %mid = lshr i64 %sum, 1");
+    try ir.put(l->out, f"  %mbp = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0, i64 %mid");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "  %mbase = load i64, ptr %mbp, align 8");
+    try x64.machine.line(l, "  %le = icmp ule i64 %mbase, %addr");
+    try x64.machine.line(l, "  %mid1 = add i64 %mid, 1");
+    try x64.machine.line(l, "  %lonext = select i1 %le, i64 %mid1, i64 %lo");
+    try x64.machine.line(l, "  %hinext = select i1 %le, i64 %hi, i64 %mid");
+    try x64.machine.line(l, "  br label %wsearch");
+    try x64.machine.line(l, "wcand:");
+    try x64.machine.line(l, "  %none = icmp eq i64 %lo, 0");
+    try x64.machine.line(l, "  br i1 %none, label %wmiss, label %wcheck");
+    try x64.machine.line(l, "wcheck:");
+    try x64.machine.line(l, "  %idx = sub i64 %lo, 1");
+    try ir.put(l->out, f"  %wbp = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0, i64 %idx");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "  %wbase = load i64, ptr %wbp, align 8");
+    try ir.put(l->out, f"  %wsp = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_size, i64 0, i64 %idx");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "  %wsize = load i64, ptr %wsp, align 8");
+    try x64.machine.line(l, "  %off = sub i64 %addr, %wbase");
+    try x64.machine.line(l, "  %nz = icmp ugt i64 %width, 0");
+    try x64.machine.line(l, "  %wok = icmp ule i64 %width, %wsize");
+    try x64.machine.line(l, "  %both = and i1 %nz, %wok");
+    try x64.machine.line(l, "  %lim = sub i64 %wsize, %width");
+    try x64.machine.line(l, "  %offok = icmp ule i64 %off, %lim");
+    try x64.machine.line(l, "  %valid = and i1 %both, %offok");
+    try x64.machine.line(l, "  br i1 %valid, label %whit, label %wmiss");
+    try x64.machine.line(l, "whit:");
+    try ir.put(l->out, f"  %wpp = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x ptr], ptr @x64_win_ptr, i64 0, i64 %idx");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "  %wptr = load ptr, ptr %wpp, align 8");
+    try x64.machine.line(l, "  %host = getelementptr i8, ptr %wptr, i64 %off");
+    try x64.machine.line(l, "  ret ptr %host");
+    try x64.machine.line(l, "wmiss:");
+    try x64.machine.line(l, "  ret ptr null");
+    try x64.machine.line(l, "}");
+    return 0;
+}
+
 static void!error lf_emit_addr(Prog *p)
 {
     Lifter *l = p->l;
     l->fr.tmp = 0;
+    if (!lf_soft_mmu_mode) {
+        try lf_emit_window_table(p);
+        try lf_emit_win_add(l);
+    }
     try x64.machine.line(l, "");
     if (lf_soft_mmu_mode) {
         /* X2d: guest VA -> private physical-arena pointer.  The helper checks
@@ -117,7 +416,10 @@ static void!error lf_emit_addr(Prog *p)
          * call; a miss falls through to the helper, which does the walk, the
          * permission check and COW, and refills the probe.  Syscall buffers,
          * the loader and dlsym fixups come through here, so the helper stays
-         * the authority and this function keeps its exact signature. */
+         * the authority and this function keeps its exact signature.
+         *
+         * The window table above is plain-mode only: in --soft-mmu the page
+         * table decides, and the loader maps a late module with x64_mmu_map. */
         try x64.machine.line(l, "; software MMU: guest VA -> private arena pointer + PTE check.");
         try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
         try x64.machine.line(l, "entry:");
@@ -126,35 +428,21 @@ static void!error lf_emit_addr(Prog *p)
         try x64.machine.line(l, "}");
         return 0;
     }
+    try lf_emit_win_find(l);
+    try x64.machine.line(l, "");
     try x64.machine.line(l, "; guest address -> host pointer, or a diagnosed trap.");
-    /* The tail of the lookup chain is a comment in the artifact, so it must not
-     * mention the TLS row unless this program has one. */
-    if (p->lk != 0 && p->lk->tls_any)
-        try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt, tls.");
-    else
-        try x64.machine.line(l, "; Lookup order: module 0, modules 1..n, stack, heap, mmap, rt.");
+    try x64.machine.line(l, "; binary search of the runtime window table (sorted by base).");
     try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
     try x64.machine.line(l, "entry:");
-    u32 k = 0;
-    u32 total = lf_window_count(p);
-    while (k < total) {
-        char glob[24] = {0};
-        u64 base = 0;
-        u64 size = 0;
-        lf_window_row(p, k, glob, sizeof(glob), &base, &size);
-        char ok[16] = {0};
-        char next[16] = {0};
-        snprintf(ok, sizeof(ok), "ok%u", k);
-        if (k + 1 < total)
-            snprintf(next, sizeof(next), "w%u", k + 1);
-        else
-            snprintf(next, sizeof(next), "bad");
-        try lf_emit_window(l, glob, base, size, ok, next, 0);
-        if (k + 1 < total)
-            try x64.machine.line(l, f"w{(int)k + 1}:");
-        k++;
-    }
-    try x64.machine.line(l, "bad:");
+    u32 hp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(hp)} = call ptr @x64_win_find(i64 %addr, i64 %width)");
+    try x64.machine.line(l, "");
+    u32 isn = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(isn)} = icmp eq ptr {ir.ref_tmp(hp)}, null");
+    try x64.machine.line(l, f"  br i1 {ir.ref_tmp(isn)}, label %wbad, label %wok");
+    try x64.machine.line(l, "wok:");
+    try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(hp)}");
+    try x64.machine.line(l, "wbad:");
     try x64.machine.line(l, "  call void @__x64_bad_addr(i64 %addr, i64 %width)");
     try x64.machine.line(l, "  unreachable");
     try x64.machine.line(l, "}");
@@ -167,8 +455,8 @@ static void!error lf_emit_addr(Prog *p)
  * arch_prctl's ARCH_GET_FS/ARCH_GET_GS write through a user pointer and Linux
  * answers a bad one with -EFAULT, not with a signal. @x64_addr cannot express
  * that (it traps by design, which is what a real guest access must do), so the
- * runtime asks this non-trapping sibling first. It walks the same window table
- * with the same bounds rule, so probe(x) == 1 exactly when x64_addr(x) would
+ * runtime asks this non-trapping sibling first. It runs the same lookup with
+ * the same bounds rule, so probe(x) == 1 exactly when x64_addr(x) would
  * return a pointer. */
 static void!error lf_emit_probe(Prog *p)
 {
@@ -190,27 +478,14 @@ static void!error lf_emit_probe(Prog *p)
     try x64.machine.line(l, "; 1 when the whole [addr, addr+width) lies in one window, else 0.");
     try x64.machine.line(l, "define i64 @x64_probe(i64 %addr, i64 %width) {");
     try x64.machine.line(l, "entry:");
-    u32 k = 0;
-    u32 total = lf_window_count(p);
-    while (k < total) {
-        char glob[24] = {0};
-        u64 base = 0;
-        u64 size = 0;
-        lf_window_row(p, k, glob, sizeof(glob), &base, &size);
-        char ok[16] = {0};
-        char next[16] = {0};
-        snprintf(ok, sizeof(ok), "p%u", k);
-        if (k + 1 < total)
-            snprintf(next, sizeof(next), "q%u", k + 1);
-        else
-            snprintf(next, sizeof(next), "miss");
-        try lf_emit_window(l, glob, base, size, ok, next, 1);
-        if (k + 1 < total)
-            try x64.machine.line(l, f"q{(int)k + 1}:");
-        k++;
-    }
-    try x64.machine.line(l, "miss:");
-    try x64.machine.line(l, "  ret i64 0");
+    u32 hp = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(hp)} = call ptr @x64_win_find(i64 %addr, i64 %width)");
+    try x64.machine.line(l, "");
+    u32 hit = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(hit)} = icmp ne ptr {ir.ref_tmp(hp)}, null");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(rv)} = zext i1 {ir.ref_tmp(hit)} to i64");
+    try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(rv)}");
     try x64.machine.line(l, "}");
     return 0;
 }

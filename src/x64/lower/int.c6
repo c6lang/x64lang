@@ -459,7 +459,8 @@ static void!error fixup_of(Lifter *l, Insn *ins, Fixup **out)
                   || ins->mnem == M_JMP_IND;
     if (!branch && (fx->kind == x64.machine.FX_FUNC || fx->kind == x64.machine.FX_RT
                     || fx->kind == x64.machine.FX_SLOT
-                    || fx->kind == x64.machine.FX_SKIP))
+                    || fx->kind == x64.machine.FX_SKIP
+                    || fx->kind == x64.machine.FX_IMPORT))
         return err(x64.machine.FIXUP,
                    diag.at_insn("fixup kind cannot apply to this instruction", ins->addr,
                                 ins->raw));
@@ -476,17 +477,21 @@ static void!error fixup_of(Lifter *l, Insn *ins, Fixup **out)
  * --lift-all left out of the module (a CPU-feature encoding this front end
  * does not implement), so it dispatches the address instead: the dispatcher
  * has no case for it and raises the honest reason-4 trap rather than calling
- * a function that was never emitted. A call pushes the guest return address
- * first (docs/semantics.md 5); a tail jmp does not -- it is a jump, so the
- * callee's own `ret` consumes the outer caller's frame -- and appends
- * `ret void`, which keeps the wasm-level return model. An undefined weak
- * function is value 0 with no name: ELF resolves it to address 0, so the call
- * goes through the dispatcher with the literal 0 and the runtime reports it as
- * an unknown target (reason 4) instead of inventing a callee. */
+ * a function that was never emitted. FX_IMPORT is the --module placeholder for
+ * a call to an undefined symbol: the target lives in another DSO, so the call
+ * goes to the local @x64_import_stub_<n>, which resolves the import row through
+ * the future runtime loader and traps (reason 4) while it is unresolved. A call
+ * pushes the guest return address first (docs/semantics.md 5); a tail jmp does
+ * not -- it is a jump, so the callee's own `ret` consumes the outer caller's
+ * frame -- and appends `ret void`, which keeps the wasm-level return model. An
+ * undefined weak function is value 0 with no name: ELF resolves it to address 0,
+ * so the call goes through the dispatcher with the literal 0 and the runtime
+ * reports it as an unknown target (reason 4) instead of inventing a callee. */
 static void!error emit_fixup_call(Lifter *l, Insn *ins, Fixup *fx, bool tail)
 {
     if (fx->kind != x64.machine.FX_FUNC && fx->kind != x64.machine.FX_RT
-        && fx->kind != x64.machine.FX_SLOT && fx->kind != x64.machine.FX_SKIP)
+        && fx->kind != x64.machine.FX_SLOT && fx->kind != x64.machine.FX_SKIP
+        && fx->kind != x64.machine.FX_IMPORT)
         return err(x64.machine.CALL,
                    diag.at_insn("call to a data address is not supported", ins->addr, ins->raw));
     u64 retaddr = (u64)ins->addr + (u64)ins->len;
@@ -507,6 +512,24 @@ static void!error emit_fixup_call(Lifter *l, Insn *ins, Fixup *fx, bool tail)
                  ir.ref_u64(fx->value));
         try x64.machine.line(l, stmt);
         try x64.machine.line(l, "  unreachable");
+        return 0;
+    }
+    if (fx->kind == x64.machine.FX_IMPORT) {
+        /* --module: the callee is an undefined symbol of this module, so the
+         * call is a placeholder. @x64_import_stub_<n> asks the future runtime
+         * loader for the address (trapping with reason 4 while it is
+         * unresolved) and, once resolved, dispatches it through @__x64_call
+         * exactly like an indirect guest call -- so it consumes the guest frame
+         * this call site just pushed and returns to the same place a direct
+         * call would. */
+        try ir.put(l->out, "  call void @x64_import_stub_");
+        try ir.put(l->out, f"{ir.ref_u64(fx->value)}");
+        try x64.machine.line(l, "(ptr %st)");
+        if (tail) {
+            try x64.machine.line(l, "  ret void");
+            return 0;
+        }
+        try x64.machine.store_expected(l, saved);
         return 0;
     }
     if (fx->kind == x64.machine.FX_SLOT) {

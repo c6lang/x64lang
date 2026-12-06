@@ -242,6 +242,14 @@ static u32!error lk_resolve_one(Linker *lk, u32 from, u32 k)
                 return id;
         }
     }
+    /* --module: a single DSO is lifted against an interface it does not carry,
+     * so an absent DT_NEEDED is a row for the future runtime loader (the
+     * `needed=` count of --stats and @x64_module_needed_*), not a hard error.
+     * The whole-program lift keeps the diagnostic below byte for byte. */
+    if (lk_module_mode) {
+        try lk_missing_needed_add(lk, want);
+        return LINK_IMPORT_NONE;
+    }
     snprintf(g_msg, sizeof(g_msg),
              "DT_NEEDED '%s' of '%s' not found (searched: --lib, --lib-path, $ORIGIN)",
              want, m->name);
@@ -263,8 +271,12 @@ void!error link_resolve_needed(Linker *lk)
                 u32 id = lk_resolve_one(lk, i, k) catch ex {
                     return err(ex.id, ex.msg == 0 ? "cannot resolve DT_NEEDED" : ex.msg);
                 };
-                m->needed[m->nneeded] = id;
-                m->nneeded++;
+                /* --module: an unresolved DT_NEEDED was recorded as a loader
+                 * row instead of a module id, so the edge is simply absent. */
+                if (id != LINK_IMPORT_NONE) {
+                    m->needed[m->nneeded] = id;
+                    m->nneeded++;
+                }
                 k++;
             }
         }

@@ -1307,6 +1307,13 @@ X64_ENTRY_API unsigned long long x64_async_buf(void)
 
 /* docs/m3-design.md §2.2: called by @_start between @x64_apply_relocs() and
  * the rflags store, before @x64_init_program(). Returns the new guest rsp. */
+#ifdef X64_RTLD
+/* The runtime module loader (wasm/x64_rtld.c) publishes AT_BASE, and @_start
+ * stores it before any dlopen can happen. The rest of that file's interface is
+ * declared with the module tables below, where it is used. */
+extern u64 x64_rtld_at_base(void);
+#endif
+
 X64_ENTRY_API unsigned long long x64_init_stack(void)
 {
     u64 arg_addr[X64_ARGV_MAX];
@@ -1431,7 +1438,16 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
     proc_store_le(av + 48, X64_AT_PAGESZ);
     proc_store_le(av + 56, 4096);
     proc_store_le(av + 64, X64_AT_BASE);
+#ifdef X64_RTLD
+    /* docs/x64lang-runtime-loader.md item 5: AT_BASE is the dynamic loader's
+     * base. The whole-program model has no interpreter and has always written
+     * 0 here; the —module build reports the base of the first module the host
+     * loader mapped, and keeps reporting 0 until a dlopen() really loads one
+     * (so a program that never calls dlopen() sees exactly the old value). */
+    proc_store_le(av + 72, x64_rtld_at_base());
+#else
     proc_store_le(av + 72, 0);
+#endif
     proc_store_le(av + 80, X64_AT_ENTRY);
     proc_store_le(av + 88, x64_image_entry);
     proc_store_le(av + 96, X64_AT_CLKTCK);
@@ -1497,6 +1513,72 @@ extern u64 x64_sym_addr[] __attribute__((weak));
 extern u64 x64_sym_mod[] __attribute__((weak));
 extern u64 x64_sym_kind[] __attribute__((weak));
 
+/* ---- runtime module loader: the append path (docs/x64lang-runtime-loader.md
+ * item 5, wasm/x64_rtld.c) ------------------------------------------------
+ *
+ * The M2 model above is a closed world: every module this file can name was
+ * lifted before _start ran, and the tables are fixed arrays. A --module build
+ * is the opposite -- the DSO's own wasm module is instantiated by the *host*
+ * at dlopen() time -- so the same two tables have to grow at run time.
+ *
+ * -DX64_RTLD (scripts/build-wasm.sh --rtld) links wasm/x64_rtld.c, which owns
+ * the appended rows, the addr -> shared-table-slot map the item-2 dispatcher
+ * consults, and the host round-trip. The macros below splice those rows onto
+ * the built-in ones, so every use site in this file keeps one body:
+ *
+ *   module ids   [0, x64_mod_count)            built in at lift time
+ *                [x64_mod_count, ...)          appended by the loader
+ *   symbol rows  [0, x64_sym_count)            built in at lift time
+ *                [x64_sym_count, ...)          appended by the loader
+ *
+ * Without -DX64_RTLD the macros expand to exactly the expressions the M2 code
+ * always used, so the whole-program artifacts stay byte-identical (tests/
+ * expected/default-artifacts.sha256) and the closed-world path is unchanged. */
+#ifdef X64_RTLD
+extern i64 x64_rtld_dlopen(const char *path, u64 flags);
+extern i64 x64_rtld_close(u64 id);
+extern int x64_rtld_module_global(u64 id);
+extern int x64_rtld_newly_loaded(u64 id);
+extern u64 x64_rtld_sym_count(void);
+extern const char *x64_rtld_sym_name(u64 i);
+extern u64 x64_rtld_sym_addr(u64 i);
+extern u64 x64_rtld_sym_mod(u64 i);
+extern u64 x64_rtld_sym_kind(u64 i);
+extern u64 x64_rtld_at_base(void);
+extern void x64_rtld_set_error(const char *msg, int len);
+extern i64 x64_rtld_error_take(void);
+extern u64 x64_rtld_mod_count(void);
+
+/* Every module id a handle can name: the built-in rows plus the ones the
+ * loader appended. Handles stay `id + 1`, so a dynamic module's handle is
+ * > x64_mod_count, which is exactly the test the dlclose/dlopen hooks use. */
+#define MOD_COUNT() (x64_mod_count + x64_rtld_mod_count())
+#define SYM_COUNT() ((int)x64_sym_count + (int)x64_rtld_sym_count())
+#define SYM_NAME(i)                                              \
+    ((i) < (int)x64_sym_count                                    \
+         ? x64_sym_names[i]                                      \
+         : x64_rtld_sym_name((u64)((i) - (int)x64_sym_count)))
+#define SYM_ADDR(i)                                              \
+    ((i) < (int)x64_sym_count                                    \
+         ? x64_sym_addr[i]                                       \
+         : x64_rtld_sym_addr((u64)((i) - (int)x64_sym_count)))
+#define SYM_MOD(i)                                               \
+    ((i) < (int)x64_sym_count                                    \
+         ? x64_sym_mod[i]                                        \
+         : x64_rtld_sym_mod((u64)((i) - (int)x64_sym_count)))
+#define SYM_KIND(i)                                              \
+    ((i) < (int)x64_sym_count                                    \
+         ? x64_sym_kind[i]                                       \
+         : x64_rtld_sym_kind((u64)((i) - (int)x64_sym_count)))
+#else
+#define MOD_COUNT() (x64_mod_count)
+#define SYM_COUNT() ((int)x64_sym_count)
+#define SYM_NAME(i) (x64_sym_names[i])
+#define SYM_ADDR(i) (x64_sym_addr[i])
+#define SYM_MOD(i) (x64_sym_mod[i])
+#define SYM_KIND(i) (x64_sym_kind[i])
+#endif
+
 /* The M3 diagnostic function table (docs/m3-design.md §6.3): one entry per
  * lifted function, ordered by module id then entry address. M1/M2 IR defines
  * none of these, so every symbol is weak and the lookup below reports "no
@@ -1547,7 +1629,9 @@ X64_ENTRY_API void x64_tls_setup(void *st)
 static u64 g_mod_ref[X64_MODULE_MAX];
 static u64 g_mod_global[X64_MODULE_MAX];
 static int g_mod_ref_ready;
+#ifndef X64_RTLD
 static int g_err_set;
+#endif
 
 static int put_u64_dec(char *buf, int off, u64 v)
 {
@@ -1639,20 +1723,32 @@ static void mod_ref_init(void)
     g_mod_ref_ready = 1;
 }
 
+#ifndef X64_RTLD
 /* The guest address of the dlerror string buffer. The constant fallback is
  * only taken when the lifter did not emit @x64_rt_base; the M2 driver always
- * does. */
+ * does. With -DX64_RTLD the buffer is x64_rtld.c's (see set_error below), so
+ * this helper and g_err_set are only used by the closed-world build. */
 static i64 dlerror_guest_addr(void)
 {
     if (&x64_rt_base != 0 && x64_rt_base != 0)
         return (i64)x64_rt_base + X64_RT_DLERROR_OFF;
     return (i64)X64_RT_BASE + X64_RT_DLERROR_OFF;
 }
+#endif
 
 /* Copy a message plus its NUL into the guest-visible dlerror buffer, capped
- * at 255 bytes so a long path cannot overflow the 256-byte contract. */
+ * at 255 bytes so a long path cannot overflow the 256-byte contract.
+ *
+ * With -DX64_RTLD the buffer's owner is wasm/x64_rtld.c instead: the loader
+ * reports a host-side instantiation failure through the same dlerror() and the
+ * same "is a message pending" flag, which only works if there is exactly one
+ * writer. Both sides therefore share the frozen offset (X64_RT_DLERROR_OFF)
+ * and this function forwards. */
 static void set_error(const char *msg, int len)
 {
+#ifdef X64_RTLD
+    x64_rtld_set_error(msg, len);
+#else
     unsigned char *dst;
     int i;
 
@@ -1665,6 +1761,7 @@ static void set_error(const char *msg, int len)
         dst[i] = (unsigned char)msg[i];
     dst[len] = 0;
     g_err_set = 1;
+#endif
 }
 
 static void set_error_lit(const char *msg)
@@ -1705,11 +1802,23 @@ static int module_global(int id)
 {
     if (id == 0)
         return 1;
+#ifdef X64_RTLD
+    /* A dynamically loaded module is never "preloaded": it enters
+     * dlsym(RTLD_DEFAULT)'s scope only through RTLD_GLOBAL, and its reference
+     * count is not a scope (a RTLD_LOCAL module stays out of it, exactly like
+     * glibc's). */
+    if (id >= (int)x64_mod_count)
+        return x64_rtld_module_global((u64)id) != 0;
+#endif
     if (x64_mod_preload[id] == 0)
         return 1;
     return g_mod_global[id] != 0;
 }
 
+#ifndef X64_RTLD
+/* The closed-world "not lifted" message. With -DX64_RTLD the same failure is
+ * x64_rtld.c's, because a path that no built-in module matched is now a host
+ * load attempt instead of an early return. */
 static i64 dlopen_undefined(const char *path)
 {
     char msg[512];
@@ -1721,6 +1830,7 @@ static i64 dlopen_undefined(const char *path)
     set_error(msg, off);
     return 0;
 }
+#endif
 
 static i64 dlsym_undefined(const char *name, u64 handle)
 {
@@ -1782,8 +1892,32 @@ X64_ENTRY_API i64 __x64_dlopen(i64 path_guest_addr, i64 flags)
             return 0;
         }
         id = find_module(path);
-        if (id < 0)
+        if (id < 0) {
+#ifdef X64_RTLD
+            /* Not a built-in module: this is the dynamic half of
+             * docs/x64lang-runtime-loader.md item 5. x64_rtld_dlopen() asks
+             * the host to instantiate the pre-lifted wasm module the path
+             * names, registers what came back through the append path above,
+             * and answers an ordinary handle. A failure is an ordinary NULL
+             * with dlerror() set -- `dlopen("libmissing.so")` must not trap.
+             *
+             * The process-wide init hook then runs once per new load. The
+             * module's *own* init ran host-side, while the host held the
+             * instance (it is a different wasm instance, and this runtime
+             * cannot synthesise a cross-instance call); the emitter's
+             * @x64_init_module switch answers `done` for an id it does not
+             * know, so this call is the extension point, not a second run of
+             * the DSO's constructors. */
+            i64 h = x64_rtld_dlopen(path, f);
+
+            if (h != 0 && x64_init_module != 0 &&
+                x64_rtld_newly_loaded((u64)h - 1))
+                x64_init_module((u64)h - 1);
+            return h;
+#else
             return dlopen_undefined(path);
+#endif
+        }
     }
 
     old = g_mod_ref[id];
@@ -1813,7 +1947,10 @@ X64_ENTRY_API i64 __x64_dlsym(i64 handle, i64 name_guest_addr)
         set_error_lit("RTLD_NEXT is not supported in M2");
         return 0;
     }
-    count = (int)x64_mod_count;
+    /* Only MOD_COUNT() matters here: with -DX64_RTLD that is the built-in
+     * modules plus every dynamically loaded one, which is exactly the set of
+     * handles dlopen() can hand out. */
+    count = (int)MOD_COUNT();
     if (h > (u64)count)
         return bad_handle_error("dlsym", h);
     if (name_guest_addr == 0) {
@@ -1829,24 +1966,26 @@ X64_ENTRY_API i64 __x64_dlsym(i64 handle, i64 name_guest_addr)
     if (h == 0) {
         /* RTLD_DEFAULT: the global scope. The export table is sorted by
          * (name, module id), so the first visible match is also the one that
-         * module 0 / the earliest dependency wins. */
-        for (i = 0; i < (int)x64_sym_count; i++) {
-            if (!str_eq(x64_sym_names[i], name))
+         * module 0 / the earliest dependency wins. The SYM_* accessors append
+         * the rows a dynamically loaded module registered at load time, after
+         * the built-in ones, which keeps that ordering. */
+        for (i = 0; i < SYM_COUNT(); i++) {
+            if (!str_eq(SYM_NAME(i), name))
                 continue;
-            id = (int)x64_sym_mod[i];
+            id = (int)SYM_MOD(i);
             if (id < 0 || id >= count)
                 continue;
             if (!module_global(id))
                 continue;
-            return (i64)x64_sym_addr[i];
+            return (i64)SYM_ADDR(i);
         }
     } else {
         int want = (int)(h - 1);
-        for (i = 0; i < (int)x64_sym_count; i++) {
-            if ((int)x64_sym_mod[i] != want)
+        for (i = 0; i < SYM_COUNT(); i++) {
+            if ((int)SYM_MOD(i) != want)
                 continue;
-            if (str_eq(x64_sym_names[i], name))
-                return (i64)x64_sym_addr[i];
+            if (str_eq(SYM_NAME(i), name))
+                return (i64)SYM_ADDR(i);
         }
     }
     return dlsym_undefined(name, h);
@@ -1862,10 +2001,17 @@ X64_ENTRY_API i64 __x64_dlclose(i64 handle)
         return -1;
     }
     mod_ref_init();
-    if (h == 0 || h == X64_HANDLE_NEXT || h > x64_mod_count) {
+    if (h == 0 || h == X64_HANDLE_NEXT || h > MOD_COUNT()) {
         (void)bad_handle_error("dlclose", h);
         return -1;
     }
+#ifdef X64_RTLD
+    /* A dynamically loaded module has its own reference count and its own fini
+     * (the host runs it while it still holds the instance), so it is answered
+     * by the loader rather than by the two fixed arrays above. */
+    if (h > x64_mod_count)
+        return x64_rtld_close(h - 1);
+#endif
     id = (int)(h - 1);
     if (g_mod_ref[id] > 0)
         g_mod_ref[id] = g_mod_ref[id] - 1;
@@ -1876,6 +2022,11 @@ X64_ENTRY_API i64 __x64_dlclose(i64 handle)
 
 X64_ENTRY_API i64 __x64_dlerror(void)
 {
+#ifdef X64_RTLD
+    /* The buffer has one owner in the rtld build: the loader, which is the
+     * side that can also describe a host-side instantiation failure. */
+    return x64_rtld_error_take();
+#else
     i64 addr;
 
     if (!g_err_set)
@@ -1883,6 +2034,7 @@ X64_ENTRY_API i64 __x64_dlerror(void)
     g_err_set = 0;
     addr = dlerror_guest_addr();
     return addr;
+#endif
 }
 
 /* docs/m2-design.md §9.2: a store into an executable segment cannot take

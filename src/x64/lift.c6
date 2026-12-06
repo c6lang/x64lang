@@ -282,12 +282,36 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
     try x64.machine.line(l, "                            [16 x i128], [8 x i128], i64, i64, i64,");
     try x64.machine.line(l, "                            i64, i64 }");
     try x64.machine.line(l, "");
-    try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
+    /* The guest windows. In the whole-program lift this module owns them: one
+     * array per module image plus the stack, heap, mmap and runtime windows.
+     *
+     * --module emits the same names as external declarations instead. A lifted
+     * DSO is one of several modules the runtime loader links together, so it
+     * cannot own the process's @x64_stack or @x64_heap: two modules that both
+     * defined them would collide, and a buffer that belongs to the process is
+     * the loader's to place. The emitted code still addresses them, so the
+     * declarations keep the IR legal and the loader supplies the storage.
+     * Whether that storage is shared or per-module is the loader's decision,
+     * which is exactly why the mode does not guess it here. */
+    bool dso = x64.link.module_mode();
+    if (dso) {
+        try x64.machine.line(l, "; --module: the process windows are provided by the runtime loader");
+        try x64.machine.line(l, "; that links this module (declarations, never definitions).");
+        try x64.machine.line(l, f"@x64_mem = external global [{e->image_size} x i8], align 16");
+    } else {
+        try x64.machine.line(l, f"@x64_mem = global [{e->image_size} x i8] zeroinitializer, align 16");
+    }
     i = 1;
     while (i < p->nmod) {
-        try ir.put(l->out, f"@x64_mod_{i} = global [");
+        try ir.put(l->out, f"@x64_mod_{i} = ");
+        if (dso)
+            try ir.put(l->out, "external ");
+        try ir.put(l->out, f"global [");
         try ir.put(l->out, f"{ir.ref_u64(p->mods[i].elf->image_size)} x i8]");
-        try x64.machine.line(l, " zeroinitializer, align 16");
+        if (dso)
+            try x64.machine.line(l, ", align 16");
+        else
+            try x64.machine.line(l, " zeroinitializer, align 16");
         i++;
     }
     /* The static TLS window: every module's TLS block plus the TCB, laid out
@@ -305,8 +329,13 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
     /* c6c does not macro-expand inside an f-string interpolation, so the
      * padded size is computed here and the f-string only formats it. */
     u64 stack_glob_size = (u64)STACK_SIZE + LF_STACK_PAD;
-    try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
-    try x64.machine.line(l, " zeroinitializer, align 16");
+    if (dso) {
+        try ir.put(l->out, f"@x64_stack = external global [{ir.ref_u64(stack_glob_size)} x i8],");
+        try x64.machine.line(l, " align 16");
+    } else {
+        try ir.put(l->out, f"@x64_stack = global [{ir.ref_u64(stack_glob_size)} x i8]");
+        try x64.machine.line(l, " zeroinitializer, align 16");
+    }
     /* X2m: --soft-mmu replaces the heap and mmap windows' backing store with
      * the page table.  Their pages are materialized per fault from the arena
      * (x64_mmu.c dem_page for the heap) or by sys_mmap (the mmap window), and
@@ -329,12 +358,19 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
         mmap_base_g = x64.machine.soft_mmu_mmap_base();
         mmap_size = x64.machine.soft_mmu_mmap_size();
     }
-    try ir.put(l->out, f"@x64_heap = global [{ir.ref_u64(heap_glob)} x i8]");
-    try x64.machine.line(l, " zeroinitializer, align 16");
-    try ir.put(l->out, f"@x64_mmap = global [{ir.ref_u64(mmap_glob)} x i8]");
-    try x64.machine.line(l, " zeroinitializer, align 16");
-    try ir.put(l->out, f"@x64_rt = global [{(int)RT_SIZE} x i8]");
-    try x64.machine.line(l, " zeroinitializer, align 16");
+    if (dso) {
+        try x64.machine.line(l, f"@x64_heap = external global [{(int)HEAP_SIZE} x i8], align 16");
+        try x64.machine.line(l, f"@x64_mmap = external global [{(int)MMAP_SIZE} x i8], align 16");
+        try x64.machine.line(l, "");
+        try ir.put(l->out, f"@x64_rt = external global [{(int)RT_SIZE} x i8], align 16");
+    } else {
+        try ir.put(l->out, f"@x64_heap = global [{ir.ref_u64(heap_glob)} x i8]");
+        try x64.machine.line(l, " zeroinitializer, align 16");
+        try ir.put(l->out, f"@x64_mmap = global [{ir.ref_u64(mmap_glob)} x i8]");
+        try x64.machine.line(l, " zeroinitializer, align 16");
+        try ir.put(l->out, f"@x64_rt = global [{(int)RT_SIZE} x i8]");
+        try x64.machine.line(l, " zeroinitializer, align 16");
+    }
     try x64.machine.line(l, "");
     try x64.machine.line(l, "; guest window layout; the runtime reads these, so neither side");
     try x64.machine.line(l, "; has to repeat the numbers.");
@@ -845,6 +881,14 @@ static void!error lf_emit_declares(Prog *p)
     try x64.machine.line(l, "declare void @__x64_bad_addr(i64, i64)");
     try x64.machine.line(l, "declare void @__x64_trap(i64, i64)");
     try x64.machine.line(l, "declare void @__x64_smc(i64, i64, i64)");
+    if (x64.link.module_mode()) {
+        /* --module: the future runtime loader's entry point for one import
+         * row. It returns the resolved guest address, or 0 while the import is
+         * unresolved; the per-row stub emitted by lift/module.c6 traps in that
+         * case. Declared only in --module mode, so the whole-program artifacts
+         * keep their declaration list byte for byte. */
+        try x64.machine.line(l, "declare i64 @__x64_rtld_import(i64)");
+    }
     /* Software page permissions: the lowering pairs every guest load/store
      * with these two runtime checks (the model has no hardware MMU). */
     try x64.machine.line(l, "declare void @__x64_perm_read(i64, i64)");
@@ -925,6 +969,12 @@ static void!error lf_emit_declares(Prog *p)
     try x64.machine.line(l, " ptr noalias nocapture readonly, i64, i1 immarg)");
     return 0;
 }
+
+/* x64.lift part: per-module metadata and import stubs (--module mode)
+ * (src/x64/lift/module.c6). Included here, after the globals/metadata emitters
+ * and before the dispatcher that calls it, so the static helpers of this file
+ * are in scope and only the --module functions are new. */
+#include "lift/module.c6"
 
 /* x64.lift part: @x64_addr and @x64_store_addr (src/x64/lift/addr.c6, was lift.c6:2269-2610). */
 #include "lift/addr.c6"

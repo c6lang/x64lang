@@ -54,6 +54,23 @@ static void!error lf_build_code_fixup(Prog *p, LiftMod *m, Reloc *r, Insn *ins,
                 && ins->dst.kind == K_REL;
     bool is_func = view.sym != 0 && view.sym->type == (u8)LF_STT_FUNC;
     if (call) {
+        /* --module: an undefined callee is an import. The row was recorded by
+         * reloc_value() above, so the index is looked up, never invented; the
+         * call becomes FX_IMPORT and x64.lower emits the placeholder stub. This
+         * runs before the weak/definition arms because an undefined symbol has
+         * no definition to bind statically at all. */
+        if (x64.link.module_mode() && view.sym == 0) {
+            u32 imp = 0;
+            if (x64.link.link_import_find(p->lk, m->id, r->offset, r->type, &imp)) {
+                fx->kind = x64.machine.FX_IMPORT;
+                fx->mod = m->id;
+                fx->value = (u64)imp;
+                Symbol *isym = x64.elf.dynsym_at(m->elf, r->sym);
+                if (isym != 0 && isym->name != 0)
+                    x64.machine.sanitize(fx->name, isym->name, MAX_NAME);
+                return 0;
+            }
+        }
         if (is_func) {
             /* --lift-all left the target out of the lifted module because its
              * code uses a CPU-feature encoding the decoder does not implement.
@@ -179,6 +196,15 @@ static void!error lf_fill_fixups(Prog *p, LiftMod *m, Func *f, bool *used)
             fx->value = (u64)lf_rt_ordinal(rt);
             x64.machine.sanitize(fx->name, hit.rt, MAX_NAME);
             p->rt_used[rt] = 1;
+            continue;
+        }
+        /* --module: the stub names an undefined symbol, so this is an import,
+         * not a definition. lf_plt_lookup recorded the row and hands back its
+         * index, so the placeholder stub and the import table agree. */
+        if (hit.has_import) {
+            fx->kind = x64.machine.FX_IMPORT;
+            fx->mod = m->id;
+            fx->value = (u64)hit.import;
             continue;
         }
         if (hit.addr == 0 && hit.name[0] == 0) {

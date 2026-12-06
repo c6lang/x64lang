@@ -178,6 +178,29 @@ struct SymbolView {
     u64 addr;
 };
 
+/* The "no definition, it is an import" marker a SymbolView carries out of
+ * lk_symbol() in --module mode. It is deliberately not a module id: mod ids are
+ * dense and below MODULE_MAX, so nothing can mistake one for a module. */
+#define LINK_IMPORT_NONE 0xffffffffu
+
+/* One undefined symbol a module's relocation names, recorded instead of the
+ * hard UNDEF error of the whole-program lift. The row is data for a future
+ * runtime loader: it resolves `name` in its own scope and fills the relocation
+ * site at `offset` (and the `@x64_import_stub_<n>` the lifter emits for the
+ * same index). Rows are kept in discovery order and de-duplicated by
+ * (module, offset, type), because one relocation is resolved several times (the
+ * fixup pre-scan, the row count, the row collection, the PLT lookup) and every
+ * pass has to see the same index. */
+struct ImportRef {
+    char name[LINK_NAME_MAX];
+    u32 mod;                        /* referencing module id */
+    u32 sym;                        /* its .dynsym index */
+    u64 offset;                     /* relocation r_offset (guest vaddr) */
+    u64 addend;                     /* relocation addend */
+    u32 type;                       /* R_X86_64_* */
+    u8 bind;                        /* STB_GLOBAL or STB_WEAK */
+};
+
 /* One module of the program. `name` is DT_SONAME when present, else the
  * basename of the input path (appendices B's @x64_mod_names). `preload` means
  * "supplied by --lib and not activated at startup"; `active` means "reachable
@@ -224,7 +247,11 @@ struct Copy {
 };
 
 /* The link result. `lib_paths` are caller-owned strings; modules loaded from
- * disk by link_resolve_needed set `owned` and are freed by link_release. */
+ * disk by link_resolve_needed set `owned` and are freed by link_release.
+ *
+ * `imports` is the --module mode import table (see ImportRef) and
+ * `missing_needed` the DT_NEEDED names --module mode could not find; both are
+ * empty and unused in the whole-program lift, which keeps its hard errors. */
 struct Linker {
     Module mods[MODULE_MAX];
     u32 nmod;
@@ -234,6 +261,12 @@ struct Linker {
     u32 notype;
     u32 scope[MODULE_MAX];
     u32 nscope;
+    ImportRef *imports;
+    u32 nimports;
+    u32 capimports;
+    char missing_needed[MODULE_MAX][LINK_NAME_MAX];
+    u32 nmissing_needed;            /* rows stored; at most MODULE_MAX */
+    u32 nmissing_total;             /* rows found; may exceed MODULE_MAX */
     /* The static TLS layout (link_assign_tls): `tls_any` is true as soon as
      * one module carries a PT_TLS, `tls_used` is the end of the TCB and
      * `tls_tp` the absolute guest address of the thread pointer. All three
@@ -243,6 +276,60 @@ struct Linker {
     u64 tls_used;
     u64 tls_tp;
 };
+
+/* --module is a process-wide mode, like x64.lift's --soft-mmu: the CLI sets it
+ * once, before the modules are added, and every x64.link/x64.lift body reads
+ * it. It defaults to false, so the whole-program lift and its artifacts are
+ * byte-identical to what they were before the mode existed. */
+static bool lk_module_mode;
+
+void set_module_mode(bool enabled)
+{
+    lk_module_mode = enabled ? 1 : 0;
+}
+
+bool module_mode(void)
+{
+    return lk_module_mode;
+}
+
+/* --rtld is the dispatch half of the B route (docs/x64lang-runtime-loader.md
+ * item 2): a guest control-flow target this module does not lift itself is
+ * resolved through the one shared, imported `WebAssembly.Table` instead of
+ * trapping. The mode is process-wide for the same reason --module is: the CLI
+ * sets it before any IR is emitted and every emitter that has to change reads
+ * it here. Off by default, so the default artifacts keep their bytes.
+ *
+ * `lk_table_base` is the module's table window, `wasm-ld --table-base=N`. The
+ * linker/CLI picks it; the lifter only records it in the module metadata so a
+ * runtime loader can check that a published slot really belongs to this
+ * module. 0 means "not declared" (the build recipe did not pass one). */
+static bool lk_rtld_table;
+static u64 lk_table_base;
+
+void set_rtld_table(bool enabled)
+{
+    lk_rtld_table = enabled ? 1 : 0;
+}
+
+/* --module publishes its own functions into the shared table: a DSO that the
+ * host instantiates later is exactly what the shared table exists for, so the
+ * mode implies it. --rtld alone is for the main program, whose table window
+ * the loader owns. */
+bool rtld_table(void)
+{
+    return (lk_rtld_table || lk_module_mode) ? 1 : 0;
+}
+
+void set_table_base(u64 base)
+{
+    lk_table_base = base;
+}
+
+u64 table_base(void)
+{
+    return lk_table_base;
+}
 
 /* Split layout: the linker bodies below are the same lines, in the same order,
  * that used to be inline here. They live in src/x64/link/*.c6 and are pulled
