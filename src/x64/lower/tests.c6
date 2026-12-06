@@ -1120,9 +1120,10 @@ test "ldmxcsr/stmxcsr 只搬 %x64.state 成员 10 的 32 位字" {
  * `da c0..df` and `db c0..df` are deliberately absent: the fcmovcc spellings
  * used to be folded into X87_ARITH_REG, and they are now modelled as a real
  * 80-bit payload select (x87_fcmov, src/x64/lower/x87_forms.c6). The forms
- * x87arith.c6 models -- d9/dd /0,/2,/3, the d8/dc /1 fmul and the d8/dc c8+i
- * register product -- are pinned by `x87_modelled_case` below instead; every
- * other member of the groups still traps here. */
+ * x87arith.c6 models -- d9/dd /0,/2,/3, the db/dd/df integer conversions, and
+ * the d8/dc/de register add/subtract/multiply members -- are pinned by
+ * `x87_modelled_case` below instead; every other member of the groups still
+ * traps here, and that includes the division members of the same groups. */
 static int x87_trap_case(u8[:] code, const char *form)
 {
     Insn ins = {0};
@@ -1166,14 +1167,14 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     /* Register groups: the whole ModRM byte names the operation, and the
      * trap comment must spell the direction out -- d8 c1 and de c1 are both
      * X87_ARITH_REG but not the same instruction. */
-    u8 fadd[2] = {0xd8, 0xc1};                      /* fadd %st(1),%st */
-    u8[:] v1 = {fadd, 2};
-    if (x87_trap_case(v1, "; x87 fadd st(i) (d8 c1)") != 0)
-        return err(10, "d8 c1 必须以 reason 3 trap 于自身地址并命名为 fadd");
-    u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
-    u8[:] v3 = {faddp, 2};
-    if (x87_trap_case(v3, "; x87 faddp %st,%st(i) (de c1)") != 0)
-        return err(30, "de c1 必须以 faddp 命名并 trap");
+    u8 fdivp[2] = {0xde, 0xf1};                     /* fdivp %st,%st(1) */
+    u8[:] v1 = {fdivp, 2};
+    if (x87_trap_case(v1, "; x87 fdivp %st,%st(i) (de f1)") != 0)
+        return err(10, "de f1 是 de 组的 fdivp：加/减/乘已建模，除法仍在此 tier");
+    u8 fdivr[2] = {0xdc, 0xf9};                     /* fdivr %st,%st(1) */
+    u8[:] v3 = {fdivr, 2};
+    if (x87_trap_case(v3, "; x87 fdivr st(i) (dc f9)") != 0)
+        return err(30, "dc f9 必须以 fdivr 命名并 trap");
     u8 fucompp[2] = {0xda, 0xe9};
     u8[:] v5 = {fucompp, 2};
     if (x87_trap_case(v5, "; x87 fucompp (da e9)") != 0)
@@ -1193,10 +1194,10 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v8 = {fimul, 7};
     if (x87_trap_case(v8, "; x87 fimul m32int (da 8c)") != 0)
         return err(80, "da /1 必须命名为 fimul m32int，SIB/disp32 只影响长度");
-    u8 fildl[2] = {0xdb, 0x00};                     /* fild m32int (%rax) */
-    u8[:] v9 = {fildl, 2};
-    if (x87_trap_case(v9, "; x87 fild m32int (db 00)") != 0)
-        return err(90, "db /0 必须命名为 fild m32int");
+    u8 fistm16[2] = {0xdf, 0x10};                   /* fist m16int (%rax) */
+    u8[:] v9 = {fistm16, 2};
+    if (x87_trap_case(v9, "; x87 fist m16int (df 10)") != 0)
+        return err(90, "df /2 必须命名为 fist m16int：m32int 的 db 组已建模");
     u8 filds[2] = {0xdf, 0x00};                     /* fild m16int (%rax) */
     u8[:] v10 = {filds, 2};
     if (x87_trap_case(v10, "; x87 fild m16int (df 00)") != 0)
@@ -1205,14 +1206,14 @@ test "x87 的算术与整数形式下降为命名形式加确定性 trap，不�
     u8[:] v10b = {fisttps, 2};
     if (x87_trap_case(v10b, "; x87 fisttp m16int (df 08)") != 0)
         return err(105, "df /1 是 fisttp m16int：与 dd /1 同名不同宽");
-    u8 fistpll[2] = {0xdf, 0x38};                   /* fistp m64int (%rax) */
-    u8[:] v11 = {fistpll, 2};
-    if (x87_trap_case(v11, "; x87 fistp m64int (df 38)") != 0)
-        return err(110, "df /7 必须命名为 fistp m64int");
-    u8 fisttpll[2] = {0xdd, 0x08};                  /* fisttp m64int (%rax) */
-    u8[:] v12 = {fisttpll, 2};
-    if (x87_trap_case(v12, "; x87 fisttp m64int (dd 08)") != 0)
-        return err(120, "dd /1 必须命名为 fisttp m64int，不是 fld m64");
+    u8 fistpm16[2] = {0xdf, 0x18};                  /* fistp m16int (%rax) */
+    u8[:] v11 = {fistpm16, 2};
+    if (x87_trap_case(v11, "; x87 fistp m16int (df 18)") != 0)
+        return err(110, "df /3 必须命名为 fistp m16int：m64int 的 df /7 已建模");
+    u8 fdivrm[2] = {0xd8, 0x38};                    /* fdivr m32fp (%rax) */
+    u8[:] v12 = {fdivrm, 2};
+    if (x87_trap_case(v12, "; x87 fdivr m32fp (d8 38)") != 0)
+        return err(120, "d8 /7 仍是未建模的 fdivr m32fp");
 
     /* The transcendental group the dynamic-musl lift added to the same tier
      * keeps the contract above; its d9 /0../3 sibling next door is modelled
@@ -1259,7 +1260,7 @@ static int x87_modelled_case(u8[:] code)
     return 0;
 }
 
-test "x87 的建模子集下降成真实代码：m32/m64 转换、fmul 的两个寄存器形式和 fiaddl" {
+test "x87 的建模子集下降成真实代码：m32/m64 转换、寄存器加减乘和整数组" {
     u8 flds[2] = {0xd9, 0x00};                      /* fld m32fp (%rax) */
     u8[:] v1 = {flds, 2};
     if (x87_modelled_case(v1) != 0)
@@ -1280,6 +1281,59 @@ test "x87 的建模子集下降成真实代码：m32/m64 转换、fmul 的两个
     u8[:] v5 = {fiaddl, 2};
     if (x87_modelled_case(v5) != 0)
         return err(50, "da /0 已建模：i32 -> 80 位后做精确加");
+    /* The register add/subtract members. Each pair below shares its /digit and
+     * differs only in the escape byte, so a model that ignored the opcode byte
+     * would send the result to the wrong register (d8 -> ST(0), dc/de ->
+     * ST(i)) or forget the pop (de). */
+    u8 faddreg[2] = {0xd8, 0xc1};                   /* fadd %st(1),%st */
+    u8[:] v6 = {faddreg, 2};
+    if (x87_modelled_case(v6) != 0)
+        return err(60, "d8 c1 是 ST(0) 的 fadd：已建模");
+    u8 faddp[2] = {0xde, 0xc1};                     /* faddp %st,%st(1) */
+    u8[:] v7 = {faddp, 2};
+    if (x87_modelled_case(v7) != 0)
+        return err(70, "de c1 是带 pop 的 faddp：已建模，且结果落在 ST(i)");
+    u8 fsub[2] = {0xdc, 0xe1};                      /* fsub %st,%st(1) */
+    u8[:] v8 = {fsub, 2};
+    if (x87_modelled_case(v8) != 0)
+        return err(80, "dc e1 已建模：ST(1) - ST(0)");
+    u8 fsubr[2] = {0xdc, 0xe9};                     /* fsubr %st,%st(1) */
+    u8[:] v9 = {fsubr, 2};
+    if (x87_modelled_case(v9) != 0)
+        return err(90, "dc e9 已建模：ST(0) - ST(1)");
+    u8 fsubrp[2] = {0xde, 0xe9};                    /* fsubrp %st,%st(1) */
+    u8[:] v10 = {fsubrp, 2};
+    if (x87_modelled_case(v10) != 0)
+        return err(100, "de e9 已建模：ST(0) - ST(1) 后 pop（busybox 的数字循环）");
+    /* The integer group: db /0../3 and df /5,/7 at m32int/m64int, dd /1. */
+    u8 fildm32[2] = {0xdb, 0x00};                   /* fild m32int (%rax) */
+    u8[:] v11 = {fildm32, 2};
+    if (x87_modelled_case(v11) != 0)
+        return err(110, "db /0 已建模：i32 -> 80 位精确装入");
+    u8 fistm32[2] = {0xdb, 0x10};                   /* fist m32int (%rax) */
+    u8[:] v12 = {fistm32, 2};
+    if (x87_modelled_case(v12) != 0)
+        return err(120, "db /2 已建模：按控制字舍入，且不 pop");
+    u8 fistpm32[2] = {0xdb, 0x18};                  /* fistp m32int (%rax) */
+    u8[:] v13 = {fistpm32, 2};
+    if (x87_modelled_case(v13) != 0)
+        return err(130, "db /3 已建模：舍入后 pop");
+    u8 fisttpm32[2] = {0xdb, 0x08};                 /* fisttp m32int (%rax) */
+    u8[:] v14 = {fisttpm32, 2};
+    if (x87_modelled_case(v14) != 0)
+        return err(140, "db /1 已建模：截断后 pop");
+    u8 fildm64[2] = {0xdf, 0x28};                   /* fild m64int (%rax) */
+    u8[:] v15 = {fildm64, 2};
+    if (x87_modelled_case(v15) != 0)
+        return err(150, "df /5 已建模：i64 -> 80 位精确装入");
+    u8 fistpm64[2] = {0xdf, 0x38};                  /* fistp m64int (%rax) */
+    u8[:] v16 = {fistpm64, 2};
+    if (x87_modelled_case(v16) != 0)
+        return err(160, "df /7 已建模：i64 存储后 pop");
+    u8 fisttpm64[2] = {0xdd, 0x08};                 /* fisttp m64int (%rax) */
+    u8[:] v17 = {fisttpm64, 2};
+    if (x87_modelled_case(v17) != 0)
+        return err(170, "dd /1 已建模：i64 截断后 pop");
 }
 
 /* uya-agent's `je __libc_message.cold` at 0x8618b9 is a conditional branch

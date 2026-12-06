@@ -410,6 +410,35 @@ build_fixture x87gap.c x87gap_call_fp -DX87GAP_CALL_FP=1
 build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
 build_fixture x87lock.c x87lock
 build_fixture x87arith.c x87arith
+# x87int: the integer side of the same model (fild/fist/fistp/fisttp at m32int
+# and m64int, all four control-word rounding modes, and the stack effect of
+# each form). The real FPU is the oracle, so the records are also pinned as
+# literals: p53 is 2^53+1 (exact in 80 bits, and 2 after the default rounding
+# to i64), and i64min is the one value that only fits when the bound check
+# looks at the magnitude rather than at the exponent.
+# Section 8m5.
+build_fixture x87int.c x87int
+# jtabs: an absolute jump table (`.quad case` in .rodata, the non-PIE shape).
+# Every entry is a word the data scan reads as a code pointer, so the case
+# labels were seeded as candidate function entries; a `jmp *` pushes no return
+# address, so the dispatcher's entry-ABI check then rejected the caller's own
+# frame (reason 8) -- how busybox's bc/dc/awk/find/hush/sort/stat died.
+# Section 8m6 pins the block rows and the runtime result: jtabs_mid only adds
+# up when it runs inside jtabs_switch's frame.
+build_fixture jtabs.c jtabs
+# busybox is stripped, so the jump-table scan that seeds the case labels is the
+# stripped-pointer one (lf_seed_stripped_pointers synthesises a *candidate*
+# entry, Func.cand). Keep a stripped copy: against an unstripped image the data
+# scan has no sized symbol to accept and no trap reproduces at all.
+if lock cp "$FIXTURES/jtabs" "$FIXTURES/jtabs_stripped" \
+        && lock objcopy --strip-all "$FIXTURES/jtabs_stripped"; then
+    ok "built $FIXTURES/jtabs_stripped (no .symtab, the busybox shape)"
+else
+    bad "cannot build the stripped jtabs fixture"
+fi
+# fnpsave: the shaped function-pointer store (`movq $impl,cell(%rip)`,
+# `movq $impl,0x40(%rdi)`), the only static edge to the target. Section 8m7.
+build_fixture fnpsave.c fnpsave
 # mprotect: x86-64 syscall 10. The runtime validates the arguments and keeps a
 # software page-permission table; read/write access is checked at every guest
 # load/store (docs/semantics.md §6/§7). This non-faulting fixture stores
@@ -3597,6 +3626,270 @@ else
     cat "$BUILD/x87arith-wasm.log"
     bad "build-wasm.sh could not build x87arith.wasm"
 fi
+
+# --- 8m5. x87 integer conversions: fild/fist/fistp/fisttp -------------------
+# §8m4 pins the m32fp/m64fp conversions and the multiply; this pins the
+# *integer* half of src/x64/lower/x87arith.c6: db /0 (fild m32int), db
+# /2,/3 (fist/fistp m32int), db /1 (fisttp m32int), df /5 (fild m64int),
+# df /7 (fistp m64int) and dd /1 (fisttp m64int), plus the d8/dc/de register
+# add/subtract/multiply members (the fsubp/fsubrp operand order is measured on
+# the FPU, see the fixture). The store forms round per
+# the control word's RC field (bits 10..11 of x64.state member 8: nearest,
+# down, up, zero) while fild and fisttp are exact/truncating, and every form
+# has to move TOP and the tag word exactly as the hardware does. The native
+# run is the real FPU and is the oracle; the lifted native and wasm32 runs
+# must reproduce it byte for byte.
+say "x87int: the modelled fild/fist/fistp/fisttp agree with the FPU"
+x87int_lift_rc=0
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/x87int" -o "$BUILD/x87int.ll" --stats \
+    >"$BUILD/x87int.lift.out" 2>"$BUILD/x87int.lift.err" || x87int_lift_rc=$?
+if [ "$x87int_lift_rc" -eq 0 ] \
+        && ! grep -q '^x64lang: skipped ' "$BUILD/x87int.lift.err" \
+        && grep -q 'traps=0' "$BUILD/x87int.lift.err"; then
+    ok "lifted the x87 integer fixture with no skip row and no trap: \
+$(tail -1 "$BUILD/x87int.lift.err")"
+else
+    bad "x64lang refused or trapped the x87 integer fixture: rc=$x87int_lift_rc \
+$(head -1 "$BUILD/x87int.lift.err" 2>/dev/null)"
+fi
+if [ -f "$BUILD/x87int.ll" ] && grep -q 'i32 0, i32 6' "$BUILD/x87int.ll" \
+        && grep -q 'i32 0, i32 9' "$BUILD/x87int.ll" \
+        && grep -q 'and i64 .*, 65535' "$BUILD/x87int.ll"; then
+    ok "the lifted module writes the 80-bit data slot (member 6) and the tag word (member 9)"
+else
+    bad "the lifted x87 integer fixture does not update the tag word"
+fi
+x87int_ref_rc=0
+lock "$FIXTURES/x87int" >"$BUILD/x87int.gcc.out" 2>"$BUILD/x87int.gcc.err" \
+    || x87int_ref_rc=$?
+x87int_records=$(grep -cE '^[a-z0-9_]+:[0-9a-f]+$' "$BUILD/x87int.gcc.out" 2>/dev/null)
+if [ "$x87int_ref_rc" -eq 0 ] && [ "${x87int_records:-0}" -eq 38 ] \
+        && grep -qx 'zero:0000000000000000' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'p53:0020000000000001' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'i64min:8000000000000000' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rne_p:0000000000000003' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rdn_p:0000000000000002' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rup_p:0000000000000003' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rzn_p:0000000000000002' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rne_n:fffffffffffffffd' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rdn_n:fffffffffffffffd' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rup_n:fffffffffffffffe' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'rzn_n:fffffffffffffffe' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'tie_odd:0000000000000002' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'tie_even:0000000000000004' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'tp_rc0:0000000000000002' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'm32rt:fffe1dc0' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'subp:fffffffffffffffd' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'subrp:0000000000000003' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'subst0:fffffffffffffffd' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'subrst0:0000000000000003' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'addp:0000000000000007' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'fistkeep:0000000a' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'fistpopped:000000000000000a' "$BUILD/x87int.gcc.out" \
+        && grep -qx 'fistnext:0000000000000005' "$BUILD/x87int.gcc.out"; then
+    ok "the native FPU reference: 38 records, every conversion, mode, subtract order and stack effect pinned"
+else
+    bad "the native x87 integer reference: exit $x87int_ref_rc, ${x87int_records:-0} record(s), or a value differs"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/x87int.ll" "$BUILD/x87int.native" \
+        >"$BUILD/x87int-native.log" 2>&1; then
+    x87int_lifted_rc=0
+    lock "$BUILD/x87int.native" >"$BUILD/x87int.native.out" \
+        2>"$BUILD/x87int.native.err" || x87int_lifted_rc=$?
+    if [ "$x87int_lifted_rc" -eq 0 ] \
+            && cmp -s "$BUILD/x87int.native.out" "$BUILD/x87int.gcc.out"; then
+        ok "lifted native x87 integer conversions: exit 0 and the FPU's own bytes"
+    else
+        bad "lifted native x87 integer conversions: exit $x87int_lifted_rc, want 0, or stdout differs"
+    fi
+else
+    cat "$BUILD/x87int-native.log"
+    bad "build-wasm.sh --native failed on the lifted x87 integer IR"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/x87int" "$BUILD/x87int.wasm" \
+        >"$BUILD/x87int-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/x87int.wasm" --expect-exit 0 \
+            --expect-out "$BUILD/x87int.gcc.out" \
+            --save-out "$BUILD/x87int.wasm.out"; then
+        ok "wasm32 x87 integer conversions: exit 0 and the FPU's own bytes"
+    else
+        bad "the wasm32 x87 integer leg failed"
+    fi
+    if cmp -s "$BUILD/x87int.native.out" "$BUILD/x87int.wasm.out"; then
+        ok "wasm32 x87 integer stdout is byte-for-byte the lifted native stdout"
+    else
+        bad "wasm32 and lifted native x87 integer stdout differ"
+    fi
+else
+    cat "$BUILD/x87int-wasm.log"
+    bad "build-wasm.sh could not build x87int.wasm"
+fi
+
+# --- 8m6. an absolute jump table: the case labels entered with the caller's
+# frame -------------------------------------------------------------------
+# tests/fixtures/jumptable.c covers the relative-32 table; this is the
+# non-PIE `.quad case` table, and the difference is the trap. A stripped image
+# gets the extra pointer scan (lf_seed_stripped_pointers, busybox's shape): it
+# reads every aligned 8-byte word of .rodata as a code pointer, so all five
+# case labels become *candidate* function entries (Func.cand) -- and
+# lf_synth_seed merges them with the blocks the containing function records. A `jmp *%rax` pushes
+# no return address, so the frame at a case label belongs to the enclosing
+# function; when the label was also a dispatcher *function* entry, the ABI
+# check in lf_emit_function compared [rsp] with the label's own address and
+# trapped reason 8. busybox's bc, dc, awk, find, hush, sort and stat each died
+# this way (0x40e3d7, 0x40c3df, 0x49b265, 0x4a6697, 0x460826, 0x492419,
+# 0x49300e). The fix stands the check down for a Func lifted from a *guessed*
+# entry (Func.cand), which keeps the real function sizes untouched.
+#
+# The fixture asserts three things: every case address is a dispatcher row
+# (the table is still followed), the exit status equals the native run (106 --
+# jtabs_mid only adds up inside jtabs_switch's frame, so an entry that starts
+# a fresh frame or restarts the enclosing function changes the number), and
+# wasm32 agrees with lifted native.
+say "jtabs: an absolute jump table's labels run in the caller's frame"
+jtabs_lift_rc=0
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/jtabs_stripped" -o "$BUILD/jtabs.ll" --stats \
+    >"$BUILD/jtabs.lift.out" 2>"$BUILD/jtabs.lift.err" || jtabs_lift_rc=$?
+if [ "$jtabs_lift_rc" -eq 0 ] \
+        && ! grep -q '^x64lang: skipped ' "$BUILD/jtabs.lift.err" \
+        && grep -q 'traps=0' "$BUILD/jtabs.lift.err"; then
+    ok "lifted the absolute jump table with no skip row and no trap: \
+$(tail -1 "$BUILD/jtabs.lift.err")"
+else
+    bad "x64lang refused or trapped the absolute jump table: rc=$jtabs_lift_rc \
+$(head -1 "$BUILD/jtabs.lift.err" 2>/dev/null)"
+fi
+# The five table entries are the five case addresses (.L labels, no symbols):
+# read them back out of the unstripped fixture by virtual address, so the check
+# does not depend on where the linker put jtabs_table inside .rodata.
+jtabs_ro=$(readelf -SW "$FIXTURES/jtabs" \
+    | awk '{for (i = 1; i <= NF; i++) if ($i == ".rodata") print $(i + 2), $(i + 3)}')
+jtabs_ro_addr=${jtabs_ro%% *}
+jtabs_ro_off=${jtabs_ro##* }
+jtabs_tab_addr=$(nm "$FIXTURES/jtabs" | awk '$3=="jtabs_table"{print $1}')
+jtabs_cases=
+if [ -n "$jtabs_ro_addr" ] && [ -n "$jtabs_tab_addr" ]; then
+    jtabs_cases=$(dd if="$FIXTURES/jtabs" bs=1 count=40 2>/dev/null \
+        skip=$((16#$jtabs_ro_off + 16#$jtabs_tab_addr - 16#$jtabs_ro_addr)) \
+        | od -An -tx8 | tr -s ' ' '\n' | grep -v '^$')
+fi
+jtabs_missing=
+jtabs_seen=0
+for jtabs_word in $jtabs_cases; do
+    jtabs_seen=$((jtabs_seen + 1))
+    dispatch_has "$BUILD/jtabs.ll" "$((16#${jtabs_word}))" \
+        || jtabs_missing="$jtabs_missing $jtabs_word"
+done
+if [ "$jtabs_seen" -eq 5 ] && [ -z "$jtabs_missing" ]; then
+    ok "all five table entries are dispatcher rows, including the interior label"
+else
+    bad "the absolute jump table is not fully dispatched:\
+ rows=$jtabs_seen missing=${jtabs_missing:-none}"
+fi
+jtabs_ref_rc=0
+lock "$FIXTURES/jtabs" || jtabs_ref_rc=$?
+if [ "$jtabs_ref_rc" -eq 106 ]; then
+    ok "native jtabs: exit 106 (11+12+30+13+40, jtabs_mid inside the caller's frame)"
+else
+    bad "native jtabs: exit $jtabs_ref_rc, want 106"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/jtabs.ll" "$BUILD/jtabs.native" \
+        >"$BUILD/jtabs-native.log" 2>&1; then
+    jtabs_lifted_rc=0
+    lock "$BUILD/jtabs.native" || jtabs_lifted_rc=$?
+    if [ "$jtabs_lifted_rc" -eq 106 ]; then
+        ok "lifted native jtabs: exit 106, so every label ran in the right frame"
+    else
+        bad "lifted native jtabs: exit $jtabs_lifted_rc, want 106"
+    fi
+else
+    cat "$BUILD/jtabs-native.log"
+    bad "build-wasm.sh --native failed on the lifted absolute jump table"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/jtabs_stripped" "$BUILD/jtabs.wasm" \
+        >"$BUILD/jtabs-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/jtabs.wasm" --expect-exit 106; then
+        ok "wasm32 jtabs: exit 106"
+    else
+        bad "the wasm32 jtabs leg failed"
+    fi
+else
+    cat "$BUILD/jtabs-wasm.log"
+    bad "build-wasm.sh could not build jtabs.wasm"
+fi
+
+# --- 8m7. the shaped function-pointer store ---------------------------------
+# `movq $impl,cell(%rip)` / `movq $impl,0x40(%rdi)` is how a C compiler fills a
+# callback slot at run time. Nothing else in the image names the target: not a
+# branch, not a linker-visible table word (the data holds zero at link time and
+# is written at run time), not a GPR. Before lf_startup_addr learned the
+# memory form (src/x64/lift/discover.c6) the target was simply not in the
+# dispatcher and the first `call *slot` trapped reason 4 -- busybox's md5sum
+# (0x4ac5bb), tar (0x4889a0) and od (0x48fb86). The check that keeps a stray
+# immediate out is unchanged: the stored value is only a *candidate* entry
+# until a call or an export proves it, and it must land on a real sized
+# STT_FUNC.
+#
+# The fixture pins both encodings and asserts every target is a dispatcher row
+# plus the arithmetic of the four returns (3+5+7+11 = 26).
+say "fnpsave: a function pointer stored only as an immediate is still seeded"
+fnpsave_lift_rc=0
+lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/fnpsave" -o "$BUILD/fnpsave.ll" --stats \
+    >"$BUILD/fnpsave.lift.out" 2>"$BUILD/fnpsave.lift.err" || fnpsave_lift_rc=$?
+if [ "$fnpsave_lift_rc" -eq 0 ] \
+        && ! grep -q '^x64lang: skipped ' "$BUILD/fnpsave.lift.err" \
+        && grep -q 'traps=0' "$BUILD/fnpsave.lift.err"; then
+    ok "lifted the function-pointer-store fixture with no skip row and no trap: \
+$(tail -1 "$BUILD/fnpsave.lift.err")"
+else
+    bad "x64lang refused or trapped the function-pointer-store fixture: rc=$fnpsave_lift_rc \
+$(head -1 "$BUILD/fnpsave.lift.err" 2>/dev/null)"
+fi
+fnpsave_missing=
+for fnpsave_sym in fnps_a fnps_b fnps_c fnps_d; do
+    fnpsave_addr=$(nm "$FIXTURES/fnpsave" | awk -v s="$fnpsave_sym" '$3==s{print $1}')
+    if [ -z "$fnpsave_addr" ] \
+            || ! dispatch_has "$BUILD/fnpsave.ll" "$((16#${fnpsave_addr}))"; then
+        fnpsave_missing="$fnpsave_missing $fnpsave_sym"
+    fi
+done
+if [ -z "$fnpsave_missing" ]; then
+    ok "all four immediate-stored targets are dispatcher rows (rip-relative and base+disp)"
+else
+    bad "immediate-stored targets missing from the dispatcher:${fnpsave_missing}"
+fi
+fnpsave_ref_rc=0
+lock "$FIXTURES/fnpsave" || fnpsave_ref_rc=$?
+if [ "$fnpsave_ref_rc" -eq 26 ]; then
+    ok "native fnpsave: exit 26 (3+5+7+11 through the stored slots)"
+else
+    bad "native fnpsave: exit $fnpsave_ref_rc, want 26"
+fi
+if lock ./scripts/build-wasm.sh --native "$BUILD/fnpsave.ll" "$BUILD/fnpsave.native" \
+        >"$BUILD/fnpsave-native.log" 2>&1; then
+    fnpsave_lifted_rc=0
+    lock "$BUILD/fnpsave.native" || fnpsave_lifted_rc=$?
+    if [ "$fnpsave_lifted_rc" -eq 26 ]; then
+        ok "lifted native fnpsave: exit 26"
+    else
+        bad "lifted native fnpsave: exit $fnpsave_lifted_rc, want 26"
+    fi
+else
+    cat "$BUILD/fnpsave-native.log"
+    bad "build-wasm.sh --native failed on the lifted function-pointer-store IR"
+fi
+if lock ./scripts/build-wasm.sh "$FIXTURES/fnpsave" "$BUILD/fnpsave.wasm" \
+        >"$BUILD/fnpsave-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/fnpsave.wasm" --expect-exit 26; then
+        ok "wasm32 fnpsave: exit 26"
+    else
+        bad "the wasm32 fnpsave leg failed"
+    fi
+else
+    cat "$BUILD/fnpsave-wasm.log"
+    bad "build-wasm.sh could not build fnpsave.wasm"
+fi
+
 
 # --- 8n. mprotect: validation and the non-faulting transitions -------------
 # x86-64 syscall 10. The model keeps a software page-permission table (no MMU);

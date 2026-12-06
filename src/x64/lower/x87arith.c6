@@ -653,16 +653,46 @@ void!error x87_arith_mem(Lifter *l, Insn *ins)
     try x64.machine.store_x87(l, p0, r);
 }
 
-/* d8 c8+i / dc c8+i: fmul between ST(0) and ST(i). d8 leaves the product in
- * ST(0); dc leaves it in ST(i). Multiplication is commutative, so the two
- * differ only in the destination the opcode byte selects. */
+/* ST(0) - X and X - ST(0) are the exact sum with one operand negated, and
+ * negating an 80-bit value is one XOR on the sign bit of the sign/exponent
+ * word: the magnitude is untouched, so the subtract forms reuse xa_add's exact
+ * path (alignment, sticky bits, single rounding) instead of re-deriving it.
+ * The payload layout is the model's: mantissa in the low 64 bits of the i128,
+ * sign and exponent in bits 64..79. */
+static u32!error xa_neg(Lifter *l, u32 v)
+{
+    u32 hi = try xa_trunc(l, "i128", try xa_bink(l, "lshr", "i128", v, 64), "i64");
+    u32 se = try xa_bink(l, "and", "i64", hi, 65535);
+    u32 nse = try xa_bink(l, "xor", "i64", se, 32768);
+    u32 lo = try xa_trunc(l, "i128", v, "i64");
+    u32 swe = try xa_bink(l, "shl", "i128", try xa_zext(l, "i64", nse, "i128"), 64);
+    return try xa_bin(l, "or", "i128", try xa_zext(l, "i64", lo, "i128"), swe);
+}
+
+/* The d8/dc/de register arithmetic members. The escape byte decides two things
+ * at once and both are visible in the opcode, never in the ModRM byte alone:
+ *
+ *   d8  c0+i / c8+i / e0+i / e8+i   fadd / fmul / fsub / fsubr  ->  ST(0)
+ *   dc  (same digits)                                          ->  ST(i)
+ *   de  (same digits)                                          ->  ST(i), pop
+ *
+ * and the AT&T operand order objdump prints is a consequence of that: `de e9`
+ * is `fsubrp %st,%st(1)` -- ST(1) <- ST(0) - ST(1) -- while `d8 e9` is
+ * `fsubr %st(1),%st` -- ST(0) <- ST(1) - ST(0). The two agree on *which value
+ * is subtracted from which* and differ only in the destination and the pop.
+ *
+ * Add, subtract and multiply are exact on this model (xa_add, xa_mul); the
+ * division members (/6 and /7) are still a deterministic refusal, as are the
+ * unsupported escape bytes. */
 void!error x87_arith_reg(Lifter *l, Insn *ins)
 {
     u32 op = xa_opcode_byte(ins);
     u32 modrm = (u32)(ins->aux.imm & 0xff);
     u32 digit = (modrm >> 3) & 7;
     u32 st = modrm & 7;
-    if ((op != 0xd8 && op != 0xdc) || digit != 1) {
+    bool pop = op == 0xde;
+    bool to_st0 = op == 0xd8;
+    if ((op != 0xd8 && op != 0xdc && op != 0xde) || digit > 5) {
         try x87_trap_unmodelled(l, ins);
         return;
     }
@@ -672,26 +702,202 @@ void!error x87_arith_reg(Lifter *l, Insn *ins)
     u32 pi = try x64.machine.x87_phys(l, x.top, st);
     try xa_refuse_if(l, try xa_or1(l, try x87_is_empty(l, x.tw, p0),
                                    try x87_is_empty(l, x.tw, pi)), ins->addr);
-    u32 r = try xa_mul(l, try x64.machine.load_x87(l, p0), try x64.machine.load_x87(l, pi),
-                       ins->addr);
-    try x64.machine.store_x87(l, op == 0xd8 ? p0 : pi, r);
+    u32 a = try x64.machine.load_x87(l, p0);
+    u32 b = try x64.machine.load_x87(l, pi);
+    u32 r = 0;
+    if (digit == 1) {
+        /* Multiplication is commutative: only the destination differs. */
+        r = try xa_mul(l, a, b, ins->addr);
+    } else if (digit == 0) {
+        r = try xa_add(l, a, b, ins->addr);
+    } else {
+        /* digit 4 subtracts ST(i) from ST(0) and digit 5 the other way round,
+         * for every escape byte: `de e1` and `d8 e1` differ in the destination
+         * and the pop, not in which value is the minuend. (Measured on the
+         * hardware, not read off the mnemonic: the assembler's `fsubp`/`fsubrp`
+         * spellings disagree with the opcode map here, which is why the names
+         * x87.c6 prints come from the escape byte too.) */
+        bool from_st0 = digit == 4;
+        r = from_st0 ? try xa_add(l, a, try xa_neg(l, b), ins->addr)
+                     : try xa_add(l, b, try xa_neg(l, a), ins->addr);
+    }
+    try x64.machine.store_x87(l, to_st0 ? p0 : pi, r);
+    if (pop)
+        try x64.machine.x87_pop(l);
 }
 
-/* da /0: fiadd m32int. The integer is exactly representable, so the add is the
- * same aligned add fmul's sibling would use. The other da digits (fimul,
- * ficom, fisub, fidiv and the pop forms) are not on the path and keep the
- * explicit refusal. */
+/* ---- integer load/store: fild / fist / fistp / fisttp ------------------- */
+
+/* An i64 as an 80-bit payload. Exact for *every* 64-bit integer: the magnitude
+ * of an i64 has at most 63 significant bits and the x87 significand holds 64
+ * (the explicit integer bit plus 63 fraction bits), so nothing is ever
+ * rounded on the way in -- fild is a conversion the architecture defines as
+ * exact, not a rounding operation. The shift is by the clz of the magnitude,
+ * which puts the leading 1 at bit 63, and the exponent is 16383 + msb. */
+static u32!error xa_i64_to_ext(Lifter *l, u32 bits)
+{
+    u32 sign = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", bits, 63), 1);
+    u32 bs = try xa_cmpk(l, "ne", "i64", sign, 0);
+    /* Two's-complement magnitude: works for INT64_MIN too, where it is 2^63. */
+    u32 mag = try xa_sel(l, "i64", bs, try xa_bin(l, "sub", "i64", try xa_i64(l, 0), bits), bits);
+    u32 bz = try xa_cmpk(l, "eq", "i64", mag, 0);
+    u32 k = try xa_clz64(l, mag);
+    u32 ks = try xa_sel(l, "i64", bz, try xa_i64(l, 0), k);
+    u32 sig = try xa_sel(l, "i64", bz, try xa_i64(l, 0), try xa_bin(l, "shl", "i64", mag, ks));
+    u32 exp = try xa_sel(l, "i64", bz, try xa_i64(l, 0),
+                         try xa_bin(l, "sub", "i64", try xa_i64(l, 16446), ks));
+    u32 se = try xa_bin(l, "or", "i64", try xa_bink(l, "shl", "i64", sign, 15), exp);
+    return try x64.machine.x87_join(l, sig, se);
+}
+
+/* A runtime `false`, for the rounding paths a caller does not take. */
+static u32!error xa_false(Lifter *l)
+{
+    return try xa_cmpk(l, "eq", "i64", try xa_i64(l, 0), 1);
+}
+
+/* ST(0) -> two's-complement integer, rounded per the control word (fisttp
+ * always truncates). `max_e` is the largest unbiased exponent the destination
+ * width can hold at all: 63 for i64, 31 for i32. It bounds the shift below;
+ * whether the *magnitude* still fits is the separate bound check at the end,
+ * which is what accepts -2^63 and rejects +2^63.
+ *
+ * The rounding is the architectural one, not round-to-nearest always: RC bits
+ * 10..11 of the control word select nearest-even, toward -inf, toward +inf or
+ * toward zero, and the magnitude is incremented for the first three only when
+ * the discarded bits are nonzero and the direction points away from zero. A
+ * value wider than the destination is refused here instead of producing the
+ * hardware's integer-indefinite 0x8000000000000000 with an invalid-operation
+ * flag this model does not raise; nothing on the modelled paths converts an
+ * out-of-range value. */
+static u32!error xa_ext_to_int(Lifter *l, u32 v, bool trunc, u64 max_e, u64 where)
+{
+    u32 cls = try x64.machine.x87_class(l, v);
+    u32 bzero = try xa_cmpk(l, "eq", "i64", cls, 4);
+    try xa_refuse_if(l, try xa_and1(l, try xa_not1(l, bzero),
+                                    try xa_not1(l, try xa_cmpk(l, "eq", "i64", cls, 2))), where);
+    u32 sign = try xa_sign(l, v);
+    u32 mant = try x64.machine.x87_mant(l, v);
+    u32 exp = try xa_exp(l, v);
+    /* The value is mant * 2^(e-63) with e = exp - 16383; below e = 0 nothing
+     * survives the binary point and above max_e the result leaves the range. */
+    u32 e = try xa_bin(l, "sub", "i64", exp, try xa_i64(l, 16383));
+    u32 bad = try xa_or1(l, try xa_cmp(l, "slt", "i64", e, try xa_i64(l, 0)),
+                         try xa_cmpk(l, "sgt", "i64", e, max_e));
+    try xa_refuse_if(l, try xa_and1(l, bad, try xa_not1(l, bzero)), where);
+    u32 sh = try xa_sel(l, "i64", bzero, try xa_i64(l, 63),
+                        try xa_bin(l, "sub", "i64", try xa_i64(l, 63), e));
+    u32 kept = try xa_bin(l, "lshr", "i64", mant, sh);
+    u32 mask = try xa_bin(l, "sub", "i64",
+                          try xa_bin(l, "shl", "i64", try xa_i64(l, 1), sh), try xa_i64(l, 1));
+    u32 frac = try xa_bin(l, "and", "i64", mant, mask);
+    u32 bfrac = try xa_cmpk(l, "ne", "i64", frac, 0);
+    /* An integral value (sh == 0) has no fraction bits at all: guard and half
+     * are zero and neither tie rule can fire. sh is 0..63 here, so the shift
+     * below never leaves the i64 range. */
+    u32 bsh0 = try xa_cmpk(l, "eq", "i64", sh, 0);
+    u32 shm1 = try xa_sel(l, "i64", bsh0, try xa_i64(l, 0),
+                          try xa_bin(l, "sub", "i64", sh, try xa_i64(l, 1)));
+    u32 half = try xa_bin(l, "shl", "i64", try xa_i64(l, 1), shm1);
+    u32 bgt = try xa_and1(l, try xa_cmp(l, "ugt", "i64", frac, half), try xa_not1(l, bsh0));
+    u32 beq = try xa_and1(l, try xa_cmp(l, "eq", "i64", frac, half), try xa_not1(l, bsh0));
+    u32 odd = try xa_cmpk(l, "ne", "i64", try xa_bink(l, "and", "i64", kept, 1), 0);
+    u32 rne = try xa_or1(l, bgt, try xa_and1(l, beq, odd));
+    u32 bneg = try xa_cmpk(l, "ne", "i64", sign, 0);
+    u32 cw = try x64.machine.x87_cw(l);
+    u32 rc = try xa_bink(l, "and", "i64", try xa_bink(l, "lshr", "i64", cw, 10), 3);
+    /* 00 nearest-even, 01 toward -inf, 10 toward +inf, 11 toward zero. The
+     * directed modes step the magnitude away from zero only when the value is
+     * not already an integer. */
+    u32 up = rne;
+    up = try xa_sel1(l, try xa_cmpk(l, "eq", "i64", rc, 1),
+                     try xa_and1(l, bfrac, bneg), up);
+    up = try xa_sel1(l, try xa_cmpk(l, "eq", "i64", rc, 2),
+                     try xa_and1(l, bfrac, try xa_not1(l, bneg)), up);
+    up = try xa_sel1(l, try xa_cmpk(l, "eq", "i64", rc, 3), try xa_false(l), up);
+    if (trunc)
+        up = try xa_false(l);
+    u32 mag = try xa_bin(l, "add", "i64", kept,
+                         try xa_selk(l, "i64", up, try xa_i64(l, 1), 0));
+    /* Out of the destination's range: refuse, do not wrap. */
+    u64 lim = max_e == 31 ? (u64)2147483647 : 9223372036854775807ull;
+    u64 nlim = max_e == 31 ? (u64)2147483648 : 9223372036854775808ull;
+    u32 bound = try xa_sel(l, "i64", bneg, try xa_i64(l, nlim), try xa_i64(l, lim));
+    u32 olim = try xa_cmp(l, "ugt", "i64", mag, bound);
+    try xa_refuse_if(l, olim, where);
+    return try xa_sel(l, "i64", bneg, try xa_bin(l, "sub", "i64", try xa_i64(l, 0), mag), mag);
+}
+
+/* The integer memory group. Three spellings share this entry point and the
+ * /digit in aux is the architectural one, which *differs between the escape
+ * bytes*: db /0../3 and dd /1 number from 0 (fild, fisttp, fist, fistp) while
+ * df puts fild at /5 and fistp at /7 with the m16int pair at /0../3. That is
+ * why the escape byte is recovered from the instruction bytes instead of being
+ * folded into the digit by the decoder.
+ *
+ *   db /0   fild m32int      push the exact value
+ *   db /1   fisttp m32int    store, truncate, pop
+ *   db /2   fist m32int      store, round per CW, keep ST(0)
+ *   db /3   fistp m32int     store, round per CW, pop
+ *   dd /1   fisttp m64int
+ *   df /5   fild m64int
+ *   df /7   fistp m64int
+ *   da /0   fiadd m32int     ST(0) += m32int (exact, so the aligned add)
+ *
+ * m16int (df /0../3) stays refused by name: nothing in this subset uses it and
+ * its rounding would be the 16-bit half of a path that is already covered at
+ * 32 and 64 bits. */
 void!error x87_int_mem(Lifter *l, Insn *ins)
 {
-    if (ins->aux.imm != 0) {
+    u32 op = xa_opcode_byte(ins);
+    if (op == 0xda) {
+        /* fiadd: the integer is exactly representable, so this is the same
+         * aligned add fmul's sibling uses. The other da digits (fimul, ficom,
+         * fisub, fidiv and the pop forms) keep the explicit refusal. */
+        if (ins->aux.imm != 0) {
+            try x87_trap_unmodelled(l, ins);
+            return;
+        }
+        X87Cur x = {0};
+        try x87_cur(l, &x);
+        u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
+        try xa_refuse_if(l, try x87_is_empty(l, x.tw, p0), ins->addr);
+        u32 bits = try x64.machine.load_mem(l, ins, &ins->dst);
+        u32 r = try xa_add(l, try x64.machine.load_x87(l, p0), try xa_i32_to_ext(l, bits),
+                           ins->addr);
+        try x64.machine.store_x87(l, p0, r);
+        return;
+    }
+    u32 digit = (u32)ins->aux.imm & 7;
+    u32 size = ins->dst.size;
+    bool is_load = digit == 0 || digit == 5;
+    bool is_fisttp = digit == 1;
+    bool is_fist = digit == 2;
+    bool is_fistp = digit == 3 || digit == 7;
+    if ((size != 4 && size != 8) || (!is_load && !is_fisttp && !is_fist && !is_fistp)
+        || (size == 8 && (digit == 0 || digit == 2 || digit == 3))) {
         try x87_trap_unmodelled(l, ins);
+        return;
+    }
+    if (is_load) {
+        u32 bits = try x64.machine.load_mem(l, ins, &ins->dst);
+        if (size == 4) {
+            /* load_mem zero-extends; fild m32int is signed. */
+            u32 lo = try xa_trunc(l, "i64", bits, "i32");
+            u32 t = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(t)} = sext i32 {r_tmp(lo)} to i64");
+            bits = t;
+        }
+        try x64.machine.x87_push(l, try xa_i64_to_ext(l, bits));
         return;
     }
     X87Cur x = {0};
     try x87_cur(l, &x);
     u32 p0 = try x64.machine.x87_phys(l, x.top, 0);
     try xa_refuse_if(l, try x87_is_empty(l, x.tw, p0), ins->addr);
-    u32 bits = try x64.machine.load_mem(l, ins, &ins->dst);
-    u32 r = try xa_add(l, try x64.machine.load_x87(l, p0), try xa_i32_to_ext(l, bits), ins->addr);
-    try x64.machine.store_x87(l, p0, r);
+    u32 iv = try xa_ext_to_int(l, try x64.machine.load_x87(l, p0), is_fisttp,
+                               size == 4 ? 31 : 63, ins->addr);
+    try x64.machine.store_mem(l, ins, &ins->dst, iv);
+    if (!is_fist)
+        try x64.machine.x87_pop(l);
 }

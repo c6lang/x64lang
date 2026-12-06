@@ -2120,11 +2120,27 @@ static Symbol *lf_startup_func(LiftMod *m, u64 abs)
     return lf_code_func_at(m, abs);
 }
 
-/* The absolute address one decoded instruction loads into a GPR, if any.
+/* The absolute address one decoded instruction materialises, if any.
  * `ins->src.imm` is already sign-extended to the operand width by the decoder,
  * so a 64-bit destination carries the architectural value of both C7 /0
  * (imm32 sign-extended) and B8+rd (imm64); a 32-bit destination is masked to
- * reproduce the zero-extension of a 32-bit register write. */
+ * reproduce the zero-extension of a 32-bit register write.
+ *
+ * The same value stored straight into memory is the shaped function-pointer
+ * store: a C compiler that initialises a callback field, a global vtable slot
+ * or a lazy `if (fn == NULL) fn = impl;` cell emits
+ *
+ *     movq $impl, 0x40(%rdi)     48 c7 47 40 <imm32>
+ *     movq $impl, cell(%rip)     48 c7 05 <disp32> <imm32>
+ *
+ * and nothing else in the image names `impl`: the address is not loaded into a
+ * GPR, not stored in a data section (the store happens at run time) and no
+ * branch reaches it. The branch walk cannot see it, the data-pointer scan has
+ * no word to read, and the first `call *ptr` therefore traps reason 4 --
+ * busybox's md5sum/tar (`movq $sub_x,0x40(%rbx)`) and od (`movq
+ * $sub_y,cell(%rip)`) are exactly this shape. A MOV with a memory destination
+ * and an immediate source is a pointer write, so it is the same static edge as
+ * the register form: see lf_seed_code_ref. */
 static bool lf_startup_addr(Insn *ins, u64 *out)
 {
     if (ins->mnem == M_LEA) {
@@ -2136,8 +2152,10 @@ static bool lf_startup_addr(Insn *ins, u64 *out)
         *out = ins->addr + (u64)ins->len + (u64)ins->src.disp;
         return 1;
     }
-    if (ins->mnem != M_MOV || ins->dst.kind != (u8)K_REG
-        || ins->dst.file != 0 || ins->src.kind != (u8)K_IMM)
+    if (ins->mnem != M_MOV || ins->src.kind != (u8)K_IMM)
+        return 0;
+    bool to_reg = ins->dst.kind == (u8)K_REG && ins->dst.file == 0;
+    if (!to_reg && ins->dst.kind != (u8)K_MEM)
         return 0;
     if (ins->dst.size == 8)
         *out = ins->src.imm;

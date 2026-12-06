@@ -647,6 +647,35 @@ static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
     try x64.machine.line(l, f"  {ir.ref_tmp(at_entry)} = icmp eq i64 {ir.ref_tmp(pc)}, {ir.ref_u64(f->addr)}");
     u32 do_check = x64.machine.tnew(l);
     try x64.machine.line(l, f"  {ir.ref_tmp(do_check)} = and i1 {ir.ref_tmp(guest_frame)}, {ir.ref_tmp(at_entry)}");
+    if (f->cand) {
+        /* An *optional* entry is not a proven function boundary: it is a code
+         * pointer the discovery passes read out of the image without an edge
+         * that proves a call arrives there (a stripped data word, a rel32 table
+         * slot, a synthesised fragment). Two shapes share that record and only
+         * one of them pushes a return address:
+         *
+         *   movq $f, cell(%rip) / movq $f, 0x40(%rbx)   -> call *cell
+         *   .quad L1 .. in a `jmp *table(,%idx,8)` switch -> jmp *slot
+         *
+         * A switch-table case label is a perfectly legal indirect-branch target
+         * -- it is an instruction boundary inside a lifted body -- but the
+         * branch that reaches it is a `jmp`, so [%rsp] is still the enclosing
+         * function's frame and the entry-ABI check rejects a jump the guest
+         * really makes: busybox's bc, dc, awk, find, hush, sort and stat all
+         * died reason 8 on the first case label that a computed jump selected.
+         * The frame is only known for an entry a call reaches, so for an
+         * optional entry the check stands down: the body then runs from the
+         * address with whatever frame the caller has, exactly like the guest
+         * `jmp *`. A wrong guess still cannot corrupt the frame: every `ret`
+         * re-checks [%rsp] against the expected return address (reason 8), and
+         * the dispatcher reports any target it does not know (reason 4). A
+         * direct branch or an export clears `cand` (lf_seed_at), so a real call
+         * boundary keeps both checks. `and i1 %do_check, false` is constant
+         * folded, so the entry block branches straight to the ok label. */
+        u32 dc = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {ir.ref_tmp(dc)} = and i1 {ir.ref_tmp(do_check)}, false");
+        do_check = dc;
+    }
     u32 eid = x64.machine.tnew(l);
     try ir.put(l->out, f"  br i1 {ir.ref_tmp(do_check)}, label %x64entrycheck{eid},");
     try x64.machine.line(l, f" label %x64entryok{eid}");
