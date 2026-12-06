@@ -5548,6 +5548,10 @@ fi
 #   L37  tests/m4_cross.sh: hello/sumloop agree on x86-64 + aarch64 + riscv64
 #        (qemu) + wasm32, with reproducible links and the documented exits
 #   L38  tests/m4_atomics.sh: LOCK/xchg/mfence agree on the same four backends
+#   L39  tests/program_module.sh: a whole static program lifts to ONE loadable
+#        program module (--program-module, imported Memory+Table), runs `_start`
+#        with the same stdout/exit as the monolithic path, and two program
+#        modules plus one DSO coexist in one Memory and one Table
 # ===========================================================================
 M4_SKIPS=0
 
@@ -5588,6 +5592,10 @@ m4_narrow 37 tests/m4_cross.sh 'PASS: m4 cross'
 # --- M4 L38: the atomic subset on every backend ----------------------------
 say "M4 L38: LOCK/xchg/mfence agree on x86-64, aarch64 (qemu), riscv64 (qemu) and wasm32"
 m4_narrow 38 tests/m4_atomics.sh 'PASS: m4 atomics'
+
+# --- M4 L39: a whole program as one loadable module ------------------------
+say "M4 L39: a static program lifts to one loadable program module (--program-module)"
+m4_narrow 39 tests/program_module.sh 'PASS: program module'
 
 # --- verdict ---------------------------------------------------------------
 # Close the transcript pipe first: after `wait` every ok: line above has been

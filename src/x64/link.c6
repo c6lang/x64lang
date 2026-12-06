@@ -293,6 +293,38 @@ bool module_mode(void)
     return lk_module_mode;
 }
 
+/* --program-module lifts a whole static program (entry discovered, @_start
+ * emitted, process windows defined by this module) but shapes it like a module
+ * the runtime loader can instantiate next to others: the module metadata block
+ * is emitted, the lifted bodies get external linkage so their slots survive
+ * -Oz, an undefined symbol becomes an import row instead of a hard error, and
+ * the dispatch tables are published into the shared, imported function table.
+ *
+ * It is deliberately *not* --module: module_mode() keeps its exact meaning (a
+ * DSO with no entry and no process windows of its own), and every place that
+ * has to change for both loader-facing shapes tests module_like(). Default
+ * off, so the whole-program lift and its pinned artifacts keep their bytes. */
+static bool lk_program_module;
+
+void set_program_module(bool enabled)
+{
+    lk_program_module = enabled ? 1 : 0;
+}
+
+bool program_module(void)
+{
+    return lk_program_module;
+}
+
+/* Both loader-facing shapes share their metadata and dispatch emission. The
+ * one difference is that a DSO declares the process windows external while a
+ * program module defines them: the loader owns the address space, not the
+ * bytes of a program's own stack. */
+bool module_like(void)
+{
+    return (lk_module_mode || lk_program_module) ? 1 : 0;
+}
+
 /* --rtld is the dispatch half of the B route (docs/x64lang-runtime-loader.md
  * item 2): a guest control-flow target this module does not lift itself is
  * resolved through the one shared, imported `WebAssembly.Table` instead of
@@ -312,13 +344,13 @@ void set_rtld_table(bool enabled)
     lk_rtld_table = enabled ? 1 : 0;
 }
 
-/* --module publishes its own functions into the shared table: a DSO that the
- * host instantiates later is exactly what the shared table exists for, so the
- * mode implies it. --rtld alone is for the main program, whose table window
- * the loader owns. */
+/* --module and --program-module publish their own functions into the shared
+ * table: both are instantiated by the host next to other modules, which is
+ * exactly what the shared table exists for, so each mode implies it. --rtld
+ * alone is for the main program, whose table window the loader owns. */
 bool rtld_table(void)
 {
-    return (lk_rtld_table || lk_module_mode) ? 1 : 0;
+    return (lk_rtld_table || lk_module_mode || lk_program_module) ? 1 : 0;
 }
 
 void set_table_base(u64 base)

@@ -59,6 +59,14 @@ struct Cli {
      * required and no @_start is emitted. Off by default, so the whole-program
      * lift and its pinned artifacts are unchanged. */
     bool module;
+    /* --program-module: lift a whole static program (entry discovered, @_start
+     * emitted) as one runtime-loadable module: the module metadata block is
+     * emitted, the lifted bodies get external linkage, and the dispatch tables
+     * are published into the shared, imported function table. The link
+     * (scripts/build-wasm.sh --program-module) imports Memory and Table
+     * instead of defining them, so several program modules share one address
+     * space. Off by default; it is not --module (a module has no entry). */
+    bool program_module;
     /* --rtld: emit the cross-instance dispatch path (a runtime map of guest
      * addresses to slots of the shared, imported WebAssembly.Table). --module
      * implies it; --rtld alone turns it on for a main program whose DSOs the
@@ -97,6 +105,15 @@ static void usage(void)
     printf("                   undefined symbols and missing DT_NEEDED become explicit\n");
     printf("                   import rows for a runtime loader instead of hard errors, and\n");
     printf("                   the IR carries the module metadata a loader consumes\n");
+    printf("  --program-module lift <exe> as one runtime-loadable *program* module:\n");
+    printf("                   the entry function is found as usual and @_start is emitted,\n");
+    printf("                   and the IR carries the module metadata block a loader\n");
+    printf("                   consumes (@x64_module_*), the export/import rows, and this\n");
+    printf("                   module's window in the shared function table. Link it with\n");
+    printf("                   an imported Memory+Table (scripts/build-wasm.sh\n");
+    printf("                   --program-module) so several program modules share one\n");
+    printf("                   address space; it is not --module, which is a DSO with no\n");
+    printf("                   entry and no process windows of its own\n");
     printf("  --backend=<ir|direct>  code generator: ir (default, LLVM IR) or direct\n");
     printf("                   (the D1 direct wasm32 emitter; -o names the .wasm and\n");
     printf("                   --stats prints a backend=direct line)\n");
@@ -389,6 +406,11 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--module") == 0) {
             c->module = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--program-module") == 0) {
+            c->program_module = 1;
             i++;
             continue;
         }
@@ -1211,7 +1233,14 @@ static int run(Cli *c)
     /* --module is a process-wide mode in x64.link, read by every body that
      * would otherwise raise the whole-program UNDEF/MISSING errors. It is set
      * before any module is added so no code path can observe the wrong mode. */
+    if (c->module && c->program_module) {
+        fprintf(stderr, "x64lang: --module lifts a DSO with no entry point; "
+                        "--program-module lifts a program and keeps @_start; "
+                        "the two cannot be combined\n");
+        return 2;
+    }
     x64.link.set_module_mode(c->module);
+    x64.link.set_program_module(c->program_module);
     /* --rtld is the dispatch half of the same route: the emitters that publish
      * this module's functions and that resolve unknown guest targets read it
      * from x64.link, so it is set here with the same rule -- before anything is
@@ -1267,7 +1296,8 @@ static int run(Cli *c)
      * (program, --lib, contents, --lift-all) always addresses one entry. */
     struct Cache cc = {0};
     defer cache_release(&cc);
-    bool cache_on = c->cache_dir != 0 && !c->no_cache && !c->module;
+    bool cache_on = c->cache_dir != 0 && !c->no_cache && !c->module
+                    && !c->program_module;
     int state = CACHE_OFF;
     if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all,
                                    c->soft_mmu)) {
@@ -1367,8 +1397,9 @@ int main(int argc, char **argv)
      * shared table (--module, which implies it, or --rtld). Refusing the
      * combination here keeps the metadata from claiming a window the artifact
      * does not have. */
-    if (c.table_base_set && !c.module && !c.rtld) {
-        fprintf(stderr, "x64lang: --table-base is only meaningful with --module or --rtld\n");
+    if (c.table_base_set && !c.module && !c.rtld && !c.program_module) {
+        fprintf(stderr, "x64lang: --table-base is only meaningful with --module, "
+                        "--program-module or --rtld\n");
         return 2;
     }
     return run(&c);

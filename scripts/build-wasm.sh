@@ -10,6 +10,15 @@
 #                         [extra cc flags...]
 #   scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm> [extra cc flags...]
 #   scripts/build-wasm.sh --soft-mmu <input.elf> <output> [extra cc flags...]
+#   scripts/build-wasm.sh --module <input.so> <output.wasm>
+#                         [--table-base <n>] [--global-base <n>]
+#                         [--initial-memory <n>] [--max-memory <n>]
+#   scripts/build-wasm.sh --rtld <input.elf> <output.wasm>
+#                         [--table-base <n>] [--global-base <n>]
+#                         [--initial-memory <n>] [--max-memory <n>]
+#   scripts/build-wasm.sh --program-module <input.elf> <output.wasm>
+#                         [--table-base <n>] [--global-base <n>]
+#                         [--initial-memory <n>] [--max-memory <n>]
 #
 # The first form lifts the ELF with build/x64lang, then links the emitted IR
 # with wasm/x64_runtime.c for wasm32 and records the SHA-256 of the artifact in
@@ -54,9 +63,12 @@ X64_WASM_OPT=${X64_WASM_OPT:--Oz}
 NATIVE=0
 LINUX_ABI=0
 SOFT_MMU=0
-# --module / --rtld: the runtime-loader link (imported memory + table).
+# --module / --rtld / --program-module: the runtime-loader link (imported
+# memory + table). PROG_MODULE is the program half of the same link: the lifter
+# keeps the entry point and the module keeps its own process windows.
 MODULE=0
 RTLD=0
+PROG_MODULE=0
 # Tuning for that link. The defaults are the documented values in
 # docs/wasm.md §2.6: a 1 MiB data window, a table window starting at slot 4096,
 # and a 64 MiB shared image (the --rtld map alone costs 256 KiB).
@@ -68,6 +80,9 @@ MAX_MEM=67108864
 # runtime-loader link, so passing one without --module/--rtld is refused
 # instead of silently doing nothing.
 LOADER_TUNED=0
+# Whether a --lib/--lib-path was given: those are program-model flags and need a
+# real ELF input, which is the only reason a pre-lifted .ll is refused.
+LIB_ARGS=0
 TARGET=
 TARGET_SET=
 INPUT=
@@ -95,8 +110,14 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
        scripts/build-wasm.sh --rtld <input.elf> <output.wasm>
                              [--table-base <n>] [--global-base <n>]
                              [--initial-memory <n>] [--max-memory <n>]
+       scripts/build-wasm.sh --program-module <input.elf> <output.wasm>
+                             [--table-base <n>] [--global-base <n>]
+                             [--initial-memory <n>] [--max-memory <n>]
 
-  <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file
+  <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file (the
+                loader modes take a .ll too: the IR is linked with this script's
+                own flags, which is how a cached --program-module IR gets its
+                wasm link without a second lift)
   <output>      wasm32 module (default) or native executable (--native)
   --linux-abi   wasm32-only variant with one import: linux.syscall
                 (replaces the ten env.__x64_host_* services; needs no host)
@@ -197,6 +218,10 @@ while [ $# -gt 0 ]; do
         RTLD=1
         shift
         ;;
+    --program-module)
+        PROG_MODULE=1
+        shift
+        ;;
     --table-base|--global-base|--initial-memory|--max-memory)
         if [ $# -lt 2 ]; then
             echo "build-wasm.sh: $1 needs a decimal number" >&2
@@ -246,6 +271,7 @@ while [ $# -gt 0 ]; do
             exit 2
         fi
         add_lift "$1" "$2"
+        LIB_ARGS=1
         shift 2
         ;;
     *)
@@ -296,23 +322,33 @@ fi
 # calling the imported table, and it publishes this module's window into that
 # same table. A native link has neither, so the combination is refused instead
 # of producing something that is not the program the caller asked for.
-if [ "$NATIVE" -eq 1 ] && { [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; }; then
-    echo "build-wasm.sh: --module/--rtld are wasm32-only and cannot be combined with --native" >&2
+if [ "$NATIVE" -eq 1 ] && { [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] \
+        || [ "$PROG_MODULE" -eq 1 ]; }; then
+    echo "build-wasm.sh: --module/--program-module/--rtld are wasm32-only and cannot be combined with --native" >&2
     exit 2
 fi
-if [ "$LOADER_TUNED" -eq 1 ] && [ "$MODULE" -eq 0 ] && [ "$RTLD" -eq 0 ]; then
-    echo "build-wasm.sh: --table-base/--global-base/--initial-memory/--max-memory only apply to --module/--rtld" >&2
+if [ "$MODULE" -eq 1 ] && [ "$PROG_MODULE" -eq 1 ]; then
+    echo "build-wasm.sh: --module is a DSO with no entry, --program-module is a program with @_start; they cannot be combined" >&2
+    exit 2
+fi
+if [ "$LOADER_TUNED" -eq 1 ] && [ "$MODULE" -eq 0 ] && [ "$RTLD" -eq 0 ] \
+        && [ "$PROG_MODULE" -eq 0 ]; then
+    echo "build-wasm.sh: --table-base/--global-base/--initial-memory/--max-memory only apply to --module/--program-module/--rtld" >&2
     exit 2
 fi
 if [ "$MODULE" -eq 1 ]; then
     LIFT_ARGS="$LIFT_ARGS--module
 "
 fi
+if [ "$PROG_MODULE" -eq 1 ]; then
+    LIFT_ARGS="$LIFT_ARGS--program-module
+"
+fi
 if [ "$RTLD" -eq 1 ]; then
     LIFT_ARGS="$LIFT_ARGS--rtld
 "
 fi
-if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; then
+if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     # The lifter records the window in @x64_module_table_base; wasm-ld places
     # the elem segment with the same number. Two sources, one value.
     add_lift --table-base "$TABLE_BASE"
@@ -367,7 +403,7 @@ trap cleanup EXIT HUP INT TERM
 
 case "$INPUT" in
 *.ll)
-    if [ -n "$LIFT_ARGS" ]; then
+    if [ "$LIB_ARGS" -eq 1 ]; then
         echo "build-wasm.sh: --lib/--lib-path need an ELF input, got pre-lifted $INPUT" >&2
         exit 2
     fi
@@ -414,7 +450,7 @@ fi
 # the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
 # do not reference them. X64_WASM_OPT carries the optimisation level exactly as
 # one argument: the default is -Oz, and an explicit value is never re-split.
-if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; then
+if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     # The runtime-loader link (docs/wasm.md §2.6): the host owns the one Memory
     # and the one Table, so both are imported and neither is exported; this
     # module's data window is fixed by --global-base and its function window by
@@ -448,7 +484,39 @@ if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ]; then
         -Wl,--export-if-defined=x64_module_table_count \
         -Wl,--export-if-defined=x64_module_table_addrs \
         -Wl,--export-if-defined=x64_module_table_slots \
-        -Wl,--export-if-defined=x64_module_table_kinds
+        -Wl,--export-if-defined=x64_module_table_kinds \
+        -Wl,--export-if-defined=x64_module_soname \
+        -Wl,--export-if-defined=x64_module_text_size \
+        -Wl,--export-if-defined=x64_module_data_size \
+        -Wl,--export-if-defined=x64_module_bss_size \
+        -Wl,--export-if-defined=x64_module_needed_count \
+        -Wl,--export-if-defined=x64_module_needed \
+        -Wl,--export-if-defined=x64_module_needed_missing_count \
+        -Wl,--export-if-defined=x64_module_needed_missing \
+        -Wl,--export-if-defined=x64_module_init_count \
+        -Wl,--export-if-defined=x64_module_init_array \
+        -Wl,--export-if-defined=x64_module_fini_count \
+        -Wl,--export-if-defined=x64_module_fini_array \
+        -Wl,--export-if-defined=x64_import_count \
+        -Wl,--export-if-defined=x64_import_names \
+        -Wl,--export-if-defined=x64_import_sym \
+        -Wl,--export-if-defined=x64_import_offset \
+        -Wl,--export-if-defined=x64_import_addend \
+        -Wl,--export-if-defined=x64_import_type \
+        -Wl,--export-if-defined=x64_import_bind \
+        -Wl,--export-if-defined=x64_sym_count \
+        -Wl,--export-if-defined=x64_sym_names \
+        -Wl,--export-if-defined=x64_sym_addr \
+        -Wl,--export-if-defined=x64_sym_mod \
+        -Wl,--export-if-defined=x64_sym_kind \
+        -Wl,--export-if-defined=x64_win_base \
+        -Wl,--export-if-defined=x64_win_size \
+        -Wl,--export-if-defined=x64_win_ptr \
+        -Wl,--export-if-defined=x64_win_count \
+        -Wl,--export-if-defined=x64_win_add \
+        -Wl,--export-if-defined=x64_probe \
+        -Wl,--export-if-defined=x64_init_module \
+        -Wl,--export-if-defined=x64_fini_module
 else
 run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
     -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \
