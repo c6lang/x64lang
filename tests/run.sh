@@ -438,6 +438,20 @@ build_fixture addr67.c addr67
 # looks at the magnitude rather than at the exponent.
 # Section 8m5.
 build_fixture x87int.c x87int
+# x87cmp: the compare group on the direct path (the IR leg is the `x87cmp`
+# differential in insns.sh). x87.c cannot cover it here: its first x87 form is
+# fxsave, which the direct backend does not lift, so the compare regression
+# needs its own fixture. The records are the five EFLAGS bits, the status word
+# (TOP included, so the pop shows), fxam's C2 surviving a compare, fnstsw's
+# 16-bit write, and a Jcc/fcmovcc reading the flags.
+build_fixture x87cmp.c x87cmp
+# x87fist: fist/fistp/fisttp where the magnitude is below one -- the range the
+# direct model used to answer with the integer indefinite because the
+# significand split shifts by 63 - e and wasm masks that shift once e is
+# negative. Direct-only: the IR path refuses an out-of-range conversion by
+# design (x87arith.c6's xa_ext_to_int traps on a negative exponent), so it has
+# no record for these cases; x87int.c keeps the in-range ones both paths model.
+build_fixture x87fist.c x87fist
 # jtabs: an absolute jump table (`.quad case` in .rodata, the non-PIE shape).
 # Every entry is a word the data scan reads as a code pointer, so the case
 # labels were seeded as candidate function entries; a `jmp *` pushes no return
@@ -5667,12 +5681,16 @@ d6_case addr67 "$FIXTURES/addr67"
 d6_case wide16 "$FIXTURES/wide16"
 # The x87 model on the direct path: the arithmetic/conversion fixture (flds/
 # fstps/fldl/fstpl/fmuls/fiaddl and the 80-bit rounding they share), the integer
-# fixture (fild/fist/ftstp m32/m64, fldcw/fnstcw), and the constants and
-# conditional moves. x87.c itself stays IR-only: its fxsave/fxrstor 512-byte
-# image is a named refusal here (see COVERAGE4.md), not a silent gap.
+# fixture (fild/fist/ftstp m32/m64, fldcw/fnstcw), the constants and
+# conditional moves, the compare group with the status-word bits around it, and
+# the below-one conversions that are a direct-only superset of the IR model.
+# x87.c itself stays IR-only: its fxsave/fxrstor 512-byte image is a named
+# refusal here (see COVERAGE4.md), not a silent gap.
 d6_case x87arith "$FIXTURES/x87arith"
 d6_case x87int "$FIXTURES/x87int"
 d6_case x87const "$FIXTURES/x87const"
+d6_case x87cmp "$FIXTURES/x87cmp"
+d6_case x87fist "$FIXTURES/x87fist"
 # The SSE/SSE2 families: integer packed ops and shuffles, packed and scalar FP,
 # the packed conversions, the MXCSR rounding modes, and the sign masks.
 d6_case sse "$FIXTURES/sse"

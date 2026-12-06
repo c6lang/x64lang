@@ -336,6 +336,18 @@ differential ssecvt2 "SSE2 packed double/integer convert" tests/fixtures/ssecvt2
 # which pins both the predicate and the inverted db spelling.
 differential x87const "x87 constants and fcmov" tests/fixtures/x87const.c
 
+# --- 1b0e. the x87 compare differential -----------------------------------
+# db/df e8..f7 (fucomi/fucomip/fcomi/fcomip): the five EFLAGS they set, read
+# with setcc, and the status word they must *not* touch. The unordered result
+# is the interesting one -- CF, ZF and PF all set -- and fcomi differs from
+# fucomi only in raising #IA for a quiet NaN. The fixture also pins fxam's C2
+# surviving a following compare, fnstsw %ax writing only the low 16 bits of
+# RAX, a Jcc and an fcmovcc consuming the flags. The direct backend read the
+# condition codes out of the wrong status-word bits and forced the unordered
+# result into every comparison, which turned musl's __floatscan into a NaN --
+# busybox's `seq 1 4` printed five `nan`s instead of counting.
+differential x87cmp "x87 compare and status word" tests/fixtures/x87cmp.c
+
 # --- 1b1. the SSE bitwise xor differential --------------------------------
 # 0f 57 / 66 0f 57 in both operand forms. The fixture prints all 16 result
 # bytes, so the "low" and "high" data sets prove that both 64-bit halves are

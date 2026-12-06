@@ -7115,7 +7115,13 @@ static void!error xb_cmp(WModule *m, WLower *l, u32 fn)
     try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_NAN);
     try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_NAN);
     try xw_bin(m, WOP_I64_OR, unan, t0, t1);
-    try xw_bink(m, WOP_I64_OR, ua, unan, 7);
+    /* `unan` is the unordered flag itself: 1 when either operand is a NaN
+     * (and an empty register reads back as the invalid marker, which is a
+     * NaN), 0 when the comparison is ordered. Every CC bit below is a single
+     * status-word bit, so the flag has to stay 0/1: widening it to 7 would
+     * set C3, C2 and C0 on *every* comparison and make each one look
+     * unordered. */
+    try xw_mov(m, ua, unan);
     try xw_cmp(m, WOP_I64_EQ, same, sa, sb);
     try xw_cmp(m, WOP_I64_EQ, t0, ea, eb);
     try xw_cmp(m, WOP_I64_EQ, t1, ma, mb);
@@ -7152,11 +7158,12 @@ static void!error xb_cmp(WModule *m, WLower *l, u32 fn)
     try xw_cmpk(m, WOP_I64_EQ, t0, cb, (i64)XC_NAN);
     try xw_bin(m, WOP_I64_AND, snanb, snanb, t0);
     try xw_bin(m, WOP_I64_OR, bad, snana, snanb);
-    try xw_bink(m, WOP_I64_OR, bad, bad, 7);
     try xw_bin(m, WOP_I64_AND, t0, ua, aqnan);
     try xw_bin(m, WOP_I64_OR, bad, bad, t0);
-    try xw_k(m, 7);
-    try xw_s(m, sf);
+    /* Nothing in this model can report a stack fault here (an empty operand
+     * already reads as the invalid marker and lands in the NaN class above),
+     * so SF and ES stay clear instead of being set on every comparison. */
+    try xw_zero(m, sf);
     try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_DENORM);
     try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_DENORM);
     try xw_bin(m, WOP_I64_OR, de, t0, t1);
@@ -7448,8 +7455,9 @@ static void!error xb_stint(WModule *m, WLower *l, u32 fn)
     u32 bfrac = 17, odd = 18, rne = 19, rc = 20, up = 21, mag = 22, bound = 23;
     u32 maxe = 24, nlim = 25, cw = 26, half = 27, bovf = 28;
     u32 t0 = 29, t1 = 30;
+    u32 t2 = 31, t3 = 32, bneg = 33;
     WLocal locs[1] = {0};
-    locs[0].count = 31;
+    locs[0].count = 34;
     locs[0].type = WT_I64;
     try w_begin_body(m, fn, locs, 1);
     try xw_cmpk(m, WOP_I64_EQ, t0, w, 2);
@@ -7491,6 +7499,12 @@ static void!error xb_stint(WModule *m, WLower *l, u32 fn)
     try xw_end(m);
     try xw_bink(m, WOP_I64_SUB, e, ef, 16383);
     try xw_cmp(m, WOP_I64_GT_S, bovf, e, maxe);
+    /* e < 0 means |x| < 1. The significand split below shifts by 63 - e,
+     * which is 64 or more here and that wasm masks to 0: the integer part
+     * would come out as the whole significand and the range check would
+     * store the indefinite instead of the correct 0/-1. Flag the case and
+     * patch the three split results after they are computed. */
+    try xw_cmpk(m, WOP_I64_LT_S, bneg, e, 0);
     try xw_k(m, 63);
     try xw_i(m, e);
     try xw_o(m, WOP_I64_SUB);
@@ -7505,6 +7519,8 @@ static void!error xb_stint(WModule *m, WLower *l, u32 fn)
     try xw_selk(m, kept, bovf, 0, kept);
     try xw_bin(m, WOP_I64_AND, frac, mant, mask);
     try xw_selk(m, frac, bovf, 0, frac);
+    try xw_selk(m, kept, bneg, 0, kept);
+    try xw_sel(m, frac, bneg, mant, frac);
     try xw_addk(m, t0, sh, -1);
     try xw_k(m, 1);
     try xw_i(m, t0);
@@ -7515,6 +7531,18 @@ static void!error xb_stint(WModule *m, WLower *l, u32 fn)
     try xw_cmpk(m, WOP_I64_NE, t0, sh, 0);
     try xw_bin(m, WOP_I64_AND, bgt, bgt, t0);
     try xw_bin(m, WOP_I64_AND, beq, beq, t0);
+    /* |x| > 0.5 and |x| == 0.5 for the e < 0 case, where the integer rounding
+     * decision is a comparison against 0.5 itself and not a bit split:
+     * |x| > 0.5 only when e == -1 and the significand is not exactly the
+     * 0.5 pattern, and |x| == 0.5 only for that exact pattern. */
+    try xw_cmpk(m, WOP_I64_EQ, t2, e, -1);
+    try xw_cmpk(m, WOP_I64_EQ, t3, mant, (i64)0x8000000000000000ull);
+    try xw_not1(m, t3, t3);
+    try xw_bin(m, WOP_I64_AND, t3, t2, t3);
+    try xw_sel(m, bgt, bneg, t3, bgt);
+    try xw_cmpk(m, WOP_I64_EQ, t3, mant, (i64)0x8000000000000000ull);
+    try xw_bin(m, WOP_I64_AND, t3, t2, t3);
+    try xw_sel(m, beq, bneg, t3, beq);
     try xw_cmpk(m, WOP_I64_NE, bfrac, frac, 0);
     try xw_bink(m, WOP_I64_AND, odd, kept, 1);
     try xw_bin(m, WOP_I64_AND, t0, beq, odd);
@@ -7679,11 +7707,11 @@ static void!error xw_cmp_flags(WModule *m, WLower *l, u32 a, u32 b, u32 aqnan,
     try xw_ldc(m, (u64)XM_SW, sw);
     try xw_bink(m, WOP_I64_SHR_U, t0, sw, 8);      /* C0 -> CF */
     try xw_bink(m, WOP_I64_AND, t0, t0, 1);
-    try xw_bink(m, WOP_I64_SHR_U, t1, sw, 13);     /* C3 -> ZF */
+    try xw_bink(m, WOP_I64_SHR_U, t1, sw, 14);     /* C3 -> ZF */
     try xw_bink(m, WOP_I64_AND, t1, t1, 1);
     try xw_bink(m, WOP_I64_SHL, t1, t1, 1);
     try xw_bin(m, WOP_I64_OR, t0, t0, t1);
-    try xw_bink(m, WOP_I64_SHR_U, t1, sw, 6);      /* C2 -> PF */
+    try xw_bink(m, WOP_I64_SHR_U, t1, sw, 10);     /* C2 -> PF */
     try xw_bink(m, WOP_I64_AND, t1, t1, 1);
     try xw_bink(m, WOP_I64_SHL, t1, t1, 4);
     try xw_bin(m, WOP_I64_OR, t0, t0, t1);
@@ -8046,10 +8074,17 @@ static void!error wl_x87(WModule *m, WLower *l, WInsn *ins)
         try xw_ldc(m, (u64)XM_TW, WL_X1);
         return xw_st_off(m, WL_X1, 8, 2);
     case (u32)WX87_FNSTSW_AX:
+        /* RAX = (RAX & ~0xffff) | (sw & 0xffff). The status word is 16 bits,
+         * and fnstsw writes only AX, so the rest of the guest register must
+         * survive. `xw_bin` leaves its result in WL_X1, so that local has to
+         * be pushed again before storing it into the guest register: without
+         * this `local.get` the emitted body ends in a `local.set` with an
+         * empty operand stack and the whole module fails to validate. */
         try xw_ldc(m, (u64)XM_SW, WL_X0);
         try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0xffff);
         try xw_bink(m, WOP_I64_AND, WL_X1, (u32)wl_local(0), -65536);
         try xw_bin(m, WOP_I64_OR, WL_X1, WL_X1, WL_X0);
+        try xw_i(m, WL_X1);
         return xw_s(m, (u32)wl_local(0));
     case (u32)WX87_FLDZ:
     case (u32)WX87_FLDCONST: {
@@ -8143,7 +8178,19 @@ static void!error wl_x87(WModule *m, WLower *l, WInsn *ins)
         bool pop = (op == (u32)WX87_FUCOMIP || op == (u32)WX87_FCOMIP);
         try xw_physk(m, l, 0, WL_X0);
         try xw_physk(m, l, (i64)aux, WL_X1);
+        /* FCOMI/FUCOMI set EFLAGS only. Unlike FCOM/FCOMP they leave the
+         * condition codes C0..C3 in the status word alone -- measured on the
+         * model CPU: fxam's C2 and fcom's C0 both survive a fucomi -- so the
+         * four bits the shared compare helper writes (it has to write them
+         * for fcom/fcomp, which do update the word) are saved and put back
+         * here. C1 is not part of the compare result either. */
+        try xw_ldc(m, (u64)XM_SW, WL_X5);
+        try xw_bink(m, WOP_I64_AND, WL_X5, WL_X5, 0x4700);
         try xw_cmp_flags(m, l, WL_X0, WL_X1, aqnan, WL_X2, WL_X3, WL_X4);
+        try xw_ldc(m, (u64)XM_SW, WL_X6);
+        try xw_bink(m, WOP_I64_AND, WL_X6, WL_X6, -18177);
+        try xw_bin(m, WOP_I64_OR, WL_X6, WL_X6, WL_X5);
+        try xw_stc(m, (u64)XM_SW, WL_X6);
         if (pop)
             try xw_pop(m, l);
         return 0;
