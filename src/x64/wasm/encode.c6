@@ -77,6 +77,10 @@ enum WType {
     WT_I64 = 0x7e,
     WT_F32 = 0x7d,
     WT_F64 = 0x7c,
+    /* The SIMD value type: one 128-bit XMM register, held as a wasm v128
+     * local. The lowering needs nothing else from the SIMD proposal's type
+     * system (no v128 parameters, no v128 results). */
+    WT_V128 = 0x7b,
     WT_FUNCREF = 0x70,
     /* Block type of a block with no results. Not a value type. */
     WT_VOID = 0x40,
@@ -260,6 +264,49 @@ enum WOp {
     WOP_F64_CONVERT_I64_S = 0xb9,
     WOP_F64_CONVERT_I64_U = 0xba,
     WOP_F64_PROMOTE_F32 = 0xbb,
+    /* Reinterpretations: the bit pattern of an SSE scalar is the same bits in
+     * the general-purpose world, and the lowering moves between the two
+     * without arithmetic. */
+    WOP_I32_REINTERPRET_F32 = 0xbc,
+    WOP_I64_REINTERPRET_F64 = 0xbd,
+    WOP_F32_REINTERPRET_I32 = 0xbe,
+    WOP_F64_REINTERPRET_I64 = 0xbf,
+    /* Scalar float arithmetic: the exact IEEE-754 operations the SSE scalar
+     * encodings name. sqrt/abs/neg carry the hardware's NaN-quieting rule
+     * because wasm specifies them as the IEEE operation, not as min/max. */
+    WOP_F32_ABS = 0x8b,
+    WOP_F32_NEG = 0x8c,
+    WOP_F32_CEIL = 0x8d,
+    WOP_F32_FLOOR = 0x8e,
+    WOP_F32_TRUNC = 0x8f,
+    WOP_F32_NEAREST = 0x90,
+    WOP_F32_SQRT = 0x91,
+    WOP_F32_ADD = 0x92,
+    WOP_F32_SUB = 0x93,
+    WOP_F32_MUL = 0x94,
+    WOP_F32_DIV = 0x95,
+    WOP_F32_MIN = 0x96,
+    WOP_F32_MAX = 0x97,
+    WOP_F32_COPYSIGN = 0x98,
+    WOP_F64_ABS = 0x99,
+    WOP_F64_NEG = 0x9a,
+    WOP_F64_CEIL = 0x9b,
+    WOP_F64_FLOOR = 0x9c,
+    WOP_F64_TRUNC = 0x9d,
+    WOP_F64_NEAREST = 0x9e,
+    WOP_F64_SQRT = 0x9f,
+    WOP_F64_ADD = 0xa0,
+    WOP_F64_SUB = 0xa1,
+    WOP_F64_MUL = 0xa2,
+    WOP_F64_DIV = 0xa3,
+    WOP_F64_MIN = 0xa4,
+    WOP_F64_MAX = 0xa5,
+    WOP_F64_COPYSIGN = 0xa6,
+    /* The two float constants. The payload is the raw little-endian bit
+     * pattern, so a NaN or a signed zero is written exactly and never
+     * re-rounded by a host-side decimal parser. */
+    WOP_F32_CONST = 0x43,
+    WOP_F64_CONST = 0x44,
     /* Sign-extension operators (the "sign-extension-ops" proposal, part of
      * wasm 2.0; every engine x64lang targets implements them). The lowering
      * needs them for movsx/movzx from 8/16/32 bits. */
@@ -268,6 +315,133 @@ enum WOp {
     WOP_I64_EXTEND8_S = 0xc2,
     WOP_I64_EXTEND16_S = 0xc3,
     WOP_I64_EXTEND32_S = 0xc4,
+};
+
+/* The 0xfd-prefixed SIMD sub-opcodes this backend emits (the finalized
+ * "fixed-width SIMD" proposal, which every engine x64lang targets implements).
+ * The values are the proposal's opcode numbers, not a private numbering: the
+ * sub-opcode is part of the wire format. Only the operations the SSE/SSE2
+ * lowering actually needs are listed; an encoding that is not here is not
+ * emitted, so the table cannot claim coverage the lowering does not have. */
+enum WSimd {
+    WS_V128_LOAD = 0,
+    WS_V128_STORE = 11,
+    WS_V128_CONST = 12,
+    WS_I8X16_SHUFFLE = 13,
+    WS_I8X16_SWIZZLE = 14,
+    WS_I8X16_SPLAT = 15,
+    WS_I16X8_SPLAT = 16,
+    WS_I32X4_SPLAT = 17,
+    WS_I64X2_SPLAT = 18,
+    WS_F32X4_SPLAT = 19,
+    WS_F64X2_SPLAT = 20,
+    WS_I8X16_EXTRACT_LANE_S = 21,
+    WS_I8X16_EXTRACT_LANE_U = 22,
+    WS_I8X16_REPLACE_LANE = 23,
+    WS_I16X8_EXTRACT_LANE_S = 24,
+    WS_I16X8_EXTRACT_LANE_U = 25,
+    WS_I16X8_REPLACE_LANE = 26,
+    WS_I32X4_EXTRACT_LANE = 27,
+    WS_I32X4_REPLACE_LANE = 28,
+    WS_I64X2_EXTRACT_LANE = 29,
+    WS_I64X2_REPLACE_LANE = 30,
+    WS_F32X4_EXTRACT_LANE = 31,
+    WS_F32X4_REPLACE_LANE = 32,
+    WS_F64X2_EXTRACT_LANE = 33,
+    WS_F64X2_REPLACE_LANE = 34,
+    WS_I8X16_EQ = 35,
+    WS_I8X16_LT_S = 37,
+    WS_I8X16_GT_S = 39,
+    WS_I16X8_EQ = 45,
+    WS_I16X8_GT_S = 49,
+    WS_I32X4_EQ = 55,
+    WS_I32X4_GT_S = 59,
+    WS_F32X4_EQ = 65,
+    WS_F32X4_NE = 66,
+    WS_F32X4_LT = 67,
+    WS_F32X4_GT = 68,
+    WS_F32X4_LE = 69,
+    WS_F32X4_GE = 70,
+    WS_F64X2_EQ = 71,
+    WS_F64X2_NE = 72,
+    WS_F64X2_LT = 73,
+    WS_F64X2_GT = 74,
+    WS_F64X2_LE = 75,
+    WS_F64X2_GE = 76,
+    WS_V128_NOT = 77,
+    WS_V128_AND = 78,
+    WS_V128_ANDNOT = 79,
+    WS_V128_OR = 80,
+    WS_V128_XOR = 81,
+    WS_V128_BITSELECT = 82,
+    WS_V128_ANY_TRUE = 83,
+    WS_F32X4_DEMOTE_F64X2_ZERO = 94,
+    WS_F64X2_PROMOTE_LOW_F32X4 = 95,
+    WS_I8X16_ALL_TRUE = 99,
+    WS_I8X16_BITMASK = 100,
+    WS_I8X16_SHL = 107,
+    WS_I8X16_SHR_S = 108,
+    WS_I8X16_SHR_U = 109,
+    WS_I8X16_ADD = 110,
+    WS_I8X16_SUB = 113,
+    WS_I8X16_MIN_S = 118,
+    WS_I8X16_MIN_U = 119,
+    WS_I8X16_MAX_S = 120,
+    WS_I8X16_MAX_U = 121,
+    WS_I16X8_ALL_TRUE = 131,
+    WS_I16X8_BITMASK = 132,
+    WS_I16X8_SHL = 139,
+    WS_I16X8_SHR_S = 140,
+    WS_I16X8_SHR_U = 141,
+    WS_I16X8_ADD = 142,
+    WS_I16X8_SUB = 145,
+    WS_I16X8_MUL = 149,
+    WS_I16X8_MIN_S = 150,
+    WS_I16X8_MIN_U = 151,
+    WS_I16X8_MAX_S = 152,
+    WS_I16X8_MAX_U = 153,
+    WS_I32X4_ALL_TRUE = 163,
+    WS_I32X4_BITMASK = 164,
+    WS_I32X4_SHL = 171,
+    WS_I32X4_SHR_S = 172,
+    WS_I32X4_SHR_U = 173,
+    WS_I32X4_ADD = 174,
+    WS_I32X4_SUB = 177,
+    WS_I32X4_MUL = 181,
+    WS_I32X4_MIN_S = 182,
+    WS_I32X4_MIN_U = 183,
+    WS_I32X4_MAX_S = 184,
+    WS_I32X4_MAX_U = 185,
+    WS_I64X2_ALL_TRUE = 195,
+    WS_I64X2_BITMASK = 196,
+    WS_I64X2_SHL = 203,
+    WS_I64X2_SHR_S = 204,
+    WS_I64X2_SHR_U = 205,
+    WS_I64X2_ADD = 206,
+    WS_I64X2_SUB = 209,
+    WS_I64X2_MUL = 212,
+    WS_I64X2_EQ = 214,
+    WS_I64X2_LT_S = 216,
+    WS_I64X2_GT_S = 217,
+    WS_F32X4_SQRT = 227,
+    WS_F32X4_ADD = 228,
+    WS_F32X4_SUB = 229,
+    WS_F32X4_MUL = 230,
+    WS_F32X4_DIV = 231,
+    WS_F64X2_SQRT = 239,
+    WS_F64X2_ADD = 240,
+    WS_F64X2_SUB = 241,
+    WS_F64X2_MUL = 242,
+    WS_F64X2_DIV = 243,
+    /* The saturating truncations live under the 0xfc prefix (the
+     * "nontrapping float-to-int" proposal). The SSE conversions need them
+     * because hardware's out-of-range answer is the integer-indefinite
+     * pattern, which the lowering selects in *after* a non-trapping
+     * conversion; the trapping form would end the guest instead. */
+    WSFC_I32_TRUNC_SAT_F32_S = 0,
+    WSFC_I32_TRUNC_SAT_F64_S = 2,
+    WSFC_I64_TRUNC_SAT_F32_S = 4,
+    WSFC_I64_TRUNC_SAT_F64_S = 6,
 };
 
 /* Limits of the builder. A whole program has at most MODULE_MAX modules and
@@ -1029,6 +1203,86 @@ void!error w_op_load(WModule *m, u32 opcode, u32 align, u64 offset)
 void!error w_op_store(WModule *m, u32 opcode, u32 align, u64 offset)
 {
     return w_op_mem(m, opcode, align, offset);
+}
+
+/* ---- prefixed instructions (SIMD 0xfd, saturating-truncation 0xfc) -------
+ *
+ * The single-byte w_op cannot carry these: the prefix byte is followed by a
+ * uleb sub-opcode, and some forms carry an immediate or a memarg after it. The
+ * helpers below are the whole surface the lowering uses, so an encoding the
+ * backend cannot emit is not reachable from it. */
+
+static void!error vec_prefix(WModule *m, u8 prefix, u32 sub)
+{
+    if (!m->open)
+        return err(STATE, "instruction emitted outside a function body");
+    try vec_byte(&m->body, prefix);
+    return vec_u32(&m->body, sub);
+}
+
+/* A SIMD instruction with no immediate: 0xfd, uleb(sub). */
+void!error w_op_simd(WModule *m, u32 sub)
+{
+    return vec_prefix(m, 0xfd, sub);
+}
+
+/* A SIMD instruction with one immediate byte (extract/replace lane,
+ * i8x16.shuffle's 16 bytes go through w_op_simd_imm128 instead). */
+void!error w_op_simd_lane(WModule *m, u32 sub, u32 lane)
+{
+    try vec_prefix(m, 0xfd, sub);
+    return vec_byte(&m->body, (u8)lane);
+}
+
+/* A SIMD instruction with a 16-byte immediate: i8x16.shuffle's lane indices and
+ * v128.const's payload. */
+void!error w_op_simd_imm128(WModule *m, u32 sub, const u8 *bytes)
+{
+    try vec_prefix(m, 0xfd, sub);
+    return vec_bytes(&m->body, bytes, 16);
+}
+
+/* A SIMD load/store: 0xfd, uleb(sub), memarg. The v128 forms legally carry an
+ * alignment hint of log2(16) = 4; w_op_mem's 0..3 bound is for the scalar
+ * widths, so this path writes the memarg itself. */
+void!error w_op_simd_mem(WModule *m, u32 sub, u32 align, u64 offset)
+{
+    try vec_prefix(m, 0xfd, sub);
+    try vec_u32(&m->body, align);
+    return vec_u32(&m->body, (u32)offset);
+}
+
+/* A 0xfc-prefixed instruction (the saturating float-to-int conversions). */
+void!error w_op_fc(WModule *m, u32 sub)
+{
+    return vec_prefix(m, 0xfc, sub);
+}
+
+/* f32.const / f64.const by bit pattern: the immediate is the raw
+ * little-endian payload, so a NaN payload or a negative zero is emitted
+ * exactly as the builder intends it and never re-parsed. */
+void!error w_op_f32_bits(WModule *m, u32 bits)
+{
+    try w_op(m, WOP_F32_CONST);
+    u8 b[4] = {0};
+    u32 i = 0;
+    while (i < 4) {
+        b[i] = (u8)((bits >> (i * 8u)) & 0xffu);
+        i++;
+    }
+    return vec_bytes(&m->body, b, 4);
+}
+
+void!error w_op_f64_bits(WModule *m, u64 bits)
+{
+    try w_op(m, WOP_F64_CONST);
+    u8 b[8] = {0};
+    u32 i = 0;
+    while (i < 8) {
+        b[i] = (u8)((bits >> (i * 8u)) & 0xffull);
+        i++;
+    }
+    return vec_bytes(&m->body, b, 8);
 }
 
 /* ---- module assembly ---------------------------------------------------- */

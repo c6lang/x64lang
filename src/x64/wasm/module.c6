@@ -92,6 +92,9 @@ enum WConst {
      * packed flag word. It lives in the page below every fixture's first
      * PT_LOAD, so no guest image and no guest stack ever names it. */
     W_STATE_BASE = 0x100,
+    /* The XMM spill block: sixteen 16-byte vectors, in the same untouched page
+     * as the GPR block and clear of the initial-stack strings at 0x200. */
+    W_XMM_BASE = 0x800,
     /* The initial-stack strings ("prog", "alpha", "beta", "FOO=bar"), also in
      * the untouched low page. */
     W_ARGV_BASE = 0x200,
@@ -445,6 +448,8 @@ static void wm_view(Insn *in, WInsn *out)
     out->cc = in->cc;
     out->seg = in->seg;
     out->addr32 = in->addr32;
+    out->rep = in->rep;
+    out->sse_op = in->sse_op;
     out->raw = in->raw;
     wm_view_op(&in->dst, &out->dst);
     wm_view_op(&in->src, &out->src);
@@ -1514,11 +1519,15 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         try w_elem(m, 0, tbl, nemit);
     }
     try w_memory(m, mem.pages, 0, 0);
-    /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect, then
-     * (soft mode only) the one-entry window cache and the table address. */
+    /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect, the
+     * direction flag, the MXCSR word, then (soft mode only) the one-entry
+     * window cache and the table address. MXCSR starts at the architectural
+     * reset value: all exceptions masked, round to nearest. */
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
     try w_global_i64(m, (i64)0, 1);
+    try w_global_i64(m, (i64)0, 1);
+    try w_global_i64(m, (i64)0x1f80, 1);
     if (soft.on) {
         try w_global_i64(m, (i64)0, 1);
         try w_global_i64(m, (i64)0, 1);
@@ -1547,6 +1556,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.mem_limit = mem.bytes;
     l.stack_top = mem.soft ? mem.stack_top : wm_stack_top();
     l.state_base = (u64)W_STATE_BASE;
+    l.xmm_base = (u64)W_XMM_BASE;
     l.soft_mmu = soft.on;
     l.xlate_helper = (u32)W_FN_XLATE;
     l.win_table = (u64)mem.table_host;
@@ -1815,14 +1825,14 @@ test "整程序发射：子集外指令是按地址、字节和名字报的编�
         return err(6, "the refusal was not counted as one unsupported instruction");
 }
 
-test "覆盖表来自下发的分派表：mov 在覆盖内，sse 不在" {
+test "覆盖表来自下发的分派表：sse 在覆盖内，不是全部助记符" {
     if (wl_coverage() == 0)
         return err(1, "the dispatch table has no rows");
     if (!wl_covers((int)WM_MOV) || !wl_covers((int)WM_SYSCALL)
-            || !wl_covers((int)WM_JMP))
+            || !wl_covers((int)WM_JMP) || !wl_covers((int)WM_SSE))
         return err(2, "a lowered mnemonic is missing from the coverage table");
-    if (wl_covers((int)WM_SSE))
-        return err(3, "sse has no lowering but the coverage table claims it");
+    if (wl_coverage() >= (u32)WL_MNEM_COUNT)
+        return err(3, "the coverage table claims every mnemonic");
 }
 
 test "助记符名字表覆盖下发的每一个助记符" {

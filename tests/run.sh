@@ -198,9 +198,9 @@ build_fixture fsgs.c fsgs
 # built like every other fixture (no special flags): the prefix bytes are in
 # inline asm, so what gcc does around them does not matter.
 build_fixture segpfx.c segpfx
-# sseref: one reachable SSE instruction (xorps) the direct backend has no
-# lowering for. The default path must refuse it with address, opcode bytes and
-# mnemonic, so this fixture is the default-mode error path's own input
+# sseref: one reachable instruction (fld1) the direct backend has no lowering
+# for. The default path must refuse it with address, opcode bytes and mnemonic,
+# so this fixture is the default-mode error path's own input
 # (README.md, "Default backend: direct wasm32").
 build_fixture sseref.c sseref
 # callstack: the guest call/ret stack ABI in hand-written call sites. Built
@@ -5390,9 +5390,9 @@ else
 fi
 
 say "D2: an instruction the direct backend cannot lower is a hard error"
-# tests/fixtures/sseref.c is one reachable `xorps %xmm0,%xmm0` (0f 57 c0): the
-# decoder models it and the direct lowering has no row for it, so the default
-# path must fail with the documented one-line diagnostic and write no artifact.
+# tests/fixtures/sseref.c is one reachable `fld1` (d9 e8): the decoder models it
+# and the direct lowering has no row for it, so the default path must fail with
+# the documented one-line diagnostic and write no artifact.
 rm -f "$D2OUT/sseref.wasm"
 d2_unsup_rc=0
 lock ./"$BUILD/x64lang" "$FIXTURES/sseref" -o "$D2OUT/sseref.wasm" --stats \
@@ -5570,6 +5570,111 @@ else
     ok "softmmu: --soft-mmu is what gives the guest its own address space"
 fi
 
+say "D6: the string, xchg, movnti and SSE families run through the direct backend"
+# The direct backend's own coverage of these families is what these legs pin.
+# The reference is the native run of the same ELF: its stdout byte for byte and
+# its exit status, which the fixtures derive from a checksum of every record
+# they print, so a single wrong field moves both. The IR chain's leg for the
+# same fixture is tests/insns.sh's `differential` (same native reference, same
+# bytes), so direct == IR == native. The fixtures are built by tests/insns.sh,
+# which runs earlier in this suite.
+d6_case() {
+    local tag=$1
+    local elf=$2
+    local native_rc=0
+    local records=0
+    local lifted_rc=0
+    lock "$elf" >"$D2OUT/$tag.native.out" 2>"$D2OUT/$tag.native.err" \
+        || native_rc=$?
+    records=$(wc -l <"$D2OUT/$tag.native.out")
+    if ! lock ./"$BUILD/x64lang" "$elf" -o "$D2OUT/$tag.wasm" \
+            --backend=direct --soft-mmu --stats \
+            >"$D2OUT/$tag.emit.out" 2>"$D2OUT/$tag.emit.err"; then
+        cat "$D2OUT/$tag.emit.err"
+        bad "$tag: --backend=direct --soft-mmu failed"
+        return 1
+    fi
+    if grep -qE "$d2_stats_re" "$D2OUT/$tag.emit.err"; then
+        ok "$tag: $(grep -E '^x64lang: stats backend=' "$D2OUT/$tag.emit.err" | tail -1)"
+    else
+        cat "$D2OUT/$tag.emit.err"
+        bad "$tag: the direct stats line does not report unsupported_insns=0"
+    fi
+    if lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+            "$D2OUT/$tag.wasm"; then
+        ok "$tag: the emitted module passes WebAssembly.validate"
+    else
+        bad "$tag: WebAssembly.validate rejected the emitted module"
+    fi
+    lock "$NODE" tests/direct_host.mjs "$D2OUT/$tag.wasm" \
+        --expect-exit "$native_rc" --save-out "$D2OUT/$tag.direct.out" \
+        --save-err "$D2OUT/$tag.direct.err" >"$D2OUT/$tag.host.log" 2>&1 \
+        || lifted_rc=$?
+    if [ "$lifted_rc" -eq 0 ]; then
+        ok "$tag: the direct module exited $native_rc like the native run"
+    else
+        cat "$D2OUT/$tag.host.log"
+        bad "$tag: the direct module did not exit $native_rc"
+    fi
+    if [ "$records" -gt 0 ] && cmp -s "$D2OUT/$tag.native.out" "$D2OUT/$tag.direct.out"; then
+        ok "$tag: stdout is byte-for-byte the native run's ($records records)"
+    else
+        bad "$tag: stdout differs from the native run"
+        diff -u "$D2OUT/$tag.native.out" "$D2OUT/$tag.direct.out" | head -20
+    fi
+    if cmp -s "$D2OUT/$tag.native.err" "$D2OUT/$tag.direct.err"; then
+        ok "$tag: stderr is byte-for-byte the native run's"
+    else
+        bad "$tag: stderr differs from the native run"
+    fi
+    return 0
+}
+# strcov: cld/std and movs/stos/lods/scas/cmps at 1/2/4/8 bytes, with rep,
+# repne, an overlapping forward and backward copy and DF=1 then DF=0.
+d6_case strcov "$FIXTURES/strcov"
+# xchg: 86/87 /r, register and memory forms at four widths, with and without
+# the lock prefix, and the flags it must leave alone.
+d6_case xchg "$FIXTURES/xchg"
+# movnti: 0f c3 in all six encodings, with the bytes the store left behind and
+# the five flags it must not touch.
+d6_case movnti "$FIXTURES/movnti"
+# The SSE/SSE2 families: integer packed ops and shuffles, packed and scalar FP,
+# the packed conversions, the MXCSR rounding modes, and the sign masks.
+d6_case sse "$FIXTURES/sse"
+d6_case ssepack "$FIXTURES/ssepack"
+d6_case ssefp2 "$FIXTURES/ssefp2"
+d6_case ssecvt2 "$FIXTURES/ssecvt2"
+d6_case cvtround "$FIXTURES/cvtround"
+d6_case movmsk "$FIXTURES/movmsk"
+# xorpd: xorps/xorpd on every lane-selection pattern the fixture prints, and the
+# `not` forms its data setup runs through.
+d6_case xorpd "$FIXTURES/xorpd"
+
+say "D6: a misaligned packed SSE operand traps through the direct backend"
+# The native run dies with SIGSEGV (139); the lifted module must exit 132 with
+# reason 6 and name the guest address, exactly like the IR chain's trap leg.
+if lock ./"$BUILD/x64lang" "$FIXTURES/ssealign" -o "$D2OUT/ssealign.wasm" \
+        --backend=direct --soft-mmu >"$D2OUT/ssealign.emit.out" \
+        2>"$D2OUT/ssealign.emit.err"; then
+    ok "ssealign: the direct backend emitted the misaligned-access fixture"
+else
+    cat "$D2OUT/ssealign.emit.err"
+    bad "ssealign: the direct backend refused the misaligned-access fixture"
+fi
+if lock "$NODE" tests/direct_host.mjs "$D2OUT/ssealign.wasm" --expect-exit 132 \
+        --save-err "$D2OUT/ssealign.direct.err" >"$D2OUT/ssealign.host.log" 2>&1; then
+    ok "ssealign: the direct module exited 132 through @__x64_trap"
+else
+    cat "$D2OUT/ssealign.host.log"
+    bad "ssealign: the direct module did not exit 132"
+fi
+if grep -q 'reason 6 (misaligned SSE memory operand)' "$D2OUT/ssealign.direct.err"; then
+    ok "ssealign: the diagnostic names the misaligned-SSE reason"
+else
+    cat "$D2OUT/ssealign.direct.err" 2>/dev/null
+    bad "ssealign: no 'misaligned SSE memory operand' text in the trap report"
+fi
+
 say "D2: --lift-all lifts the planned functions the reachable walk left out"
 # The flag names what it does: the reachable walk no longer decides which
 # functions are emitted, so a diagnostic in dead code is reported too. On a
@@ -5623,7 +5728,7 @@ lock "$C6C" -I src -test src/x64/wasm/module.c6 >"$D2OUT/test-module.log" 2>&1
 d2_missing=""
 for d2_t in "整程序发射：合成的 syscall 函数成为一个完整模块" \
         "整程序发射：子集外指令是按地址、字节和名字报的编译错误" \
-        "覆盖表来自下发的分派表：mov 在覆盖内，sse 不在" \
+        "覆盖表来自下发的分派表：sse 在覆盖内，不是全部助记符" \
         "助记符名字表覆盖下发的每一个助记符" \
         "软 MMU 窗口表：guest 基址排序、紧凑宿主偏移、栈行定位" \
         "软 MMU 窗口表：重叠的窗口拒绝发射" \

@@ -452,6 +452,23 @@ differential callind "indirect call" tests/fixtures/callind.c
 # REX.R/REX.B register extensions.
 differential movmsk "sign mask" tests/fixtures/movmsk.c
 
+# --- 1c7. the string-family and direction-flag differential --------------
+# FC/FD (cld/std) and A4-AF: movs, stos, lods, scas and cmps at 1/2/4/8
+# bytes, single-shot and with rep/repe/repne, an overlapping copy in both
+# directions (the one case where DF is observable from the data), DF=1 then
+# DF=0 in one run, a rep that counts zero, the 0x67 address/counter form, and
+# every implicit-register side effect (RSI/RDI advanced, RCX decremented after
+# the element, the byte accumulator merge for lods, the [rsi]-[rdi] operand
+# order for cmps).
+differential strcov "string family and DF" tests/fixtures/strcov.c
+
+# --- 1c8. the xchg differential ------------------------------------------
+# 86/87 /r with and without the lock prefix, register-to-register and
+# memory-to-register at 8/16/32/64 bits. Both halves of every exchange are
+# recorded, xchg must leave all five arithmetic flags alone, and the narrow
+# register forms read operands whose upper halves are live.
+differential xchg "xchg" tests/fixtures/xchg.c
+
 # --- 1d. the pop r/m differential ----------------------------------------
 # 8F /0 in both destination forms and both slot widths. The memory form is the
 # interesting one: hardware computes its effective address from the *incremented*
