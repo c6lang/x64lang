@@ -457,6 +457,7 @@ static void wm_view(Insn *in, WInsn *out)
     out->addr32 = in->addr32;
     out->rep = in->rep;
     out->sse_op = in->sse_op;
+    out->x87_op = in->x87_op;
     out->raw = in->raw;
     wm_view_op(&in->dst, &out->dst);
     wm_view_op(&in->src, &out->src);
@@ -722,7 +723,7 @@ static void!error wm_body_syscall_helper(WModule *m, u32 fn, bool soft, u32 xlat
  * when the count is nonzero, so the formulas below may assume b >= 1. */
 static void!error wm_body_flags_helper(WModule *m, u32 fn)
 {
-    WLocal locs[1] = {0};
+    WLocal locs[3] = {0};
     locs[0].count = 7;
     locs[0].type = WT_I64;
     try w_begin_body(m, fn, locs, 1);
@@ -1382,7 +1383,7 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
         st->nfn_indirect++;
     if (wb.irreducible)
         st->nfn_irreducible++;
-    WLocal locs[1] = {0};
+    WLocal locs[3] = {0};
     u32 nl = 0;
     wl_local_groups(locs, &nl);
     u32 insns0 = l->insns;
@@ -1693,6 +1694,30 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     try w_export(m, "_start", WK_FUNC, wrapper);
     try w_name_func(m, wrapper, "_start");
+    /* The x87 model's helpers (src/x64/wasm/lower.c6's wl_x87_helpers). Their
+     * indices are wrapper+1..wrapper+XF_COUNT and are fixed here, before the
+     * first body is emitted, because a call site cannot be retracted once it is
+     * encoded. When the module turns out not to use x87 they still get a body --
+     * one `unreachable` each -- so the function and code sections agree; the
+     * cost is a handful of bytes and no guest code can reach them. */
+    {
+        u8 a1[1] = {WT_I64};
+        u8 a2[2] = {WT_I64, WT_I64};
+        u8 a3[3] = {WT_I64, WT_I64, WT_I64};
+        u8 a4[4] = {WT_I64, WT_I64, WT_I64, WT_I64};
+        u32 ty0 = try w_type(m, 0, 0, WT_I64);
+        u32 ty1 = try w_type(m, a1, 1, WT_I64);
+        u32 ty2 = try w_type(m, a2, 2, WT_I64);
+        u32 ty3 = try w_type(m, a3, 3, WT_I64);
+        u32 ty4 = try w_type(m, a4, 4, WT_I64);
+        u32 tys[16] = {ty1, ty1, ty1, ty0, ty1, flag_ty, ty4, ty3, ty3, ty3,
+                       ty1, ty1, ty2, ty2, ty2, ty3};
+        u32 k = 0;
+        while (k < (u32)XF_COUNT) {
+            try w_func(m, tys[k]);
+            k++;
+        }
+    }
     WLower l = {0};
     wl_init(&l);
     l.syscall_import = (u32)W_FN_SYSCALL;
@@ -1725,6 +1750,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.fns = tab;
     l.nfn = nt;
     l.void_ty = void_ty;
+    l.x87_fn = wrapper + 1;
     try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
                                (u32)W_FN_XLATE);
     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
@@ -1758,7 +1784,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         if (!decoded) {
             /* survey: the body still has to exist so that the remaining
              * function indices stay aligned with the code section */
-            WLocal locs[1] = {0};
+            WLocal locs[3] = {0};
             u32 nl = 0;
             wl_local_groups(locs, &nl);
             try w_begin_body(m, f->idx, locs, nl);
@@ -1799,7 +1825,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
                 return err(SHAPE, st->refuse_msg);
             /* The module is not a candidate artifact; keep the body slots
              * aligned so the survey can finish. */
-            WLocal locs[1] = {0};
+            WLocal locs[3] = {0};
             u32 nl = 0;
             wl_local_groups(locs, &nl);
             w_abort_body(m);
@@ -1814,6 +1840,28 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     try wm_body_wrapper(m, wrapper, stt[entry_slot].idx,
                         stt[entry_slot].addr + (u64)stt[entry_slot].size);
+    if (l.uses_x87) {
+        try wl_x87_helpers(m, &l);
+    } else {
+        u32 k = 0;
+        while (k < (u32)XF_COUNT) {
+            WLocal none[1] = {0};
+            try w_begin_body(m, l.x87_fn + k, none, 0);
+            try w_op_unreachable(m);
+            try w_end_body(m);
+            k++;
+        }
+    }
+    if (l.uses_x87) {
+        /* The x87 state's initial image: the architectural reset of the three
+         * words (control 0x037f, status 0, every register empty) and zeros in
+         * the eight payload slots. It lives in the backend's low-memory state
+         * area, right after the XMM spill file. */
+        u8 xb[(usize)XM_END - (usize)XM_SLOT] = {0};
+        wl_x87_image(xb);
+        u8[:] xbytes = {xb, (u64)XM_END - (u64)XM_SLOT};
+        try w_data(m, wl_x87_base(), xbytes);
+    }
     if (soft.on)
         try wm_window_table(m, &mem);
     if (img->e != 0)
@@ -1944,10 +1992,14 @@ test "整程序发射：合成的 syscall 函数成为一个完整模块" {
 }
 
 test "整程序发射：子集外指令是按地址、字节和名字报的编译错误" {
-    /* d8 c1 is x87 `fadd %st(1)`, which the decoder models and the direct
-     * backend does not lower. The refusal has to name all three, never skip
-     * them, and be the line wm_unsupported_line() hands the CLI. */
-    u8 code[2] = {0xd8, 0xc1};
+    /* d9 f0 is x87 `f2xm1`, which the decoder models and the direct backend
+     * does not lower: the transcendental group needs a wasm32 transcendental
+     * this model does not carry, so it stays a named refusal. (The arithmetic
+     * and memory forms this fixture used before -- d8 c1 fadd, d9 e8 fld1 --
+     * are lowered now, so the fixture moved to a form that is not.) The
+     * refusal has to name all three, never skip them, and be the line
+     * wm_unsupported_line() hands the CLI. */
+    u8 code[2] = {0xd9, 0xf0};
     u8[:] view = {code, 2};
     WDirectStats st = {0};
     char msg[192] = {0};
@@ -1956,7 +2008,7 @@ test "整程序发射：子集外指令是按地址、字节和名字报的编�
         return err(1, "an unlowered instruction was accepted");
     if (strstr(msg, "0x0000000000401000") == 0)
         return err(2, "the refusal does not carry the instruction's address");
-    if (strstr(msg, "[d8 c1]") == 0)
+    if (strstr(msg, "[d9 f0]") == 0)
         return err(3, "the refusal does not carry the opcode bytes");
     if (strstr(msg, "x87 unsupported") == 0)
         return err(4, "the refusal is not the direct backend's diagnostic");
@@ -1965,7 +2017,7 @@ test "整程序发射：子集外指令是按地址、字节和名字报的编�
      * mnemonic is longer (the CLI prefixes the input path too) would be cut. */
     const char *line = wm_unsupported_line();
     if (strcmp(line,
-               "0x0000000000401000 [d8 c1] x87 unsupported by the direct backend")
+               "0x0000000000401000 [d9 f0] x87 unsupported by the direct backend")
             != 0)
         return err(5, "the CLI line is not the lowering's diagnostic");
     if (st.unsupported != 1)

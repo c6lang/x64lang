@@ -410,6 +410,11 @@ build_fixture x87gap.c x87gap_call_fp -DX87GAP_CALL_FP=1
 build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
 build_fixture x87lock.c x87lock
 build_fixture x87arith.c x87arith
+# addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
+# its store, a disp8, a 16-bit immediate store) and the string family with
+# ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
+# ignored prefix addresses memory outside the image.
+build_fixture addr67.c addr67
 # x87int: the integer side of the same model (fild/fist/fistp/fisttp at m32int
 # and m64int, all four control-word rounding modes, and the stack effect of
 # each form). The real FPU is the oracle, so the records are also pinned as
@@ -5638,6 +5643,21 @@ d6_case xchg "$FIXTURES/xchg"
 # movnti: 0f c3 in all six encodings, with the bytes the store left behind and
 # the five flags it must not touch.
 d6_case movnti "$FIXTURES/movnti"
+# addr67: the 0x67 address-size prefix, `mov (%eax),%rax` and friends plus the
+# string family on ESI/EDI/ECX. The poison above bit 31 of every base register
+# is what makes the truncation observable rather than merely arithmetic.
+d6_case addr67 "$FIXTURES/addr67"
+# wide16: the 0x66 operand-size family, and the one encoding in it that also
+# carries 0x67 (67 66 c7 00: 32-bit addressing with a 16-bit immediate store).
+d6_case wide16 "$FIXTURES/wide16"
+# The x87 model on the direct path: the arithmetic/conversion fixture (flds/
+# fstps/fldl/fstpl/fmuls/fiaddl and the 80-bit rounding they share), the integer
+# fixture (fild/fist/ftstp m32/m64, fldcw/fnstcw), and the constants and
+# conditional moves. x87.c itself stays IR-only: its fxsave/fxrstor 512-byte
+# image is a named refusal here (see COVERAGE4.md), not a silent gap.
+d6_case x87arith "$FIXTURES/x87arith"
+d6_case x87int "$FIXTURES/x87int"
+d6_case x87const "$FIXTURES/x87const"
 # The SSE/SSE2 families: integer packed ops and shuffles, packed and scalar FP,
 # the packed conversions, the MXCSR rounding modes, and the sign masks.
 d6_case sse "$FIXTURES/sse"
@@ -5651,12 +5671,12 @@ d6_case movmsk "$FIXTURES/movmsk"
 d6_case xorpd "$FIXTURES/xorpd"
 
 say "D6: the multiply/divide, bit, scan, shift, cmpxchg and flag families"
-# The M1 differential fixtures `insns` and `wide16` are *not* legible to the
-# direct backend: both spell 32-bit address-size (`0x67`) forms, which the direct
-# lowering refuses by name ("32-bit address-size override is not in the direct
-# subset"). Their IR legs (tests/insns.sh) still cover the families, and the
-# direct backend's own record of the same families is the i128/cdqo/bitops/
-# bitscan/dblshift/alu_rev/cmpxchg set below, so no d6_case is omitted silently.
+# `wide16` used to belong to this note: it spells a 0x67 form, which the direct
+# lowering refused by name until the address-size work landed, and it is now a
+# d6_case above. `insns` is still not legible as a whole -- it spells a few forms
+# the direct subset does not carry -- so its families stay covered by the IR leg
+# in tests/insns.sh and by the i128/cdqo/bitops/bitscan/dblshift/alu_rev/cmpxchg
+# set below, and the refusal it hits is reported, never skipped.
 # i128: the 64x64 -> 128 products and the wide divides, which the direct backend
 # computes from 32-bit halves instead of a 128-bit type.
 d6_case i128 "$FIXTURES/i128"

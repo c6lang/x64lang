@@ -105,6 +105,47 @@ enum WReg {
 };
 
 /* The decoder's Mnem values this file names or lowers (x64.decode.Mnem). */
+/* The decoder's `x64.decode.X87Op`, mirrored: a WInsn carries the value in its
+ * `x87_op` byte, and this module imports only x64.wasm.encode, so the decoder's
+ * enum is not in scope here (it is in the whole-program build, not in this
+ * file's own `c6c -test` run). module.c6's wm_view is the one place the two meet
+ * -- it copies Insn.x87_op into WInsn.x87_op unchanged -- so the numbering must
+ * match x64/decode.c6's enum X87Op exactly. */
+enum WX87Op {
+    WX87_FLD_ST = 0,
+    WX87_FXCH = 1,
+    WX87_FABS = 2,
+    WX87_FXAM = 3,
+    WX87_FLDENV = 4,
+    WX87_FLDCW = 5,
+    WX87_FNSTENV = 6,
+    WX87_FNSTCW = 7,
+    WX87_FLD_M80 = 8,
+    WX87_FSTP_M80 = 9,
+    WX87_FUCOMI = 10,
+    WX87_FSTP_ST = 11,
+    WX87_FNSTSW_AX = 12,
+    WX87_FUCOMIP = 13,
+    WX87_FXSAVE = 14,
+    WX87_FXRSTOR = 15,
+    WX87_FCHS = 16,
+    WX87_FIARITH_M32 = 17,
+    WX87_FLDZ = 18,
+    WX87_M64_MEM = 19,
+    WX87_ARITH_REG = 20,
+    WX87_INT_MEM = 21,
+    WX87_FPARITH_MEM = 22,
+    WX87_FCOMI = 23,
+    WX87_FCOMIP = 24,
+    WX87_FLDCONST = 25,
+    WX87_TRANS_REG = 26,
+    WX87_FNCLEX = 27,
+    WX87_FNINIT = 28,
+    WX87_M32_MEM = 29,
+    WX87_FCMOV_IF = 30,
+    WX87_FCMOV_IFNOT = 31,
+};
+
 enum WMnem {
     WM_BAD = 0,
     WM_MOV = 1,
@@ -202,15 +243,17 @@ enum WMnem {
     WM_SHLD = 97,
     WM_SHRD = 98,
     /* The x87 family (x64.decode.M_X87, one mnemonic for 0xd8..0xdf with the
-     * encoding in Insn.x87_op). No x87 form is in the direct subset: the direct
-     * module is self-contained and carries no x87 register stack, no 80-bit
-     * extended-precision arithmetic and no rounding model, and truncating the
-     * 80-bit encoding to f64 -- or approximating the arithmetic with SSE --
-     * would be a semantic lie. Every form is therefore decoded, named and
-     * *refused* with the hard error this backend's contract requires
-     * (tests/fixtures/sseref.c pins it), which is why the row table below has
-     * no WM_X87 row: an instruction without a row is wl_unsupported(ins). */
+     * encoding in Insn.x87_op and the operation in Insn.aux). The direct
+     * backend models the stack exactly in 80-bit integers: the state words,
+     * the eight payload slots and every arithmetic form live in
+     * src/x64/wasm/x87.c6. The row below dispatches each form there; that file
+     * still refuses the few forms it does not compute (the transcendental
+     * group, fxsave/fxrstor) with the same named hard error as before. */
     WM_X87 = 91,
+    /* 9b: the wait prefix decodes as its own instruction (x64.decode.M_FWAIT).
+     * The model never raises an unmasked x87 exception, so there is nothing to
+     * wait for: this is the no-op the IR chain's emit_insn also makes it. */
+    WM_FWAIT = 92,
 };
 
 struct WOperand {
@@ -235,6 +278,7 @@ struct WInsn {
     u8 addr32;      /* 0x67 address-size prefix present */
     u8 rep;         /* string forms: 0 none, 1 = F3, 2 = F2 */
     u8 sse_op;      /* WM_SSE: one of enum WSse (the decoder's SseOp) */
+    u8 x87_op;      /* WM_X87: one of the decoder's enum X87Op */
     struct WOperand dst;
     struct WOperand src;
     struct WOperand aux;
@@ -274,7 +318,22 @@ enum WLayout {
      * half of the register and 127:64 the high half, which is the layout the
      * whole SSE lowering reads through i64x2.extract/replace_lane. */
     WL_XMM_BASE = 32,
-    WL_NLOCALS = 48,
+    /* Eight i64 scratch slots the x87 model owns (src/x64/wasm/x87.c6). They
+     * are appended *after* the vector file on purpose: a function's local
+     * indices are its declaration order, so the two runs above keep every
+     * number they had and the new run simply starts at 48. The x87 lowering is
+     * never interleaved with the address pair (WL_TMP/WL_TMP2) or the SSE
+     * scratches because an x87 instruction's memory operand is resolved into
+     * these slots before any stack access. */
+    WL_X0 = 48,
+    WL_X1 = 49,
+    WL_X2 = 50,
+    WL_X3 = 51,
+    WL_X4 = 52,
+    WL_X5 = 53,
+    WL_X6 = 54,
+    WL_X7 = 55,
+    WL_NLOCALS = 56,
 };
 
 /* The lazy flag state word: bits 0..7 are the kind, bits 8..15 the operand
@@ -364,6 +423,17 @@ struct WLower {
     u32 nfn;
     u32 void_ty;          /* the wasm type index every lifted function has:
                            * () -> (), which is also call_indirect's type */
+    /* x87 (src/x64/wasm/x87.c6). The model's whole state -- the control, status
+     * and tag words and the eight payload slots -- lives in the low page of
+     * linear memory at a fixed address, because TOP and the tags are shared by
+     * every lifted function; `x87_base` is that address and `x87_fn` is the
+     * index of the first helper, so helper k is `x87_fn + k`. `uses_x87` is set
+     * by the first x87 instruction the lowering accepts: module.c6 emits the
+     * helpers and the state image only when it is set, so a program with no
+     * x87 code pays nothing for the model. */
+    bool uses_x87;
+    u64 x87_base;
+    u32 x87_fn;
     /* Counters the stats line reports. */
     u32 insns;
     u32 syscalls;
@@ -387,6 +457,9 @@ void wl_init(WLower *l)
     l->win_count = 0;
     l->fns = 0;
     l->nfn = 0;
+    l->uses_x87 = 0;
+    l->x87_base = 0;
+    l->x87_fn = 0;
     l->insns = 0;
     l->syscalls = 0;
     l->traps = 0;
@@ -506,14 +579,18 @@ void wl_local_groups(WLocal *out, u32 *n)
     /* Local indices are the enum WLayout values, so the runs below have to
      * stay in the same order: 30 i64 (the GPRs, rip, the scratch slots, the
      * lazy flag state and two SSE scratches), then two v128 scratch slots and
-     * the sixteen v128 XMM registers. A function's local declaration is one RLE vector, so the
-     * shape is a module constant even for a function that never touches the
-     * vector file. */
+     * the sixteen v128 XMM registers, then the eight i64 x87 scratches. A
+     * function's local declaration is one RLE vector, so the shape is a module
+     * constant even for a function that never touches the vector or the x87
+     * file. The third run is what keeps WL_XMM_BASE = 32: slots appended
+     * after the vector file cannot renumber the ones declared before it. */
     out[0].count = (u32)WL_V128TMP;      /* i64 locals: 0 .. 29 */
     out[0].type = WT_I64;
     out[1].count = 18;                   /* WL_V128TMP, WL_V128TMP2, XMM */
     out[1].type = WT_V128;
-    *n = 2;
+    out[2].count = (u32)(WL_NLOCALS - WL_X0);   /* x87 scratches: 48 .. 55 */
+    out[2].type = WT_I64;
+    *n = 3;
 }
 
 static u32 wl_local(u8 reg)
@@ -782,13 +859,17 @@ void wl_win_image(u8 *out, u32 n, const WWinRow *rows)
  * A segment override adds WG_FS_BASE/WG_GS_BASE after the whole sum, which is
  * what the hardware does (the base is added to the offset, not scaled).
  * `lea` never calls this with a segment base: hardware ignores the override on
- * LEA, and wl_lea passes seg = 0. A 0x67 address-size prefix wraps the address
- * at 32 bits, which v2 does not model: refusal, never a silently dropped
- * prefix. */
+ * LEA, and wl_lea passes seg = 0.
+ *
+ * A 0x67 address-size prefix computes a 32-bit effective address mod 2^32 and
+ * zero-extends it, so `0x0ffffff8(%eax)` with eax = 8 addresses 0 and not
+ * 0x100000000. The sum is taken over the full 64-bit registers and truncated at
+ * the end: mod 2^32 a sum depends only on the low 32 bits of each term, so this
+ * is the 32-bit sum the hardware forms, and the EIP-relative form (mod=0,
+ * rm=5 under 0x67) goes through the same mask. The segment base is added after
+ * the mask, as a 64-bit value, which is where the hardware adds it. */
 static void!error wl_addr(WModule *m, WInsn *ins, WOperand *op, u8 seg)
 {
-    if (ins->addr32)
-        return err(SHAPE, "32-bit address-size override is not in the direct subset");
     bool have = 0;
     if (op->rip) {
         u64 target = ins->addr + (u64)ins->len + (u64)op->disp;
@@ -815,6 +896,10 @@ static void!error wl_addr(WModule *m, WInsn *ins, WOperand *op, u8 seg)
                 try w_op(m, WOP_I64_ADD);
             have = 1;
         }
+    }
+    if (ins->addr32) {
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op(m, WOP_I64_EXTEND_I32_U);
     }
     if (seg != 0) {
         try w_op_global_get(m, seg == 1 ? (u32)WG_FS_BASE : (u32)WG_GS_BASE);
@@ -1017,7 +1102,7 @@ void!error wl_emit_xlate(WModule *m, WLower *l)
     if (l->win_count == 0 || l->win_count > (u32)WX_MAX_ROWS)
         return err(SHAPE, "the soft-MMU window table has no usable geometry");
     /* Locals 2..6: best, i, base, size, off. Params 0/1 are addr/width. */
-    WLocal locs[1] = {0};
+    WLocal locs[3] = {0};
     locs[0].count = 5;
     locs[0].type = WT_I64;
     try w_begin_body(m, l->xlate_helper, locs, 1);
@@ -5378,6 +5463,2612 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
     }
 }
 
+/* src/x64/wasm/x87/model.c6 -- part of x64.wasm.lower: the x87 stack.
+ *
+ * This file is `#include`d by src/x64/wasm/lower.c6, the same way
+ * src/x64/decode.c6 pulls in its sub-instruction files, because an x87
+ * instruction is an ordinary instruction of the direct backend: it is one row
+ * of WD_ROWS[], it is counted by wl_insn, and it reaches this file through
+ * wl_x87(). Everything here is `static`.
+ *
+ * ---------------------------------------------------------------------------
+ * Why the stack lives in linear memory
+ *
+ * The direct backend maps the guest register file onto wasm locals: a function
+ * declares exactly WL_NLOCALS i64 locals plus the v128 file, and `call` spills
+ * the sixteen GPRs into a fixed block of linear memory so a callee sees them.
+ * The x87 stack cannot work that way. It has three shared state words (control,
+ * status, tag) and eight 80-bit payloads, and all of them have to survive a call
+ * and a return -- a long double returned in ST(0) from one lifted function must
+ * be visible to the next one, and TOP moves on every push -- so the state lives
+ * where the GPR spill block already is: the low page of linear memory, at a
+ * fixed address (`wl_x87_base()`), initialised by a data segment the module
+ * emits only when some function actually uses x87.
+ *
+ * Each of the eight registers is a 16-byte slot (XM_SLOT + 16p) laid out
+ * *physically*: slot p holds whichever register TOP currently maps to ST(p). The
+ * mantissa is the 8-byte word at +0 and the sign/exponent word the 8-byte word
+ * at +8, zero-extended from the architectural 16 bits -- exactly the shape
+ * x87_join produces in src/x64/lower/x87.c6. Keeping the payload in that raw
+ * form, and never in a float, is what makes the arithmetic exact: the mantissa
+ * is the 64-bit significand *including* the integer bit and the exponent is the
+ * 15-bit biased field, so the value of a slot is
+ *
+ *     (-1)^sign * mantissa * 2^(exponent - 16446)     (exponent != 0)
+ *     (-1)^sign * mantissa * 2^(1        - 16446)     (exponent == 0)
+ *
+ * A denormal is a slot whose integer bit is clear; a zero is a slot whose
+ * mantissa is zero; an infinity is exponent 0x7fff with mantissa
+ * 0x8000000000000000; a NaN is exponent 0x7fff with any other mantissa. There is
+ * no value the model cannot hold, which is exactly why the fixtures can compare
+ * long doubles SSE could not carry.
+ *
+ * The tag word is the architectural 16-bit one: two bits per *physical* slot
+ * holding 0 valid, 1 zero, 2 special, 3 empty, with the tag of ST(i) in bits
+ * 2*((TOP+i) mod 8) .. +1. The status word keeps the exception flags, TOP (bits
+ * 11..13) and the four condition bits C0..C3.
+ *
+ * ---------------------------------------------------------------------------
+ * The three state words
+ *
+ * cw is stored masked to 0x1f3f, exactly like the IR model (x64.lower.x87's
+ * x87_fldcw): bit 6 is forced to 1 on every load and the reserved bits read back
+ * zero, so `fldcw; fnstcw` round-trips the way the architecture specifies
+ * (tests/fixtures/x87ctl.c pins it).
+ *
+ * sw keeps the exception flags (sticky: they accumulate until fnclex, which is
+ * what the hardware does and what the IR model's x87_sw_or does for the
+ * comparison flags), C1 (not sticky: it describes the last rounding) and the
+ * condition codes. The model never traps and never delivers an unmasked
+ * exception: like the IR chain the flags are observable (fnstsw, fstsw, and the
+ * EFLAGS a fcomi/fucomi writes) but an unmasked exception is not raised, because
+ * under --lift-all there is no place to raise it. That is the documented boundary
+ * of the model, and COVERAGE4.md records it as one of the assumptions.
+ *
+ * ---------------------------------------------------------------------------
+ * The arithmetical core
+ *
+ * Below the instruction level there is one rounding routine (XF_ROUND) and three
+ * arithmetic helpers that produce a normalised 128-bit significand and hand it
+ * over. A 128-bit significand is a (hi, lo) pair of i64 locals: hi is the 64-bit
+ * significand and lo holds the guard, round and sticky bits, which is precisely
+ * the (p2 >> 64, p2 & 0xffff..) split the IR chain computes on its i128 slots
+ * (x64.lower.x87arith.xa_pack). Rounding is one implementation for all three
+ * control-word modes: round-to-nearest-even by default, the two directed modes
+ * through RC. Overflow and underflow of the 15-bit exponent range are handled
+ * there too -- the IR chain *refuses* them because its i128 model cannot express
+ * a denormal result, so the direct model produces the architecturally correct
+ * denormal instead. That is a superset of the IR's behaviour and never a
+ * divergence on a range the IR accepts.
+ *
+ * wasm32 has no i128, so the two places the IR uses one are decomposed here: the
+ * 128-bit product of two 64-bit significands (four 32x32 limbs) and the 128-bit
+ * dividend of a division (a 64-step restoring division on 64-bit limbs). Both
+ * are exact, so no fixture can tell the two backends apart.
+ *
+ * ---------------------------------------------------------------------------
+ * What is refused, and why
+ *
+ * Two forms are refused by name, with the same diagnostic every other refusal
+ * uses (address, raw bytes, mnemonic, " unsupported by the direct backend"):
+ *
+ *   - the transcendental group (f2xm1, fyl2x, fptan, fpatan, fxtract, fprem1,
+ *     fdecstp, fincstp, fprem, fyl2xp1, fsqrt, fsincos, frndint, fscale, fsin,
+ *     fcos -- the D9 F0..FF block). Each is either a multi-step approximation
+ *     (sin/cos/atan/2^x) or changes the stack pointer in a way nothing else in
+ *     the model needs. Nothing in the covered corpus executes one, and an
+ *     approximation invented here would be a semantic lie the differential
+ *     fixtures could not see.
+ *   - fxsave/fxrstor: the 512-byte image holds the whole x87 stack *and* the
+ *     sixteen XMM registers, which live in v128 locals of the calling function
+ *     and are not addressable from a helper function. Half an image would be
+ *     worse than a named refusal.
+ *
+ * Those are the only refusals left. Every other form the decoder produces for
+ * 0xd8..0xdf is lowered here.
+ */
+
+/* ------------------------------------------------------------------ state */
+
+/* Linear-memory addresses of the model. They sit in the same untouched low page
+ * as the GPR spill block (W_STATE_BASE = 0x100) and the XMM block
+ * (W_XMM_BASE = 0x800), above both and below W_LOW_LIMIT = 0x1000, so no guest
+ * PT_LOAD segment can overlap them (module.c6 refuses one that would). */
+enum X87Mem {
+    XM_SLOT = 0x900,     /* eight 16-byte payload slots, ST(p) at +16p */
+    XM_CW = 0x980,       /* control word */
+    XM_SW = 0x988,       /* status word */
+    XM_TW = 0x990,       /* tag word */
+    XM_TA = 0x9a0,       /* scratch slots: a converted operand, a constant */
+    XM_TB = 0x9b0,
+    XM_TC = 0x9c0,
+    XM_END = 0xa00,
+};
+
+/* The class of a payload. The values are private to this file; nothing
+ * serialises them. They are the same seven cases x64.lower.x87arith models. */
+enum X87ClassCode {
+    XC_UNDEF = 0,        /* exponent set, integer bit clear: the "unnormal" forms */
+    XC_NAN = 1,
+    XC_NORMAL = 2,
+    XC_INF = 3,
+    XC_ZERO = 4,
+    XC_EMPTY = 5,        /* never produced by XF_CLASS: it reads payloads */
+    XC_DENORM = 6,
+};
+
+/* Tag codes, two bits per physical slot. */
+enum X87TagCode {
+    XT_VALID = 0,
+    XT_ZERO = 1,
+    XT_SPECIAL = 2,
+    XT_EMPTY = 3,
+};
+
+/* Status-word bits. XS_EXC accumulates (sticky), XS_C1 describes the last
+ * rounding and XS_CC is replaced wholesale by a comparison. */
+enum X87Sw {
+    XS_IE = 1,
+    XS_DE = 2,
+    XS_ZE = 4,
+    XS_OE = 8,
+    XS_UE = 16,
+    XS_PE = 32,
+    XS_SF = 64,
+    XS_ES = 128,
+    XS_C0 = 0x100,
+    XS_C1 = 0x200,
+    XS_C2 = 0x400,
+    XS_C3 = 0x4000,
+    XS_CC = 0x4700,      /* C0, C1, C2, C3 */
+    XS_EXC = 0x3f,       /* IE, DE, ZE, OE, UE, PE */
+};
+
+/* The helper functions the per-instruction lowering calls. Their bodies are far
+ * too big to inline (the division alone is a 64-step loop) and every one of them
+ * is shared by several instructions, so each is one wasm function placed after
+ * the lifted functions. wl_x87_helpers() declares and emits them, and
+ * `l->x87_fn + k` is helper k's function index. Every parameter and result is
+ * i64 on purpose: the model's only scalar type is the raw field word. */
+enum X87Helper {
+    XF_CLASS = 0,   /* (slot)                -> class code */
+    XF_PHYS,        /* (i)                   -> slot address of ST(i) */
+    XF_PUSH,        /* (src)                 -> 0: push the payload at src */
+    XF_POP,         /* ()                    -> 0: pop, tag the old ST(0) empty */
+    XF_SWFIN,       /* (bits)                -> 0: fold bits into sw */
+    XF_ROUND,       /* (slot,sign,exp,hi,lo) -> the exception bits of the store */
+    XF_ADDSUB,      /* (dst,a,b,negb)        -> 0 */
+    XF_MUL,         /* (dst,a,b)             -> 0 */
+    XF_DIV,         /* (dst,a,b)             -> 0 */
+    XF_CMP,         /* (a,b,qnan_ie,aempty,bempty) -> 0 eq / 1 lt / 2 gt / 3 unordered */
+    XF_ST32,        /* (slot)                -> the m32fp encoding of the value */
+    XF_ST64,        /* (slot)                -> the m64fp encoding */
+    XF_LD32,        /* (dst, bits)           -> 0 */
+    XF_LD64,        /* (dst, bits)           -> 0 */
+    XF_LDINT,       /* (dst, int64)          -> 0 */
+    XF_STINT,       /* (slot, width, trunc)  -> the integer */
+    XF_COUNT,
+};
+
+/* The address of the model's state: module.c6 puts the data segment there. */
+u64 wl_x87_base(void)
+{
+    return (u64)XM_SLOT;
+}
+
+/* How many helper functions the module has to reserve. */
+u32 wl_x87_fn_count(void)
+{
+    return (u32)XF_COUNT;
+}
+
+/* The initial image of the state block, [XM_SLOT, XM_END). The reset state is
+ * cw = 0x037f (all exceptions masked, round to nearest, extended precision),
+ * sw = 0 (TOP 0, no flags) and tw = 0xffff (every register empty). The payload
+ * slots are zero rather than an SNaN on purpose: an empty slot's contents are
+ * architecturally undefined, and zero keeps a stray read from raising an
+ * invalid-operation flag. */
+u32 wl_x87_image(u8 *out)
+{
+    u32 n = (u32)(XM_END - XM_SLOT);
+    u32 i = 0;
+    while (i < n) {
+        out[i] = 0;
+        i = i + 1;
+    }
+    out[XM_CW - XM_SLOT + 0] = 0x7f;
+    out[XM_CW - XM_SLOT + 1] = 0x03;
+    out[XM_TW - XM_SLOT + 0] = 0xff;
+    out[XM_TW - XM_SLOT + 1] = 0xff;
+    return n;
+}
+
+/* ------------------------------------------------------- emission utilities */
+
+static void!error xw_i(WModule *m, u32 v) { return w_op_local_get(m, v); }
+static void!error xw_s(WModule *m, u32 v) { return w_op_local_set(m, v); }
+static void!error xw_k(WModule *m, i64 v) { return w_op_i64_const(m, v); }
+static void!error xw_o(WModule *m, u32 op) { return w_op(m, op); }
+
+/* t = u */
+static void!error xw_mov(WModule *m, u32 t, u32 u)
+{
+    try xw_i(m, u);
+    return xw_s(m, t);
+}
+
+/* t = 0 */
+static void!error xw_zero(WModule *m, u32 t)
+{
+    try xw_k(m, 0);
+    return xw_s(m, t);
+}
+
+/* t = !a for a 0/1 predicate */
+static void!error xw_not1(WModule *m, u32 t, u32 a)
+{
+    try xw_k(m, 1);
+    try xw_i(m, a);
+    try xw_o(m, WOP_I64_XOR);
+    return xw_s(m, t);
+}
+
+/* t = a OP b */
+static void!error xw_bin(WModule *m, u32 op, u32 t, u32 a, u32 b)
+{
+    try xw_i(m, a);
+    try xw_i(m, b);
+    try xw_o(m, op);
+    return xw_s(m, t);
+}
+
+/* t = a OP k */
+static void!error xw_bink(WModule *m, u32 op, u32 t, u32 a, i64 k)
+{
+    try xw_i(m, a);
+    try xw_k(m, k);
+    try xw_o(m, op);
+    return xw_s(m, t);
+}
+
+/* t = a + k (the common case, named for readability) */
+static void!error xw_addk(WModule *m, u32 t, u32 a, i64 k)
+{
+    return xw_bink(m, WOP_I64_ADD, t, a, k);
+}
+
+/* t = (a OP k) ? 1 : 0. A wasm comparison yields i32; widening it keeps every
+ * predicate in the model an i64 local, so predicates can be selected, or-ed and
+ * negated without a branch. */
+static void!error xw_cmpk(WModule *m, u32 op, u32 t, u32 a, i64 k)
+{
+    try xw_i(m, a);
+    try xw_k(m, k);
+    try xw_o(m, op);
+    try xw_o(m, WOP_I64_EXTEND_I32_U);
+    return xw_s(m, t);
+}
+
+/* t = (a OP b) ? 1 : 0 */
+static void!error xw_cmp(WModule *m, u32 op, u32 t, u32 a, u32 b)
+{
+    try xw_i(m, a);
+    try xw_i(m, b);
+    try xw_o(m, op);
+    try xw_o(m, WOP_I64_EXTEND_I32_U);
+    return xw_s(m, t);
+}
+
+/* Push the i32 condition "local t != 0". */
+static void!error xw_c(WModule *m, u32 t)
+{
+    try xw_i(m, t);
+    try xw_k(m, 0);
+    return xw_o(m, WOP_I64_NE);
+}
+
+/* Push the i32 condition "local t == k". */
+static void!error xw_ck(WModule *m, u32 t, i64 k)
+{
+    try xw_i(m, t);
+    try xw_k(m, k);
+    return xw_o(m, WOP_I64_EQ);
+}
+
+/* t = c ? a : b */
+static void!error xw_sel(WModule *m, u32 t, u32 c, u32 a, u32 b)
+{
+    try xw_i(m, a);
+    try xw_i(m, b);
+    try xw_c(m, c);
+    try xw_o(m, WOP_SELECT);
+    return xw_s(m, t);
+}
+
+/* t = c ? k : b */
+static void!error xw_selk(WModule *m, u32 t, u32 c, i64 k, u32 b)
+{
+    try xw_k(m, k);
+    try xw_i(m, b);
+    try xw_c(m, c);
+    try xw_o(m, WOP_SELECT);
+    return xw_s(m, t);
+}
+
+/* t = c ? a : k */
+static void!error xw_selk2(WModule *m, u32 t, u32 c, u32 a, i64 k)
+{
+    try xw_i(m, a);
+    try xw_k(m, k);
+    try xw_c(m, c);
+    try xw_o(m, WOP_SELECT);
+    return xw_s(m, t);
+}
+
+/* t = c ? ka : kb */
+static void!error xw_selkk(WModule *m, u32 t, u32 c, i64 ka, i64 kb)
+{
+    try xw_k(m, ka);
+    try xw_k(m, kb);
+    try xw_c(m, c);
+    try xw_o(m, WOP_SELECT);
+    return xw_s(m, t);
+}
+
+/* if (local t != 0) { ... } */
+static void!error xw_ifc(WModule *m, u32 t)
+{
+    try xw_c(m, t);
+    return w_op_if(m, (u8)WT_VOID);
+}
+
+/* if (local t == k) { ... } */
+static void!error xw_ifk(WModule *m, u32 t, i64 k)
+{
+    try xw_ck(m, t, k);
+    return w_op_if(m, (u8)WT_VOID);
+}
+
+/* if (local t OP k) { ... } with an i64 comparison opcode. */
+static void!error xw_ifcmpk(WModule *m, u32 op, u32 t, i64 k)
+{
+    try xw_i(m, t);
+    try xw_k(m, k);
+    try xw_o(m, op);
+    return w_op_if(m, (u8)WT_VOID);
+}
+
+static void!error xw_else(WModule *m) { return w_op_else(m); }
+static void!error xw_end(WModule *m) { return w_op_end(m); }
+static void!error xw_ret(WModule *m) { return w_op_return(m); }
+
+/* t = i64[addr] for a constant address. */
+static void!error xw_ldc(WModule *m, u64 addr, u32 t)
+{
+    try w_op_i32_const(m, (i32)addr);
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    return xw_s(m, t);
+}
+
+/* i64[addr] = t for a constant address. */
+static void!error xw_stc(WModule *m, u64 addr, u32 t)
+{
+    try w_op_i32_const(m, (i32)addr);
+    try xw_i(m, t);
+    return w_op_store(m, WOP_I64_STORE, 3, 0);
+}
+
+/* t = i64[al + off], `al` holding an address in an i64 local. */
+static void!error xw_ld(WModule *m, u32 al, u64 off, u32 t)
+{
+    try xw_i(m, al);
+    try xw_o(m, WOP_I32_WRAP_I64);
+    try w_op_load(m, WOP_I64_LOAD, 3, off);
+    return xw_s(m, t);
+}
+
+/* i64[al + off] = t */
+static void!error xw_st(WModule *m, u32 al, u64 off, u32 t)
+{
+    try xw_i(m, al);
+    try xw_o(m, WOP_I32_WRAP_I64);
+    try xw_i(m, t);
+    return w_op_store(m, WOP_I64_STORE, 3, off);
+}
+
+/* t = the 16-bit sign/exponent word at al + 8, zero-extended. */
+static void!error xw_ldse(WModule *m, u32 al, u32 t)
+{
+    try xw_i(m, al);
+    try xw_o(m, WOP_I32_WRAP_I64);
+    try w_op_load(m, WOP_I64_LOAD16_U, 1, 8);
+    return xw_s(m, t);
+}
+
+/* Store a sign/exponent word at al + 8 from a sign and an exponent local. */
+static void!error xw_stse(WModule *m, u32 al, u32 sign, u32 exp)
+{
+    try xw_i(m, al);
+    try xw_o(m, WOP_I32_WRAP_I64);
+    try xw_i(m, sign);
+    try xw_k(m, 15);
+    try xw_o(m, WOP_I64_SHL);
+    try xw_i(m, exp);
+    try xw_o(m, WOP_I64_OR);
+    return w_op_store(m, WOP_I64_STORE, 3, 8);
+}
+
+/* Store a payload: mantissa at +0, sign and exponent at +8. */
+static void!error xw_put(WModule *m, u32 al, u32 mant, u32 sign, u32 exp)
+{
+    try xw_st(m, al, 0, mant);
+    return xw_stse(m, al, sign, exp);
+}
+
+/* The three fields of the slot at `al`: mantissa, sign, exponent (the raw
+ * 15-bit biased field). `t` is one scratch local. */
+static void!error xw_fields(WModule *m, u32 al, u32 mant, u32 sign, u32 exp, u32 t)
+{
+    try xw_ld(m, al, 0, mant);
+    try xw_ldse(m, al, t);
+    try xw_bink(m, WOP_I64_SHR_U, sign, t, 15);
+    try xw_bink(m, WOP_I64_AND, sign, sign, 1);
+    return xw_bink(m, WOP_I64_AND, exp, t, 0x7fff);
+}
+
+/* Push helper `which`'s arguments (already stored in locals, in parameter
+ * order) and call it, leaving the result on the stack. */
+static void!error xw_call(WModule *m, WLower *l, u32 which)
+{
+    return w_op_call(m, l->x87_fn + which);
+}
+
+/* t = the class code of the slot at `al`. */
+static void!error xw_class(WModule *m, WLower *l, u32 al, u32 t)
+{
+    try xw_i(m, al);
+    try xw_call(m, l, (u32)XF_CLASS);
+    return xw_s(m, t);
+}
+
+/* t = the address of ST(i), i taken from local `il`. */
+static void!error xw_phys(WModule *m, WLower *l, u32 il, u32 t)
+{
+    try xw_i(m, il);
+    try xw_call(m, l, (u32)XF_PHYS);
+    return xw_s(m, t);
+}
+
+/* t = the address of ST(k) for a constant k. */
+static void!error xw_physk(WModule *m, WLower *l, i64 k, u32 t)
+{
+    try xw_k(m, k);
+    try xw_call(m, l, (u32)XF_PHYS);
+    return xw_s(m, t);
+}
+
+/* Fold `bits` into sw. */
+static void!error xw_swfin(WModule *m, WLower *l, u32 bits)
+{
+    try xw_i(m, bits);
+    try xw_call(m, l, (u32)XF_SWFIN);
+    return w_op_drop(m);
+}
+
+/* t = the tag of the value with class `cls`: zero maps to zero, normal to
+ * valid, and everything else (NaN, infinity, unnormal) to special. That is the
+ * hardware tag assignment, and the one the IR model makes. `c` and `t0` are
+ * scratch locals. */
+static void!error xw_tagof(WModule *m, u32 t, u32 cls, u32 c, u32 t0)
+{
+    try xw_cmpk(m, WOP_I64_EQ, c, cls, (i64)XC_NORMAL);
+    try xw_selkk(m, t0, c, (i64)XT_VALID, (i64)XT_SPECIAL);
+    try xw_cmpk(m, WOP_I64_EQ, c, cls, (i64)XC_ZERO);
+    return xw_selk(m, t, c, (i64)XT_ZERO, t0);
+}
+
+/* tw = (tw & ~(3 << 2p)) | ((tag & 3) << 2p) for the physical slot in `p`.
+ * `sh`, `f` and `g` are scratch locals. */
+static void!error xw_tagput(WModule *m, u32 tw, u32 p, u32 tag, u32 sh, u32 f, u32 g)
+{
+    try xw_bink(m, WOP_I64_SHL, sh, p, 1);
+    try xw_bink(m, WOP_I64_AND, f, tag, 3);
+    try xw_bin(m, WOP_I64_SHL, f, f, sh);
+    try xw_k(m, 3);
+    try xw_i(m, sh);
+    try xw_o(m, WOP_I64_SHL);
+    try xw_k(m, -1);
+    try xw_o(m, WOP_I64_XOR);
+    try xw_s(m, g);
+    try xw_bin(m, WOP_I64_AND, tw, tw, g);
+    return xw_bin(m, WOP_I64_OR, tw, tw, f);
+}
+
+/* (oh, ol, stk) = (ih, il) >> sl, with stk set when any dropped bit was one.
+ * The shift amount is a runtime value and wasm masks it modulo 64, so every path
+ * below picks an amount that is provably below 64 or takes a far path that needs
+ * no shift at all. `t0`, `t1` and `t2` are scratch locals. */
+static void!error xw_shr128(WModule *m, u32 oh, u32 ol, u32 stk,
+                            u32 ih, u32 il, u32 sl, u32 t0, u32 t1, u32 t2)
+{
+    try xw_ifk(m, sl, 0);
+    try xw_mov(m, oh, ih);
+    try xw_mov(m, ol, il);
+    try xw_zero(m, stk);
+    try xw_else(m);
+    try xw_ifcmpk(m, WOP_I64_LT_U, sl, 64);
+    /* 0 < sl < 64. t0 is 64-sl: the cross-word shift *and* the amount that
+     * turns "the low sl bits of x are non-zero" into "x << (64-sl) is
+     * non-zero", so the sticky bit accounts for both words. The high word's
+     * dropped bits are part of the sticky: without them a value whose
+     * significand sits entirely in ih (every x87 -> f32/f64 store) would look
+     * exact and be truncated instead of rounded. */
+    try xw_k(m, 64);
+    try xw_i(m, sl);
+    try xw_o(m, WOP_I64_SUB);
+    try xw_s(m, t0);
+    try xw_bin(m, WOP_I64_SHR_U, oh, ih, sl);
+    try xw_bin(m, WOP_I64_SHL, t1, ih, t0);
+    try xw_bin(m, WOP_I64_SHR_U, ol, il, sl);
+    try xw_bin(m, WOP_I64_OR, ol, ol, t1);
+    try xw_bin(m, WOP_I64_SHL, t2, il, t0);
+    try xw_bin(m, WOP_I64_SHL, t1, ih, t0);
+    try xw_bin(m, WOP_I64_OR, t2, t2, t1);
+    try xw_cmpk(m, WOP_I64_NE, stk, t2, 0);
+    try xw_else(m);
+    try xw_ifk(m, sl, 64);
+    /* sl == 64 */
+    try xw_zero(m, oh);
+    try xw_mov(m, ol, ih);
+    try xw_cmpk(m, WOP_I64_NE, stk, il, 0);
+    try xw_else(m);
+    /* sl > 64 */
+    try xw_addk(m, t0, sl, -64);
+    try xw_ifcmpk(m, WOP_I64_GE_U, t0, 64);
+    try xw_zero(m, oh);
+    try xw_zero(m, ol);
+    try xw_bin(m, WOP_I64_OR, t1, ih, il);
+    try xw_cmpk(m, WOP_I64_NE, stk, t1, 0);
+    try xw_else(m);
+    try xw_zero(m, oh);
+    try xw_bin(m, WOP_I64_SHR_U, ol, ih, t0);
+    try xw_addk(m, t1, t0, -64);
+    try xw_bin(m, WOP_I64_SHL, t2, ih, t1);
+    try xw_bin(m, WOP_I64_OR, t2, t2, il);
+    try xw_cmpk(m, WOP_I64_NE, stk, t2, 0);
+    try xw_end(m);
+    try xw_end(m);
+    try xw_end(m);
+    try xw_end(m);
+    return 0;
+}
+
+/* (oh, ol) = (ih, il) << k, with k in [0, 127]. Same masking concern as
+ * xw_shr128: `t0` is a scratch local. */
+static void!error xw_shl128(WModule *m, u32 oh, u32 ol, u32 ih, u32 il, u32 k, u32 t0, u32 t1)
+{
+    try xw_ifk(m, k, 0);
+    try xw_mov(m, oh, ih);
+    try xw_mov(m, ol, il);
+    try xw_else(m);
+    try xw_ifcmpk(m, WOP_I64_LT_U, k, 64);
+    /* 0 < k < 64 */
+    try xw_addk(m, t0, k, -64);
+    try xw_bin(m, WOP_I64_SHR_U, oh, il, t0);
+    try xw_bin(m, WOP_I64_SHL, t1, ih, k);
+    try xw_bin(m, WOP_I64_OR, oh, oh, t1);
+    try xw_bin(m, WOP_I64_SHL, ol, il, k);
+    try xw_else(m);
+    /* k >= 64 */
+    try xw_addk(m, t0, k, -64);
+    try xw_bin(m, WOP_I64_SHL, oh, il, t0);
+    try xw_zero(m, ol);
+    try xw_end(m);
+    try xw_end(m);
+    return 0;
+}
+
+/* -------------------------------------------------------------- class/stack */
+
+/* XF_CLASS: the class of the payload at `slot`. */
+static void!error xb_class(WModule *m, u32 fn)
+{
+    u32 mant = 1, se = 2, exp = 3;
+    u32 bmax = 4, bzeroe = 5, bint = 6, brest = 7, bany = 8;
+    u32 n1 = 9, n2 = 10, n3 = 11, n4 = 12, cls = 13;
+    WLocal locs[1] = {0};
+    locs[0].count = 14;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_ld(m, 0, 0, mant);
+    try xw_ldse(m, 0, se);
+    try xw_bink(m, WOP_I64_AND, exp, se, 0x7fff);
+    try xw_cmpk(m, WOP_I64_EQ, bmax, exp, 0x7fff);
+    try xw_cmpk(m, WOP_I64_EQ, bzeroe, exp, 0);
+    try xw_bink(m, WOP_I64_AND, bint, mant, (i64)0x8000000000000000ull);
+    try xw_cmpk(m, WOP_I64_NE, bint, bint, 0);
+    try xw_bink(m, WOP_I64_AND, brest, mant, 0x7fffffffffffffff);
+    try xw_cmpk(m, WOP_I64_NE, brest, brest, 0);
+    try xw_bin(m, WOP_I64_OR, bany, bint, brest);
+    try xw_selkk(m, n1, bint, (i64)XC_NORMAL, (i64)XC_UNDEF);
+    try xw_selkk(m, n2, bint, (i64)XC_INF, (i64)XC_UNDEF);
+    try xw_selk(m, n3, brest, (i64)XC_NAN, n2);
+    try xw_selkk(m, n4, bany, (i64)XC_DENORM, (i64)XC_ZERO);
+    try xw_sel(m, cls, bmax, n3, n1);
+    try xw_sel(m, cls, bzeroe, n4, cls);
+    try xw_i(m, cls);
+    return w_end_body(m);
+}
+
+/* XF_PHYS: the address of ST(i), for i in [0, 8). */
+static void!error xb_phys(WModule *m, u32 fn)
+{
+    u32 sw = 1, top = 2, p = 3;
+    WLocal locs[1] = {0};
+    locs[0].count = 4;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_ldc(m, (u64)XM_SW, sw);
+    try xw_bink(m, WOP_I64_SHR_U, top, sw, 11);
+    try xw_bink(m, WOP_I64_AND, top, top, 7);
+    try xw_bin(m, WOP_I64_ADD, p, top, 0);
+    try xw_bink(m, WOP_I64_AND, p, p, 7);
+    try xw_bink(m, WOP_I64_SHL, p, p, 4);
+    try xw_addk(m, p, p, (i64)XM_SLOT);
+    try xw_i(m, p);
+    return w_end_body(m);
+}
+
+
+/* XF_PUSH: push a copy of the payload at the argument slot. */
+static void!error xb_push(WModule *m, WLower *l, u32 fn)
+{
+    u32 sw = 1, tw = 2, top = 3, ntop = 4, dst = 5, mant = 6, se = 7;
+    u32 cls = 8, tag = 9, sh = 10, f = 11, g = 12, c = 13, t0 = 14;
+    WLocal locs[1] = {0};
+    locs[0].count = 15;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_ldc(m, (u64)XM_SW, sw);
+    try xw_ldc(m, (u64)XM_TW, tw);
+    try xw_bink(m, WOP_I64_SHR_U, top, sw, 11);
+    try xw_bink(m, WOP_I64_AND, top, top, 7);
+    try xw_addk(m, ntop, top, -1);
+    try xw_bink(m, WOP_I64_AND, ntop, ntop, 7);
+    try xw_bink(m, WOP_I64_SHL, dst, ntop, 4);
+    try xw_addk(m, dst, dst, (i64)XM_SLOT);
+    try xw_ld(m, 0, 0, mant);
+    try xw_ldse(m, 0, se);
+    try xw_st(m, dst, 0, mant);
+    try xw_st(m, dst, 8, se);
+    try xw_class(m, l, 0, cls);
+    try xw_tagof(m, tag, cls, c, t0);
+    try xw_tagput(m, tw, ntop, tag, sh, f, g);
+    try xw_stc(m, (u64)XM_TW, tw);
+    try xw_bink(m, WOP_I64_AND, sw, sw, -14337);          /* ~0x3800 */
+    try xw_bink(m, WOP_I64_SHL, t0, ntop, 11);
+    try xw_bin(m, WOP_I64_OR, sw, sw, t0);
+    try xw_stc(m, (u64)XM_SW, sw);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+/* XF_POP: pop the stack, marking the physical slot the old ST(0) lived in as
+ * empty. */
+static void!error xb_pop(WModule *m, WLower *l, u32 fn)
+{
+    u32 sw = 0, tw = 1, top = 2, ntop = 3, tag = 4, sh = 5, f = 6, g = 7, t0 = 8;
+    u32 dst = 9, mk = 10;
+    WLocal locs[1] = {0};
+    locs[0].count = 11;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_ldc(m, (u64)XM_SW, sw);
+    try xw_ldc(m, (u64)XM_TW, tw);
+    try xw_bink(m, WOP_I64_SHR_U, top, sw, 11);
+    try xw_bink(m, WOP_I64_AND, top, top, 7);
+    try xw_bink(m, WOP_I64_AND, tag, top, 0);
+    try xw_addk(m, tag, tag, (i64)XT_EMPTY);
+    try xw_tagput(m, tw, top, tag, sh, f, g);
+    try xw_stc(m, (u64)XM_TW, tw);
+    /* The vacated slot keeps no value: an SNaN-shaped marker stands in for it,
+     * so that reading an empty register (an unbalanced stack) produces the
+     * indefinite with IE, which is what the architecture does with the invalid
+     * operation masked, instead of resurrecting the popped value. */
+    try xw_bink(m, WOP_I64_SHL, dst, top, 4);
+    try xw_addk(m, dst, dst, (i64)XM_SLOT);
+    try xw_k(m, (i64)0xbfffffffffffffff);
+    try xw_s(m, mk);
+    try xw_st(m, dst, 0, mk);
+    try xw_k(m, 0xffff);
+    try xw_s(m, mk);
+    try xw_st(m, dst, 8, mk);
+    try xw_addk(m, ntop, top, 1);
+    try xw_bink(m, WOP_I64_AND, ntop, ntop, 7);
+    try xw_bink(m, WOP_I64_AND, sw, sw, -14337);
+    try xw_bink(m, WOP_I64_SHL, t0, ntop, 11);
+    try xw_bin(m, WOP_I64_OR, sw, sw, t0);
+    try xw_stc(m, (u64)XM_SW, sw);
+    try xw_i(m, ntop);
+    try xw_o(m, WOP_DROP);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+/* XF_SWFIN: fold a set of flag bits into the status word. The exception bits are
+ * sticky (or-ed in), C1 is not (replaced): C1 says which way the last rounding
+ * went, and an operation that does not round clears it. */
+static void!error xb_swfin(WModule *m, WLower *l, u32 fn)
+{
+    u32 sw = 1, bits = 0;
+    WLocal locs[1] = {0};
+    locs[0].count = 2;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_ldc(m, (u64)XM_SW, sw);
+    try xw_bink(m, WOP_I64_AND, sw, sw, -513);          /* ~XS_C1 */
+    try xw_bink(m, WOP_I64_AND, bits, bits, 0x23f);
+    try xw_bin(m, WOP_I64_OR, sw, sw, bits);
+    try xw_stc(m, (u64)XM_SW, sw);
+    try xw_zero(m, bits);
+    try xw_i(m, bits);
+    return w_end_body(m);
+}
+
+/* XF_ROUND: store the magnitude (hi, lo) at `slot` with exponent `exp`,
+ * rounding it per the control word, and return the exception bits it raised.
+ * The caller folds them into sw with XF_SWFIN, so it can add its own (a
+ * denormal operand, a divide-by-zero) in the same step.
+ *
+ * (hi, lo) is normalised: hi's bit 63 is the leading significand bit, lo's bit
+ * 63 the guard bit, bit 62 the round bit and everything below the sticky bits.
+ * A negative exponent means the result is denormal, and the pair is shifted
+ * right first so that the same code can round it. */
+static void!error xb_round(WModule *m, WLower *l, u32 fn)
+{
+    u32 sign = 1;
+    u32 h = 5, lo = 6, ef = 7, sh = 8, stk = 9, t0 = 10, t1 = 11, t2 = 12;
+    u32 g = 13, rb = 14, stick = 15, inex = 16, odd = 17, rc = 18, up = 19;
+    u32 mnt = 20, carry = 21, ovf = 22, bits = 23, cw = 24, c = 25;
+    u32 cls = 26, tag = 27, p = 28, tw = 29, sh2 = 30, f = 31, gg = 32;
+    WLocal locs[1] = {0};
+    locs[0].count = 33;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_mov(m, h, 3);
+    try xw_mov(m, lo, 4);
+    try xw_mov(m, ef, 2);
+    try xw_zero(m, stk);
+    try xw_ifcmpk(m, WOP_I64_LT_S, ef, 1);
+    try xw_k(m, 1);
+    try xw_i(m, ef);
+    try xw_o(m, WOP_I64_SUB);
+    try xw_s(m, sh);
+    try xw_shr128(m, h, lo, stk, 3, 4, sh, t0, t1, t2);
+    try xw_zero(m, ef);
+    try xw_end(m);
+    try xw_ldc(m, (u64)XM_CW, cw);
+    try xw_cmpk(m, WOP_I64_GE_U, g, lo, (i64)0x8000000000000000ull);
+    try xw_bink(m, WOP_I64_AND, rb, lo, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_NE, rb, rb, 0);
+    try xw_bink(m, WOP_I64_AND, stick, lo, 0x3fffffffffffffff);
+    try xw_cmpk(m, WOP_I64_NE, stick, stick, 0);
+    try xw_bin(m, WOP_I64_OR, stick, stick, stk);
+    try xw_bin(m, WOP_I64_OR, inex, g, rb);
+    try xw_bin(m, WOP_I64_OR, inex, inex, stick);
+    try xw_bink(m, WOP_I64_AND, odd, h, 1);
+    try xw_bin(m, WOP_I64_OR, t0, rb, stick);
+    try xw_bin(m, WOP_I64_OR, t0, t0, odd);
+    try xw_bin(m, WOP_I64_AND, up, g, t0);
+    try xw_bink(m, WOP_I64_SHR_U, rc, cw, 10);
+    try xw_bink(m, WOP_I64_AND, rc, rc, 3);
+    /* RC 01 rounds toward -infinity: up in magnitude only when negative. */
+    try xw_cmpk(m, WOP_I64_EQ, c, rc, 1);
+    try xw_bin(m, WOP_I64_AND, t0, inex, sign);
+    try xw_sel(m, up, c, t0, up);
+    /* RC 10 rounds toward +infinity: up in magnitude only when positive. */
+    try xw_cmpk(m, WOP_I64_EQ, c, rc, 2);
+    try xw_k(m, 1);
+    try xw_i(m, sign);
+    try xw_o(m, WOP_I64_XOR);
+    try xw_s(m, t1);
+    try xw_bin(m, WOP_I64_AND, t0, inex, t1);
+    try xw_sel(m, up, c, t0, up);
+    /* RC 11 rounds toward zero. */
+    try xw_cmpk(m, WOP_I64_EQ, c, rc, 3);
+    try xw_selk(m, up, c, 0, up);
+    try xw_bin(m, WOP_I64_ADD, mnt, h, up);
+    try xw_cmp(m, WOP_I64_LT_U, carry, mnt, h);
+    try xw_ifc(m, carry);
+    try xw_k(m, (i64)0x8000000000000000ull);
+    try xw_s(m, mnt);
+    try xw_addk(m, ef, ef, 1);
+    try xw_end(m);
+    /* a denormal that rounded up into the minimum normal exponent */
+    try xw_cmpk(m, WOP_I64_EQ, c, ef, 0);
+    try xw_cmpk(m, WOP_I64_GE_U, t0, mnt, (i64)0x8000000000000000ull);
+    try xw_bin(m, WOP_I64_AND, c, c, t0);
+    try xw_ifc(m, c);
+    try xw_addk(m, ef, ef, 1);
+    try xw_end(m);
+    try xw_cmpk(m, WOP_I64_GE_U, ovf, ef, 0x7fff);
+    try xw_ifc(m, ovf);
+    /* To infinity, except round-to-zero and the directed mode that rounds
+     * toward the overflow, which deliver the largest finite magnitude. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 3);
+    try xw_cmpk(m, WOP_I64_EQ, t1, rc, 1);
+    try xw_cmpk(m, WOP_I64_EQ, c, sign, 0);
+    try xw_bin(m, WOP_I64_AND, t1, t1, c);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_cmpk(m, WOP_I64_EQ, t1, rc, 2);
+    try xw_bin(m, WOP_I64_AND, t1, t1, sign);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_selkk(m, mnt, t0, -1, (i64)0x8000000000000000ull);
+    try xw_selkk(m, ef, t0, 0x7ffe, 0x7fff);
+    try xw_end(m);
+    try xw_bink(m, WOP_I64_SHL, bits, inex, 5);            /* PE */
+    try xw_bin(m, WOP_I64_OR, t0, up, ovf);
+    try xw_bink(m, WOP_I64_SHL, t0, t0, 9);                /* C1 */
+    try xw_bin(m, WOP_I64_OR, bits, bits, t0);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ef, 0);
+    try xw_bin(m, WOP_I64_AND, t0, t0, inex);
+    try xw_bink(m, WOP_I64_SHL, t0, t0, 4);                /* UE */
+    try xw_bin(m, WOP_I64_OR, bits, bits, t0);
+    try xw_selkk(m, t0, ovf, 40, 0);                       /* OE|PE */
+    try xw_bin(m, WOP_I64_OR, bits, bits, t0);
+    try xw_st(m, 0, 0, mnt);
+    try xw_stse(m, 0, sign, ef);
+    /* The result's class decides the destination slot's tag, the same on-the-fly
+     * tagging the hardware performs: a sum that cancels to zero tags ZERO, one
+     * that lands on an unnormal encoding tags SPECIAL. */
+    try xw_class(m, l, 0, cls);
+    try xw_tagof(m, tag, cls, sh2, f);
+    try xw_bink(m, WOP_I64_SHR_U, p, 0, 4);
+    try xw_bink(m, WOP_I64_AND, p, p, 7);
+    try xw_ldc(m, (u64)XM_TW, tw);
+    try xw_tagput(m, tw, p, tag, sh2, f, gg);
+    try xw_stc(m, (u64)XM_TW, tw);
+    try xw_i(m, bits);
+    return w_end_body(m);
+}
+
+/* XF_ADDSUB: dst = a + (negb ? -b : b). The sign of b is taken from its slot and
+ * flipped by negb, which is how fsub/fsubr and the two "reverse" forms are one
+ * computation: the caller passes the operands in the order the instruction
+ * means. */
+/* An unbalanced stack: x87 raises the invalid operation and leaves the
+ * indefinite in the destination when either operand's register is tagged
+ * empty. The tag word is the only place that records that -- a vacated slot's
+ * payload is an SNaN-shaped marker, so a class check alone cannot tell it from
+ * a genuine NaN -- hence the guard runs before the class checks. */
+static void!error xw_empty_guard(WModule *m, WLower *l, u32 tw, u32 dst,
+                                 u32 pa, u32 pb, u32 t0, u32 t1, u32 t2,
+                                 u32 t3)
+{
+    try xw_bink(m, WOP_I64_SHR_U, pa, 1, 4);
+    try xw_bink(m, WOP_I64_AND, pa, pa, 7);
+    try xw_bink(m, WOP_I64_SHR_U, pb, 2, 4);
+    try xw_bink(m, WOP_I64_AND, pb, pb, 7);
+    try xw_ldc(m, (u64)XM_TW, tw);
+    try xw_bink(m, WOP_I64_SHL, pa, pa, 1);
+    try xw_bink(m, WOP_I64_SHL, pb, pb, 1);
+    try xw_bin(m, WOP_I64_SHR_U, t0, tw, pa);
+    try xw_bink(m, WOP_I64_AND, t0, t0, 3);
+    try xw_bin(m, WOP_I64_SHR_U, t1, tw, pb);
+    try xw_bink(m, WOP_I64_AND, t1, t1, 3);
+    try xw_cmpk(m, WOP_I64_EQ, t0, t0, (i64)XT_EMPTY);
+    try xw_cmpk(m, WOP_I64_EQ, t1, t1, (i64)XT_EMPTY);
+    /* Only the eight stack slots have a tag. The temporaries the memory forms
+     * build their second operand in live above them and carry no tag, so an
+     * address past the last slot is never "empty". */
+    try xw_cmpk(m, WOP_I64_LT_U, t2, 1, (i64)XM_TA);
+    try xw_cmpk(m, WOP_I64_LT_U, t3, 2, (i64)XM_TA);
+    try xw_bin(m, WOP_I64_AND, t0, t0, t2);
+    try xw_bin(m, WOP_I64_AND, t1, t1, t3);
+    try xw_bin(m, WOP_I64_OR, t2, t0, t1);
+    try xw_ifc(m, t2);
+    try xw_k(m, (i64)0xc000000000000000);
+    try xw_s(m, t0);
+    try xw_st(m, dst, 0, t0);
+    try xw_k(m, 0xffff);
+    try xw_s(m, t0);
+    try xw_st(m, dst, 8, t0);
+    try xw_swfin(m, l, (u32)XS_IE);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    return 0;
+}
+
+static void!error xb_addsub(WModule *m, WLower *l, u32 fn)
+{
+    u32 dst = 0, negb = 3;
+    u32 ma = 4, sa = 5, ea = 6, mb = 7, sb = 8, eb = 9;
+    u32 ca = 10, cb = 11, fl = 12;
+    u32 m1 = 13, s1 = 14, e1 = 15, m2 = 16, e2 = 17;
+    u32 df = 18, bh = 19, bl = 20, bs = 21;
+    u32 sh = 22, sl = 23, carry = 24, dh = 25, dl = 26, bdz = 27, same = 28;
+    u32 esum = 29, ex = 30, mh = 31, ml = 32, mz = 33, sign = 34, rt = 35;
+    u32 k = 36, nh = 37, nl = 38;
+    u32 t0 = 39, t1 = 40, t2 = 41, t3 = 42;
+    WLocal locs[1] = {0};
+    locs[0].count = 43;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_empty_guard(m, l, nl, dst, k, nh, t0, t1, t2, t3);
+    try xw_fields(m, 1, ma, sa, ea, t0);
+    try xw_fields(m, 2, mb, sb, eb, t0);
+    try xw_bin(m, WOP_I64_XOR, sb, sb, negb);
+    try xw_class(m, l, 1, ca);
+    try xw_class(m, l, 2, cb);
+    /* A denormal operand raises DE. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_DENORM);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_DENORM);
+    try xw_bin(m, WOP_I64_OR, fl, t0, t1);
+    try xw_bink(m, WOP_I64_SHL, fl, fl, 1);
+    /* NaN: the result is that NaN with its quiet bit set; when both are NaNs the
+     * larger significand wins, which is what the hardware does. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_NAN);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_NAN);
+    try xw_bin(m, WOP_I64_OR, t2, t0, t1);
+    try xw_ifc(m, t2);
+    try xw_cmp(m, WOP_I64_GT_U, t2, mb, ma);
+    try xw_cmpk(m, WOP_I64_EQ, t3, t0, 0);
+    try xw_bin(m, WOP_I64_OR, t2, t2, t3);
+    try xw_bin(m, WOP_I64_AND, t2, t2, t1);
+    try xw_sel(m, m1, t2, mb, ma);
+    try xw_sel(m, s1, t2, sb, sa);
+    try xw_bink(m, WOP_I64_AND, t0, m1, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_EQ, t0, t0, 0);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_bink(m, WOP_I64_OR, m1, m1, 0x4000000000000000);
+    try xw_k(m, 0x7fff);
+    try xw_s(m, t3);
+    try xw_put(m, dst, m1, s1, t3);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* Infinities: the infinity itself, unless both are infinite with opposite
+     * effective signs, which is the invalid operation and yields the
+     * indefinite. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_INF);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_INF);
+    try xw_bin(m, WOP_I64_OR, t2, t0, t1);
+    try xw_ifc(m, t2);
+    try xw_cmp(m, WOP_I64_NE, t3, sa, sb);
+    try xw_bin(m, WOP_I64_AND, t3, t3, t0);
+    try xw_bin(m, WOP_I64_AND, t3, t3, t1);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t3);
+    try xw_cmpk(m, WOP_I64_NE, t0, t0, 0);
+    try xw_sel(m, s1, t0, sa, sb);
+    try xw_selk(m, s1, t3, 0, s1);
+    try xw_k(m, (i64)0x8000000000000000ull);
+    try xw_s(m, m1);
+    try xw_selk(m, m1, t3, (i64)0xc000000000000000ull, m1);
+    try xw_k(m, 0x7fff);
+    try xw_s(m, t2);
+    try xw_selk(m, t2, t3, 0xffff, t2);
+    try xw_put(m, dst, m1, s1, t2);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* Both operands are finite. Normalise the significands first (a denormal or
+     * an unnormal encoding needs it, and for a normal value the leading bit is
+     * already in place, so this is the same quantity the IR chain uses). A zero
+     * keeps mantissa 0 and exponent 0, which sorts below every magnitude. */
+    try xw_cmpk(m, WOP_I64_NE, t0, ma, 0);
+    try xw_ifc(m, t0);
+    try xw_cmpk(m, WOP_I64_LT_S, t1, ea, 1);
+    try xw_selk(m, ea, t1, 1, ea);
+    try xw_i(m, ma);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, ma, ma, k);
+    try xw_bin(m, WOP_I64_SUB, ea, ea, k);
+    try xw_end(m);
+    try xw_cmpk(m, WOP_I64_NE, t0, mb, 0);
+    try xw_ifc(m, t0);
+    try xw_cmpk(m, WOP_I64_LT_S, t1, eb, 1);
+    try xw_selk(m, eb, t1, 1, eb);
+    try xw_i(m, mb);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mb, mb, k);
+    try xw_bin(m, WOP_I64_SUB, eb, eb, k);
+    try xw_end(m);
+    /* Order so the larger magnitude is the minuend. */
+    try xw_cmp(m, WOP_I64_LT_U, t0, ea, eb);
+    try xw_cmp(m, WOP_I64_EQ, t1, ea, eb);
+    try xw_cmp(m, WOP_I64_LT_U, t2, ma, mb);
+    try xw_bin(m, WOP_I64_AND, t1, t1, t2);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_sel(m, m1, t0, mb, ma);
+    try xw_sel(m, e1, t0, eb, ea);
+    try xw_sel(m, s1, t0, sb, sa);
+    try xw_sel(m, m2, t0, ma, mb);
+    try xw_sel(m, e2, t0, ea, eb);
+    try xw_cmp(m, WOP_I64_EQ, same, sa, sb);
+    try xw_bin(m, WOP_I64_SUB, df, e1, e2);
+    try xw_zero(m, nl);
+    try xw_shr128(m, bh, bl, bs, m2, nl, df, t0, t1, t3);
+    /* Sum. */
+    try xw_bin(m, WOP_I64_ADD, sh, m1, bh);
+    try xw_cmp(m, WOP_I64_LT_U, carry, sh, m1);
+    try xw_mov(m, sl, bl);
+    try xw_ifc(m, carry);
+    try xw_bink(m, WOP_I64_AND, t0, sh, 1);
+    try xw_bink(m, WOP_I64_SHL, t0, t0, 63);
+    try xw_bink(m, WOP_I64_SHR_U, sl, sl, 1);
+    try xw_bin(m, WOP_I64_OR, sl, sl, t0);
+    try xw_bink(m, WOP_I64_SHR_U, sh, sh, 1);
+    try xw_bink(m, WOP_I64_OR, sh, sh, (i64)0x8000000000000000ull);
+    try xw_end(m);
+    try xw_bin(m, WOP_I64_OR, sl, sl, bs);
+    try xw_addk(m, esum, e1, 0);
+    try xw_ifc(m, carry);
+    try xw_addk(m, esum, esum, 1);
+    try xw_end(m);
+    /* Difference: |a| >= |b| by construction, so the word cannot wrap. An exact
+     * cancellation is +0; a sticky below the word is folded in by decrementing
+     * it, which is the same trade the IR chain makes. */
+    try xw_bin(m, WOP_I64_SUB, dl, nl, bl);
+    try xw_cmpk(m, WOP_I64_NE, t0, bl, 0);
+    try xw_bin(m, WOP_I64_SUB, dh, m1, bh);
+    try xw_bin(m, WOP_I64_SUB, dh, dh, t0);
+    try xw_bin(m, WOP_I64_OR, t1, dh, dl);
+    try xw_cmpk(m, WOP_I64_EQ, bdz, t1, 0);
+    try xw_cmpk(m, WOP_I64_NE, t1, bs, 0);
+    try xw_mov(m, t3, dl);
+    try xw_bin(m, WOP_I64_SUB, dl, dl, t1);
+    try xw_cmp(m, WOP_I64_GT_U, t2, dl, t3);
+    try xw_bin(m, WOP_I64_SUB, dh, dh, t2);
+    try xw_selk(m, dh, bdz, 0, dh);
+    try xw_selk(m, dl, bdz, 0, dl);
+    try xw_sel(m, mh, same, sh, dh);
+    try xw_sel(m, ml, same, sl, dl);
+    try xw_sel(m, ex, same, esum, e1);
+    try xw_bin(m, WOP_I64_OR, t0, mh, ml);
+    try xw_cmpk(m, WOP_I64_EQ, mz, t0, 0);
+    /* x + (-x) is +0; (-0) + (-0) keeps the sign. */
+    /* The result keeps the sign of the larger magnitude -- which is `s1` for
+     * both the sum and the difference -- except that a cancellation between
+     * operands of opposite sign is +0, never -0. */
+    try xw_bink(m, WOP_I64_XOR, t0, same, 1);
+    try xw_bin(m, WOP_I64_AND, t0, t0, mz);
+    try xw_selk(m, sign, t0, 0, s1);
+    /* Normalise and round. */
+    try xw_i(m, mh);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_i(m, ml);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, t1);
+    try xw_addk(m, t1, t1, 64);
+    try xw_cmpk(m, WOP_I64_EQ, t0, mh, 0);
+    try xw_sel(m, k, t0, t1, k);
+    try xw_selk(m, k, mz, 0, k);
+    try xw_shl128(m, nh, nl, mh, ml, k, t0, t1);
+    try xw_bin(m, WOP_I64_SUB, ex, ex, k);
+    try xw_selk(m, ex, mz, 0, ex);
+    try xw_i(m, dst);
+    try xw_i(m, sign);
+    try xw_i(m, ex);
+    try xw_i(m, nh);
+    try xw_i(m, nl);
+    try xw_call(m, l, (u32)XF_ROUND);
+    try xw_s(m, rt);
+    try xw_bin(m, WOP_I64_OR, fl, fl, rt);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+/* XF_MUL: dst = a * b. The 64x64 -> 128-bit product is built from four 32x32
+ * limb products, which is the whole reason this is a helper and not inlined. */
+static void!error xb_mul(WModule *m, WLower *l, u32 fn)
+{
+    u32 dst = 0;
+    u32 ma = 3, sa = 4, ea = 5, mb = 6, sb = 7, eb = 8, ca = 9, cb = 10, fl = 11;
+    u32 p0 = 12, p1 = 13, p2 = 14, p3 = 15, hi = 16, lo = 17, ex = 18, top = 19;
+    u32 mz = 20, rt = 21, sign = 22, k = 23;
+    u32 t0 = 24, t1 = 25, t2 = 26, t3 = 27;
+    WLocal locs[1] = {0};
+    locs[0].count = 28;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_empty_guard(m, l, k, dst, mz, rt, t0, t1, t2, t3);
+    try xw_fields(m, 1, ma, sa, ea, t0);
+    try xw_fields(m, 2, mb, sb, eb, t0);
+    try xw_class(m, l, 1, ca);
+    try xw_class(m, l, 2, cb);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_DENORM);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_DENORM);
+    try xw_bin(m, WOP_I64_OR, fl, t0, t1);
+    try xw_bink(m, WOP_I64_SHL, fl, fl, 1);
+    /* NaN: as in XF_ADDSUB. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_NAN);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_NAN);
+    try xw_bin(m, WOP_I64_OR, t2, t0, t1);
+    try xw_ifc(m, t2);
+    try xw_cmp(m, WOP_I64_GT_U, t2, mb, ma);
+    try xw_cmpk(m, WOP_I64_EQ, t3, t0, 0);
+    try xw_bin(m, WOP_I64_OR, t2, t2, t3);
+    try xw_bin(m, WOP_I64_AND, t2, t2, t1);
+    try xw_sel(m, hi, t2, mb, ma);
+    try xw_sel(m, sign, t2, sb, sa);
+    try xw_bink(m, WOP_I64_AND, t0, hi, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_EQ, t0, t0, 0);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_bink(m, WOP_I64_OR, hi, hi, 0x4000000000000000);
+    try xw_k(m, 0x7fff);
+    try xw_s(m, t2);
+    try xw_put(m, dst, hi, sign, t2);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* An infinity times a zero is the invalid operation; otherwise the product
+     * of an infinity and anything is an infinity with the combined sign. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_INF);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_INF);
+    try xw_bin(m, WOP_I64_OR, t2, t0, t1);
+    try xw_ifc(m, t2);
+    try xw_bin(m, WOP_I64_XOR, sign, sa, sb);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ma, 0);
+    try xw_cmpk(m, WOP_I64_EQ, t1, mb, 0);
+    try xw_bin(m, WOP_I64_OR, t3, t0, t1);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t3);
+    try xw_k(m, (i64)0x8000000000000000ull);
+    try xw_s(m, hi);
+    try xw_selk(m, hi, t3, (i64)0xc000000000000000ull, hi);
+    try xw_k(m, 0x7fff);
+    try xw_s(m, t2);
+    try xw_selk(m, t2, t3, 0xffff, t2);
+    try xw_put(m, dst, hi, sign, t2);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* Normalise, then a zero operand gives a signed zero. */
+    try xw_cmpk(m, WOP_I64_NE, t0, ma, 0);
+    try xw_ifc(m, t0);
+    try xw_cmpk(m, WOP_I64_LT_S, t1, ea, 1);
+    try xw_selk(m, ea, t1, 1, ea);
+    try xw_i(m, ma);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, ma, ma, k);
+    try xw_bin(m, WOP_I64_SUB, ea, ea, k);
+    try xw_end(m);
+    try xw_cmpk(m, WOP_I64_NE, t0, mb, 0);
+    try xw_ifc(m, t0);
+    try xw_cmpk(m, WOP_I64_LT_S, t1, eb, 1);
+    try xw_selk(m, eb, t1, 1, eb);
+    try xw_i(m, mb);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mb, mb, k);
+    try xw_bin(m, WOP_I64_SUB, eb, eb, k);
+    try xw_end(m);
+    try xw_bin(m, WOP_I64_XOR, sign, sa, sb);
+    try xw_cmpk(m, WOP_I64_EQ, mz, ma, 0);
+    try xw_ifc(m, mz);
+    try xw_zero(m, hi);
+    try xw_zero(m, lo);
+    try xw_put(m, dst, hi, sign, lo);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* The product: al*bl, al*bh, ah*bl, ah*bh, then two long adds. */
+    try xw_bink(m, WOP_I64_AND, t0, ma, 0xffffffff);
+    try xw_bink(m, WOP_I64_SHR_U, t1, ma, 32);
+    try xw_bink(m, WOP_I64_AND, t2, mb, 0xffffffff);
+    try xw_bink(m, WOP_I64_SHR_U, t3, mb, 32);
+    try xw_bin(m, WOP_I64_MUL, p0, t0, t2);
+    try xw_bin(m, WOP_I64_MUL, p1, t0, t3);
+    try xw_bin(m, WOP_I64_MUL, p2, t1, t2);
+    try xw_bin(m, WOP_I64_MUL, p3, t1, t3);
+    try xw_bink(m, WOP_I64_SHL, t0, p1, 32);
+    try xw_bin(m, WOP_I64_ADD, lo, p0, t0);
+    try xw_cmp(m, WOP_I64_LT_U, t1, lo, p0);
+    try xw_bink(m, WOP_I64_SHL, t0, p2, 32);
+    try xw_bin(m, WOP_I64_ADD, t2, lo, t0);
+    try xw_cmp(m, WOP_I64_LT_U, t3, t2, lo);
+    try xw_bin(m, WOP_I64_OR, t1, t1, t3);
+    try xw_mov(m, lo, t2);
+    try xw_bink(m, WOP_I64_SHR_U, hi, p1, 32);
+    try xw_bink(m, WOP_I64_SHR_U, t0, p2, 32);
+    try xw_bin(m, WOP_I64_ADD, hi, hi, t0);
+    try xw_bin(m, WOP_I64_ADD, hi, hi, p3);
+    try xw_bin(m, WOP_I64_ADD, hi, hi, t1);
+    /* The product of two normalised significands has its top bit at 127 or 126. */
+    try xw_cmpk(m, WOP_I64_GE_U, top, hi, (i64)0x8000000000000000ull);
+    try xw_not1(m, t0, top);
+    try xw_ifc(m, t0);
+    try xw_bink(m, WOP_I64_SHR_U, t1, lo, 63);
+    try xw_bink(m, WOP_I64_SHL, hi, hi, 1);
+    try xw_bin(m, WOP_I64_OR, hi, hi, t1);
+    try xw_bink(m, WOP_I64_SHL, lo, lo, 1);
+    try xw_end(m);
+    try xw_bin(m, WOP_I64_ADD, ex, ea, eb);
+    try xw_addk(m, ex, ex, -16382);
+    try xw_not1(m, t0, top);
+    try xw_bin(m, WOP_I64_SUB, ex, ex, t0);
+    try xw_i(m, dst);
+    try xw_i(m, sign);
+    try xw_i(m, ex);
+    try xw_i(m, hi);
+    try xw_i(m, lo);
+    try xw_call(m, l, (u32)XF_ROUND);
+    try xw_s(m, rt);
+    try xw_bin(m, WOP_I64_OR, fl, fl, rt);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+/* XF_DIV: dst = a / b. The quotient is produced by a 64-step restoring
+ * division: the significand is 64 bits, so a 64-bit quotient with the true
+ * remainder in hand gives the exact rounding decision (the remainder compared
+ * with half the divisor is the guard/round/sticky information a 128-bit
+ * divider would carry). */
+static void!error xb_div(WModule *m, WLower *l, u32 fn)
+{
+    u32 dst = 0;
+    u32 ma = 3, sa = 4, ea = 5, mb = 6, sb = 7, eb = 8, ca = 9, cb = 10, fl = 11;
+    u32 q = 12, rem = 13, dl = 14, dh = 15, ex = 16, dd = 17, k = 18;
+    u32 t0 = 19, t1 = 20, t2 = 21, t3 = 22;
+    u32 half = 23, gt = 24, beq = 25, up = 26, rc = 27, sign = 28, mf = 29;
+    u32 rt = 30, bfrac = 31, cw = 32, c = 33;
+    WLocal locs[1] = {0};
+    locs[0].count = 34;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_empty_guard(m, l, c, dst, rt, bfrac, t0, t1, t2, t3);
+    try xw_fields(m, 1, ma, sa, ea, t0);
+    try xw_fields(m, 2, mb, sb, eb, t0);
+    try xw_class(m, l, 1, ca);
+    try xw_class(m, l, 2, cb);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_DENORM);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_DENORM);
+    try xw_bin(m, WOP_I64_OR, fl, t0, t1);
+    try xw_bink(m, WOP_I64_SHL, fl, fl, 1);
+    /* NaN: as in XF_ADDSUB. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_NAN);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_NAN);
+    try xw_bin(m, WOP_I64_OR, t2, t0, t1);
+    try xw_ifc(m, t2);
+    try xw_cmp(m, WOP_I64_GT_U, t2, mb, ma);
+    try xw_cmpk(m, WOP_I64_EQ, t3, t0, 0);
+    try xw_bin(m, WOP_I64_OR, t2, t2, t3);
+    try xw_bin(m, WOP_I64_AND, t2, t2, t1);
+    try xw_sel(m, t3, t2, mb, ma);
+    try xw_sel(m, sign, t2, sb, sa);
+    try xw_bink(m, WOP_I64_AND, t0, t3, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_EQ, t0, t0, 0);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_bink(m, WOP_I64_OR, t3, t3, 0x4000000000000000);
+    try xw_k(m, 0x7fff);
+    try xw_s(m, t2);
+    try xw_put(m, dst, t3, sign, t2);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* Division by zero: an invalid operation when the dividend is zero too,
+     * otherwise the correctly signed infinity with ZE. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, mb, 0);
+    try xw_ifc(m, t0);
+    try xw_bin(m, WOP_I64_XOR, sign, sa, sb);
+    try xw_cmpk(m, WOP_I64_EQ, t1, ma, 0);
+    try xw_selkk(m, t0, t1, (i64)XS_IE, (i64)XS_ZE);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_k(m, (i64)0x8000000000000000ull);
+    try xw_s(m, t2);
+    try xw_selk(m, t2, t1, (i64)0xc000000000000000ull, t2);
+    try xw_bink(m, WOP_I64_SHL, t3, sign, 15);
+    try xw_addk(m, t3, t3, 0x7fff);
+    try xw_selk(m, t3, t1, 0xffff, t3);
+    try xw_st(m, dst, 0, t2);
+    try xw_st(m, dst, 8, t3);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* An infinity divided by an infinity is invalid; by anything else it is the
+     * infinity with the combined sign. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_INF);
+    try xw_ifc(m, t0);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_INF);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t1);
+    try xw_bin(m, WOP_I64_XOR, sign, sa, sb);
+    try xw_selk(m, sign, t1, 0, sign);
+    try xw_k(m, (i64)0x8000000000000000ull);
+    try xw_s(m, t2);
+    try xw_selk(m, t2, t1, (i64)0xc000000000000000ull, t2);
+    try xw_bink(m, WOP_I64_SHL, t3, sign, 15);
+    try xw_addk(m, t3, t3, 0x7fff);
+    try xw_selk(m, t3, t1, 0xffff, t3);
+    try xw_st(m, dst, 0, t2);
+    try xw_st(m, dst, 8, t3);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* A finite dividend over an infinity, and a zero dividend, are signed
+     * zeros. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, cb, (i64)XC_INF);
+    try xw_cmpk(m, WOP_I64_EQ, t1, ma, 0);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_ifc(m, t0);
+    try xw_bin(m, WOP_I64_XOR, sign, sa, sb);
+    try xw_zero(m, t2);
+    try xw_bink(m, WOP_I64_SHL, t3, sign, 15);
+    try xw_st(m, dst, 0, t2);
+    try xw_st(m, dst, 8, t3);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* Both operands are finite and nonzero. Normalise, then scale so the
+     * quotient's leading bit lands in the top of a 64-bit word. */
+    try xw_cmpk(m, WOP_I64_LT_S, t1, ea, 1);
+    try xw_selk(m, ea, t1, 1, ea);
+    try xw_i(m, ma);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, ma, ma, k);
+    try xw_bin(m, WOP_I64_SUB, ea, ea, k);
+    try xw_cmpk(m, WOP_I64_LT_S, t1, eb, 1);
+    try xw_selk(m, eb, t1, 1, eb);
+    try xw_i(m, mb);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mb, mb, k);
+    try xw_bin(m, WOP_I64_SUB, eb, eb, k);
+    try xw_bin(m, WOP_I64_XOR, sign, sa, sb);
+    /* 63 while the significand already exceeds the divisor, else 64. */
+    try xw_cmp(m, WOP_I64_GE_U, t0, ma, mb);
+    try xw_ifc(m, t0);
+    try xw_bink(m, WOP_I64_SHR_U, dh, ma, 1);
+    try xw_bink(m, WOP_I64_SHL, dl, ma, 63);
+    try xw_else(m);
+    try xw_mov(m, dh, ma);
+    try xw_zero(m, dl);
+    try xw_end(m);
+    try xw_bin(m, WOP_I64_SUB, ex, ea, eb);
+    try xw_addk(m, ex, ex, 16383);
+    try xw_not1(m, t0, t0);
+    try xw_bin(m, WOP_I64_SUB, ex, ex, t0);
+    try xw_mov(m, rem, dh);
+    try xw_zero(m, q);
+    int i = 63;
+    while (i >= 0) {
+        /* The bit shifted out of the remainder is the next compare's high
+         * bit, so the compare stays a 64-bit unsigned one. */
+        try xw_bink(m, WOP_I64_SHR_U, c, rem, 63);
+        try xw_bink(m, WOP_I64_SHL, rem, rem, 1);
+        try xw_bink(m, WOP_I64_SHR_U, t0, dl, (i64)i);
+        try xw_bink(m, WOP_I64_AND, t0, t0, 1);
+        try xw_bin(m, WOP_I64_OR, rem, rem, t0);
+        try xw_cmp(m, WOP_I64_GE_U, t1, rem, mb);
+        try xw_bin(m, WOP_I64_OR, t1, t1, c);
+        try xw_bin(m, WOP_I64_SUB, t2, rem, mb);
+        try xw_sel(m, rem, t1, t2, rem);
+        try xw_bink(m, WOP_I64_SHL, q, q, 1);
+        try xw_bin(m, WOP_I64_OR, q, q, t1);
+        i = i - 1;
+    }
+    /* Round from the exact remainder. */
+    try xw_bink(m, WOP_I64_SHR_U, half, mb, 1);
+    try xw_cmp(m, WOP_I64_GT_U, gt, rem, half);
+    try xw_cmp(m, WOP_I64_EQ, beq, rem, half);
+    try xw_bink(m, WOP_I64_AND, t0, mb, 1);
+    try xw_cmpk(m, WOP_I64_EQ, t0, t0, 0);
+    try xw_bin(m, WOP_I64_AND, beq, beq, t0);
+    try xw_cmpk(m, WOP_I64_NE, bfrac, rem, 0);
+    try xw_bink(m, WOP_I64_AND, t0, q, 1);
+    try xw_bin(m, WOP_I64_AND, t2, beq, t0);
+    try xw_bin(m, WOP_I64_OR, up, gt, t2);
+    try xw_ldc(m, (u64)XM_CW, cw);
+    try xw_bink(m, WOP_I64_SHR_U, rc, cw, 10);
+    try xw_bink(m, WOP_I64_AND, rc, rc, 3);
+    try xw_cmpk(m, WOP_I64_EQ, c, rc, 1);
+    try xw_bin(m, WOP_I64_AND, t0, bfrac, sign);
+    try xw_sel(m, up, c, t0, up);
+    try xw_cmpk(m, WOP_I64_EQ, c, rc, 2);
+    try xw_not1(m, t1, sign);
+    try xw_bin(m, WOP_I64_AND, t0, bfrac, t1);
+    try xw_sel(m, up, c, t0, up);
+    try xw_cmpk(m, WOP_I64_EQ, c, rc, 3);
+    try xw_selk(m, up, c, 0, up);
+    try xw_bin(m, WOP_I64_ADD, mf, q, up);
+    try xw_cmp(m, WOP_I64_LT_U, t0, mf, q);
+    try xw_ifc(m, t0);
+    try xw_k(m, (i64)0x8000000000000000ull);
+    try xw_s(m, mf);
+    try xw_addk(m, ex, ex, 1);
+    try xw_end(m);
+    try xw_i(m, dst);
+    try xw_i(m, sign);
+    try xw_i(m, ex);
+    try xw_i(m, mf);
+    try xw_i(m, bfrac);          /* the remainder is the sticky bit */
+    try xw_call(m, l, (u32)XF_ROUND);
+    try xw_s(m, rt);
+    try xw_bink(m, WOP_I64_SHL, t0, up, 9);      /* C1 */
+    try xw_bin(m, WOP_I64_OR, rt, rt, t0);
+    try xw_bin(m, WOP_I64_OR, fl, fl, rt);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+/* XF_CMP: compare two slots the way fcom/fcomp/fcomi/fcomip/fucomi/fucomip do.
+ * Returns 0 for equal, 1 for less, 2 for greater and 3 for unordered, which is
+ * exactly the CC encoding the four condition codes carry; it also updates sw
+ * itself, because the comparison flags are a different set from the arithmetic
+ * ones (IE, DE, the stack-fault flag SF and the four CC bits).
+ *
+ * The operands are compared by their (exponent, significand) pair, never by
+ * converting to a float: two long doubles that differ in the last bit of the
+ * significand compare correctly. Every zero equals every other zero whatever
+ * their signs, and an empty register makes the comparison unordered -- the
+ * caller passes the emptiness of the two slots because it has the tag word. */
+static void!error xb_cmp(WModule *m, WLower *l, u32 fn)
+{
+    u32 aqnan = 2;
+    u32 ma = 5, sa = 6, ea = 7, mb = 8, sb = 9, eb = 10, ca = 11, cb = 12;
+    u32 unan = 13, ua = 14, keyeq = 15, keylt = 16, keygt = 17, both0 = 18;
+    u32 same = 19, lt = 20, eq = 21, code = 22, snana = 23, snanb = 24;
+    u32 bad = 25, sf = 26, de = 27, sw = 28, cw = 29;
+    u32 t0 = 30, t1 = 31, t2 = 32;
+    WLocal locs[1] = {0};
+    locs[0].count = 33;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_fields(m, 0, ma, sa, ea, t0);
+    try xw_fields(m, 1, mb, sb, eb, t0);
+    try xw_class(m, l, 0, ca);
+    try xw_class(m, l, 1, cb);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_NAN);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_NAN);
+    try xw_bin(m, WOP_I64_OR, unan, t0, t1);
+    try xw_bink(m, WOP_I64_OR, ua, unan, 7);
+    try xw_cmp(m, WOP_I64_EQ, same, sa, sb);
+    try xw_cmp(m, WOP_I64_EQ, t0, ea, eb);
+    try xw_cmp(m, WOP_I64_EQ, t1, ma, mb);
+    try xw_bin(m, WOP_I64_AND, keyeq, t0, t1);
+    try xw_cmp(m, WOP_I64_LT_U, keylt, ea, eb);
+    try xw_cmp(m, WOP_I64_LT_U, t2, ma, mb);
+    try xw_bin(m, WOP_I64_AND, t1, t0, t2);
+    try xw_bin(m, WOP_I64_OR, keylt, keylt, t1);
+    try xw_cmp(m, WOP_I64_GT_U, keygt, ea, eb);
+    try xw_cmp(m, WOP_I64_GT_U, t2, ma, mb);
+    try xw_bin(m, WOP_I64_AND, t1, t0, t2);
+    try xw_bin(m, WOP_I64_OR, keygt, keygt, t1);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_ZERO);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_ZERO);
+    try xw_bin(m, WOP_I64_AND, both0, t0, t1);
+    try xw_bin(m, WOP_I64_AND, t0, same, keyeq);
+    try xw_bin(m, WOP_I64_OR, eq, both0, t0);
+    /* Less: compare magnitudes and flip when only the first operand is
+     * negative; a cancellation between the two zeros is not less. */
+    try xw_sel(m, t1, sa, keygt, keylt);
+    try xw_not1(m, t2, both0);
+    try xw_bin(m, WOP_I64_AND, t2, t2, sa);
+    try xw_sel(m, lt, same, t1, t2);
+    try xw_not1(m, t0, eq);
+    try xw_bin(m, WOP_I64_AND, t0, t0, lt);
+    try xw_selkk(m, code, ua, 3, 2);
+    try xw_selk(m, code, t0, 1, code);
+    try xw_bink(m, WOP_I64_AND, snana, ma, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_EQ, snana, snana, 0);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_NAN);
+    try xw_bin(m, WOP_I64_AND, snana, snana, t0);
+    try xw_bink(m, WOP_I64_AND, snanb, mb, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_EQ, snanb, snanb, 0);
+    try xw_cmpk(m, WOP_I64_EQ, t0, cb, (i64)XC_NAN);
+    try xw_bin(m, WOP_I64_AND, snanb, snanb, t0);
+    try xw_bin(m, WOP_I64_OR, bad, snana, snanb);
+    try xw_bink(m, WOP_I64_OR, bad, bad, 7);
+    try xw_bin(m, WOP_I64_AND, t0, ua, aqnan);
+    try xw_bin(m, WOP_I64_OR, bad, bad, t0);
+    try xw_k(m, 7);
+    try xw_s(m, sf);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ca, (i64)XC_DENORM);
+    try xw_cmpk(m, WOP_I64_EQ, t1, cb, (i64)XC_DENORM);
+    try xw_bin(m, WOP_I64_OR, de, t0, t1);
+    try xw_ldc(m, (u64)XM_SW, sw);
+    try xw_bin(m, WOP_I64_OR, sw, sw, bad);
+    try xw_bink(m, WOP_I64_SHL, t0, sf, 6);
+    try xw_bin(m, WOP_I64_OR, sw, sw, t0);
+    try xw_bink(m, WOP_I64_SHL, t0, de, 1);
+    try xw_bin(m, WOP_I64_OR, sw, sw, t0);
+    try xw_bink(m, WOP_I64_AND, sw, sw, -18177);       /* ~XS_CC */
+    try xw_bin(m, WOP_I64_OR, t0, eq, ua);
+    try xw_bink(m, WOP_I64_SHL, t0, t0, 14);           /* C3 */
+    try xw_bin(m, WOP_I64_OR, sw, sw, t0);
+    try xw_bin(m, WOP_I64_OR, t1, lt, ua);
+    try xw_bink(m, WOP_I64_SHL, t1, t1, 8);            /* C0 */
+    try xw_bin(m, WOP_I64_OR, sw, sw, t1);
+    try xw_bink(m, WOP_I64_SHL, t0, ua, 10);           /* C2 */
+    try xw_bin(m, WOP_I64_OR, sw, sw, t0);
+    try xw_stc(m, (u64)XM_SW, sw);
+    try xw_i(m, code);
+    return w_end_body(m);
+}
+
+/* XF_ST32 / XF_ST64: the IEEE encoding of the value at a slot. The caller stores
+ * it, because the destination is a guest address this file does not resolve;
+ * this helper only narrows and rounds, and folds the flags into sw. */
+static void!error xb_stfp(WModule *m, WLower *l, u32 fn, u32 pbits, u32 fmax,
+                          u32 bias, u32 mshift, u32 sshift)
+{
+    i64 hidden = (i64)1 << pbits;
+    i64 quiet = (i64)1 << (pbits - 1);
+    i64 pmask = hidden - 1;
+    u32 mant = 1, sign = 2, exp = 3, cls = 4, fl = 5, mm = 6, ef = 7, sh = 8;
+    u32 h = 9, lo = 10, stk = 11, z = 12, g = 13, rb = 14, stick = 15;
+    u32 inex = 16, odd = 17, rc = 18, up = 19, field = 20, bits = 21, ovf = 22;
+    u32 cw = 23, k = 24, c = 25, t0 = 26, t1 = 27, t2 = 28;
+    WLocal locs[1] = {0};
+    locs[0].count = 29;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_fields(m, 0, mant, sign, exp, t0);
+    try xw_class(m, l, 0, cls);
+    try xw_zero(m, fl);
+    try xw_ifk(m, cls, (i64)XC_ZERO);
+    try xw_bink(m, WOP_I64_SHL, bits, sign, sshift);
+    try xw_swfin(m, l, fl);
+    try xw_i(m, bits);
+    try xw_ret(m);
+    try xw_end(m);
+    try xw_ifk(m, cls, (i64)XC_INF);
+    try xw_bink(m, WOP_I64_SHL, bits, sign, sshift);
+    try xw_addk(m, bits, bits, ((i64)fmax) << pbits);
+    try xw_swfin(m, l, fl);
+    try xw_i(m, bits);
+    try xw_ret(m);
+    try xw_end(m);
+    /* NaN: keep the payload, force the quiet bit, and raise IE for an SNaN.
+     * The payload's significand is aligned like the target's (integer bit at 63,
+     * quiet bit at 62), so the field is just the shifted significand and the
+     * quiet bit belongs at `pbits-1` of the result, not of the payload. */
+    try xw_ifk(m, cls, (i64)XC_NAN);
+    try xw_bink(m, WOP_I64_AND, t0, mant, quiet << mshift);
+    try xw_cmpk(m, WOP_I64_EQ, t0, t0, 0);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_bink(m, WOP_I64_SHR_U, mm, mant, mshift);
+    try xw_bink(m, WOP_I64_AND, mm, mm, pmask);
+    try xw_bink(m, WOP_I64_OR, mm, mm, quiet);
+    try xw_bink(m, WOP_I64_SHL, bits, sign, sshift);
+    try xw_addk(m, bits, bits, ((i64)fmax) << pbits);
+    try xw_bin(m, WOP_I64_OR, bits, bits, mm);
+    try xw_swfin(m, l, fl);
+    try xw_i(m, bits);
+    try xw_ret(m);
+    try xw_end(m);
+    /* A finite value. Normalise first: a denormal or an unnormal encoding needs
+     * it, and a normal one is already normalised. */
+    try xw_mov(m, mm, mant);
+    try xw_cmpk(m, WOP_I64_LT_S, t0, exp, 1);
+    try xw_selk(m, ef, t0, 1, exp);
+    try xw_cmpk(m, WOP_I64_LT_U, t0, mm, (i64)0x8000000000000000ull);
+    try xw_ifc(m, t0);
+    try xw_i(m, mm);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mm, mm, k);
+    try xw_bin(m, WOP_I64_SUB, ef, ef, k);
+    try xw_end(m);
+    try xw_addk(m, field, ef, -((i64)16383 - (i64)bias));
+    /* A field below one means the value is denormal in the destination: shift
+     * further so the same rounding sees the guard bits in the right place. */
+    try xw_cmpk(m, WOP_I64_LT_S, t0, field, 1);
+    try xw_cmpk(m, WOP_I64_GE_S, t1, field, 1);
+    try xw_k(m, 1);
+    try xw_s(m, c);
+    try xw_bin(m, WOP_I64_SUB, sh, c, field);
+    try xw_addk(m, sh, sh, (i64)mshift);
+    try xw_selk(m, sh, t1, (i64)mshift, sh);
+    try xw_selk(m, field, t0, 0, field);
+    try xw_zero(m, z);
+    try xw_shr128(m, h, lo, stk, mm, z, sh, t0, t1, t2);
+    try xw_ldc(m, (u64)XM_CW, cw);
+    try xw_cmpk(m, WOP_I64_GE_U, g, lo, (i64)0x8000000000000000ull);
+    try xw_bink(m, WOP_I64_AND, rb, lo, 0x4000000000000000);
+    try xw_cmpk(m, WOP_I64_NE, rb, rb, 0);
+    try xw_bink(m, WOP_I64_AND, stick, lo, 0x3fffffffffffffff);
+    try xw_cmpk(m, WOP_I64_NE, stick, stick, 0);
+    try xw_bin(m, WOP_I64_OR, stick, stick, stk);
+    try xw_bin(m, WOP_I64_OR, inex, g, rb);
+    try xw_bin(m, WOP_I64_OR, inex, inex, stick);
+    try xw_bink(m, WOP_I64_AND, odd, h, 1);
+    try xw_bin(m, WOP_I64_OR, t0, rb, stick);
+    try xw_bin(m, WOP_I64_OR, t0, t0, odd);
+    try xw_bin(m, WOP_I64_AND, up, g, t0);
+    try xw_bink(m, WOP_I64_SHR_U, rc, cw, 10);
+    try xw_bink(m, WOP_I64_AND, rc, rc, 3);
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 1);
+    try xw_bin(m, WOP_I64_AND, t1, inex, sign);
+    try xw_sel(m, up, t0, t1, up);
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 2);
+    try xw_not1(m, t1, sign);
+    try xw_bin(m, WOP_I64_AND, t1, inex, t1);
+    try xw_sel(m, up, t0, t1, up);
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 3);
+    try xw_selk(m, up, t0, 0, up);
+    try xw_bin(m, WOP_I64_ADD, h, h, up);
+    /* A carry out of the significand bumps the field. */
+    try xw_cmpk(m, WOP_I64_GE_U, t0, h, hidden * 2);
+    try xw_ifc(m, t0);
+    try xw_bink(m, WOP_I64_SHR_U, h, h, 1);
+    try xw_addk(m, field, field, 1);
+    try xw_end(m);
+    try xw_cmpk(m, WOP_I64_GE_U, ovf, field, (i64)fmax);
+    try xw_ifc(m, ovf);
+    /* To infinity, except toward zero and the directed mode that rounds inward:
+     * those deliver the largest finite magnitude. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 3);
+    try xw_cmpk(m, WOP_I64_EQ, t1, rc, 1);
+    try xw_not1(m, t2, sign);
+    try xw_bin(m, WOP_I64_AND, t1, t1, t2);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_cmpk(m, WOP_I64_EQ, t1, rc, 2);
+    try xw_bin(m, WOP_I64_AND, t1, t1, sign);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_bink(m, WOP_I64_SHL, bits, sign, sshift);
+    try xw_selkk(m, mm, t0, ((((i64)fmax - 1) << pbits) | pmask), ((i64)fmax) << pbits);
+    try xw_bin(m, WOP_I64_OR, bits, bits, mm);
+    try xw_else(m);
+    try xw_bink(m, WOP_I64_SHL, bits, sign, sshift);
+    try xw_bink(m, WOP_I64_SHL, t0, field, pbits);
+    try xw_bin(m, WOP_I64_OR, bits, bits, t0);
+    try xw_bink(m, WOP_I64_AND, h, h, pmask);
+    try xw_bin(m, WOP_I64_OR, bits, bits, h);
+    try xw_end(m);
+    try xw_bink(m, WOP_I64_SHL, t0, inex, 5);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_cmpk(m, WOP_I64_EQ, t0, field, 0);
+    try xw_bin(m, WOP_I64_AND, t0, t0, inex);
+    try xw_bink(m, WOP_I64_SHL, t0, t0, 4);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_bin(m, WOP_I64_OR, t0, up, ovf);
+    try xw_bink(m, WOP_I64_SHL, t0, t0, 9);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_selkk(m, t0, ovf, 40, 0);
+    try xw_bin(m, WOP_I64_OR, fl, fl, t0);
+    try xw_swfin(m, l, fl);
+    try xw_i(m, bits);
+    return w_end_body(m);
+}
+
+static void!error xb_st32(WModule *m, WLower *l, u32 fn)
+{
+    return xb_stfp(m, l, fn, 23, 0xff, 127, 40, 31);
+}
+
+static void!error xb_st64(WModule *m, WLower *l, u32 fn)
+{
+    return xb_stfp(m, l, fn, 52, 0x7ff, 1023, 11, 63);
+}
+
+/* XF_LD32 / XF_LD64: widen an IEEE encoding into the extended slot format. This
+ * is exact -- every m32fp and m64fp value is representable -- so no rounding and
+ * no flags are involved. */
+static void!error xb_ldfp(WModule *m, WLower *l, u32 fn, u32 pbits, u32 fmax,
+                          u32 bias, u32 mshift, u32 sshift)
+{
+    i64 hidden = (i64)1 << pbits;
+    i64 pmask = hidden - 1;
+    u32 bits = 1, sign = 2, ef = 3, mm = 4, k = 5, se = 6, t0 = 7, t1 = 8;
+    WLocal locs[1] = {0};
+    locs[0].count = 9;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_bink(m, WOP_I64_SHR_U, sign, bits, sshift);
+    try xw_bink(m, WOP_I64_AND, sign, sign, 1);
+    try xw_bink(m, WOP_I64_SHR_U, ef, bits, pbits);
+    try xw_bink(m, WOP_I64_AND, ef, ef, (i64)fmax);
+    try xw_bink(m, WOP_I64_AND, mm, bits, pmask);
+    try xw_ifk(m, ef, (i64)fmax);
+    /* Infinity and NaN keep their payload; the quiet bit lands on bit 62, which
+     * is where the extended format keeps it. */
+    try xw_cmpk(m, WOP_I64_EQ, t0, mm, 0);
+    try xw_bink(m, WOP_I64_SHL, t1, mm, mshift);
+    try xw_bink(m, WOP_I64_OR, mm, t1, (i64)0x8000000000000000ull);
+    try xw_selk(m, mm, t0, (i64)0x8000000000000000ull, mm);
+    try xw_bink(m, WOP_I64_SHL, se, sign, 15);
+    try xw_addk(m, se, se, 0x7fff);
+    try xw_else(m);
+    try xw_cmpk(m, WOP_I64_EQ, t0, ef, 0);
+    try xw_bink(m, WOP_I64_SHL, mm, mm, mshift);
+    try xw_bink(m, WOP_I64_OR, t1, mm, (i64)0x8000000000000000ull);
+    try xw_sel(m, mm, t0, mm, t1);
+    try xw_selk(m, ef, t0, 1, ef);
+    try xw_cmpk(m, WOP_I64_NE, t0, mm, 0);
+    try xw_ifc(m, t0);
+    try xw_i(m, mm);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mm, mm, k);
+    try xw_bin(m, WOP_I64_SUB, ef, ef, k);
+    try xw_bink(m, WOP_I64_SHL, se, sign, 15);
+    try xw_addk(m, se, se, (i64)16383 - (i64)bias);
+    try xw_bin(m, WOP_I64_ADD, se, se, ef);
+    try xw_else(m);
+    try xw_bink(m, WOP_I64_SHL, se, sign, 15);
+    try xw_end(m);
+    try xw_end(m);
+    try xw_st(m, 0, 0, mm);
+    try xw_st(m, 0, 8, se);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+static void!error xb_ld32(WModule *m, WLower *l, u32 fn)
+{
+    return xb_ldfp(m, l, fn, 23, 0xff, 127, 40, 31);
+}
+
+static void!error xb_ld64(WModule *m, WLower *l, u32 fn)
+{
+    return xb_ldfp(m, l, fn, 52, 0x7ff, 1023, 11, 63);
+}
+
+/* XF_LDINT: an integer (m32int or m64int, already sign-extended to 64 bits) into
+ * the extended format. Every 64-bit integer is exactly representable. */
+static void!error xb_ldint(WModule *m, WLower *l, u32 fn)
+{
+    u32 dst = 0, val = 1;
+    u32 sign = 2, mm = 3, k = 4, ef = 5, se = 6, t0 = 7;
+    WLocal locs[1] = {0};
+    locs[0].count = 8;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_bink(m, WOP_I64_SHR_U, sign, val, 63);
+    try xw_zero(m, t0);
+    try xw_bin(m, WOP_I64_SUB, mm, t0, val);
+    try xw_sel(m, mm, sign, mm, val);
+    try xw_ifk(m, mm, 0);
+    try xw_bink(m, WOP_I64_SHL, se, sign, 15);
+    try xw_else(m);
+    try xw_i(m, mm);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mm, mm, k);
+    try xw_k(m, 16446);
+    try xw_i(m, k);
+    try xw_o(m, WOP_I64_SUB);
+    try xw_s(m, ef);
+    try xw_bink(m, WOP_I64_SHL, se, sign, 15);
+    try xw_bin(m, WOP_I64_ADD, se, se, ef);
+    try xw_end(m);
+    try xw_st(m, dst, 0, mm);
+    try xw_st(m, dst, 8, se);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    return w_end_body(m);
+}
+
+/* XF_STINT: the integer part of the value at a slot, for fist/fistp/fisttp.
+ * `width` is the destination width in bytes (2, 4 or 8) and `trunc` selects the
+ * chopping forms. The value is rounded per the control word before the range
+ * check, so `fistp m32` of 2147483647.6 raises IE and stores the indefinite the
+ * way the architecture specifies. */
+static void!error xb_stint(WModule *m, WLower *l, u32 fn)
+{
+    u32 w = 1, trunc = 2;
+    u32 mant = 3, sign = 4, exp = 5, cls = 6, fl = 7, ef = 8, e = 9, k = 10;
+    u32 sh = 11, mask = 12, kept = 13, frac = 14, bgt = 15, beq = 16;
+    u32 bfrac = 17, odd = 18, rne = 19, rc = 20, up = 21, mag = 22, bound = 23;
+    u32 maxe = 24, nlim = 25, cw = 26, half = 27, bovf = 28;
+    u32 t0 = 29, t1 = 30;
+    WLocal locs[1] = {0};
+    locs[0].count = 31;
+    locs[0].type = WT_I64;
+    try w_begin_body(m, fn, locs, 1);
+    try xw_cmpk(m, WOP_I64_EQ, t0, w, 2);
+    try xw_selkk(m, maxe, t0, 15, 63);
+    try xw_selkk(m, nlim, t0, 0x8000, (i64)0x8000000000000000ull);
+    try xw_cmpk(m, WOP_I64_EQ, t1, w, 4);
+    try xw_selk(m, maxe, t1, 31, maxe);
+    try xw_selk(m, nlim, t1, 0x80000000, nlim);
+    try xw_fields(m, 0, mant, sign, exp, t0);
+    try xw_class(m, l, 0, cls);
+    try xw_zero(m, fl);
+    try xw_ifk(m, cls, (i64)XC_ZERO);
+    try xw_swfin(m, l, fl);
+    try xw_zero(m, t0);
+    try xw_i(m, t0);
+    try xw_ret(m);
+    try xw_end(m);
+    /* An infinity or a NaN is the invalid operation: IE and the indefinite. */
+    try xw_ifk(m, cls, (i64)XC_NAN);
+    try xw_ifk(m, cls, (i64)XC_INF);
+    try xw_k(m, (i64)XS_IE);
+    try xw_s(m, fl);
+    try xw_swfin(m, l, fl);
+    try xw_i(m, nlim);
+    try xw_ret(m);
+    try xw_end(m);
+    try xw_end(m);
+    /* A finite value: normalise, then split the significand at the binary
+     * point. The value is mant * 2^(e-63). */
+    try xw_cmpk(m, WOP_I64_LT_S, t0, exp, 1);
+    try xw_selk(m, ef, t0, 1, exp);
+    try xw_cmpk(m, WOP_I64_LT_U, t0, mant, (i64)0x8000000000000000ull);
+    try xw_ifc(m, t0);
+    try xw_i(m, mant);
+    try xw_o(m, WOP_I64_CLZ);
+    try xw_s(m, k);
+    try xw_bin(m, WOP_I64_SHL, mant, mant, k);
+    try xw_bin(m, WOP_I64_SUB, ef, ef, k);
+    try xw_end(m);
+    try xw_bink(m, WOP_I64_SUB, e, ef, 16383);
+    try xw_cmp(m, WOP_I64_GT_S, bovf, e, maxe);
+    try xw_k(m, 63);
+    try xw_i(m, e);
+    try xw_o(m, WOP_I64_SUB);
+    try xw_s(m, sh);
+    try xw_k(m, 1);
+    try xw_i(m, sh);
+    try xw_o(m, WOP_I64_SHL);
+    try xw_k(m, -1);
+    try xw_o(m, WOP_I64_ADD);
+    try xw_s(m, mask);
+    try xw_bin(m, WOP_I64_SHR_U, kept, mant, sh);
+    try xw_selk(m, kept, bovf, 0, kept);
+    try xw_bin(m, WOP_I64_AND, frac, mant, mask);
+    try xw_selk(m, frac, bovf, 0, frac);
+    try xw_addk(m, t0, sh, -1);
+    try xw_k(m, 1);
+    try xw_i(m, t0);
+    try xw_o(m, WOP_I64_SHL);
+    try xw_s(m, half);
+    try xw_cmp(m, WOP_I64_GT_U, bgt, frac, half);
+    try xw_cmp(m, WOP_I64_EQ, beq, frac, half);
+    try xw_cmpk(m, WOP_I64_NE, t0, sh, 0);
+    try xw_bin(m, WOP_I64_AND, bgt, bgt, t0);
+    try xw_bin(m, WOP_I64_AND, beq, beq, t0);
+    try xw_cmpk(m, WOP_I64_NE, bfrac, frac, 0);
+    try xw_bink(m, WOP_I64_AND, odd, kept, 1);
+    try xw_bin(m, WOP_I64_AND, t0, beq, odd);
+    try xw_bin(m, WOP_I64_OR, rne, bgt, t0);
+    try xw_ldc(m, (u64)XM_CW, cw);
+    try xw_bink(m, WOP_I64_SHR_U, rc, cw, 10);
+    try xw_bink(m, WOP_I64_AND, rc, rc, 3);
+    try xw_mov(m, up, rne);
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 1);
+    try xw_bin(m, WOP_I64_AND, t1, bfrac, sign);
+    try xw_sel(m, up, t0, t1, up);
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 2);
+    try xw_not1(m, t1, sign);
+    try xw_bin(m, WOP_I64_AND, t1, bfrac, t1);
+    try xw_sel(m, up, t0, t1, up);
+    try xw_cmpk(m, WOP_I64_EQ, t0, rc, 3);
+    try xw_selk(m, up, t0, 0, up);
+    try xw_selk(m, up, trunc, 0, up);
+    try xw_bin(m, WOP_I64_ADD, mag, kept, up);
+    /* The range check: |x| must fit the destination, and a value whose binary
+     * point is past the significand cannot. */
+    try xw_addk(m, bound, nlim, -1);
+    try xw_sel(m, bound, sign, nlim, bound);
+    try xw_cmp(m, WOP_I64_GT_U, t0, mag, bound);
+    try xw_bin(m, WOP_I64_OR, t0, t0, bovf);
+    try xw_ifc(m, t0);
+    try xw_mov(m, mag, nlim);
+    try xw_k(m, (i64)XS_IE);
+    try xw_s(m, fl);
+    try xw_end(m);
+    try xw_zero(m, t0);
+    try xw_bin(m, WOP_I64_SUB, t1, t0, mag);
+    try xw_sel(m, t1, sign, t1, mag);
+    try xw_swfin(m, l, fl);
+    try xw_i(m, t1);
+    return w_end_body(m);
+}
+
+/* --------------------------------------------------------------- dispatch */
+
+
+/* The d8/dc/da/de register arithmetic, the d8/dc memory forms and the integer
+ * forms all read their operation out of the ModRM byte, so every case below
+ * starts with the same three fields. */
+static u32 xw_digit(u64 modrm) { return (u32)((modrm >> 3) & 7); }
+static u32 xw_sti(u64 modrm) { return (u32)(modrm & 7); }
+
+/* The escape byte of an M_X87 instruction. The decoder records only the /digit
+ * and the stack index, so the escape byte is what distinguishes `dd /0 fld m64`
+ * from `db /0 fild m32`, and `d8 c0+i fadd` from `dc c0+i fadd`. Prefixes and a
+ * REX byte are skipped the way the decoder skips them. */
+static u32 xw_escape(WInsn *ins)
+{
+    u8[:] raw = ins->raw;
+    u32 i = 0;
+    while (i < raw.len) {
+        u8 b = raw[i];
+        if (b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 ||
+            b == 0x2e || b == 0x36 || b == 0x3e || b == 0x26 || b == 0x64 ||
+            b == 0x65 || (b >= 0x40 && b <= 0x4f)) {
+            i = i + 1;
+            continue;
+        }
+        return (u32)b;
+    }
+    return 0;
+}
+
+/* WL_TMP = the guest address of the instruction's memory operand. */
+static void!error xw_mem_addr(WModule *m, WLower *l, WInsn *ins)
+{
+    try wl_set_rip(m, ins->addr);
+    return wl_addr_into_tmp(m, ins, &ins->dst, ins->seg);
+}
+
+/* Push the host address in WL_TMP as an i32 and load `size` bytes at constant
+ * offset `off` into `t`. The alignment hint is 0: an x87 memory operand may be
+ * unaligned, and wasm's hint is a promise, not a requirement, so promising
+ * nothing is the honest statement. */
+static void!error xw_ld_off(WModule *m, u32 t, u64 off, u8 size, bool sign)
+{
+    try xw_i(m, WL_TMP);
+    try xw_o(m, WOP_I32_WRAP_I64);
+    try w_op_load(m, wl_load_opcode(size, sign), 0, off);
+    return xw_s(m, t);
+}
+
+/* Store `size` bytes of `t` at constant offset `off` from the host address in
+ * WL_TMP. */
+static void!error xw_st_off(WModule *m, u32 t, u64 off, u8 size)
+{
+    try xw_i(m, WL_TMP);
+    try xw_o(m, WOP_I32_WRAP_I64);
+    try xw_i(m, t);
+    return w_op_store(m, wl_store_opcode(size), 0, off);
+}
+
+/* Refresh the tag of the slot at address `al` from its payload: the class of
+ * what is stored there decides the tag word, which is what the hardware's
+ * on-the-fly tagging does after every operation. */
+static void!error xw_retag(WModule *m, WLower *l, u32 al, u32 cls, u32 tag,
+                           u32 tw, u32 sh, u32 f, u32 g)
+{
+    try xw_class(m, l, al, cls);
+    try xw_tagof(m, tag, cls, sh, f);
+    try xw_bink(m, WOP_I64_SHR_U, sh, al, 4);
+    try xw_bink(m, WOP_I64_AND, sh, sh, 7);
+    try xw_ldc(m, (u64)XM_TW, tw);
+    try xw_tagput(m, tw, sh, tag, f, g, cls);
+    return xw_stc(m, (u64)XM_TW, tw);
+}
+
+/* Push a copy of the 16 bytes at slot address `k`, a constant. */
+static void!error xw_pushk(WModule *m, WLower *l, i64 k)
+{
+    try xw_k(m, k);
+    try xw_call(m, l, (u32)XF_PUSH);
+    return w_op_drop(m);
+}
+
+/* Push a copy of the 16 bytes at slot address `al`. */
+static void!error xw_push_slot(WModule *m, WLower *l, u32 al)
+{
+    try xw_i(m, al);
+    try xw_call(m, l, (u32)XF_PUSH);
+    return w_op_drop(m);
+}
+
+static void!error xw_pop(WModule *m, WLower *l)
+{
+    try xw_call(m, l, (u32)XF_POP);
+    return w_op_drop(m);
+}
+
+/* dst = a op b, where `which` is XF_ADDSUB, XF_MUL or XF_DIV. XF_ADDSUB takes
+ * the extra `negb`, which is how fsub/fsubr and the two reverse forms reuse one
+ * computation. The helper folds its own exception bits into sw. */
+static void!error xw_arith(WModule *m, WLower *l, u32 which, u32 dst, u32 a,
+                           u32 b, u32 negb)
+{
+    try xw_i(m, dst);
+    try xw_i(m, a);
+    try xw_i(m, b);
+    if (which == (u32)XF_ADDSUB)
+        try xw_k(m, (i64)negb);
+    try xw_call(m, l, which);
+    return w_op_drop(m);
+}
+
+/* Compare the two slots `a` and `b` and turn the result into EFLAGS the way
+ * fcomi/fcomip do: CF from C0, ZF from C3, PF from C2, and OF/SF/AF cleared.
+ * `aqnan` makes a QNaN operand raise IE as well, which is the one difference
+ * between fcomi/fcomip and fucomi/fucomip. */
+static void!error xw_cmp_flags(WModule *m, WLower *l, u32 a, u32 b, u32 aqnan,
+                               u32 t0, u32 t1, u32 sw)
+{
+    try xw_i(m, a);
+    try xw_i(m, b);
+    try xw_i(m, aqnan);
+    try xw_call(m, l, (u32)XF_CMP);
+    try w_op_drop(m);
+    try xw_ldc(m, (u64)XM_SW, sw);
+    try xw_bink(m, WOP_I64_SHR_U, t0, sw, 8);      /* C0 -> CF */
+    try xw_bink(m, WOP_I64_AND, t0, t0, 1);
+    try xw_bink(m, WOP_I64_SHR_U, t1, sw, 13);     /* C3 -> ZF */
+    try xw_bink(m, WOP_I64_AND, t1, t1, 1);
+    try xw_bink(m, WOP_I64_SHL, t1, t1, 1);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_bink(m, WOP_I64_SHR_U, t1, sw, 6);      /* C2 -> PF */
+    try xw_bink(m, WOP_I64_AND, t1, t1, 1);
+    try xw_bink(m, WOP_I64_SHL, t1, t1, 4);
+    try xw_bin(m, WOP_I64_OR, t0, t0, t1);
+    try xw_mov(m, (u32)WL_FPK, t0);
+    try xw_k(m, (i64)FK_MAT);
+    return xw_s(m, (u32)WL_FK);
+}
+
+/* The memory operand of a `d9 /0`,`d9 /2`,`d9 /3`, `dd /0../3` form: load the
+ * 4 or 8 bytes at the operand, widen them into slot XM_TA and push that.
+ * `size` is 4 or 8 and selects XF_LD32 or XF_LD64. */
+static void!error xw_fld_ieee(WModule *m, WLower *l, WInsn *ins, u8 size)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, size);
+    try xw_ld_off(m, WL_X0, 0, size, 0);
+    try xw_k(m, (i64)XM_TA);
+    try xw_s(m, WL_X5);
+    try xw_i(m, WL_X5);
+    try xw_i(m, WL_X0);
+    try xw_call(m, l, size == 4 ? (u32)XF_LD32 : (u32)XF_LD64);
+    try w_op_drop(m);
+    return xw_push_slot(m, l, WL_X5);
+}
+
+/* `d9 /2 fst`/`d9 /3 fstp`/`dd /2`,`dd /3`: store ST(0) as an IEEE value of
+ * `size` bytes, and pop for the fstp spellings. */
+static void!error xw_fst_ieee(WModule *m, WLower *l, WInsn *ins, u8 size, bool pop)
+{
+    u32 bits = WL_X1;
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, size);
+    try xw_physk(m, l, 0, WL_X0);
+    try xw_i(m, WL_X0);
+    try xw_call(m, l, size == 4 ? (u32)XF_ST32 : (u32)XF_ST64);
+    try xw_s(m, bits);
+    try xw_i(m, bits);
+    try wl_mem_store_tmp(m, l, size);
+    if (pop)
+        try xw_pop(m, l);
+    return 0;
+}
+
+/* `db /5 fldt m80`: the extended value is 8 bytes of significand followed by
+ * the sign and exponent, so two accesses (a 64-bit and a 16-bit one) cover
+ * exactly the ten bytes without reading past the value. */
+static void!error xw_fld_m80(WModule *m, WLower *l, WInsn *ins)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, 10);
+    try xw_ld_off(m, WL_X0, 0, 8, 0);
+    try xw_ld_off(m, WL_X1, 8, 2, 0);
+    try xw_stc(m, (u64)XM_TA, WL_X0);
+    try xw_stc(m, (u64)XM_TA + 8, WL_X1);
+    return xw_pushk(m, l, (i64)XM_TA);
+}
+
+/* `db /7 fstpt m80`: the same two accesses in the other direction, and the
+ * pop. */
+static void!error xw_fstp_m80(WModule *m, WLower *l, WInsn *ins)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, 10);
+    try xw_physk(m, l, 0, WL_X0);
+    try xw_ld(m, WL_X0, 0, WL_X1);
+    try xw_ld(m, WL_X0, 8, WL_X2);
+    try xw_st_off(m, WL_X1, 0, 8);
+    try xw_st_off(m, WL_X2, 8, 2);
+    return xw_pop(m, l);
+}
+
+/* `fild` from an integer of `size` bytes: sign-extend it, widen to the extended
+ * format in XM_TA, and push. */
+static void!error xw_fild(WModule *m, WLower *l, WInsn *ins, u8 size)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, size);
+    try xw_ld_off(m, WL_X0, 0, size, 1);
+    try xw_k(m, (i64)XM_TA);
+    try xw_s(m, WL_X5);
+    try xw_i(m, WL_X5);
+    try xw_i(m, WL_X0);
+    try xw_call(m, l, (u32)XF_LDINT);
+    try w_op_drop(m);
+    return xw_push_slot(m, l, WL_X5);
+}
+
+/* `fist`/`fistp`/`fisttp` to an integer of `size` bytes: the value is rounded
+ * per the control word (or chopped for fisttp), range-checked, and stored. */
+static void!error xw_fist(WModule *m, WLower *l, WInsn *ins, u8 size, bool trunc,
+                          bool pop)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, size);
+    try xw_physk(m, l, 0, WL_X0);
+    try xw_i(m, WL_X0);
+    try xw_k(m, (i64)size);
+    try xw_k(m, trunc ? 1 : 0);
+    try xw_call(m, l, (u32)XF_STINT);
+    try xw_s(m, WL_X0);
+    try xw_i(m, WL_X0);
+    try wl_mem_store_tmp(m, l, size);
+    if (pop)
+        try xw_pop(m, l);
+    return 0;
+}
+
+/* `d8`/`dc` /0../7 against a memory operand: load the 4- or 8-byte value into
+ * XM_TA, then apply the operation to ST(0) (d8) or from it (dc, which for this
+ * group is still ST(0) as the destination: the dc memory forms all write
+ * ST(0)). */
+static void!error xw_fparith_mem(WModule *m, WLower *l, WInsn *ins, u32 dim,
+                                 u32 digit, u8 size)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, size);
+    try xw_ld_off(m, WL_X0, 0, size, 0);
+    try xw_k(m, (i64)XM_TA);
+    try xw_s(m, WL_X5);
+    try xw_i(m, WL_X5);
+    try xw_i(m, WL_X0);
+    try xw_call(m, l, size == 4 ? (u32)XF_LD32 : (u32)XF_LD64);
+    try w_op_drop(m);
+    try xw_physk(m, l, 0, WL_X0);          /* ST(0) */
+    try xw_physk(m, l, 1, WL_X1);          /* the "other" slot is XM_TA here */
+    if (digit == 2 || digit == 3) {
+        try xw_cmp_flags(m, l, WL_X0, WL_X5, 0, WL_X2, WL_X3, WL_X4);
+        if (digit == 3)
+            try xw_pop(m, l);
+        return 0;
+    }
+    if (digit == 0)
+        try xw_arith(m, l, (u32)XF_ADDSUB, WL_X0, WL_X0, WL_X5, 0);
+    else if (digit == 1)
+        try xw_arith(m, l, (u32)XF_MUL, WL_X0, WL_X0, WL_X5, 0);
+    else if (digit == 4)
+        try xw_arith(m, l, (u32)XF_ADDSUB, WL_X0, WL_X0, WL_X5, 1);
+    else if (digit == 5)
+        try xw_arith(m, l, (u32)XF_ADDSUB, WL_X0, WL_X5, WL_X0, 1);
+    else if (digit == 6)
+        try xw_arith(m, l, (u32)XF_DIV, WL_X0, WL_X0, WL_X5, 0);
+    else
+        try xw_arith(m, l, (u32)XF_DIV, WL_X0, WL_X5, WL_X0, 0);
+    return 0;
+}
+
+/* `da /0../7` against an m32int: the operand is an integer, so it is widened
+ * exactly (no rounding) before the same arithmetic the fp forms do. The
+ * compare forms are exact as well and only touch the flags. */
+static void!error xw_fiarith_mem(WModule *m, WLower *l, WInsn *ins, u32 digit)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_xlate_tmp(m, l, 4);
+    try xw_ld_off(m, WL_X0, 0, 4, 1);
+    try xw_k(m, (i64)XM_TA);
+    try xw_s(m, WL_X5);
+    try xw_i(m, WL_X5);
+    try xw_i(m, WL_X0);
+    try xw_call(m, l, (u32)XF_LDINT);
+    try w_op_drop(m);
+    try xw_physk(m, l, 0, WL_X0);
+    if (digit == 2 || digit == 3) {
+        try xw_cmp_flags(m, l, WL_X0, WL_X5, 0, WL_X2, WL_X3, WL_X4);
+        if (digit == 3)
+            try xw_pop(m, l);
+        return 0;
+    }
+    if (digit == 0)
+        try xw_arith(m, l, (u32)XF_ADDSUB, WL_X0, WL_X0, WL_X5, 0);
+    else if (digit == 1)
+        try xw_arith(m, l, (u32)XF_MUL, WL_X0, WL_X0, WL_X5, 0);
+    else if (digit == 4)
+        try xw_arith(m, l, (u32)XF_ADDSUB, WL_X0, WL_X0, WL_X5, 1);
+    else if (digit == 5)
+        try xw_arith(m, l, (u32)XF_ADDSUB, WL_X0, WL_X5, WL_X0, 0);
+    else if (digit == 6)
+        try xw_arith(m, l, (u32)XF_DIV, WL_X0, WL_X0, WL_X5, 0);
+    else
+        try xw_arith(m, l, (u32)XF_DIV, WL_X0, WL_X5, WL_X0, 0);
+    return 0;
+}
+
+/* The register arithmetic of d8/dc/da/de. `dim` is the escape byte, `digit` the
+ * operation and `i` the stack index. d8 leaves the result in ST(0) and dc in
+ * ST(i); da and de are the same as dc followed by a pop. Which operand is the
+ * dividend/minuend flips between the two spellings of each operation, and the
+ * odd `digit` selects the reverse spelling. */
+static void!error xw_arith_reg(WModule *m, WLower *l, u32 dim, u32 digit, u32 i)
+{
+    bool tost = dim != 0xd8;
+    u32 base = 0, other = 0, a = 0, b = 0, negb = 0, dst = 0;
+    try xw_physk(m, l, 0, WL_X0);                   /* ST(0) */
+    try xw_physk(m, l, (i64)i, WL_X1);              /* ST(i) */
+    base = tost ? WL_X1 : WL_X0;
+    other = tost ? WL_X0 : WL_X1;
+    dst = base;
+    if (digit == 2 || digit == 3) {
+        try xw_cmp_flags(m, l, WL_X0, WL_X1, 0, WL_X2, WL_X3, WL_X4);
+        if (dim == 0xde) {
+            try xw_pop(m, l);
+            if (digit == 3)
+                try xw_pop(m, l);
+        } else if (digit == 3) {
+            try xw_pop(m, l);
+        }
+        return 0;
+    }
+    /* The odd digits of each pair are the reversed forms: fsubr/fdivr divide
+     * or subtract the other way round, which is the operand swap `rev` makes.
+     * Both subtract members negate the second operand; the divide members
+     * ignore `negb`. */
+    bool rev = 0;
+    if (digit == 4 || digit == 5)
+        /* The de group's subtract members are crossed: de e0+i is fsubrp and
+         * de e8+i is fsubp, the opposite order from the dc/da group. */
+        rev = (dim == 0xde) ? ((digit & 1) == 0) : ((digit & 1) != 0);
+    else
+        rev = (digit & 1) != 0;
+    a = rev ? other : base;
+    b = rev ? base : other;
+    negb = (digit == 4 || digit == 5) ? 1 : 0;
+    if (digit == 0 || digit == 4 || digit == 5)
+        try xw_arith(m, l, (u32)XF_ADDSUB, dst, a, b, negb);
+    else if (digit == 1)
+        try xw_arith(m, l, (u32)XF_MUL, dst, a, b, 0);
+    else
+        try xw_arith(m, l, (u32)XF_DIV, dst, a, b, 0);
+    if (dim == 0xda || dim == 0xde)
+        try xw_pop(m, l);
+    return 0;
+}
+
+/* The x87 lowering. Every form either computes exactly in the model
+ * src/x64/wasm/x87.c6 describes or is the named refusal wl_unsupported prints;
+ * nothing is approximated. */
+static void!error wl_x87(WModule *m, WLower *l, WInsn *ins)
+{
+    u64 aux = ins->aux.imm;
+    u32 dim = xw_escape(ins);
+    l->uses_x87 = 1;
+    switch ((u32)ins->x87_op) {
+    case (u32)WX87_FLD_ST:
+        try xw_physk(m, l, (i64)aux, WL_X0);
+        return xw_push_slot(m, l, WL_X0);
+    case (u32)WX87_FXCH: {
+        u32 i = (u32)aux;
+        if (i == 0)
+            return 0;
+        try xw_physk(m, l, 0, WL_X0);
+        try xw_physk(m, l, (i64)i, WL_X1);
+        try xw_ld(m, WL_X0, 0, WL_X2);
+        try xw_ld(m, WL_X0, 8, WL_X3);
+        try xw_ld(m, WL_X1, 0, WL_X4);
+        try xw_ld(m, WL_X1, 8, WL_X5);
+        try xw_st(m, WL_X0, 0, WL_X4);
+        try xw_st(m, WL_X0, 8, WL_X5);
+        try xw_st(m, WL_X1, 0, WL_X2);
+        return xw_st(m, WL_X1, 8, WL_X3);
+    }
+    case (u32)WX87_FABS:
+    case (u32)WX87_FCHS: {
+        try xw_physk(m, l, 0, WL_X0);
+        try xw_ld(m, WL_X0, 8, WL_X1);
+        if ((u32)ins->x87_op == (u32)WX87_FABS)
+            try xw_bink(m, WOP_I64_AND, WL_X1, WL_X1, 0x7fff);
+        else
+            try xw_bink(m, WOP_I64_XOR, WL_X1, WL_X1, 0x8000);
+        return xw_st(m, WL_X0, 8, WL_X1);
+    }
+    case (u32)WX87_FXAM: {
+        /* C3 = zero|denormal|empty, C2 = normal|infinity|denormal,
+         * C0 = NaN|infinity|empty, C1 = sign & !empty. */
+        u32 p = 0, bsh = 0, tw = 0, tag = 0, cls = 0;
+        u32 sign = 0, c0 = 0, c1 = 0, c2 = 0, c3 = 0, sw = 0;
+        p = WL_X0; bsh = WL_X1; tw = WL_X2; tag = WL_X3; cls = WL_X4;
+        sign = WL_X5; c0 = WL_X6; c1 = WL_X7;
+        c2 = WL_TMP3; c3 = WL_SSE;
+        try xw_physk(m, l, 0, p);
+        try xw_bink(m, WOP_I64_SHR_U, bsh, p, 4);
+        try xw_bink(m, WOP_I64_AND, bsh, bsh, 7);
+        try xw_bink(m, WOP_I64_SHL, bsh, bsh, 1);
+        try xw_ldc(m, (u64)XM_TW, tw);
+        try xw_bin(m, WOP_I64_SHR_U, tag, tw, bsh);
+        try xw_bink(m, WOP_I64_AND, tag, tag, 3);
+        try xw_cmpk(m, WOP_I64_EQ, tag, tag, (i64)XT_EMPTY);
+        try xw_class(m, l, p, cls);
+        try xw_ld(m, p, 8, sign);
+        try xw_bink(m, WOP_I64_SHR_U, sign, sign, 15);
+        try xw_bink(m, WOP_I64_AND, sign, sign, 1);
+        try xw_cmpk(m, WOP_I64_EQ, c1, cls, (i64)XC_ZERO);
+        try xw_cmpk(m, WOP_I64_EQ, c2, cls, (i64)XC_DENORM);
+        try xw_bin(m, WOP_I64_OR, c3, c1, c2);
+        try xw_bin(m, WOP_I64_OR, c3, c3, tag);
+        try xw_cmpk(m, WOP_I64_EQ, c1, cls, (i64)XC_NORMAL);
+        try xw_cmpk(m, WOP_I64_EQ, sign, cls, (i64)XC_INF);
+        try xw_bin(m, WOP_I64_OR, c2, c1, sign);
+        try xw_bin(m, WOP_I64_OR, c2, c2, WL_X7);
+        try xw_cmpk(m, WOP_I64_EQ, c1, cls, (i64)XC_NAN);
+        try xw_bin(m, WOP_I64_OR, c0, c1, sign);
+        try xw_bin(m, WOP_I64_OR, c0, c0, tag);
+        try xw_ld(m, p, 8, c1);
+        try xw_bink(m, WOP_I64_SHR_U, c1, c1, 15);
+        try xw_bink(m, WOP_I64_AND, c1, c1, 1);
+        try xw_not1(m, sign, tag);
+        try xw_bin(m, WOP_I64_AND, c1, c1, sign);
+        try xw_ldc(m, (u64)XM_SW, sw);
+        try xw_bink(m, WOP_I64_AND, sw, sw, -18177);
+        try xw_bink(m, WOP_I64_SHL, sign, c0, 8);
+        try xw_bin(m, WOP_I64_OR, sw, sw, sign);
+        try xw_bink(m, WOP_I64_SHL, sign, c1, 9);
+        try xw_bin(m, WOP_I64_OR, sw, sw, sign);
+        try xw_bink(m, WOP_I64_SHL, sign, c2, 10);
+        try xw_bin(m, WOP_I64_OR, sw, sw, sign);
+        try xw_bink(m, WOP_I64_SHL, sign, c3, 14);
+        try xw_bin(m, WOP_I64_OR, sw, sw, sign);
+        return xw_stc(m, (u64)XM_SW, sw);
+    }
+    case (u32)WX87_FLDCW:
+        try xw_mem_addr(m, l, ins);
+        try wl_xlate_tmp(m, l, 2);
+        try xw_ld_off(m, WL_X0, 0, 2, 0);
+        try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x1f3f);
+        return xw_stc(m, (u64)XM_CW, WL_X0);
+    case (u32)WX87_FNSTCW:
+        try xw_mem_addr(m, l, ins);
+        try wl_xlate_tmp(m, l, 2);
+        try xw_ldc(m, (u64)XM_CW, WL_X0);
+        return xw_st_off(m, WL_X0, 0, 2);
+    case (u32)WX87_FLDENV:
+        /* The 32-bit protected-mode image: control word at 0, status word at 4,
+         * tag word at 8. The address fields are not modelled and are ignored on
+         * load, which is what the model's own fldenv does. */
+        try xw_mem_addr(m, l, ins);
+        try wl_xlate_tmp(m, l, 28);
+        try xw_ld_off(m, WL_X0, 0, 2, 0);
+        try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x1f3f);
+        try xw_stc(m, (u64)XM_CW, WL_X0);
+        try xw_ld_off(m, WL_X0, 4, 2, 0);
+        try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0x7f7f);
+        try xw_stc(m, (u64)XM_SW, WL_X0);
+        try xw_ld_off(m, WL_X0, 8, 2, 0);
+        return xw_stc(m, (u64)XM_TW, WL_X0);
+    case (u32)WX87_FNSTENV:
+        /* The same image. The six control/status/tag bytes are the model's
+         * state; the twenty bytes of instruction and operand pointers are
+         * written as zeros because the model does not keep them. */
+        try xw_mem_addr(m, l, ins);
+        try wl_xlate_tmp(m, l, 28);
+        try xw_zero(m, WL_X0);
+        try xw_st_off(m, WL_X0, 12, 8);
+        try xw_st_off(m, WL_X0, 20, 8);
+        try xw_ldc(m, (u64)XM_CW, WL_X1);
+        try xw_st_off(m, WL_X1, 0, 2);
+        try xw_zero(m, WL_X0);
+        try xw_st_off(m, WL_X0, 2, 2);
+        try xw_ldc(m, (u64)XM_SW, WL_X1);
+        try xw_st_off(m, WL_X1, 4, 2);
+        try xw_zero(m, WL_X0);
+        try xw_st_off(m, WL_X0, 6, 2);
+        try xw_ldc(m, (u64)XM_TW, WL_X1);
+        return xw_st_off(m, WL_X1, 8, 2);
+    case (u32)WX87_FNSTSW_AX:
+        try xw_ldc(m, (u64)XM_SW, WL_X0);
+        try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0xffff);
+        try xw_bink(m, WOP_I64_AND, WL_X1, (u32)wl_local(0), -65536);
+        try xw_bin(m, WOP_I64_OR, WL_X1, WL_X1, WL_X0);
+        return xw_s(m, (u32)wl_local(0));
+    case (u32)WX87_FLDZ:
+    case (u32)WX87_FLDCONST: {
+        /* The six architectural constants, probed on the host by storing each
+         * one and reading the ten bytes back (see the IR model's x87const
+         * fixture): the significands are the architecture's, not computed. */
+        i64 mant = 0;
+        i64 se = 0;
+        if ((u32)ins->x87_op == (u32)WX87_FLDCONST) {
+            switch ((u32)aux) {
+            case 0: mant = (i64)0x8000000000000000; se = 0x3fff; break;
+            case 1: mant = (i64)0xd49a784bcd1b8afe; se = 0x4000; break;
+            case 2: mant = (i64)0xb8aa3b295c17f0bc; se = 0x3fff; break;
+            case 3: mant = (i64)0xc90fdaa22168c235; se = 0x4000; break;
+            case 4: mant = (i64)0x9a209a84fbcff799; se = 0x3ffd; break;
+            case 5: mant = (i64)0xb17217f7d1cf79ac; se = 0x3ffe; break;
+            default:
+                return err(SHAPE, "x87 constant index out of range");
+            }
+        }
+        try xw_k(m, mant);
+        try xw_s(m, WL_X0);
+        try xw_stc(m, (u64)XM_TA, WL_X0);
+        try xw_k(m, se);
+        try xw_s(m, WL_X0);
+        try xw_stc(m, (u64)XM_TA + 8, WL_X0);
+        return xw_pushk(m, l, (i64)XM_TA);
+    }
+    case (u32)WX87_FNINIT:
+        try xw_k(m, 0x037f);
+        try xw_s(m, WL_X0);
+        try xw_stc(m, (u64)XM_CW, WL_X0);
+        try xw_zero(m, WL_X0);
+        try xw_stc(m, (u64)XM_SW, WL_X0);
+        try xw_k(m, 0xffff);
+        try xw_s(m, WL_X0);
+        return xw_stc(m, (u64)XM_TW, WL_X0);
+    case (u32)WX87_FNCLEX:
+        try xw_ldc(m, (u64)XM_SW, WL_X0);
+        try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 0xff40);
+        return xw_stc(m, (u64)XM_SW, WL_X0);
+    case (u32)WX87_FLD_M80:
+        return xw_fld_m80(m, l, ins);
+    case (u32)WX87_FSTP_M80:
+        return xw_fstp_m80(m, l, ins);
+    case (u32)WX87_M32_MEM:
+        if (aux == 0)
+            return xw_fld_ieee(m, l, ins, 4);
+        return xw_fst_ieee(m, l, ins, 4, aux == 3);
+    case (u32)WX87_M64_MEM:
+        if (aux == 0)
+            return xw_fld_ieee(m, l, ins, 8);
+        return xw_fst_ieee(m, l, ins, 8, aux == 3);
+    case (u32)WX87_FPARITH_MEM:
+        return xw_fparith_mem(m, l, ins, dim, (u32)aux, ins->dst.size);
+    case (u32)WX87_FIARITH_M32:
+        return xw_fiarith_mem(m, l, ins, (u32)aux);
+    case (u32)WX87_INT_MEM: {
+        u32 digit = (u32)aux;
+        if (dim == 0xdb) {
+            if (digit == 0)
+                return xw_fild(m, l, ins, 4);
+            if (digit == 1)
+                return xw_fist(m, l, ins, 4, 1, 1);
+            return xw_fist(m, l, ins, 4, 0, digit == 3);
+        }
+        if (dim == 0xdf) {
+            if (digit < 4) {
+                if (digit == 0)
+                    return xw_fild(m, l, ins, 2);
+                if (digit == 1)
+                    return xw_fist(m, l, ins, 2, 1, 1);
+                return xw_fist(m, l, ins, 2, 0, digit == 3);
+            }
+            if (digit == 5)
+                return xw_fild(m, l, ins, 8);
+            return xw_fist(m, l, ins, 8, 0, 1);
+        }
+        /* dd /1 fisttp m64int */
+        return xw_fist(m, l, ins, 8, 1, 1);
+    }
+    case (u32)WX87_ARITH_REG:
+        return xw_arith_reg(m, l, (u32)((aux >> 8) & 0xff), xw_digit(aux),
+                            xw_sti(aux));
+    case (u32)WX87_FUCOMI:
+    case (u32)WX87_FUCOMIP:
+    case (u32)WX87_FCOMI:
+    case (u32)WX87_FCOMIP: {
+        u32 op = (u32)ins->x87_op;
+        u32 aqnan = (op == (u32)WX87_FCOMI || op == (u32)WX87_FCOMIP) ? 1 : 0;
+        bool pop = (op == (u32)WX87_FUCOMIP || op == (u32)WX87_FCOMIP);
+        try xw_physk(m, l, 0, WL_X0);
+        try xw_physk(m, l, (i64)aux, WL_X1);
+        try xw_cmp_flags(m, l, WL_X0, WL_X1, aqnan, WL_X2, WL_X3, WL_X4);
+        if (pop)
+            try xw_pop(m, l);
+        return 0;
+    }
+    case (u32)WX87_FSTP_ST: {
+        u32 i = (u32)aux;
+        try xw_physk(m, l, 0, WL_X0);
+        if (i != 0) {
+            try xw_physk(m, l, (i64)i, WL_X1);
+            try xw_ld(m, WL_X0, 0, WL_X2);
+            try xw_ld(m, WL_X0, 8, WL_X3);
+            try xw_st(m, WL_X1, 0, WL_X2);
+            try xw_st(m, WL_X1, 8, WL_X3);
+        }
+        return xw_pop(m, l);
+    }
+    case (u32)WX87_FCMOV_IF:
+    case (u32)WX87_FCMOV_IFNOT: {
+        /* fcmovcc moves ST(i) into ST(0) when the EFLAGS condition holds. The
+         * whole ModRM byte is in aux: the low three bits select ST(i) and the
+         * digit selects b/e/be/u (0..3). */
+        u32 i = (u32)(aux & 7);
+        u32 cond = (u32)((aux >> 3) & 3);
+        u32 c = WL_X0;
+        try wl_flags_materialise(m, l);
+        try xw_bink(m, WOP_I64_SHR_U, c, (u32)WL_FPK, 0);
+        if (cond == 0) {
+            try xw_bink(m, WOP_I64_AND, c, (u32)WL_FPK, (i64)WFB_CF);
+        } else if (cond == 1) {
+            try xw_bink(m, WOP_I64_AND, c, (u32)WL_FPK, (i64)WFB_ZF);
+        } else if (cond == 2) {
+            try xw_bink(m, WOP_I64_AND, c, (u32)WL_FPK, (i64)(WFB_CF | WFB_ZF));
+        } else {
+            try xw_bink(m, WOP_I64_AND, c, (u32)WL_FPK, (i64)WFB_PF);
+        }
+        try xw_cmpk(m, WOP_I64_NE, c, c, 0);
+        if ((u32)ins->x87_op == (u32)WX87_FCMOV_IFNOT) {
+            try xw_k(m, 1);
+            try xw_i(m, c);
+            try xw_o(m, WOP_I64_XOR);
+            try xw_s(m, c);
+        }
+        try xw_physk(m, l, 0, WL_X1);
+        try xw_physk(m, l, (i64)i, WL_X2);
+        try xw_ld(m, WL_X1, 0, WL_X3);
+        try xw_ld(m, WL_X2, 0, WL_X4);
+        try xw_sel(m, WL_X3, c, WL_X4, WL_X3);
+        try xw_st(m, WL_X1, 0, WL_X3);
+        try xw_ld(m, WL_X1, 8, WL_X3);
+        try xw_ld(m, WL_X2, 8, WL_X4);
+        try xw_sel(m, WL_X3, c, WL_X4, WL_X3);
+        try xw_st(m, WL_X1, 8, WL_X3);
+        return xw_retag(m, l, WL_X1, WL_X5, WL_X6, WL_X7, WL_TMP3, WL_SSE,
+                       WL_SSE2);
+    }
+    case (u32)WX87_TRANS_REG:
+    case (u32)WX87_FXSAVE:
+    case (u32)WX87_FXRSTOR:
+        /* The named refusals (README.md, "Default backend: direct wasm32"): the
+         * d9 f0..ff transcendental group has no exact 80-bit model here, and
+         * fxsave/fxrstor read and write the architectural 512-byte image,
+         * which this model does not keep. */
+        return err(UNSUPPORTED, wl_unsupported(ins));
+    }
+    return err(UNSUPPORTED, wl_unsupported(ins));
+}
+
+void!error wl_x87_helpers(WModule *m, WLower *l)
+{
+    try xb_class(m, l->x87_fn + (u32)XF_CLASS);
+    try xb_phys(m, l->x87_fn + (u32)XF_PHYS);
+    try xb_push(m, l, l->x87_fn + (u32)XF_PUSH);
+    try xb_pop(m, l, l->x87_fn + (u32)XF_POP);
+    try xb_swfin(m, l, l->x87_fn + (u32)XF_SWFIN);
+    try xb_round(m, l, l->x87_fn + (u32)XF_ROUND);
+    try xb_addsub(m, l, l->x87_fn + (u32)XF_ADDSUB);
+    try xb_mul(m, l, l->x87_fn + (u32)XF_MUL);
+    try xb_div(m, l, l->x87_fn + (u32)XF_DIV);
+    try xb_cmp(m, l, l->x87_fn + (u32)XF_CMP);
+    try xb_st32(m, l, l->x87_fn + (u32)XF_ST32);
+    try xb_st64(m, l, l->x87_fn + (u32)XF_ST64);
+    try xb_ld32(m, l, l->x87_fn + (u32)XF_LD32);
+    try xb_ld64(m, l, l->x87_fn + (u32)XF_LD64);
+    try xb_ldint(m, l, l->x87_fn + (u32)XF_LDINT);
+    try xb_stint(m, l, l->x87_fn + (u32)XF_STINT);
+    return 0;
+}
+
 /* The lowering's dispatch table: one row per decoder mnemonic the direct
  * backend can encode. wl_insn looks the mnemonic up here and switches on the
  * row's kind; wl_coverage()/wl_covers() read the same table. The coverage the
@@ -5404,6 +8095,10 @@ enum WDKind {
      * the bit scan. */
     WD_MUL2, WD_MUL1, WD_DIV, WD_BIT, WD_CMPXCHG, WD_BSWAP, WD_BITSCAN,
     WD_DBL, WD_CPUID,
+    /* The x87 stack (src/x64/wasm/x87.c6): one dispatcher for all 0xd8..0xdf
+     * escapes, because the encoding inside them is already resolved into
+     * Insn.x87_op and Insn.aux by the decoder. */
+    WD_X87,
 };
 
 struct WDRow {
@@ -5506,6 +8201,13 @@ static const struct WDRow WD_ROWS[] = {
     {WM_SHLD, WD_DBL, 0, 0, 1},
     {WM_SHRD, WD_DBL, 0, 0, 0},
     {WM_CPUID, WD_CPUID, 0, 0, 0},
+    /* The x87 stack: one row for the whole 0xd8..0xdf family. The row exists so
+     * that wl_covers(M_X87) is true and --stats counts the mnemonic as
+     * covered; the refusal for a form the model does not compute is still the
+     * named wl_unsupported() line, produced from inside emit_x87. */
+    {WM_X87, WD_X87, 0, 0, 0},
+    /* 9b: nothing to wait for, so the whole instruction is a no-op. */
+    {WM_FWAIT, WD_NOP, 0, 0, 0},
     {WM_NOP, WD_NOP, 0, 0, 0},
     {WM_UD2, WD_TRAP_UD, 0, 0, 0},
     {WM_INT3, WD_TRAP_UD, 0, 0, 0},
@@ -5667,6 +8369,9 @@ void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
         break;
     case WD_CPUID:
         try wl_cpuid(m);
+        break;
+    case WD_X87:
+        try wl_x87(m, l, ins);
         break;
     case WD_NOP:
         /* 90, 0f 1f /0 and the endbr64 no-op are all decoded as WM_NOP: no

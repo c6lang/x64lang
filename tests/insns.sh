@@ -362,6 +362,18 @@ differential adcimm "group-1 r/m, imm" tests/fixtures/adcimm.c
 # XMM slots), and primes every payload slot it reads.
 differential x87 "x87 floating point" tests/fixtures/x87.c
 
+# --- 1c1e. the 0x67 address-size differential -----------------------------
+# 0x67 shrinks the address size to 32 bits: the base and index registers are
+# read as their low halves, the effective address truncates at 4 GiB, and the
+# string family's implicit RSI/RDI/RCX become ESI/EDI/ECX (the read is the low
+# half and the write zero-extends, so a copy that borrows past zero wraps at
+# 4 GiB). Every case keeps a poison value above bit 31 of the base register, so
+# an ignored prefix does not just compute a different number -- it addresses
+# memory outside the image. The forms are `mov (%eax),%rax` (67 48 8b 00), its
+# store, a disp8 through the 32-bit base, `rep movsb` (67 f3 a4) and `stosb`
+# (67 aa) under the prefix, and 67 66 c7 00, which carries 0x66 as well.
+differential addr67 "0x67 address size" tests/fixtures/addr67.c
+
 # --- 1c1d. the MXCSR differential -----------------------------------------
 # 0F AE /2 (ldmxcsr) and /3 (stmxcsr), the pair gcc emits around a call to
 # protect the caller's SSE control word (the lift stopped on `stmxcsr
