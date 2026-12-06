@@ -1,0 +1,1874 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/wasm/alu.c6 — integer ALU, shifts, the multiply family and the
+ * condition consumers, lowered from x86-64 to wasm32. */
+/* x64.wasm.alu: the D4 integer core of the direct backend, as one unit.
+ *
+ * The API is written for src/x64/wasm/lower.c6 (the D2 worker's file) to call
+ * one x86 instruction at a time. Nothing here decodes, allocates wasm locals or
+ * emits a function prologue: the caller owns the local layout (struct WaCtx),
+ * the memory paths and the block structure, and this unit owns the arithmetic
+ * and the flag contract.
+ *
+ *      WModule m = {0};
+ *      WaCtx c = {0};
+ *      wa_ctx_spec_v1(&c);                     // SPEC §3.2's local numbers
+ *      ... w_begin_body(...) ...
+ *      wa_init(&m, &c);                        // once, at the function entry
+ *      wa_alu(&m, &c, WA_ADD, c.gpr + 0, wa_reg(c.gpr + 3), 8);
+ *      wa_cond(&m, &c, 4);                     // ZF -> i32 on the stack
+ *      w_op_br_if(&m, label);
+ *      wa_alu(&m, &c, WA_CMP, c.gpr + 3, wa_imm(0), 4);
+ *      wa_setcc(&m, &c, c.gpr + 1, 12);        // setl
+ *
+ * Everything is expressed on the wasm operand stack and in the caller's
+ * locals, so a call site reads as one sequence and a wasm `if`/`block` between
+ * two calls is none of this unit's business.
+ *
+ * ## Operands and the write policy
+ *
+ * `dst` is an i64 local holding a guest register, or a scratch slot for the
+ * memory form of the instruction. The write-back applies the architectural
+ * policy of a *register* write, exactly like src/x64/wasm/lower.c6's
+ * wl_put_gpr: width 8 replaces the local, width 4 zero-extends (a 32-bit write
+ * clears the upper half), widths 1 and 2 merge into the low bits and leave the
+ * other 56 alone. cmp/test never write. A caller that lowered a *memory*
+ * destination keeps the value in a scratch local and stores the low `width`
+ * bytes itself; the merge policy is harmless there because the store decides
+ * the width.
+ *
+ * ## Flags
+ *
+ * The state is x64.wasm.flags': one state word plus one sign-extended snapshot
+ * in two i64 locals, ZF/SF/PF deferred to the consumer, CF/OF committed by the
+ * producer, AF inherited (the tree does not model AF -- see flags.c6). Every
+ * formula is the one src/x64/lower/{int,m1}.c6 emits for the IR chain, so the
+ * two backends agree bit for bit, and tests/alu.sh proves it against the CPU:
+ *
+ *   add:  cf = r <u a           of = sign((a^r) & (b^r))
+ *   adc:  r = a+b+cf            cf = (r<a) | (r==a & b==MAX & cf)   of on b
+ *   sub:  cf = a <u b           of = sign((a^b) & (a^r))
+ *   sbb:  r = a-b-cf            cf = (a<b) | (d<u cf)               of on b
+ *   and/or/xor/test: cf = of = 0
+ *   inc:  cf preserved, of = (r == SMIN)      dec: cf preserved, of = (a == SMIN)
+ *   neg:  cf = (a != 0), of = (a == SMIN)
+ *   not:  no flag change at all
+ *   shl/shr/sar/rol/ror: cf = the last bit shifted out, of = the count-1
+ *        formula AND (count == 1); masked count 0 writes the destination and
+ *        leaves every flag alone (the write still zero-extends at width 4).
+ *   imul/mul: cf = of = "the product does not fit", zf/sf/pf from the low half
+ *   div/idiv: no flag change; a #DE goes through the trap helper (reason 2)
+ *
+ * ## The 64-bit H forms
+ *
+ * docs/x64lang-wasm-backend-spec.md §1.4 puts the 64-bit `mul/imul` and
+ * `div/idiv` in the H class: wasm has no 128-bit integer, so the high half and
+ * the 128-bit dividend cannot be expressed inline. Those four emit
+ *
+ *      <write gpr[] into %st>; local.get st; call <helper>; <read gpr[] back>
+ *
+ * (`wa_gpr_flush`/`wa_gpr_reload`, the SPEC §3.2 call-boundary sync), and for
+ * mul/imul a flag reload as §3.3 requires. The caller links the helper bodies
+ * through struct WaHelpers. A missing helper is a compile error naming it,
+ * never a silently wrong result. Every <= 32-bit form is inline, including both
+ * #DE causes.
+ */
+module x64.wasm.alu;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+import x64.wasm.encode;
+import x64.wasm.flags;
+
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef signed long long i64;
+typedef int bool;
+
+enum Error {
+    OK = 0,
+    SHAPE = 1,
+    RANGE = 2,
+    UNSUPPORTED = 3,
+    STATE = 4,
+};
+
+/* The ALU mnemonics this unit lowers. The numeric values are this module's own
+ * (never the decoder's), so a decoder renumbering cannot reach them. */
+enum WaAluOp {
+    WA_ADD = 0,
+    WA_ADC = 1,
+    WA_SUB = 2,
+    WA_SBB = 3,
+    WA_AND = 4,
+    WA_OR = 5,
+    WA_XOR = 6,
+    WA_CMP = 7,
+    WA_TEST = 8,
+    WA_INC = 9,
+    WA_DEC = 10,
+    WA_NEG = 11,
+    WA_NOT = 12,
+};
+
+enum WaShiftOp {
+    WA_SHL = 0,
+    WA_SHR = 1,
+    WA_SAR = 2,
+    WA_ROL = 3,
+    WA_ROR = 4,
+};
+
+/* `rcl`/`rcr` are deliberately absent: the surveyed busybox carries ROL (68) and
+ * ROR (17) and no RCL/RCR at all (spec §1.1), so there is nothing to lower and
+ * no fixture that could compare one. */
+enum WaMulDivOp {
+    WA_IMUL2 = 0,   /* dst = dst * src      (dst is also an input) */
+    WA_IMUL3 = 1,   /* dst = src * imm      (dst is not an input) */
+    WA_MUL1 = 2,    /* unsigned implicit rax -> rdx:rax */
+    WA_IMUL1 = 3,   /* signed implicit rax -> rdx:rax */
+    WA_DIV = 4,     /* unsigned implicit rdx:rax / src */
+    WA_IDIV = 5,    /* signed implicit rdx:rax / src */
+    WA_CDQ = 6,     /* 0x99 at width 2/4/8: cwd/cdq/cqo */
+    WA_CDQE = 7,    /* 0x98 at width 2/4/8: cbw/cwde/cdqe (source = width/2) */
+};
+
+enum WaOperandKind {
+    WA_OP_NONE = 0,
+    WA_OP_LOCAL = 1,
+    WA_OP_IMM = 2,
+};
+
+struct WaOperand {
+    u8 kind;
+    u32 local;
+    i64 imm;
+};
+
+/* A shift count: either the immediate the encoding carried or CL, which the
+ * caller passes as the local that holds RCX. */
+struct WaCount {
+    u8 is_cl;
+    u32 cl;
+    i64 imm;
+};
+
+enum WaHelperNone {
+    WA_NO_HELPER = 0xffffffff,
+};
+
+/* Same-module outline functions the caller links. */
+struct WaHelpers {
+    u32 mul128;     /* (i32 st) -> (): rdx:rax = rax * src, CF/OF into rflags */
+    u32 div128;     /* (i32 st) -> (): rdx:rax divmod src, flags unchanged */
+    u32 idiv128;    /* (i32 st) -> (): signed, flags unchanged */
+    u32 trap;       /* (i64 reason) -> (): prints and never returns */
+};
+
+/* Implicit-register numbers, in x86 encoding order (x64.types.Reg). */
+enum WaReg {
+    WA_RAX = 0,
+    WA_RCX = 1,
+    WA_RDX = 2,
+};
+
+/* ---- constructors ------------------------------------------------------- */
+
+WaOperand wa_reg(u32 local)
+{
+    WaOperand o = {0};
+    o.kind = WA_OP_LOCAL;
+    o.local = local;
+    return o;
+}
+
+WaOperand wa_imm(i64 v)
+{
+    WaOperand o = {0};
+    o.kind = WA_OP_IMM;
+    o.imm = v;
+    return o;
+}
+
+WaCount wa_count_imm(i64 n)
+{
+    WaCount k = {0};
+    k.is_cl = 0;
+    k.imm = n;
+    return k;
+}
+
+WaCount wa_count_cl(u32 cl_local)
+{
+    WaCount k = {0};
+    k.is_cl = 1;
+    k.cl = cl_local;
+    return k;
+}
+
+/* Nothing to link yet: every helper must be supplied before an H form or a
+ * division is lowered. */
+void wa_helpers_none(WaHelpers *h)
+{
+    h->mul128 = WA_NO_HELPER;
+    h->div128 = WA_NO_HELPER;
+    h->idiv128 = WA_NO_HELPER;
+    h->trap = WA_NO_HELPER;
+}
+
+/* ---- emission primitives ------------------------------------------------ */
+
+static void!error wa_e(WModule *m, u32 op)
+{
+    return w_op(m, op);
+}
+
+static void!error wa_g(WModule *m, u32 loc)
+{
+    return w_op_local_get(m, loc);
+}
+
+static void!error wa_s(WModule *m, u32 loc)
+{
+    return w_op_local_set(m, loc);
+}
+
+static void!error wa_k(WModule *m, i64 v)
+{
+    return w_op_i64_const(m, v);
+}
+
+static void!error wa_k32(WModule *m, i32 v)
+{
+    return w_op_i32_const(m, v);
+}
+
+/* Push `local` masked to the operand width: the architectural value of a W-bit
+ * operand, because the caller's local may hold the wider register image. */
+void!error wa_push_masked(WModule *m, u32 local, u8 width)
+{
+    try wa_g(m, local);
+    if (width < 8) {
+        try wa_k(m, (i64)wf_mask(width));
+        try wa_e(m, WOP_I64_AND);
+    }
+    return 0;
+}
+
+/* Push the value of a source operand, masked. An immediate is folded at emit
+ * time (that is where the imm8/imm32 near-miss of spec §1.3(1) disappears). */
+static void!error wa_push_operand(WModule *m, const WaOperand *op, u8 width)
+{
+    if (op->kind == WA_OP_LOCAL)
+        return wa_push_masked(m, op->local, width);
+    if (op->kind == WA_OP_IMM) {
+        return wa_k(m, (i64)((u64)op->imm & wf_mask(width)));
+    }
+    return err(SHAPE, "an ALU source must be a local or an immediate");
+}
+
+/* Push the source operand sign-extended to 64 bits (the imul family). */
+static void!error wa_push_operand_signed(WModule *m, const WaOperand *op,
+                                         u8 width)
+{
+    try wa_push_operand(m, op, width);
+    if (width >= 8)
+        return 0;
+    u32 s = wf_sext_shift(width);
+    try wa_k(m, (i64)s);
+    try wa_e(m, WOP_I64_SHL);
+    try wa_k(m, (i64)s);
+    return wa_e(m, WOP_I64_SHR_S);
+}
+
+/* Store `from`'s low `width` bytes into `dst` with x86's register-write
+ * policy. */
+void!error wa_write_from(WModule *m, u32 dst, u32 from, u8 width)
+{
+    if (width >= 8) {
+        try wa_g(m, from);
+        return wa_s(m, dst);
+    }
+    if (width == 4) {
+        try wa_g(m, from);
+        try wa_k(m, (i64)0xffffffffull);
+        try wa_e(m, WOP_I64_AND);
+        return wa_s(m, dst);
+    }
+    u64 mask = wf_mask(width);
+    try wa_g(m, dst);
+    try wa_k(m, (i64)(~mask));
+    try wa_e(m, WOP_I64_AND);
+    try wa_g(m, from);
+    try wa_k(m, (i64)mask);
+    try wa_e(m, WOP_I64_AND);
+    try wa_e(m, WOP_I64_OR);
+    return wa_s(m, dst);
+}
+
+/* ---- the guest GPR <-> %st sync (SPEC §3.2 sync point 3/4) ------------- */
+
+void!error wa_gpr_flush(WModule *m, WaCtx *c)
+{
+    u32 i = 0;
+    while (i < 16) {
+        try wa_g(m, c->st);
+        try wa_k32(m, (i32)(i * 8));
+        try wa_e(m, WOP_I32_ADD);
+        try wa_g(m, c->gpr + i);
+        try w_op_store(m, WOP_I64_STORE, 0, 0);
+        i++;
+    }
+    return 0;
+}
+
+void!error wa_gpr_reload(WModule *m, WaCtx *c)
+{
+    u32 i = 0;
+    while (i < 16) {
+        try wa_g(m, c->st);
+        try wa_k32(m, (i32)(i * 8));
+        try wa_e(m, WOP_I32_ADD);
+        try w_op_load(m, WOP_I64_LOAD, 0, 0);
+        try wa_s(m, c->gpr + i);
+        i++;
+    }
+    return 0;
+}
+
+/* ---- flag producers ----------------------------------------------------- */
+
+/* Push `sign((t1 ^ fa) & (fb ^ fa))` -- the OF test shared by add and sub, in
+ * the width's own sign bit. */
+/* SUB's overflow sign: ((a^b) & (a^r)) >> (bits-1). The add form below differs
+ * in its first term, which is why it lives in a helper of its own. */
+static void!error wa_push_of_sub(WModule *m, WaCtx *c, u8 width)
+{
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_XOR);
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fa);
+    try wa_e(m, WOP_I64_XOR);
+    try wa_e(m, WOP_I64_AND);
+    try wa_k(m, (i64)((u32)width * 8 - 1));
+    try wa_e(m, WOP_I64_SHR_U);
+    try wa_e(m, WOP_I32_WRAP_I64);
+    try wa_k32(m, 1);
+    return wa_e(m, WOP_I32_AND);
+}
+
+static void!error wa_push_of_xor(WModule *m, WaCtx *c, u8 width)
+{
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fa);
+    try wa_e(m, WOP_I64_XOR);
+    try wa_g(m, c->fb);
+    try wa_g(m, c->fa);
+    try wa_e(m, WOP_I64_XOR);
+    try wa_e(m, WOP_I64_AND);
+    try wa_k(m, (i64)((u32)width * 8 - 1));
+    try wa_e(m, WOP_I64_SHR_U);
+    try wa_e(m, WOP_I32_WRAP_I64);
+    try wa_k32(m, 1);
+    return wa_e(m, WOP_I32_AND);
+}
+
+/* Commit CF/OF from the two i32 values on the stack (cf first, then of). */
+static void!error wa_commit_cf_of(WModule *m, WaCtx *c)
+{
+    return flags.wf_put_cf_of(m, c);
+}
+
+/* ---- add / adc ---------------------------------------------------------- */
+
+static void!error wa_emit_add(WModule *m, WaCtx *c, u8 op, u32 dst,
+                              const WaOperand *src, u8 width)
+{
+    bool adc = op == WA_ADC;
+    u64 mask = wf_mask(width);
+    try wa_push_masked(m, dst, width);
+    try wa_s(m, c->t1);                     /* t1 = a */
+    try wa_push_operand(m, src, width);
+    try wa_s(m, c->fb);                     /* fb = b */
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_ADD);
+    if (adc) {
+        try wa_g(m, c->fw);
+        try wa_k(m, 1);
+        try wa_e(m, WOP_I64_AND);
+        try wa_e(m, WOP_I64_ADD);
+    }
+    if (width < 8) {
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+    }
+    try wa_s(m, c->fa);                     /* fa = r */
+    /* CF = r <u a. */
+    try wa_g(m, c->fa);
+    try wa_g(m, c->t1);
+    try wa_e(m, WOP_I64_LT_U);
+    if (adc) {
+        /* The wrapped-sum test alone misses one corner: with b == MAX and
+         * CF in, the true sum wraps by exactly 2^64 and r == a. That is the
+         * single case the IR chain's (t <u a) | (r <u t) two-carry form adds,
+         * so it is added here too. */
+        try wa_g(m, c->fa);
+        try wa_g(m, c->t1);
+        try wa_e(m, WOP_I64_EQ);
+        try wa_g(m, c->fb);
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_EQ);
+        try wa_e(m, WOP_I32_AND);
+        try wa_g(m, c->fw);
+        try wa_k(m, 1);
+        try wa_e(m, WOP_I64_AND);
+        try wa_k(m, 0);
+        try wa_e(m, WOP_I64_NE);
+        try wa_e(m, WOP_I32_AND);
+        try wa_e(m, WOP_I32_OR);
+    }
+    try wa_push_of_xor(m, c, width);
+    try wa_commit_cf_of(m, c);
+    try flags.wf_sext(m, c->fa, width);
+    try wa_write_from(m, dst, c->fa, width);
+    return 0;
+}
+
+/* ---- sub / sbb / cmp ---------------------------------------------------- */
+
+static void!error wa_emit_sub(WModule *m, WaCtx *c, u8 op, u32 dst,
+                              const WaOperand *src, u8 width)
+{
+    bool sbb = op == WA_SBB;
+    u64 mask = wf_mask(width);
+    try wa_push_masked(m, dst, width);
+    try wa_s(m, c->t1);
+    try wa_push_operand(m, src, width);
+    try wa_s(m, c->fb);
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_SUB);
+    if (width < 8) {
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+    }
+    try wa_s(m, c->fa);                     /* fa = d = a - b */
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_LT_U);
+    if (sbb) {
+        try wa_g(m, c->fa);
+        try wa_g(m, c->fw);
+        try wa_k(m, 1);
+        try wa_e(m, WOP_I64_AND);
+        try wa_e(m, WOP_I64_LT_U);
+        try wa_e(m, WOP_I32_OR);
+        try wa_g(m, c->fa);
+        try wa_g(m, c->fw);
+        try wa_k(m, 1);
+        try wa_e(m, WOP_I64_AND);
+        try wa_e(m, WOP_I64_SUB);
+        if (width < 8) {
+            try wa_k(m, (i64)mask);
+            try wa_e(m, WOP_I64_AND);
+        }
+        try wa_s(m, c->fa);                 /* fa = r = d - CF */
+    }
+    try wa_push_of_sub(m, c, width);
+    try wa_commit_cf_of(m, c);
+    try flags.wf_sext(m, c->fa, width);
+    if (op != WA_CMP)
+        try wa_write_from(m, dst, c->fa, width);
+    return 0;
+}
+
+/* ---- and / or / xor / test --------------------------------------------- */
+
+static void!error wa_emit_logic(WModule *m, WaCtx *c, u8 op, u32 dst,
+                               const WaOperand *src, u8 width)
+{
+    u64 mask = wf_mask(width);
+    try wa_push_masked(m, dst, width);
+    try wa_push_operand(m, src, width);
+    if (op == WA_AND || op == WA_TEST)
+        try wa_e(m, WOP_I64_AND);
+    else if (op == WA_OR)
+        try wa_e(m, WOP_I64_OR);
+    else
+        try wa_e(m, WOP_I64_XOR);
+    if (width < 8) {
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+    }
+    try wa_s(m, c->fa);
+    /* CF and OF are cleared; ZF/SF/PF follow from the snapshot. */
+    try wa_g(m, c->fw);
+    try wa_k(m, (i64)(u64)flags.WA_FW_CLEAR_CF_OF_LIT);
+    try wa_e(m, WOP_I64_AND);
+    try wa_s(m, c->fw);
+    try flags.wf_sext(m, c->fa, width);
+    if (op != WA_TEST)
+        try wa_write_from(m, dst, c->fa, width);
+    return 0;
+}
+
+/* ---- inc / dec / neg / not --------------------------------------------- */
+
+static void!error wa_emit_unary(WModule *m, WaCtx *c, u8 op, u32 dst, u8 width)
+{
+    u64 mask = wf_mask(width);
+    i64 smin = wf_smin(width);
+    u64 signbit = (u64)wf_signbit(width);
+    try wa_push_masked(m, dst, width);
+    try wa_s(m, c->t1);
+    if (op == WA_NOT) {
+        /* ~a within the width, no flag change at all -- and no new flag basis
+         * either: ZF/SF/PF are still the ones the last real producer left, so
+         * `fa` and `fw` must be left exactly as they are. */
+        try wa_g(m, c->t1);
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_XOR);
+        try wa_s(m, c->t1);
+        try wa_write_from(m, dst, c->t1, width);
+        return 0;
+    }
+    if (op == WA_INC || op == WA_DEC) {
+        /* dec's OF comes from the operand, inc's from the result; push it
+         * first and let the result computation stack on top. */
+        if (op == WA_DEC) {
+            try wa_g(m, c->t1);
+            try wa_k(m, (i64)signbit);
+            try wa_e(m, WOP_I64_EQ);
+        }
+        try wa_g(m, c->t1);
+        try wa_k(m, 1);
+        if (op == WA_INC)
+            try wa_e(m, WOP_I64_ADD);
+        else
+            try wa_e(m, WOP_I64_SUB);
+        if (width < 8) {
+            try wa_k(m, (i64)mask);
+            try wa_e(m, WOP_I64_AND);
+        }
+        try wa_s(m, c->fa);
+        try flags.wf_sext(m, c->fa, width);
+        if (op == WA_INC) {
+            try wa_g(m, c->fa);
+            try wa_k(m, smin);
+            try wa_e(m, WOP_I64_EQ);
+        }
+        /* CF is preserved: only the OF bit is replaced. */
+        try flags.wf_put_bit(m, c, flags.WA_OF);
+        try wa_write_from(m, dst, c->fa, width);
+        return 0;
+    }
+    if (op == WA_NEG) {
+        try wa_g(m, c->t1);
+        try wa_e(m, WOP_I64_EQZ);
+        try wa_e(m, WOP_I32_EQZ);           /* CF = a != 0 */
+        try wa_g(m, c->t1);
+        try wa_k(m, (i64)signbit);
+        try wa_e(m, WOP_I64_EQ);            /* OF = a == SMIN */
+        try wa_k(m, 0);
+        try wa_g(m, c->t1);
+        try wa_e(m, WOP_I64_SUB);
+        if (width < 8) {
+            try wa_k(m, (i64)mask);
+            try wa_e(m, WOP_I64_AND);
+        }
+        try wa_s(m, c->fa);
+        try wa_commit_cf_of(m, c);
+        try flags.wf_sext(m, c->fa, width);
+        try wa_write_from(m, dst, c->fa, width);
+        return 0;
+    }
+    return err(SHAPE, "wa_emit_unary: not a unary ALU operation");
+}
+
+/* ---- wa_alu ------------------------------------------------------------- */
+
+void!error wa_alu(WModule *m, WaCtx *c, u8 op, u32 dst, WaOperand src, u8 width)
+{
+    if (!wf_width_ok(width))
+        return err(RANGE, "an ALU operand width must be 1/2/4/8");
+    switch (op) {
+    case WA_ADD:
+    case WA_ADC:
+        return wa_emit_add(m, c, op, dst, &src, width);
+    case WA_SUB:
+    case WA_SBB:
+    case WA_CMP:
+        return wa_emit_sub(m, c, op, dst, &src, width);
+    case WA_AND:
+    case WA_OR:
+    case WA_XOR:
+    case WA_TEST:
+        return wa_emit_logic(m, c, op, dst, &src, width);
+    case WA_INC:
+    case WA_DEC:
+    case WA_NEG:
+    case WA_NOT:
+        return wa_emit_unary(m, c, op, dst, width);
+    }
+    return err(RANGE, "wa_alu: unknown operation");
+}
+
+/* ---- shifts and rotates ------------------------------------------------- */
+
+/* Push the masked count: 0x3f for a 64-bit operand, 0x1f for the others.
+ * The expression is emitted at each use instead of being stored, which is what
+ * keeps `fa` free for the "count 0 changes nothing" rule. */
+static void!error wa_push_count(WModule *m, const WaCount *k, u8 width)
+{
+    u64 mask = width >= 8 ? 63 : 31;
+    if (k->is_cl) {
+        try wa_g(m, k->cl);
+        try wa_k(m, (i64)mask);
+        return wa_e(m, WOP_I64_AND);
+    }
+    return wa_k(m, (i64)((u64)k->imm & mask));
+}
+
+/* Push ((count - 1) & 63), the index of the bit a shift pushes into CF. */
+static void!error wa_push_count_m1(WModule *m, const WaCount *k, u8 width)
+{
+    try wa_push_count(m, k, width);
+    try wa_k(m, 1);
+    try wa_e(m, WOP_I64_SUB);
+    try wa_k(m, 63);
+    return wa_e(m, WOP_I64_AND);
+}
+
+/* Push the last bit shifted out, as i32 0/1: the CF of the shift family. */
+static void!error wa_push_shift_cf(WModule *m, WaCtx *c, u8 op, u8 width,
+                                   const WaCount *k)
+{
+    u32 bits = (u32)width * 8;
+    if (op == WA_ROL) {
+        try wa_g(m, c->t1);
+        try wa_k(m, 1);
+        try wa_e(m, WOP_I64_AND);
+        try wa_e(m, WOP_I32_WRAP_I64);
+        return 0;
+    }
+    if (op == WA_ROR) {
+        try wa_g(m, c->t1);
+        try wa_k(m, (i64)(bits - 1));
+        try wa_e(m, WOP_I64_SHR_U);
+        try wa_e(m, WOP_I32_WRAP_I64);
+        try wa_k32(m, 1);
+        return wa_e(m, WOP_I32_AND);
+    }
+    if (op == WA_SHL) {
+        /* bit (W - count) of the operand is bit (W-1) of (a << (count-1)). */
+        try wa_g(m, c->fb);
+        try wa_push_count_m1(m, k, width);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_k(m, (i64)(bits - 1));
+        try wa_e(m, WOP_I64_SHR_U);
+        try wa_e(m, WOP_I32_WRAP_I64);
+        try wa_k32(m, 1);
+        return wa_e(m, WOP_I32_AND);
+    }
+    /* shr/sar: bit (count-1) of the operand. */
+    try wa_g(m, c->fb);
+    try wa_push_count_m1(m, k, width);
+    try wa_e(m, WOP_I64_SHR_U);
+    try wa_e(m, WOP_I32_WRAP_I64);
+    try wa_k32(m, 1);
+    return wa_e(m, WOP_I32_AND);
+}
+
+/* Push the count masked the way the operation masks it: shifts use W's 5 or 6
+ * bits, the rotates wrap inside W (count & (W-1)). */
+static void!error wa_push_op_count(WModule *m, const WaCount *k, u8 op, u8 width)
+{
+    try wa_push_count(m, k, width);
+    if (op == WA_ROL || op == WA_ROR) {
+        try wa_k(m, (i64)((u32)width * 8 - 1));
+        return wa_e(m, WOP_I64_AND);
+    }
+    return 0;
+}
+
+/* Push bit `n` of a masked local as i32 0/1. */
+static void!error wa_push_bit_of(WModule *m, u32 local, u32 bit)
+{
+    try wa_g(m, local);
+    try wa_k(m, (i64)bit);
+    try wa_e(m, WOP_I64_SHR_U);
+    try wa_e(m, WOP_I32_WRAP_I64);
+    try wa_k32(m, 1);
+    return wa_e(m, WOP_I32_AND);
+}
+
+/* Push the shift family's OF: the count-1 formula ANDed with (count == 1),
+ * which is exactly what src/x64/lower/m1.c6's emit_shift/emit_rotate commit. */
+static void!error wa_push_shift_of(WModule *m, WaCtx *c, u8 op, u8 width,
+                                   const WaCount *k)
+{
+    u32 bits = (u32)width * 8;
+    if (op == WA_SAR) {
+        /* sar clears OF (Intel defines it as 0 for a count of 1). */
+        return wa_k32(m, 0);
+    }
+    try wa_push_op_count(m, k, op, width);
+    try wa_k(m, 1);
+    try wa_e(m, WOP_I64_EQ);
+    /* sign bit of the result */
+    try wa_push_bit_of(m, c->t1, bits - 1);
+    if (op == WA_SHL || op == WA_ROL)
+        try wa_push_shift_cf(m, c, op, width, k);
+    else if (op == WA_ROR)
+        try wa_push_bit_of(m, c->t1, bits - 2);
+    else
+        try wa_push_bit_of(m, c->fb, bits - 1);
+    try wa_e(m, WOP_I32_XOR);
+    return wa_e(m, WOP_I32_AND);
+}
+
+void!error wa_shift(WModule *m, WaCtx *c, u8 op, u32 dst, u8 width, WaCount k)
+{
+    if (!wf_width_ok(width))
+        return err(RANGE, "a shift width must be 1/2/4/8");
+    if (op > WA_ROR)
+        return err(RANGE, "wa_shift: unknown shift operation");
+    u64 mask = wf_mask(width);
+    u32 bits = (u32)width * 8;
+    i64 rmask = (i64)(bits - 1);
+    /* fb = the masked operand. */
+    try wa_push_masked(m, dst, width);
+    try wa_s(m, c->fb);
+    if (op == WA_SAR) {
+        /* The sign-extended operand shifted arithmetically, re-sign-extended:
+         * the result is already in the snapshot's representation. */
+        try wa_g(m, c->fb);
+        if (width < 8) {
+            u32 s = wf_sext_shift(width);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHL);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHR_S);
+        }
+        try wa_push_count(m, &k, width);
+        try wa_e(m, WOP_I64_SHR_S);
+        if (width < 8) {
+            u32 s = wf_sext_shift(width);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHL);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHR_S);
+        }
+        try wa_s(m, c->t1);
+    } else if (op == WA_SHL || op == WA_SHR) {
+        try wa_g(m, c->fb);
+        try wa_push_count(m, &k, width);
+        if (op == WA_SHL)
+            try wa_e(m, WOP_I64_SHL);
+        else
+            try wa_e(m, WOP_I64_SHR_U);
+        if (width < 8) {
+            try wa_k(m, (i64)mask);
+            try wa_e(m, WOP_I64_AND);
+        }
+        try wa_s(m, c->t1);
+    } else {
+        /* rol/ror inside W bits: t1 = n = count & (W-1), then
+         * (a << n) | (a >> ((W - n) & 63)) for rol and the swap for ror.
+         * n == 0 makes the second shift a shift by W: 0 for a zero-extended
+         * operand, and the 64-bit case is saved by wasm masking the count. */
+        try wa_push_count(m, &k, width);
+        try wa_k(m, rmask);
+        try wa_e(m, WOP_I64_AND);
+        try wa_s(m, c->t1);
+        try wa_g(m, c->fb);
+        try wa_g(m, c->t1);
+        if (op == WA_ROL)
+            try wa_e(m, WOP_I64_SHL);
+        else
+            try wa_e(m, WOP_I64_SHR_U);
+        try wa_g(m, c->fb);
+        try wa_k(m, (i64)bits);
+        try wa_g(m, c->t1);
+        try wa_e(m, WOP_I64_SUB);
+        try wa_k(m, 63);
+        try wa_e(m, WOP_I64_AND);
+        if (op == WA_ROL)
+            try wa_e(m, WOP_I64_SHR_U);
+        else
+            try wa_e(m, WOP_I64_SHL);
+        try wa_e(m, WOP_I64_OR);
+        if (width < 8) {
+            try wa_k(m, (i64)mask);
+            try wa_e(m, WOP_I64_AND);
+        }
+        try wa_s(m, c->t1);
+    }
+    /* The destination is written even for a masked count of 0: at width 4 that
+     * write still clears the upper half, which is what hardware does. */
+    try wa_write_from(m, dst, c->t1, width);
+    /* The flag commit is guarded by the 5/6-bit masked count that hardware uses
+     * to decide whether a rotate is a no-op: `rolb $8` masks to 8 (not 0), so
+     * it still rewrites CF even though the rotation itself is empty. */
+    try wa_push_count(m, &k, width);
+    try wa_e(m, WOP_I64_EQZ);
+    try wa_e(m, WOP_I32_EQZ);
+    try w_op_if(m, WT_VOID);
+    /* A rotate leaves ZF/SF/PF exactly as they were -- only CF and OF move --
+     * so it must not re-base them on its result. */
+    if (op != WA_ROL && op != WA_ROR)
+        try flags.wf_snapshot(m, c, c->t1, width);
+    try wa_push_shift_cf(m, c, op, width, &k);
+    try wa_push_shift_of(m, c, op, width, &k);
+    try wa_commit_cf_of(m, c);
+    try w_op_end(m);
+    return 0;
+}
+
+/* ---- multiply and divide ----------------------------------------------- */
+
+/* Emit a trap: `call <trap helper>(reason)` then `unreachable`, inside a void
+ * `if` that the caller opened. The helper prints through the runtime's own
+ * format and exits 132 (docs/semantics.md §3.8 reason 2), so the diagnostic is
+ * the IR chain's, byte for byte. */
+static void!error wa_trap_here(WModule *m, WaHelpers *h, i64 reason)
+{
+    if (h->trap == WA_NO_HELPER)
+        return err(UNSUPPORTED, "a division needs WaHelpers.trap linked");
+    try wa_k(m, reason);
+    try w_op_call(m, h->trap);
+    return w_op_unreachable(m);
+}
+
+/* if (cond on the stack) { trap(reason) } */
+static void!error wa_trap_if(WModule *m, WaHelpers *h, i64 reason)
+{
+    try w_op_if(m, WT_VOID);
+    try wa_trap_here(m, h, reason);
+    try w_op_end(m);
+    return 0;
+}
+
+/* The reason a `div`/`idiv` raises: divide error. */
+enum WaTrapReason {
+    WA_TRAP_DIVIDE = 2,
+};
+
+/* Push the high half of the product already in `fa`, at the operand width, into
+ * `fb` (masked). For a signed product the shift must be arithmetic. */
+static void!error wa_push_high(WModule *m, WaCtx *c, u8 width, bool signed_)
+{
+    u32 bits = (u32)width * 8;
+    u64 mask = wf_mask(width);
+    try wa_g(m, c->fa);
+    try wa_k(m, (i64)bits);
+    if (signed_)
+        try wa_e(m, WOP_I64_SHR_S);
+    else
+        try wa_e(m, WOP_I64_SHR_U);
+    if (width < 8) {
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+    }
+    return wa_s(m, c->fb);
+}
+
+/* Sign-extend an immediate from the operand width, at emit time. */
+static i64 wa_imm_sext(i64 v, u8 width)
+{
+    u64 mask = wf_mask(width);
+    u32 s = wf_sext_shift(width);
+    return (i64)((u64)((i64)((u64)v & mask) << s)) >> s;
+}
+
+/* imul two/three operand form. IMUL2 is dst = dst * src; IMUL3 is
+ * dst = src * aux, where `aux` is the immediate the encoding carried (the
+ * three-operand form never reads dst). */
+static void!error wa_emit_imul(WModule *m, WaCtx *c, u8 op, u32 dst,
+                              const WaOperand *src, i64 aux, u8 width)
+{
+    u64 mask = wf_mask(width);
+    u32 s = wf_sext_shift(width);
+    /* t1 = a, fb = b, both sign-extended to 64 bits. */
+    if (op == WA_IMUL3) {
+        try wa_push_operand_signed(m, src, width);
+        try wa_s(m, c->t1);
+        try wa_k(m, wa_imm_sext(aux, width));
+        try wa_s(m, c->fb);
+    } else {
+        try wa_push_masked(m, dst, width);
+        if (width < 8) {
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHL);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHR_S);
+        }
+        try wa_s(m, c->t1);
+        try wa_push_operand_signed(m, src, width);
+        try wa_s(m, c->fb);
+    }
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_MUL);
+    try wa_s(m, c->fa);
+    if (width < 8) {
+        /* The product of two W-bit signed values is exact in i64, so "the
+         * product does not fit" is one compare against its own truncation. */
+        try wa_g(m, c->fa);
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHR_S);
+        try wa_g(m, c->fa);
+        try wa_e(m, WOP_I64_NE);
+        try wa_s(m, c->t32);
+        try wa_g(m, c->fa);
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHR_S);
+        try wa_s(m, c->fa);
+        try wa_g(m, c->t32);
+        try wa_g(m, c->t32);
+        try wa_commit_cf_of(m, c);
+        try wa_write_from(m, dst, c->fa, width);
+        return 0;
+    }
+    /* 64-bit: the wrapped product alone cannot answer "does it fit", so the
+     * true 128-bit high half is decided with one signed division, guarded
+     * against the only two inputs where that division itself would trap. */
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_EQZ);
+    try w_op_if(m, WT_I32);
+    try wa_k32(m, 0);
+    try w_op_else(m);
+    try wa_g(m, c->fb);
+    try wa_k(m, -1);
+    try wa_e(m, WOP_I64_EQ);
+    try w_op_if(m, WT_I32);
+    try wa_g(m, c->t1);
+    try wa_k(m, (i64)0x8000000000000000ull);
+    try wa_e(m, WOP_I64_EQ);
+    try w_op_else(m);
+    try wa_g(m, c->fa);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_DIV_S);
+    try wa_g(m, c->t1);
+    try wa_e(m, WOP_I64_NE);
+    try w_op_end(m);
+    try w_op_end(m);
+    try wa_s(m, c->t32);
+    try wa_g(m, c->t32);
+    try wa_g(m, c->t32);
+    try wa_commit_cf_of(m, c);
+    try wa_write_from(m, dst, c->fa, width);
+    return 0;
+}
+
+/* One-operand mul/imul: rax is implicit and the 2W-bit product lands in
+ * rdx:rax (ax for byte operands). */
+static void!error wa_emit_mul1(WModule *m, WaCtx *c, WaHelpers *h, u8 op,
+                               const WaOperand *src, u8 width)
+{
+    u32 bits = (u32)width * 8;
+    bool signed_ = op == WA_IMUL1;
+    u64 mask = wf_mask(width);
+    if (width >= 8) {
+        if (signed_) {
+            if (h->mul128 == WA_NO_HELPER)
+                return err(UNSUPPORTED, "imul needs WaHelpers.mul128 linked");
+        } else if (h->mul128 == WA_NO_HELPER) {
+            return err(UNSUPPORTED, "mul needs WaHelpers.mul128 linked");
+        }
+        /* The helper is (i32 st) -> (): it reads rax and writes rdx:rax and
+         * the flags through %st, so the sync points of SPEC §3.2 apply. */
+        try wa_gpr_flush(m, c);
+        try wa_g(m, c->st);
+        try w_op_call(m, h->mul128);
+        try wa_gpr_reload(m, c);
+        return flags.wf_reload(m, c);
+    }
+    if (signed_) {
+        try wa_push_masked(m, c->gpr + WA_RAX, width);
+        u32 s = wf_sext_shift(width);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHR_S);
+        try wa_s(m, c->t1);
+        try wa_push_operand_signed(m, src, width);
+        try wa_s(m, c->fb);
+    } else {
+        try wa_push_masked(m, c->gpr + WA_RAX, width);
+        try wa_s(m, c->t1);
+        try wa_push_operand(m, src, width);
+        try wa_s(m, c->fb);
+    }
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_MUL);
+    try wa_s(m, c->fa);                     /* fa = the exact 2W-bit product */
+    /* t1 = low half, fb = high half (masked). */
+    try wa_g(m, c->fa);
+    if (width < 8) {
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+    }
+    try wa_s(m, c->t1);
+    try wa_push_high(m, c, width, signed_);
+    /* CF = OF = "the high half is not the extension of the low half". */
+    if (signed_) {
+        /* prod != sext(low) */
+        try wa_g(m, c->t1);
+        if (width < 8) {
+            u32 s = wf_sext_shift(width);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHL);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHR_S);
+        }
+        try wa_g(m, c->fa);
+        try wa_e(m, WOP_I64_NE);
+    } else {
+        try wa_g(m, c->fb);
+        try wa_k(m, 0);
+        try wa_e(m, WOP_I64_NE);
+    }
+    try wa_s(m, c->t32);
+    try wa_g(m, c->t32);
+    try wa_g(m, c->t32);
+    try wa_commit_cf_of(m, c);
+    try flags.wf_snapshot(m, c, c->t1, width);
+    /* The byte form leaves its 16-bit result in ax (AL = quotient, AH = the
+     * other half); the wider forms split across rdx:rax. */
+    if (width == 1) {
+        try wa_g(m, c->t1);
+        try wa_g(m, c->fb);
+        try wa_k(m, 8);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_e(m, WOP_I64_OR);
+        try wa_k(m, (i64)0xffffull);
+        try wa_e(m, WOP_I64_AND);
+        try wa_s(m, c->t1);
+        try wa_write_from(m, c->gpr + WA_RAX, c->t1, 2);
+        return 0;
+    }
+    try wa_write_from(m, c->gpr + WA_RAX, c->t1, width);
+    try wa_write_from(m, c->gpr + WA_RDX, c->fb, width);
+    return 0;
+}
+
+/* div/idiv, <= 32 bits: the dividend is rdx:rax (ax for the byte form), the
+ * divisor is the source, and both #DE causes are checked before the quotient is
+ * written: a zero divisor and a quotient that does not fit the destination. */
+static void!error wa_emit_div(WModule *m, WaCtx *c, WaHelpers *h, u8 op,
+                              const WaOperand *src, u8 width)
+{
+    u32 bits = (u32)width * 8;
+    bool signed_ = op == WA_IDIV;
+    u64 mask = wf_mask(width);
+    if (width >= 8) {
+        u32 fn = signed_ ? h->idiv128 : h->div128;
+        if (fn == WA_NO_HELPER)
+            return err(UNSUPPORTED, signed_
+                       ? "idiv needs WaHelpers.idiv128 linked"
+                       : "div needs WaHelpers.div128 linked");
+        try wa_gpr_flush(m, c);
+        try wa_g(m, c->st);
+        try w_op_call(m, fn);
+        /* A divide does not define the flags (docs/semantics.md §3), so the
+         * lazy state survives the call unchanged. */
+        return wa_gpr_reload(m, c);
+    }
+    /* t1 = the dividend: rdx:rax for widths 2/4, ax for the byte form. */
+    if (width == 1) {
+        try wa_push_masked(m, c->gpr + WA_RAX, 2);
+        try wa_s(m, c->t1);
+    } else {
+        try wa_push_masked(m, c->gpr + WA_RDX, width);
+        try wa_k(m, (i64)bits);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_push_masked(m, c->gpr + WA_RAX, width);
+        try wa_e(m, WOP_I64_OR);
+        try wa_s(m, c->t1);
+    }
+    /* The divisor is sign-extended for idiv: -1 has to divide as -1, not as
+     * 0xffffffff, or the quotient-fits check below can never fail. */
+    if (signed_)
+        try wa_push_operand_signed(m, src, width);
+    else
+        try wa_push_operand(m, src, width);
+    try wa_s(m, c->fb);
+    /* #DE cause 1: a zero divisor. */
+    try wa_g(m, c->fb);
+    try wa_e(m, WOP_I64_EQZ);
+    try wa_trap_if(m, h, WA_TRAP_DIVIDE);
+    /* #DE cause 2a: the signed dividend is INT64_MIN and the divisor -1: the
+     * quotient 2^63 has no representation and the division itself would trap
+     * inside wasm. */
+    if (signed_ && width == 4) {
+        try wa_g(m, c->t1);
+        try wa_k(m, (i64)0x8000000000000000ull);
+        try wa_e(m, WOP_I64_EQ);
+        try wa_g(m, c->fb);
+        try wa_k(m, -1);
+        try wa_e(m, WOP_I64_EQ);
+        try wa_e(m, WOP_I32_AND);
+        try wa_trap_if(m, h, WA_TRAP_DIVIDE);
+    }
+    /* fa = the quotient. */
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    if (signed_)
+        try wa_e(m, WOP_I64_DIV_S);
+    else
+        try wa_e(m, WOP_I64_DIV_U);
+    try wa_s(m, c->fa);
+    /* #DE cause 2b: the quotient does not fit the destination. */
+    if (signed_) {
+        try wa_g(m, c->fa);
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+        if (width < 8) {
+            u32 s = wf_sext_shift(width);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHL);
+            try wa_k(m, (i64)s);
+            try wa_e(m, WOP_I64_SHR_S);
+        }
+        try wa_g(m, c->fa);
+        try wa_e(m, WOP_I64_NE);
+    } else {
+        try wa_g(m, c->t1);
+        try wa_k(m, (i64)bits);
+        try wa_e(m, WOP_I64_SHR_U);
+        try wa_g(m, c->fb);
+        try wa_e(m, WOP_I64_GE_U);
+    }
+    try wa_trap_if(m, h, WA_TRAP_DIVIDE);
+    /* fb = the remainder (the dividend's sign, like x86). */
+    try wa_g(m, c->t1);
+    try wa_g(m, c->fb);
+    if (signed_)
+        try wa_e(m, WOP_I64_REM_S);
+    else
+        try wa_e(m, WOP_I64_REM_U);
+    if (width < 8) {
+        try wa_k(m, (i64)mask);
+        try wa_e(m, WOP_I64_AND);
+    }
+    try wa_s(m, c->fb);
+    if (width == 1) {
+        /* AL = quotient, AH = remainder, written as one 16-bit ax. */
+        try wa_g(m, c->fa);
+        try wa_k(m, 0xff);
+        try wa_e(m, WOP_I64_AND);
+        try wa_g(m, c->fb);
+        try wa_k(m, 8);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_e(m, WOP_I64_OR);
+        try wa_s(m, c->fa);
+        try wa_write_from(m, c->gpr + WA_RAX, c->fa, 2);
+        return 0;
+    }
+    try wa_write_from(m, c->gpr + WA_RAX, c->fa, width);
+    try wa_write_from(m, c->gpr + WA_RDX, c->fb, width);
+    return 0;
+}
+
+/* cdq/cqo (0x99) and cbw/cwde/cdqe (0x98): the accumulator sign-extended into
+ * rdx (or into the wider half of rax). No flag change. */
+static void!error wa_emit_cdq(WModule *m, WaCtx *c, u8 op, u8 width)
+{
+    if (width != 2 && width != 4 && width != 8)
+        return err(RANGE, "cdq/cqo and cbw/cwde/cdqe take width 2/4/8");
+    if (op == WA_CDQ) {
+        u32 src_bits = (u32)width * 8;
+        /* rdx = sign ? MAX(width) : 0 */
+        /* 0 - bit, so a set sign bit becomes all ones. The zero has to be
+         * pushed first: i64.sub takes the deeper operand as the minuend. */
+        try wa_k(m, 0);
+        try wa_push_bit_of(m, c->gpr + WA_RAX, src_bits - 1);
+        /* wa_push_bit_of leaves i32; the mask arithmetic below is 64-bit. */
+        try wa_e(m, WOP_I64_EXTEND_I32_U);
+        try wa_e(m, WOP_I64_SUB);
+        if (width < 8) {
+            try wa_k(m, (i64)wf_mask(width));
+            try wa_e(m, WOP_I64_AND);
+        }
+        try wa_s(m, c->t1);
+        return wa_write_from(m, c->gpr + WA_RDX, c->t1, width);
+    }
+    /* cbw/cwde/cdqe: sign-extend the *half-width* accumulator into the
+     * accumulator. */
+    u8 src = (u8)(width / 2);
+    try wa_push_masked(m, c->gpr + WA_RAX, src);
+    if (src < 8) {
+        /* cdqe sign-extends eax into rax, so the extend is driven by the
+         * source width: width 8 still needs the 32 -> 64 step. */
+        u32 s = wf_sext_shift(src);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHL);
+        try wa_k(m, (i64)s);
+        try wa_e(m, WOP_I64_SHR_S);
+    }
+    try wa_s(m, c->t1);
+    return wa_write_from(m, c->gpr + WA_RAX, c->t1, width);
+}
+
+void!error wa_muldiv(WModule *m, WaCtx *c, WaHelpers *h, u8 op, u32 dst,
+                     u32 src, i64 aux, u8 width)
+{
+    if (!wf_width_ok(width))
+        return err(RANGE, "a mul/div width must be 1/2/4/8");
+    WaOperand s = {0};
+    s.kind = WA_OP_LOCAL;
+    s.local = src;
+    switch (op) {
+    case WA_IMUL2:
+    case WA_IMUL3:
+        return wa_emit_imul(m, c, op, dst, &s, aux, width);
+    case WA_MUL1:
+    case WA_IMUL1:
+        return wa_emit_mul1(m, c, h, op, &s, width);
+    case WA_DIV:
+    case WA_IDIV:
+        return wa_emit_div(m, c, h, op, &s, width);
+    case WA_CDQ:
+    case WA_CDQE:
+        return wa_emit_cdq(m, c, op, width);
+    }
+    return err(RANGE, "wa_muldiv: unknown operation");
+}
+
+/* ---- the API the lowering calls ---------------------------------------- */
+
+/* Enter a function: no flag producer has run yet. */
+void!error wa_init(WModule *m, WaCtx *c)
+{
+    return flags.wf_init(m, c);
+}
+
+/* Materialise the state into %st.rflags (SPEC §3.2 sync points 2/4). */
+void!error wa_flush(WModule *m, WaCtx *c)
+{
+    return flags.wf_flush(m, c);
+}
+
+/* Take the callee's %st.rflags back as a literal state. */
+void!error wa_reload(WModule *m, WaCtx *c)
+{
+    return flags.wf_reload(m, c);
+}
+
+/* Push cc's predicate as i32 0/1. */
+void!error wa_cond(WModule *m, WaCtx *c, u8 cc)
+{
+    return flags.wf_cond(m, c, cc);
+}
+
+/* jcc: push the predicate and branch to `label` when it holds. */
+void!error wa_jcc(WModule *m, WaCtx *c, u32 label, u8 cc)
+{
+    try flags.wf_cond(m, c, cc);
+    return w_op_br_if(m, label);
+}
+
+/* setcc with a full i64 write of 0/1 (the caller's local is a scratch slot;
+ * use wa_setcc_merge for a guest GPR). */
+void!error wa_setcc(WModule *m, WaCtx *c, u32 dst, u8 cc)
+{
+    try flags.wf_cond(m, c, cc);
+    try wa_e(m, WOP_I64_EXTEND_I32_U);
+    return wa_s(m, dst);
+}
+
+/* setcc with x86's 8-bit register-write policy: the other 56 bits survive. */
+void!error wa_setcc_merge(WModule *m, WaCtx *c, u32 dst, u8 cc)
+{
+    try flags.wf_cond(m, c, cc);
+    try wa_e(m, WOP_I64_EXTEND_I32_U);
+    try wa_s(m, c->t1);
+    try wa_g(m, dst);
+    try wa_k(m, (i64)0xffffffffffffff00ull);
+    try wa_e(m, WOP_I64_AND);
+    try wa_g(m, c->t1);
+    try wa_e(m, WOP_I64_OR);
+    return wa_s(m, dst);
+}
+
+/* cmovcc: dst = cc ? dst : src. */
+void!error wa_cmovcc(WModule *m, WaCtx *c, u32 dst, u32 src, u8 cc)
+{
+    /* `select` returns its first operand when the condition holds, so the
+     * source has to go in first: cond ? src : dst. */
+    try wa_g(m, src);
+    try wa_g(m, dst);
+    try flags.wf_cond(m, c, cc);
+    try wa_e(m, WOP_SELECT);
+    return wa_s(m, dst);
+}
+
+/* The exact diagnostic the IR chain's @__x64_trap prints for a reason
+ * (wasm/x64_runtime.c), so a helper body can reproduce it byte for byte. */
+u32 wa_trap_text(char *buf, u32 cap, u64 where, i64 reason)
+{
+    const char *text = "unknown reason";
+    switch (reason) {
+    case 1: text = "fell off the end of a lifted function"; break;
+    case 2: text = "divide error"; break;
+    case 3: text = "undefined instruction"; break;
+    case 4: text = "unknown control-flow target"; break;
+    case 5: text = "privileged instruction"; break;
+    case 6: text = "misaligned SSE memory operand"; break;
+    case 7: text = "misaligned guest call stack"; break;
+    case 8: text = "guest return address mismatch"; break;
+    }
+    int n = snprintf(buf, (unsigned long)cap,
+                     "x64lang: guest trap at 0x%016llx reason %lld (%s)\n",
+                     (unsigned long long)where, (long long)reason, text);
+    if (n < 0)
+        return 0;
+    return (u32)n;
+}
+/* ---- unit tests --------------------------------------------------------- */
+
+/* Does the byte range [at, m.body.len) contain `pat`? */
+static bool wa_has(WModule *m, u64 at, const u8 *pat, u32 n)
+{
+    if (m->body.len < at + n)
+        return 0;
+    u64 i = at;
+    while (i + n <= (u64)m->body.len) {
+        u32 j = 0;
+        while (j < n && m->body.p[i + j] == pat[j])
+            j++;
+        if (j == n)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* How many times `pat` occurs in [at, m.body.len)? */
+static u32 wa_count_seq(WModule *m, u64 at, const u8 *pat, u32 n)
+{
+    u32 hits = 0;
+    u64 i = at;
+    while (i + n <= (u64)m->body.len) {
+        u32 j = 0;
+        while (j < n && m->body.p[i + j] == pat[j])
+            j++;
+        if (j == n) {
+            hits++;
+            i += n;
+        } else {
+            i++;
+        }
+    }
+    return hits;
+}
+
+/* A body with 24 i64 locals: the SPEC §3.2 layout. */
+static int wa_test_body(WModule *m, u32 *f_out)
+{
+    WLocal locs[1] = {0};
+    locs[0].count = 24;
+    locs[0].type = WT_I64;
+    u32 tv = w_type(m, 0, 0, WT_VOID) catch ex {
+        return 1;
+    };
+    u32 f = w_func(m, tv) catch ex {
+        return 2;
+    };
+    w_begin_body(m, f, locs, 1) catch ex {
+        return 3;
+    };
+    *f_out = f;
+    return 0;
+}
+
+/* The error id of a probe call, or 0 when it succeeded. */
+static int wa_probe_alu(WModule *m, WaCtx *c, u8 op, WaOperand src, u8 width)
+{
+    wa_alu(m, c, op, c->gpr, src, width) catch ex {
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+static int wa_probe_shift(WModule *m, WaCtx *c, u8 op, u8 width, WaCount k)
+{
+    wa_shift(m, c, op, c->gpr, width, k) catch ex {
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+static int wa_probe_muldiv(WModule *m, WaCtx *c, WaHelpers *h, u8 op,
+                           u32 src, i64 aux, u8 width)
+{
+    wa_muldiv(m, c, h, op, c->gpr, src, aux, width) catch ex {
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+test "宽度与操作码的错误路径" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    if (wa_probe_alu(&m, &c, WA_ADD, wa_reg(c.gpr), 3) != RANGE)
+        return err(2, "width 3 must be rejected");
+    if (wa_probe_alu(&m, &c, 99, wa_reg(c.gpr), 4) != RANGE)
+        return err(3, "an unknown ALU op must be rejected");
+    if (wa_probe_shift(&m, &c, 9, 4, wa_count_imm(1)) != RANGE)
+        return err(4, "an unknown shift op must be rejected");
+    if (wa_probe_shift(&m, &c, WA_SHL, 3, wa_count_imm(1)) != RANGE)
+        return err(5, "a bad shift width must be rejected");
+    if (wa_probe_muldiv(&m, &c, 0, WA_MUL1, wa_reg(c.gpr), 0, 3) != RANGE)
+        return err(6, "a bad mul/div width must be rejected");
+    if (wa_probe_alu(&m, &c, WA_ADD, wa_imm(1), 4) != 0)
+        return err(7, "a well-formed add must succeed");
+    /* An H form with no helper linked is a compile error, not a wrong module. */
+    WaHelpers h = {0};
+    wa_helpers_none(&h);
+    if (wa_probe_muldiv(&m, &c, &h, WA_MUL1, wa_reg(c.gpr), 0, 8) != UNSUPPORTED)
+        return err(8, "64-bit mul must demand WaHelpers.mul128");
+    if (wa_probe_muldiv(&m, &c, &h, WA_IDIV, wa_reg(c.gpr), 0, 8) != UNSUPPORTED)
+        return err(9, "64-bit idiv must demand WaHelpers.idiv128");
+    if (wa_probe_muldiv(&m, &c, &h, WA_DIV, wa_reg(c.gpr), 0, 4) != UNSUPPORTED)
+        return err(10, "a 32-bit div must demand WaHelpers.trap");
+    return 0;
+}
+
+test "cmp/test 只是 sub/and 去掉回写的前缀" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    u32 widths[4] = {1, 2, 4, 8};
+    u32 k = 0;
+    while (k < 4) {
+        u8 w = (u8)widths[k];
+        u64 sub_at = m.body.len;
+        wa_alu(&m, &c, WA_SUB, c.gpr, wa_reg(c.gpr + 1), w) catch ex {
+            return err(2, "sub");
+        };
+        u64 sub_n = m.body.len - sub_at;
+        u64 cmp_at = m.body.len;
+        wa_alu(&m, &c, WA_CMP, c.gpr, wa_reg(c.gpr + 1), w) catch ex {
+            return err(3, "cmp");
+        };
+        u64 cmp_n = m.body.len - cmp_at;
+        if (cmp_n == 0 || cmp_n >= sub_n)
+            return err(4, "cmp must be a strict prefix of sub");
+        u64 i = 0;
+        while (i < cmp_n) {
+            if (m.body.p[cmp_at + i] != m.body.p[sub_at + i])
+                return err(5, "cmp must be sub without the write-back");
+            i++;
+        }
+        u64 and_at = m.body.len;
+        wa_alu(&m, &c, WA_AND, c.gpr, wa_reg(c.gpr + 1), w) catch ex {
+            return err(6, "and");
+        };
+        u64 and_n = m.body.len - and_at;
+        u64 tst_at = m.body.len;
+        wa_alu(&m, &c, WA_TEST, c.gpr, wa_reg(c.gpr + 1), w) catch ex {
+            return err(7, "test");
+        };
+        u64 tst_n = m.body.len - tst_at;
+        if (tst_n == 0 || tst_n >= and_n)
+            return err(8, "test must be a strict prefix of and");
+        i = 0;
+        while (i < tst_n) {
+            if (m.body.p[tst_at + i] != m.body.p[and_at + i])
+                return err(9, "test must be and without the write-back");
+            i++;
+        }
+        k++;
+    }
+    w_end_body(&m) catch ex {
+        return err(10, "end body");
+    };
+    return 0;
+}
+
+test "not/cdq/cdqe 不碰标志，inc 保留 CF，and 清 CF/OF" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    /* any reference to the fw local: local.get/set/tee 21 */
+    u8 fw_get[2] = {0x20, 21};
+    u8 fw_set[2] = {0x21, 21};
+    u8 fw_tee[2] = {0x22, 21};
+    /* i64.const ~(CF|OF|LIT) == -2081, sleb 0xde 0x6f: the same mask an
+     * arithmetic producer uses, which also drops the literal marker. */
+    u8 clear_cf_of[3] = {0x42, 0xde, 0x6f};
+    u64 at = m.body.len;
+    wa_alu(&m, &c, WA_NOT, c.gpr, wa_reg(c.gpr + 1), 4) catch ex {
+        return err(2, "not");
+    };
+    if (wa_has(&m, at, fw_get, 2) || wa_has(&m, at, fw_set, 2)
+            || wa_has(&m, at, fw_tee, 2))
+        return err(3, "not must not touch the flag state");
+    at = m.body.len;
+    WaHelpers h0 = {0};
+    wa_helpers_none(&h0);
+    wa_muldiv(&m, &c, &h0, WA_CDQ, 0, 0, 0, 4) catch ex {
+        return err(4, "cdq");
+    };
+    if (wa_has(&m, at, fw_get, 2) || wa_has(&m, at, fw_set, 2))
+        return err(5, "cdq must not touch the flag state");
+    at = m.body.len;
+    wa_muldiv(&m, &c, &h0, WA_CDQE, 0, 0, 0, 8) catch ex {
+        return err(6, "cdqe");
+    };
+    if (wa_has(&m, at, fw_get, 2) || wa_has(&m, at, fw_set, 2))
+        return err(7, "cdqe must not touch the flag state");
+    at = m.body.len;
+    wa_alu(&m, &c, WA_AND, c.gpr, wa_reg(c.gpr + 1), 4) catch ex {
+        return err(8, "and");
+    };
+    if (!wa_has(&m, at, clear_cf_of, 3))
+        return err(9, "and must clear CF and OF");
+    at = m.body.len;
+    wa_alu(&m, &c, WA_INC, c.gpr, wa_reg(0), 4) catch ex {
+        return err(10, "inc");
+    };
+    if (!wa_has(&m, at, fw_get, 2) && !wa_has(&m, at, fw_set, 2))
+        return err(11, "inc must commit its OF");
+    if (wa_has(&m, at, clear_cf_of, 3))
+        return err(12, "inc must preserve CF");
+    w_end_body(&m) catch ex {
+        return err(13, "end body");
+    };
+    return 0;
+}
+
+test "add/adc/sub/sbb 的进位与溢出序列" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    u8 lt_u[1] = {0x54};        /* i64.lt_u */
+    u8 carry[2] = {0x42, 0x01}; /* i64.const 1: the carry read */
+    u8 eq[1] = {0x51};          /* i64.eq */
+    u8 ne[1] = {0x52};          /* i64.ne */
+    u8 xor_[1] = {0x85};        /* i64.xor */
+    u64 at = m.body.len;
+    wa_alu(&m, &c, WA_ADD, c.gpr, wa_reg(c.gpr + 1), 4) catch ex {
+        return err(2, "add");
+    };
+    if (!wa_has(&m, at, lt_u, 1) || !wa_has(&m, at, xor_, 1))
+        return err(3, "add must compute CF with lt_u and OF with xor");
+    if (wa_has(&m, at, carry, 2))
+        return err(4, "add must not read the carry");
+    u64 add_n = m.body.len - at;
+    at = m.body.len;
+    wa_alu(&m, &c, WA_ADC, c.gpr, wa_reg(c.gpr + 1), 4) catch ex {
+        return err(5, "adc");
+    };
+    u64 adc_n = m.body.len - at;
+    if (!wa_has(&m, at, carry, 2))
+        return err(6, "adc must fold in the carry");
+    if (!wa_has(&m, at, eq, 1) || !wa_has(&m, at, ne, 1))
+        return err(7, "adc must handle b == MAX with the carry in");
+    if (adc_n <= add_n)
+        return err(8, "adc must be longer than add");
+    at = m.body.len;
+    wa_alu(&m, &c, WA_SBB, c.gpr, wa_reg(c.gpr + 1), 4) catch ex {
+        return err(9, "sbb");
+    };
+    if (!wa_has(&m, at, carry, 2))
+        return err(10, "sbb must fold in the borrow");
+    if (!wa_has(&m, at, lt_u, 1))
+        return err(11, "sbb must OR the second borrow into CF");
+    w_end_body(&m) catch ex {
+        return err(12, "end body");
+    };
+    return 0;
+}
+
+test "移位与旋转：count 掩码、count 0 的保护、cl 读数" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    u8 if_[1] = {0x04};         /* the guard around the flag commit */
+    u8 m31[2] = {0x42, 0x1f};   /* i64.const 31 */
+    u8 m63[2] = {0x42, 0x3f};   /* i64.const 63 */
+    u8 imm3[2] = {0x42, 0x03};  /* i64.const 3: the folded count */
+    u8 ops[5] = {WA_SHL, WA_SHR, WA_SAR, WA_ROL, WA_ROR};
+    u32 i = 0;
+    while (i < 5) {
+        u64 at = m.body.len;
+        wa_shift(&m, &c, ops[i], c.gpr, 4, wa_count_imm(3)) catch ex {
+            return err(2, "shift");
+        };
+        if (!wa_has(&m, at, if_, 1))
+            return err(3, "a shift must guard its flag commit");
+        /* An immediate count is folded at emit time: 3 & 31 == 3. */
+        if (!wa_has(&m, at, imm3, 2))
+            return err(4, "an immediate count must be folded into the shift");
+        u64 atc = m.body.len;
+        wa_shift(&m, &c, ops[i], c.gpr, 4, wa_count_cl(c.gpr + WA_RCX)) catch ex {
+            return err(5, "shift cl");
+        };
+        if (!wa_has(&m, atc, m31, 2))
+            return err(6, "a 32-bit cl shift must mask the count with 31");
+        u64 at8 = m.body.len;
+        wa_shift(&m, &c, ops[i], c.gpr, 8, wa_count_cl(c.gpr + WA_RCX)) catch ex {
+            return err(7, "shift64 cl");
+        };
+        if (!wa_has(&m, at8, m63, 2))
+            return err(8, "a 64-bit cl shift must mask the count with 63");
+        i++;
+    }
+    u64 cl = m.body.len;
+    wa_shift(&m, &c, WA_SHL, c.gpr, 8, wa_count_cl(c.gpr + WA_RCX)) catch ex {
+        return err(9, "shift cl");
+    };
+    u8 rcx_get[2] = {0x20, (u8)(c.gpr + WA_RCX)};
+    if (!wa_has(&m, cl, rcx_get, 2))
+        return err(10, "a cl count must read the caller's rcx local");
+    w_end_body(&m) catch ex {
+        return err(11, "end body");
+    };
+    return 0;
+}
+
+test "16 个条件码全都有 setcc/cmovcc/jcc，且各不相同" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    u64 at0[16] = {0};
+    u64 len0[16] = {0};
+    u8 cc = 0;
+    while (cc < 16) {
+        at0[cc] = m.body.len;
+        wa_setcc(&m, &c, c.gpr + 2, cc) catch ex {
+            return err(2, "setcc");
+        };
+        len0[cc] = m.body.len - at0[cc];
+        if (len0[cc] == 0)
+            return err(3, "setcc must emit something for every cc");
+        u64 at = m.body.len;
+        wa_cmovcc(&m, &c, c.gpr + 2, c.gpr + 3, cc) catch ex {
+            return err(4, "cmovcc");
+        };
+        if (m.body.len == at)
+            return err(5, "cmovcc must emit something for every cc");
+        at = m.body.len;
+        wa_jcc(&m, &c, 0, cc) catch ex {
+            return err(6, "jcc");
+        };
+        if (m.body.len == at)
+            return err(7, "jcc must emit something for every cc");
+        /* No two conditions may produce the same program. */
+        u8 j = 0;
+        while (j < cc) {
+            if (len0[j] == len0[cc]) {
+                u64 i = 0;
+                bool same = 1;
+                while (i < len0[cc]) {
+                    if (m.body.p[at0[j] + i] != m.body.p[at0[cc] + i])
+                        same = 0;
+                    i++;
+                }
+                if (same)
+                    return err(8, "two condition codes lowered identically");
+            }
+            j++;
+        }
+        cc++;
+    }
+    w_end_body(&m) catch ex {
+        return err(9, "end body");
+    };
+    return 0;
+}
+
+test "H 类形式先同步 GPR 再调用辅助函数" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    WaHelpers h = {0};
+    h.mul128 = 400;
+    h.div128 = 401;
+    h.idiv128 = 402;
+    h.trap = 403;
+    u64 at = m.body.len;
+    wa_muldiv(&m, &c, &h, WA_MUL1, 0, c.gpr + 1, 0, 8) catch ex {
+        return err(2, "mul64");
+    };
+    u32 stores = 0;
+    u32 loads = 0;
+    u64 i = at;
+    while (i < (u64)m.body.len) {
+        if (m.body.p[i] == WOP_I64_STORE)
+            stores++;
+        if (m.body.p[i] == WOP_I64_LOAD)
+            loads++;
+        i++;
+    }
+    /* call 400: 0x10 then uleb128(400) = 0x90 0x03. Matching the whole
+     * sequence matters: a bare 0x10 byte is also a load offset. */
+    u8 call400[3] = {0x10, 0x90, 0x03};
+    if (wa_count_seq(&m, at, call400, 3) != 1)
+        return err(3, "a 64-bit mul must call exactly one helper");
+    if (stores < 16 || loads < 16)
+        return err(4, "the H form must flush and reload all 16 GPRs");
+    at = m.body.len;
+    wa_muldiv(&m, &c, &h, WA_IDIV, 0, c.gpr + 1, 0, 8) catch ex {
+        return err(5, "idiv64");
+    };
+    u8 call402[3] = {0x10, 0x92, 0x03};
+    if (wa_count_seq(&m, at, call402, 3) != 1)
+        return err(6, "a 64-bit idiv must call exactly one helper");
+    w_end_body(&m) catch ex {
+        return err(7, "end body");
+    };
+    return 0;
+}
+
+test "32 位 div/idiv 内联，两条 #DE 都在写商之前" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    WaHelpers h = {0};
+    h.trap = 403;
+    u8 unreach[1] = {WOP_UNREACHABLE};
+    u8 div_s[1] = {0x7f};       /* i64.div_s */
+    u8 rem_s[1] = {0x81};       /* i64.rem_s */
+    u8 div_u[1] = {0x80};       /* i64.div_u */
+    u64 at = m.body.len;
+    wa_muldiv(&m, &c, &h, WA_IDIV, 0, c.gpr + 1, 0, 4) catch ex {
+        return err(2, "idiv32");
+    };
+    if (!wa_has(&m, at, unreach, 1))
+        return err(3, "a #DE must not return");
+    if (!wa_has(&m, at, div_s, 1) || !wa_has(&m, at, rem_s, 1))
+        return err(4, "idiv must divide and take the remainder");
+    at = m.body.len;
+    wa_muldiv(&m, &c, &h, WA_DIV, 0, c.gpr + 1, 0, 4) catch ex {
+        return err(5, "div32");
+    };
+    if (!wa_has(&m, at, div_u, 1))
+        return err(6, "div must use the unsigned divide");
+    u64 i = at;
+    u64 first_call = 0;
+    u64 first_div = 0;
+    u32 calls = 0;
+    while (i < (u64)m.body.len) {
+        if (m.body.p[i] == WOP_CALL) {
+            calls++;
+            if (!first_call)
+                first_call = i;
+        }
+        if (!first_div && m.body.p[i] == WOP_I64_DIV_U)
+            first_div = i;
+        i++;
+    }
+    if (!first_call || !first_div || first_call > first_div)
+        return err(7, "the zero-divisor check must come before the divide");
+    if (calls != 2)
+        return err(8, "unsigned div checks only the zero divisor and the fit");
+    w_end_body(&m) catch ex {
+        return err(9, "end body");
+    };
+    return 0;
+}
+
+test "回写策略：8/4 位替换、2/1 位合并" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wa_test_body(&m, &f) != 0)
+        return err(1, "body");
+    u8 set_dst[2] = {0x21, (u8)c.gpr};
+    u64 at = m.body.len;
+    wa_write_from(&m, c.gpr, c.fa, 8) catch ex {
+        return err(2, "write8");
+    };
+    if (!wa_has(&m, at, set_dst, 2))
+        return err(3, "a 64-bit write replaces the local");
+    at = m.body.len;
+    wa_write_from(&m, c.gpr, c.fa, 4) catch ex {
+        return err(4, "write4");
+    };
+    if (!wa_has(&m, at, set_dst, 2))
+        return err(5, "a 32-bit write zero-extends into the local");
+    /* sleb(-256) starts 0x80 0x7e: the 8-bit merge constant ~0xff. */
+    u8 keep[2] = {0x80, 0x7e};
+    at = m.body.len;
+    wa_write_from(&m, c.gpr, c.fa, 1) catch ex {
+        return err(6, "write1");
+    };
+    if (!wa_has(&m, at, keep, 2))
+        return err(7, "a byte write must merge, not replace");
+    /* and the merge must keep every other bit: i64.or follows the i64.and. */
+    u8 or_[1] = {0x84};
+    if (!wa_has(&m, at, or_, 1))
+        return err(8, "a byte write must or the old bits back in");
+    w_end_body(&m) catch ex {
+        return err(9, "end body");
+    };
+    return 0;
+}
+
+test "陷阱文本与 IR 链一致" {
+    char buf[128] = {0};
+    u32 n = wa_trap_text(buf, 128, 0x401000, 2);
+    const char *want = "x64lang: guest trap at 0x0000000000401000 reason 2 (divide error)\n";
+    u32 wn = (u32)strlen(want);
+    if (n != wn)
+        return err(1, "the trap line must be the runtime's format");
+    u32 i = 0;
+    while (i < wn) {
+        if (buf[i] != want[i])
+            return err(2, "the trap text must match byte for byte");
+        i++;
+    }
+    return 0;
+}

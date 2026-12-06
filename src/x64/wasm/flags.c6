@@ -1,0 +1,815 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/wasm/flags.c6 — the lazy flag state of the direct backend.
+ *
+ * The IR chain keeps x86's flags in %x64.state.rflags and commits them from
+ * each producer (src/x64/machine.c6's flags_commit and the alu helpers in
+ * src/x64/lower/*.c6). The direct backend can do better than a flat word:
+ * ZF, SF and PF are pure functions of the result, so a producer only has to
+ * leave the result in the `fa` local and poke CF/OF, and a consumer derives the
+ * rest on demand. That is the point of this module, and it is what makes
+ * `test`/`cmp`/`add`-then-`jcc` cost what the IR chain's single commit costs.
+ *
+ * ## The state
+ *
+ * Two wasm locals (numbers from WaCtx, the SPEC §3.2 layout):
+ *
+ *   fw  (i64)  the flag word: CF/OF/AF/DF bits, the state code in bits 60..61,
+ *              and -- once reloaded from memory -- ZF/SF/PF as well.
+ *   fa  (i64)  the last result, sign-extended to 64 bits from its width. ZF is
+ *              `fa == 0`, SF is bit 63, PF is the parity of the low byte.
+ *
+ * Two codes matter:
+ *
+ *   WA_FL_DEAD   a producer has not run: `fa` is not a result. A well-formed
+ *                function never reads a flag in this state (SPEC §3.3).
+ *   WA_FL_LIT    the word came from memory (a call crossed a boundary, or a
+ *                function was entered): every modelled bit is in `fw` and `fa`
+ *                is meaningless.
+ *
+ * So a consumer asks once whether the word is literal and takes the derived or
+ * the stored path. Producers never write the code, which is what keeps
+ * `wf_put_cf_of` at fifteen bytes.
+ *
+ * ## Semantics
+ *
+ * AF is *not* modelled: src/x64/types.c6's FlagBit has no AF, and
+ * src/x64/machine.c6's flags_commit masks with -2246 = ~(CF|PF|ZF|SF|OF). The
+ * AF bit is inherited from what memory held (wf_flush keeps the unmodelled
+ * bits), which is the same "leave it alone" behaviour the IR chain has.
+ *
+ * ## The API the ALU uses
+ *
+ *   wf_init(m, c)                   forget everything (function entry)
+ *   wf_snapshot(m, c, from, width)  fa := sext(from, width)
+ *   wf_put_cf_of(m, c)              commit CF and OF from two i32s on the stack
+ *   wf_put_bit(m, c, mask)          commit one flag bit from an i32 on the stack
+ *   wf_flag(m, c, mask)             push that flag as i32 0/1
+ *   wf_cond(m, c, cc)               push condition `cc` as i32 0/1
+ *   wf_flush(m, c)                  materialise the whole word into %st.rflags
+ *   wf_reload(m, c)                 take %st.rflags back as a literal state
+ */
+module x64.wasm.flags;
+
+import x64.wasm.encode;
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef signed long long i64;
+typedef int bool;
+
+enum Error {
+    OK = 0,
+    SHAPE = 1,
+    RANGE = 2,
+    STATE = 3,
+};
+
+/* The bits of rflags this backend knows about. The values are x64.types.FlagBit
+ * verbatim (CF=1, PF=4, ZF=64, SF=128, DF=1024, OF=2048) plus AF, which the
+ * tree does not model but memory may carry. */
+enum WaFlagBit {
+    WA_CF = 1,
+    WA_PF = 4,
+    WA_AF = 16,
+    WA_ZF = 64,
+    WA_SF = 128,
+    WA_DF = 1024,
+    WA_OF = 2048,
+};
+
+enum WaFwMask {
+    /* The five bits the tree models: what wf_flush writes and what a differntial
+     * test compares. */
+    WA_FW_MODELED = WA_CF | WA_PF | WA_ZF | WA_SF | WA_OF,
+    /* Add AF: the bits a literal word may carry from memory. */
+    WA_FW_LITERAL = WA_CF | WA_PF | WA_AF | WA_ZF | WA_SF | WA_OF,
+    /* ~(CF|PF|ZF|SF|OF), i.e. src/x64/machine.c6's flags_commit mask. */
+    WA_FW_CLEAR_MODELED = ~(WA_CF | WA_PF | WA_ZF | WA_SF | WA_OF),
+    /* ~(ZF|SF|PF): what a derived flush replaces in place. */
+    WA_FW_CLEAR_DERIVED = ~(WA_ZF | WA_SF | WA_PF),
+    /* ~(CF|OF): what `add`/`and`/... replace in place. */
+    WA_FW_CLEAR_CF_OF = ~(WA_CF | WA_OF),
+    /* rflags bit 5 is reserved in the x86 layout, and this backend does not
+     * model it. It carries the one piece of *state* the word needs: set means
+     * "every modelled bit in this word came from memory" (a call boundary or an
+     * entry), clear means "ZF/SF/PF must be derived from fa". A producer clears
+     * it as a side effect of the mask it already applies, so the marker costs
+     * nothing; wf_flush and wf_reload strip it before the word reaches
+     * %st.rflags, and the modelled-bits mask keeps it out of a comparison. */
+    WA_FW_LIT = 32,
+    /* ~(CF|OF) with the marker: what an arithmetic producer applies to fw. */
+    WA_FW_CLEAR_CF_OF_LIT = ~(WA_CF | WA_OF | WA_FW_LIT),
+};
+
+/* The state code, above every flag bit. */
+enum WaFlagCode {
+    WA_FL_DEAD = 0,
+    WA_FL_VALID = 1,
+    WA_FL_LIT = 2,
+    WA_FL_CODE_SHIFT = 60,
+};
+
+/* The local numbers this backend uses, from docs/x64lang-wasm-backend-spec.md
+ * §3.2. `wa_ctx_spec_v1` fills in the spec's choice; a caller that has to move
+ * them (because it inferred more locals) can edit the struct after the call. */
+struct WaCtx {
+    u32 st;     /* i32: the address of %x64.state */
+    u32 t32;    /* i32: a 32-bit flag scratch */
+    u32 gpr;    /* i64: gpr[0..15], x86 encoding order */
+    u32 fa;     /* i64: the last result, sign-extended */
+    u32 fb;     /* i64: the second operand / the high half */
+    u32 fw;     /* i64: the flag state word */
+    u32 t1;     /* i64: a general scratch */
+};
+
+/* SPEC §3.2: 0 st, 1 addr tmp, 2 flag scratch, 3..18 GPRs, 19 fa, 20 fb,
+ * 21 fw, 22 insn addr, 23 tmp. */
+void wa_ctx_spec_v1(WaCtx *out)
+{
+    out->st = 0;
+    out->t32 = 2;
+    out->gpr = 3;
+    out->fa = 19;
+    out->fb = 20;
+    out->fw = 21;
+    out->t1 = 23;
+}
+
+/* rflags is member 2 of %x64.state: 128 bytes of GPRs, then the flag word. */
+enum WaStateOff {
+    WA_OFF_RFLAGS = 128 + 8,
+};
+
+/* ---- width helpers ------------------------------------------------------ */
+
+u64 wf_mask(u8 width)
+{
+    switch (width) {
+    case 1: return 0xff;
+    case 2: return 0xffff;
+    case 4: return 0xffffffff;
+    case 8: return 0xffffffffffffffffull;
+    }
+    return 0;
+}
+
+/* How far to shift a width-wide value to sign-extend it to 64 bits. */
+u32 wf_sext_shift(u8 width)
+{
+    switch (width) {
+    case 1: return 56;
+    case 2: return 48;
+    case 4: return 32;
+    }
+    return 0;
+}
+
+u64 wf_signbit(u8 width)
+{
+    switch (width) {
+    case 1: return 0x80;
+    case 2: return 0x8000;
+    case 4: return 0x80000000;
+    case 8: return 0x8000000000000000ull;
+    }
+    return 0;
+}
+
+/* The smallest signed value of a width, as the sign-extended i64 a comparison
+ * against `fa` wants. */
+i64 wf_smin(u8 width)
+{
+    switch (width) {
+    case 1: return -128;
+    case 2: return -32768;
+    case 4: return -2147483648ll;
+    }
+    return (i64)0x8000000000000000ull;
+}
+
+/* The bit index of a single-bit mask, or 0xff when the mask is not one bit. */
+u8 wf_bit_index(u32 mask)
+{
+    switch (mask) {
+    case WA_CF: return 0;
+    case WA_PF: return 2;
+    case WA_AF: return 4;
+    case WA_ZF: return 6;
+    case WA_SF: return 7;
+    case WA_DF: return 10;
+    case WA_OF: return 11;
+    }
+    return 0xff;
+}
+
+bool wf_width_ok(u8 width)
+{
+    return width == 1 || width == 2 || width == 4 || width == 8;
+}
+
+/* ---- emission primitives ------------------------------------------------ */
+
+static void!error wf_e(WModule *m, u32 op)
+{
+    return w_op(m, op);
+}
+
+static void!error wf_g(WModule *m, u32 loc)
+{
+    return w_op_local_get(m, loc);
+}
+
+static void!error wf_s(WModule *m, u32 loc)
+{
+    return w_op_local_set(m, loc);
+}
+
+static void!error wf_k(WModule *m, i64 v)
+{
+    return w_op_i64_const(m, v);
+}
+
+static void!error wf_k32(WModule *m, i32 v)
+{
+    return w_op_i32_const(m, v);
+}
+
+/* Push 1 when the state word is literal, 0 otherwise. */
+static void!error wf_push_is_lit(WModule *m, WaCtx *c)
+{
+    try wf_g(m, c->fw);
+    try wf_k(m, (i64)WA_FW_LIT);
+    try wf_e(m, WOP_I64_AND);
+    try wf_e(m, WOP_I64_EQZ);
+    return wf_e(m, WOP_I32_EQZ);
+}
+
+/* ---- the state --------------------------------------------------------- */
+
+/* Forget every flag: no producer has run. Four bytes. */
+void!error wf_init(WModule *m, WaCtx *c)
+{
+    try wf_k(m, 0);
+    return wf_s(m, c->fw);
+}
+
+/* Push `cf` and `of` (both i32 0/1, cf pushed first) into the state word.
+ * Exactly fifteen bytes:
+ *   i32.const 11 / i32.shl / i32.or / i64.extend_i32_u
+ *   local.get fw / i64.const ~(CF|OF) / i64.and / i64.or / local.set fw */
+void!error wf_put_cf_of(WModule *m, WaCtx *c)
+{
+    try wf_k32(m, wf_bit_index(WA_OF));
+    try wf_e(m, WOP_I32_SHL);
+    try wf_e(m, WOP_I32_OR);
+    try wf_e(m, WOP_I64_EXTEND_I32_U);
+    try wf_g(m, c->fw);
+    try wf_k(m, (i64)(u64)WA_FW_CLEAR_CF_OF_LIT);
+    try wf_e(m, WOP_I64_AND);
+    try wf_e(m, WOP_I64_OR);
+    return wf_s(m, c->fw);
+}
+
+/* Commit one flag bit from the i32 on the stack, leaving the others alone. */
+void!error wf_put_bit(WModule *m, WaCtx *c, u32 mask)
+{
+    u8 idx = wf_bit_index(mask);
+    if (idx == 0xff)
+        return err(SHAPE, "wf_put_bit: not a single flag bit");
+    if (idx != 0) {
+        try wf_k32(m, (i32)idx);
+        try wf_e(m, WOP_I32_SHL);
+    }
+    try wf_e(m, WOP_I64_EXTEND_I32_U);
+    try wf_g(m, c->fw);
+    try wf_k(m, (i64)(u64)~(u64)(mask | (u32)WA_FW_LIT));
+    try wf_e(m, WOP_I64_AND);
+    try wf_e(m, WOP_I64_OR);
+    return wf_s(m, c->fw);
+}
+
+/* Sign-extend `loc`'s low `width` bytes in place (a no-op at width 8). */
+void!error wf_sext(WModule *m, u32 loc, u8 width)
+{
+    if (!wf_width_ok(width))
+        return err(RANGE, "wf_sext: a width must be 1/2/4/8");
+    if (width >= 8)
+        return 0;
+    u32 s = wf_sext_shift(width);
+    try wf_g(m, loc);
+    try wf_k(m, (i64)s);
+    try wf_e(m, WOP_I64_SHL);
+    try wf_k(m, (i64)s);
+    try wf_e(m, WOP_I64_SHR_S);
+    return wf_s(m, loc);
+}
+
+/* fa := the value in `from`, sign-extended from `width`. */
+void!error wf_snapshot(WModule *m, WaCtx *c, u32 from, u8 width)
+{
+    if (!wf_width_ok(width))
+        return err(RANGE, "wf_snapshot: a width must be 1/2/4/8");
+    try wf_g(m, from);
+    if (width < 8) {
+        u32 s = wf_sext_shift(width);
+        try wf_k(m, (i64)s);
+        try wf_e(m, WOP_I64_SHL);
+        try wf_k(m, (i64)s);
+        try wf_e(m, WOP_I64_SHR_S);
+    }
+    return wf_s(m, c->fa);
+}
+
+/* ---- the word ---------------------------------------------------------- */
+
+/* Push the whole flag word with ZF/SF/PF derived from `fa` (and the stored bits
+ * taken instead when the state is literal). */
+void!error wf_flag_word(WModule *m, WaCtx *c)
+{
+    try wf_push_is_lit(m, c);
+    try w_op_if(m, WT_I64);
+    try wf_g(m, c->fw);
+    try w_op_else(m);
+    /* CF/OF/AF/DF keep their bits, the three derived ones are replaced. */
+    try wf_g(m, c->fw);
+    try wf_k(m, (i64)(u64)WA_FW_CLEAR_DERIVED);
+    try wf_e(m, WOP_I64_AND);
+    /* ZF */
+    try wf_g(m, c->fa);
+    try wf_e(m, WOP_I64_EQZ);
+    try wf_e(m, WOP_I64_EXTEND_I32_U);
+    try wf_k(m, (i64)wf_bit_index(WA_ZF));
+    try wf_e(m, WOP_I64_SHL);
+    try wf_e(m, WOP_I64_OR);
+    /* SF: bit 63 of fa is bit 7 of the word. */
+    try wf_g(m, c->fa);
+    try wf_k(m, 56);
+    try wf_e(m, WOP_I64_SHR_U);
+    try wf_k(m, (i64)WA_SF);
+    try wf_e(m, WOP_I64_AND);
+    try wf_e(m, WOP_I64_OR);
+    /* PF: even parity of the low byte. */
+    try wf_g(m, c->fa);
+    try wf_e(m, WOP_I32_WRAP_I64);
+    try wf_k32(m, 0xff);
+    try wf_e(m, WOP_I32_AND);
+    try wf_e(m, WOP_I32_POPCNT);
+    try wf_k32(m, 1);
+    try wf_e(m, WOP_I32_AND);
+    try wf_k32(m, 1);
+    try wf_e(m, WOP_I32_XOR);
+    try wf_k32(m, wf_bit_index(WA_PF));
+    try wf_e(m, WOP_I32_SHL);
+    try wf_e(m, WOP_I64_EXTEND_I32_U);
+    try wf_e(m, WOP_I64_OR);
+    try w_op_end(m);
+    return 0;
+}
+
+/* Push the word exactly as it stands (used by the call-boundary reload). */
+void!error wf_flags_word(WModule *m, WaCtx *c)
+{
+    return wf_g(m, c->fw);
+}
+
+/* Push the flag `mask`'s value as i32 0/1. CF and OF are always committed by
+ * their producer, so their read is one bit test; ZF/SF/PF ask the state. */
+void!error wf_flag(WModule *m, WaCtx *c, u32 mask)
+{
+    if (wf_bit_index(mask) == 0xff)
+        return err(SHAPE, "wf_flag: not a flag bit");
+    if (mask == WA_CF || mask == WA_OF || mask == WA_AF || mask == WA_DF) {
+        u8 idx = wf_bit_index(mask);
+        try wf_g(m, c->fw);
+        try wf_k(m, (i64)(u64)mask);
+        try wf_e(m, WOP_I64_AND);
+        if (idx != 0) {
+            try wf_k(m, (i64)idx);
+            try wf_e(m, WOP_I64_SHR_U);
+        }
+        /* (fw & mask) >> idx != 0, as i32: seven bytes for CF. */
+        try wf_e(m, WOP_I64_EQZ);
+        try wf_e(m, WOP_I32_EQZ);
+        return 0;
+    }
+    if (mask == WA_ZF || mask == WA_SF || mask == WA_PF) {
+        try wf_push_is_lit(m, c);
+        try w_op_if(m, WT_I32);
+        /* literal: read the stored bit */
+        try wf_g(m, c->fw);
+        try wf_k(m, (i64)(u64)mask);
+        try wf_e(m, WOP_I64_AND);
+        try wf_k(m, (i64)wf_bit_index(mask));
+        try wf_e(m, WOP_I64_SHR_U);
+        try wf_e(m, WOP_I32_WRAP_I64);
+        try w_op_else(m);
+        if (mask == WA_ZF) {
+            try wf_g(m, c->fa);
+            try wf_e(m, WOP_I64_EQZ);
+        } else if (mask == WA_SF) {
+            /* fa is sign-extended, so the sign is bit 63 -- not bit 31 of the
+             * low half, which is only the sign at width 4 and 8. */
+            try wf_g(m, c->fa);
+            try wf_k(m, 63);
+            try wf_e(m, WOP_I64_SHR_U);
+            try wf_e(m, WOP_I32_WRAP_I64);
+        } else {
+            try wf_g(m, c->fa);
+            try wf_e(m, WOP_I32_WRAP_I64);
+            try wf_k32(m, 0xff);
+            try wf_e(m, WOP_I32_AND);
+            try wf_e(m, WOP_I32_POPCNT);
+            try wf_k32(m, 1);
+            try wf_e(m, WOP_I32_AND);
+            try wf_k32(m, 1);
+            try wf_e(m, WOP_I32_XOR);
+        }
+        try w_op_end(m);
+        return 0;
+    }
+    return err(SHAPE, "wf_flag: not a flag bit");
+}
+
+/* Push the flag `mask` as an i64 0/1 (a caller that wants a wide predicate). */
+void!error wf_flag64(WModule *m, WaCtx *c, u32 mask)
+{
+    try wf_flag(m, c, mask);
+    return wf_e(m, WOP_I64_EXTEND_I32_U);
+}
+
+/* ---- the bridge to %x64.state ------------------------------------------ */
+
+/* Materialise the whole word into %x64.state.rflags, keeping the bits this
+ * backend does not model (AF, DF and anything above) exactly as memory had
+ * them. The state becomes literal afterwards, which is what a call boundary
+ * needs: a callee can read flags from memory but cannot see `fa`. */
+void!error wf_flush(WModule *m, WaCtx *c)
+{
+    /* t1 = the modelled bits of the merged word */
+    try wf_flag_word(m, c);
+    try wf_k(m, (i64)(u64)WA_FW_MODELED);
+    try wf_e(m, WOP_I64_AND);
+    /* plus the unmodelled bits exactly as memory has them */
+    try wf_g(m, c->st);
+    try w_op_load(m, WOP_I64_LOAD, 0, (u64)WA_OFF_RFLAGS);
+    try wf_k(m, (i64)(u64)WA_FW_CLEAR_MODELED);
+    try wf_e(m, WOP_I64_AND);
+    try wf_e(m, WOP_I64_OR);
+    try wf_s(m, c->t1);
+    try wf_g(m, c->st);
+    try wf_g(m, c->t1);
+    try w_op_store(m, WOP_I64_STORE, 0, (u64)WA_OFF_RFLAGS);
+    /* the state is now literal */
+    try wf_g(m, c->t1);
+    try wf_k(m, (i64)(u64)WA_FW_LITERAL);
+    try wf_e(m, WOP_I64_AND);
+    try wf_k(m, (i64)WA_FW_LIT);
+    try wf_e(m, WOP_I64_OR);
+    return wf_s(m, c->fw);
+}
+
+/* Take %x64.state.rflags back: everything becomes literal. */
+void!error wf_reload(WModule *m, WaCtx *c)
+{
+    try wf_g(m, c->st);
+    try w_op_load(m, WOP_I64_LOAD, 0, (u64)WA_OFF_RFLAGS);
+    try wf_k(m, (i64)(u64)WA_FW_LITERAL);
+    try wf_e(m, WOP_I64_AND);
+    try wf_k(m, (i64)WA_FW_LIT);
+    try wf_e(m, WOP_I64_OR);
+    return wf_s(m, c->fw);
+}
+
+/* ---- conditions (docs/semantics.md §4) --------------------------------- */
+
+/* Push `!x` for the i32 on the stack. */
+static void!error wf_not(WModule *m)
+{
+    return wf_e(m, WOP_I32_EQZ);
+}
+
+/* Push `a && b` / `a || b` / `a != b` over the two i32s on the stack. */
+static void!error wf_and(WModule *m)
+{
+    return wf_e(m, WOP_I32_AND);
+}
+
+static void!error wf_or(WModule *m)
+{
+    return wf_e(m, WOP_I32_OR);
+}
+
+static void!error wf_xor(WModule *m)
+{
+    return wf_e(m, WOP_I32_XOR);
+}
+
+/* Push SF == OF (signed "not less") / SF != OF (signed "less"). */
+static void!error wf_push_sf_vs_of(WModule *m, WaCtx *c, bool equal)
+{
+    try wf_flag(m, c, WA_SF);
+    try wf_flag(m, c, WA_OF);
+    try wf_xor(m);
+    if (equal)
+        try wf_not(m);
+    return 0;
+}
+
+/* The 16 condition codes of docs/semantics.md §4, numbered as the decoder's
+ * cc field: 0 O, 1 NO, 2 B/C, 3 AE/NC, 4 E/Z, 5 NE/NZ, 6 BE, 7 A, 8 S, 9 NS,
+ * 10 P, 11 NP, 12 L, 13 GE, 14 LE, 15 G. */
+void!error wf_cond(WModule *m, WaCtx *c, u8 cc)
+{
+    switch (cc) {
+    case 0:  /* O */
+        return wf_flag(m, c, WA_OF);
+    case 1:  /* NO */
+        try wf_flag(m, c, WA_OF);
+        return wf_not(m);
+    case 2:  /* B / C / NAE */
+        return wf_flag(m, c, WA_CF);
+    case 3:  /* AE / NB / NC */
+        try wf_flag(m, c, WA_CF);
+        return wf_not(m);
+    case 4:  /* E / Z */
+        return wf_flag(m, c, WA_ZF);
+    case 5:  /* NE / NZ */
+        try wf_flag(m, c, WA_ZF);
+        return wf_not(m);
+    case 6:  /* BE / NA */
+        try wf_flag(m, c, WA_CF);
+        try wf_flag(m, c, WA_ZF);
+        return wf_or(m);
+    case 7:  /* A / NBE */
+        try wf_flag(m, c, WA_CF);
+        try wf_not(m);
+        try wf_flag(m, c, WA_ZF);
+        try wf_not(m);
+        return wf_and(m);
+    case 8:  /* S */
+        return wf_flag(m, c, WA_SF);
+    case 9:  /* NS */
+        try wf_flag(m, c, WA_SF);
+        return wf_not(m);
+    case 10: /* P / PE */
+        return wf_flag(m, c, WA_PF);
+    case 11: /* NP / PO */
+        try wf_flag(m, c, WA_PF);
+        return wf_not(m);
+    case 12: /* L / NGE */
+        return wf_push_sf_vs_of(m, c, 0);
+    case 13: /* GE / NL */
+        return wf_push_sf_vs_of(m, c, 1);
+    case 14: /* LE / NG */
+        try wf_flag(m, c, WA_ZF);
+        try wf_push_sf_vs_of(m, c, 0);
+        return wf_or(m);
+    case 15: /* G / NLE */
+        try wf_flag(m, c, WA_ZF);
+        try wf_not(m);
+        try wf_push_sf_vs_of(m, c, 1);
+        return wf_and(m);
+    }
+    return err(RANGE, "wf_cond: not a condition code");
+}
+
+/* ---- tests -------------------------------------------------------------- */
+
+/* Does the emitted range starting at `at` contain `pat`? */
+static bool wf_has(WModule *m, u64 at, const u8 *pat, u32 n)
+{
+    if (m->body.len < at + n)
+        return 0;
+    u64 i = at;
+    while (i + n <= (u64)m->body.len) {
+        u32 j = 0;
+        while (j < n && m->body.p[i + j] == pat[j])
+            j++;
+        if (j == n)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* Are the two emitted ranges equal? */
+static bool wf_same(WModule *m, u64 a, u32 alen, u64 b, u32 blen)
+{
+    if (alen != blen)
+        return 0;
+    u32 j = 0;
+    while (j < blen) {
+        if (m->body.p[a + j] != m->body.p[b + j])
+            return 0;
+        j++;
+    }
+    return 1;
+}
+
+/* A void body with the 24 locals of the SPEC §3.2 layout. */
+static int wf_test_body(WModule *m, u32 *f_out)
+{
+    WLocal locs[2] = {0};
+    locs[0].count = 3;
+    locs[0].type = WT_I32;
+    locs[1].count = 21;
+    locs[1].type = WT_I64;
+    u32 tv = w_type(m, 0, 0, WT_VOID) catch ex {
+        return 1;
+    };
+    u32 f = w_func(m, tv) catch ex {
+        return 2;
+    };
+    w_begin_body(m, f, locs, 2) catch ex {
+        return 3;
+    };
+    *f_out = f;
+    return 0;
+}
+
+test "rflags 位值与树的 FlagBit 一致" {
+    if (WA_CF != 1 || WA_PF != 4 || WA_AF != 16 || WA_ZF != 64
+            || WA_SF != 128 || WA_DF != 1024 || WA_OF != 2048)
+        return err(1, "flag bits must match x64.types.FlagBit");
+    if (WA_FW_MODELED != 2245)
+        return err(2, "the five modelled bits");
+    /* src/x64/machine.c6's flags_commit masks with -2246. */
+    if ((int)WA_FW_CLEAR_MODELED != -2246)
+        return err(3, "the commit mask must be flags_commit's -2246");
+    if ((int)WA_FW_CLEAR_CF_OF != -2050)
+        return err(4, "~(CF|OF) is -2050");
+    if (WA_FW_LIT != 32)
+        return err(12, "the literal marker is rflags bit 5");
+    if ((int)WA_FW_CLEAR_DERIVED != ~(64 | 128 | 4))
+        return err(5, "~(ZF|SF|PF)");
+    if (wf_mask(1) != 0xff || wf_mask(2) != 0xffff
+            || wf_mask(4) != 0xffffffffull
+            || wf_mask(8) != 0xffffffffffffffffull || wf_mask(3) != 0)
+        return err(6, "width masks");
+    if (wf_signbit(1) != 0x80 || wf_signbit(2) != 0x8000
+            || wf_signbit(4) != 0x80000000ull)
+        return err(7, "sign bits");
+    if (wf_sext_shift(1) != 56 || wf_sext_shift(2) != 48
+            || wf_sext_shift(4) != 32 || wf_sext_shift(8) != 0)
+        return err(8, "sign-extend shifts");
+    if (wf_smin(1) != -128 || wf_smin(2) != -32768
+            || wf_smin(4) != -2147483648ll
+            || wf_smin(8) != (i64)0x8000000000000000ull)
+        return err(9, "signed minima");
+    if (!wf_width_ok(1) || !wf_width_ok(8) || wf_width_ok(0)
+            || wf_width_ok(3) || wf_width_ok(16))
+        return err(10, "widths are 1/2/4/8");
+    if (wf_bit_index(WA_CF) != 0 || wf_bit_index(WA_PF) != 2
+            || wf_bit_index(WA_AF) != 4 || wf_bit_index(WA_ZF) != 6
+            || wf_bit_index(WA_SF) != 7 || wf_bit_index(WA_DF) != 10
+            || wf_bit_index(WA_OF) != 11 || wf_bit_index(3) != 0xff)
+        return err(11, "bit indices");
+    return 0;
+}
+
+test "SPEC §3.2 的局部编号" {
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    if (c.st != 0 || c.t32 != 2 || c.gpr != 3 || c.fa != 19 || c.fb != 20
+            || c.fw != 21 || c.t1 != 23)
+        return err(1, "local numbers must be the spec's");
+    /* %x64.state: 16 GPRs then the flag word. */
+    if (WA_OFF_RFLAGS != 128 + 8)
+        return err(2, "rflags is member 2 at byte 136");
+    if (WA_FL_DEAD != 0 || WA_FL_VALID != 1 || WA_FL_LIT != 2
+            || WA_FL_CODE_SHIFT != 60)
+        return err(3, "state codes live in bits 60..61");
+    return 0;
+}
+
+test "wf_init 四字节，CF 的读取七字节" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wf_test_body(&m, &f) != 0)
+        return err(1, "body");
+    /* i64.const 0 / local.set fw */
+    u8 init4[4] = {0x42, 0x00, 0x21, 21};
+    u64 at = m.body.len;
+    wf_init(&m, &c) catch ex {
+        return err(2, "wf_init");
+    };
+    if ((u64)m.body.len != at + 4 || !wf_has(&m, at, init4, 4))
+        return err(3, "wf_init must be exactly i64.const 0 / local.set fw");
+    /* local.get fw / i64.const 1 / i64.and / i64.eqz / i32.eqz */
+    u8 cf7[7] = {0x20, 21, 0x42, 0x01, 0x83, 0x50, 0x45};
+    at = m.body.len;
+    wf_flag(&m, &c, WA_CF) catch ex {
+        return err(4, "wf_flag CF");
+    };
+    if ((u64)m.body.len != at + 7 || !wf_has(&m, at, cf7, 7))
+        return err(5, "the CF read must be one bit test over fw");
+    /* OF asks the same word but shifts first. */
+    at = m.body.len;
+    wf_flag(&m, &c, WA_OF) catch ex {
+        return err(6, "wf_flag OF");
+    };
+    if (!wf_has(&m, at, cf7, 3))
+        return err(7, "the OF read must start with the same bit test");
+    if (m.body.len < at + 10)
+        return err(8, "the OF read must also shift");
+    /* ZF/SF/PF ask the state, so they test the code in bits 60..61. */
+    at = m.body.len;
+    wf_flag(&m, &c, WA_ZF) catch ex {
+        return err(9, "wf_flag ZF");
+    };
+    u8 if32[2] = {0x04, 0x7f};       /* if (result i32) */
+    u8 get_fa[2] = {0x20, 19};       /* local.get fa */
+    if (!wf_has(&m, at, if32, 2) || !wf_has(&m, at, get_fa, 2))
+        return err(10, "ZF must ask the state code, then read fa");
+    w_end_body(&m) catch ex {
+        return err(11, "end body");
+    };
+    return 0;
+}
+
+test "wf_put_cf_of 十四字节，wf_put_bit 只动一位" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wf_test_body(&m, &f) != 0)
+        return err(1, "body");
+    /* i32.const 11 / i32.shl / i32.or / i64.extend_i32_u / local.get fw /
+     * i64.const -2050 / i64.and / i64.or / local.set fw */
+    u8 put_cf_of[14] = {0x41, 0x0b, 0x74, 0x72, 0xad, 0x20, 21,
+                        0x42, 0xde, 0x6f, 0x83, 0x84, 0x21, 21};
+    u64 at = m.body.len;
+    wf_put_cf_of(&m, &c) catch ex {
+        return err(2, "wf_put_cf_of");
+    };
+    if ((u64)m.body.len != at + 14 || !wf_has(&m, at, put_cf_of, 14))
+        return err(3, "wf_put_cf_of must be the fourteen-byte clear-and-or");
+    /* OF alone: ~2048, which is not the ~(CF|OF) constant. */
+    at = m.body.len;
+    wf_put_bit(&m, &c, WA_OF) catch ex {
+        return err(4, "wf_put_bit OF");
+    };
+    u8 ofshift[3] = {0x41, 0x0b, 0x74};  /* i32.const 11 / i32.shl */
+    if (!wf_has(&m, at, ofshift, 3))
+        return err(5, "the OF commit must shift into bit 11");
+    if (wf_has(&m, at, put_cf_of, 14))
+        return err(6, "the OF commit must not clear CF as well");
+    u8 fw_set[2] = {0x21, 21};
+    if (!wf_has(&m, at, fw_set, 2))
+        return err(7, "the OF commit must write fw");
+    /* AF is not a single modelled bit here; a bad mask is an error. */
+    wf_put_bit(&m, &c, 3) catch ex {
+        if (ex.id != SHAPE)
+            return err(8, "a non-bit mask must be a SHAPE error");
+        w_end_body(&m) catch ex {
+            return err(9, "end body");
+        };
+        return 0;
+    };
+    return err(10, "wf_put_bit must reject a non-bit mask");
+}
+
+test "16 个条件码全都有，且互不相同" {
+    WModule m = {0};
+    defer w_module_free(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    u32 f = 0;
+    if (wf_test_body(&m, &f) != 0)
+        return err(1, "body");
+    u64 at[16] = {0};
+    u32 len[16] = {0};
+    u32 cc = 0;
+    while (cc < 16) {
+        WModule *mp = &m;
+        at[cc] = mp->body.len;
+        wf_cond(&m, &c, (u8)cc) catch ex {
+            return err(2, "wf_cond");
+        };
+        len[cc] = (u32)((u64)m.body.len - at[cc]);
+        if (len[cc] == 0)
+            return err(3, "a condition must emit something");
+        u32 prev = 0;
+        while (prev < cc) {
+            if (wf_same(&m, at[cc], len[cc], at[prev], len[prev]))
+                return err(4, "two conditions emitted the same code");
+            prev++;
+        }
+        cc++;
+    }
+    wf_cond(&m, &c, 16) catch ex {
+        if (ex.id != RANGE)
+            return err(5, "cc 16 must be a range error");
+        w_end_body(&m) catch ex {
+            return err(6, "end body");
+        };
+        return 0;
+    };
+    return err(7, "wf_cond must reject cc 16");
+}

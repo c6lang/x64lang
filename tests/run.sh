@@ -437,7 +437,7 @@ say "c6 unit tests (c6c -test)"
 # 512. The passes == N check still catches truncation inside a single closure:
 # the summary's N is clamped with the registry, so only the PASS lines a module
 # actually printed prove how many registered tests ran.
-unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower wasm/blocks"
+unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower wasm/blocks wasm/flags wasm/alu"
 unit_tests=0
 unit_passes=0
 unit_failed=0
@@ -4039,6 +4039,20 @@ if lock ./tests/insns.sh >"$BUILD/insns.log" 2>&1; then
 else
     tail -30 "$BUILD/insns.log"
     bad "tests/insns.sh failed"
+fi
+
+# --- 10b. the wasm ALU / lazy-flags differential --------------------------
+say "wasm: the ALU and flag differential (tests/alu.sh)"
+if lock ./tests/alu.sh >"$BUILD/alu.log" 2>&1; then
+    if grep -q '^PASS: alu differential$' "$BUILD/alu.log"; then
+        count=$(grep -c '^ok:' "$BUILD/alu.log")
+        ok "tests/alu.sh: PASS: alu differential ($count ok lines)"
+    else
+        bad "tests/alu.sh exited 0 without its PASS line"
+    fi
+else
+    tail -30 "$BUILD/alu.log"
+    bad "tests/alu.sh failed"
 fi
 
 # --- 11. determinism: two builds must be byte-identical -------------------

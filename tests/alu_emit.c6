@@ -1,0 +1,552 @@
+/* SPDX-License-Identifier: MIT */
+/* tests/alu_emit.c6 — emit the wasm module that tests/alu.sh compares with
+ * tests/fixtures/alu.c's native reference.
+ *
+ * The sweep is a line-for-line mirror of the fixture's _start: the same
+ * xorshift64, the same per-(op,width) seed, the same per-op adjustments and the
+ * same 64-byte little-endian record. Every instruction under test is lowered by
+ * src/x64/wasm/alu.c6 into the module's `_start`, which the D1 host
+ * (tests/direct_host.mjs) runs through the exported entry point; the host serves
+ * write(1)/exit_group, so the module is a normal Linux-ABI wasm module.
+ *
+ *     c6c -I src tests/alu_emit.c6 -o build/alu_emit
+ *     build/alu_emit build/alu.wasm
+ *
+ * Nothing here lowers x86: the vectors are emitted one instruction at a time
+ * through wa_alu/wa_shift/wa_muldiv/wa_setcc/wa_cmovcc/wa_jcc, which is exactly
+ * how src/x64/wasm/lower.c6 will drive this unit.
+ */
+import x64.wasm.encode;
+import x64.wasm.flags;
+import x64.wasm.alu;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned char u8;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef signed long long i64;
+typedef int bool;
+
+enum Layout {
+    SW_REC_BASE = 4096,     /* the record buffer, well clear of %st at 0 */
+    SW_REC_SIZE = 64,
+    SW_PAGES = 2,
+    SW_TRAP_TEXT = 61440,   /* the divide-error text of the trap helper */
+};
+
+/* x86 register numbers this sweep uses (x64.types.Reg order). */
+enum SweepReg {
+    SW_RAX = 0,
+    SW_RCX = 1,
+    SW_RDX = 2,
+    SW_RBX = 3,
+};
+
+static u64 nextv(u64 *s)
+{
+    u64 x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static u64 seed_for(u32 op, u32 w)
+{
+    u64 s = 0x9e3779b97f4a7c15ull;
+    s ^= (u64)op * 0x100000001b3ull;
+    s ^= (u64)w * 0xbf58476d1ce4e5b9ull;
+    s = nextv(&s) | 1;
+    return s;
+}
+
+static u32 count_of(u32 op)
+{
+    if (op >= 31)
+        return 16;
+    if (op >= 13 && op <= 22)
+        return 5;
+    return 6;
+}
+
+static u32 widths_of(u32 op)
+{
+    if (op >= 23 && op <= 24)
+        return (2 | 4 | 8);
+    if (op >= 25 && op <= 28)
+        return (1 | 2 | 4);
+    if (op >= 29 && op <= 30)
+        return (2 | 4 | 8);
+    if (op >= 31)
+        return 8;
+    return (1 | 2 | 4 | 8);
+}
+
+/* The CF the fixture plants before the instruction: stc for the carry forms and
+ * for everything that must preserve CF, clc otherwise. */
+static int pre_cf(u32 op)
+{
+    if (op == 1 || op == 3)             /* adc, sbb */
+        return 1;
+    if (op == 9 || op == 10)            /* inc, dec keep CF */
+        return 1;
+    if (op == 29 || op == 30)           /* the sign extenders: the cmp's CF */
+        return -1;
+    if (op >= 23 && op <= 28)           /* mul/div overwrite CF anyway */
+        return 1;
+    if (op >= 31)                       /* the condition consumers */
+        return 1;
+    return 0;
+}
+
+/* op id -> this unit's mnemonic. */
+static u8 alu_op_of(u32 op)
+{
+    switch (op) {
+    case 0: return alu.WA_ADD;
+    case 1: return alu.WA_ADC;
+    case 2: return alu.WA_SUB;
+    case 3: return alu.WA_SBB;
+    case 4: return alu.WA_AND;
+    case 5: return alu.WA_OR;
+    case 6: return alu.WA_XOR;
+    case 7: return alu.WA_CMP;
+    case 8: return alu.WA_TEST;
+    case 9: return alu.WA_INC;
+    case 10: return alu.WA_DEC;
+    case 11: return alu.WA_NEG;
+    }
+    return alu.WA_NOT;
+}
+
+static u8 shift_op_of(u32 op)
+{
+    u32 i = op <= 17 ? (op - 13) : (op - 18);
+    switch (i) {
+    case 0: return alu.WA_SHL;
+    case 1: return alu.WA_SHR;
+    case 2: return alu.WA_SAR;
+    case 3: return alu.WA_ROL;
+    }
+    return alu.WA_ROR;
+}
+
+static void!error sw_e(WModule *m, u32 op)
+{
+    return w_op(m, op);
+}
+
+/* Store `local` as the u64 at [base + off]. */
+static void!error sw_store(WModule *m, u32 base, u32 off, u32 local)
+{
+    try w_op_i32_const(m, (i32)(base + off));
+    try w_op_local_get(m, local);
+    return w_op_store(m, encode.WOP_I64_STORE, 3, 0);
+}
+
+static void!error sw_store_imm(WModule *m, u32 base, u32 off, i64 v)
+{
+    try w_op_i32_const(m, (i32)(base + off));
+    try w_op_i64_const(m, v);
+    return w_op_store(m, encode.WOP_I64_STORE, 3, 0);
+}
+
+/* Push the ix-th u64 of the record area at [base]. */
+static void!error sw_load(WModule *m, u32 base, u32 off)
+{
+    try w_op_i32_const(m, (i32)base);
+    return w_op_load(m, encode.WOP_I64_LOAD, 3, off);
+}
+
+/* The prelude every vector shares with the fixture: cmp(src, dst) then CF. */
+static void!error sw_prelude(WModule *m, WaCtx *c, u8 w, int cf)
+{
+    try wa_alu(m, c, alu.WA_CMP, c->gpr + SW_RAX, wa_reg(c->gpr + SW_RBX), w);
+    if (cf < 0)                         /* leave the cmp's own CF in place */
+        return 0;
+    try w_op_i32_const(m, cf ? 1 : 0);
+    return flags.wf_put_bit(m, c, flags.WA_CF);
+}
+
+/* syscall(nr, a1, a2, a3, a4, a5, a6) -> i64 */
+static void!error sw_syscall(WModule *m, u32 imp, i64 nr,
+                             i64 a1, i64 a2, i64 a3)
+{
+    try w_op_i64_const(m, nr);
+    try w_op_i64_const(m, a1);
+    try w_op_i64_const(m, a2);
+    try w_op_i64_const(m, a3);
+    try w_op_i64_const(m, 0);
+    try w_op_i64_const(m, 0);
+    try w_op_i64_const(m, 0);
+    return w_op_call(m, imp);
+}
+
+static int!error sw_finish(WModule *m, const char *out, u32 fn);
+
+/* The whole sweep lives in a fallible function: `try` is only legal in a
+ * function that returns T!error. */
+static int!error emit_all(const char *out, u32 minop, u32 maxop,
+                       u32 trapkind)
+{
+    WModule m = {0};
+    defer w_module_free(&m);
+    w_module_new(&m);
+    WaCtx c = {0};
+    wa_ctx_spec_v1(&c);
+    WaHelpers h = {0};
+    /* Only the division trap is linked (see below): every vector is an inline
+     * form, and the 64-bit mul/div H-class forms are excluded by widths_of, so
+     * mul128/div128/idiv128 stay WA_NO_HELPER. */
+    wa_helpers_none(&h);
+
+    u8 argi[7] = {encode.WT_I64, encode.WT_I64, encode.WT_I64, encode.WT_I64,
+                  encode.WT_I64, encode.WT_I64, encode.WT_I64};
+    u32 syscall_t = w_type(&m, argi, 7, encode.WT_I64) catch ex {
+        return 3;
+    };
+    u32 imp = w_import(&m, "linux", "syscall", syscall_t) catch ex {
+        return 4;
+    };
+    /* The div emitters call WaHelpers.trap on their two #DE paths, so the
+     * module needs one. It prints the reason-2 text the IR chain's
+     * @__x64_trap prints -- with address 0, because this harness carries no
+     * guest instruction pointer -- and exits 132, which is what the native run
+     * does too. The value sweep never takes this path; the trap leg in
+     * tests/alu.sh drives it on purpose. */
+    u8 ttext[128] = {0};
+    u32 tlen = wa_trap_text((char *)ttext, 128, 0, 2);
+    if (tlen == 0)
+        return err(20, "cannot format the trap text");
+    u8 targ[1] = {encode.WT_I64};
+    u32 trap_t = w_type(&m, targ, 1, encode.WT_VOID) catch ex {
+        return err(22, "trap type");
+    };
+    u32 trap_fn = w_func(&m, trap_t) catch ex {
+        return err(23, "trap function");
+    };
+    w_begin_body(&m, trap_fn, 0, 0) catch ex {
+        return err(24, "trap body");
+    };
+    /* The text goes in through stores rather than a data segment: w_data takes
+     * its slice by value, and c6c miscompiles a by-value aggregate argument
+     * once a call's arguments overflow the six argument registers. */
+    u32 off = 0;
+    while (off < tlen) {
+        u64 chunk = 0;
+        u32 j = 0;
+        while (j < 8 && off + j < tlen) {
+            chunk |= (u64)ttext[off + j] << (8 * j);
+            j++;
+        }
+        w_op_i32_const(&m, (i32)(SW_TRAP_TEXT + off)) catch ex {
+            return err(28, "trap text address");
+        };
+        w_op_i64_const(&m, (i64)chunk) catch ex {
+            return err(29, "trap text chunk");
+        };
+        w_op_store(&m, encode.WOP_I64_STORE, 3, 0) catch ex {
+            return err(30, "trap text store");
+        };
+        off += 8;
+    }
+    /* fd 1, not the runtime's fd 2: tests/direct_host.mjs serves write(1) and
+     * a trap leg compares the bytes there. The text itself is byte-identical
+     * to the runtime's (wa_trap_text). */
+    try sw_syscall(&m, imp, 1, 1, SW_TRAP_TEXT, (i64)tlen);
+    w_op_drop(&m) catch ex {
+        return err(25, "trap write");
+    };
+    try sw_syscall(&m, imp, 231, 132, 0, 0);
+    w_op_drop(&m) catch ex {
+        return err(26, "trap exit");
+    };
+    w_end_body(&m) catch ex {
+        return err(27, "trap end");
+    };
+    h.trap = trap_fn;
+    u32 void_t = w_type(&m, 0, 0, encode.WT_VOID) catch ex {
+        return 5;
+    };
+    u32 fn = w_func(&m, void_t) catch ex {
+        return 6;
+    };
+    w_memory(&m, SW_PAGES, 0, 0) catch ex {
+        return 7;
+    };
+    w_export(&m, "memory", encode.WK_MEM, 0) catch ex {
+        return 8;
+    };
+    /* locals 0..2 are the i32 scratch slots of the SPEC §3.2 layout, 3..23 are
+     * the i64 GPR/temp slots. */
+    WLocal locs[2] = {0};
+    locs[0].count = 3;
+    locs[0].type = WT_I32;
+    locs[1].count = 21;
+    locs[1].type = encode.WT_I64;
+    w_begin_body(&m, fn, locs, 2) catch ex {
+        return 9;
+    };
+
+    /* %st lives at address 0: wa_flush stores rflags at %st + 136. */
+    w_op_i32_const(&m, 0) catch ex {
+        return 10;
+    };
+    w_op_local_set(&m, c.st) catch ex {
+        return 10;
+    };
+    wa_init(&m, &c) catch ex {
+        return 11;
+    };
+
+    if (trapkind != 0) {
+        /* The trap legs: one division that must raise #DE.
+         *  1: divl with a zero divisor.
+         *  2: idivl INT32_MIN / -1 (the quotient has no 32-bit form).      */
+        try w_op_i64_const(&m, trapkind == 1 ? 7 : (i64)0x80000000u);
+        try w_op_local_set(&m, c.gpr + SW_RAX);
+        try w_op_i64_const(&m, trapkind == 1 ? 0 : (i64)(u64)~0ull);
+        try w_op_local_set(&m, c.gpr + SW_RBX);
+        try w_op_i64_const(&m, trapkind == 1 ? 0 : (i64)(u64)~0ull);
+        try w_op_local_set(&m, c.gpr + SW_RDX);
+        try wa_muldiv(&m, &c, &h, trapkind == 1 ? alu.WA_DIV : alu.WA_IDIV, 0,
+                      c.gpr + SW_RBX, 0, 4);
+        /* Unreachable: a division that returns is a failure, so exit 0 only if
+         * the emitter let it through. */
+        try sw_syscall(&m, imp, 231, 0, 0, 0);
+        try w_op_drop(&m);
+        w_end_body(&m) catch ex {
+            return 12;
+        };
+        return sw_finish(&m, out, fn);
+    }
+
+    const u8 all[4] = {1, 2, 4, 8};
+    u32 op = 0;
+    u32 nrec = 0;
+    while (op <= 33) {
+        if (op < minop || op > maxop) {
+            op++;
+            continue;
+        }
+        u32 mask = widths_of(op);
+        u32 wi = 0;
+        while (wi < 4) {
+            u8 w = all[wi];
+            u32 v = 0;
+            u32 n = 0;
+            u64 s = 0;
+            wi++;
+            if ((mask & w) == 0)
+                continue;
+            s = seed_for(op, w);
+            n = count_of(op);
+            v = 0;
+            while (v < n) {
+                /* The input values: identical to tests/fixtures/alu.c. */
+                u64 a = nextv(&s);
+                u64 b = nextv(&s);
+                u32 bits = (u32)w * 8;
+                if (op >= 13 && op <= 22) {
+                    b = 0;
+                    if (v == 1)
+                        b = 1;
+                    if (v == 2)
+                        b = 3;
+                    if (v == 3)
+                        b = bits - 1;
+                    if (v == 4)
+                        b = bits;
+                } else if (op == 24) {
+                    b = (b & 0x7f) - 0x40;
+                } else if (op >= 25 && op <= 28) {
+                    if (op >= 27) {
+                        if (v >= 4) {
+                            a = a & 0x3f;
+                            b = 0 - ((b & 0x1f) + 1);
+                        } else {
+                            a = a & ((1ull << (bits - 2)) - 1);
+                            b = (b & 0x3f) + 1;
+                        }
+                    }
+                } else if (op >= 31) {
+                    b = v;
+                }
+                /* The register file: rax = a, rbx = b (rbx = a >> 32 for the
+                 * condition consumers, matching the fixture's cmpq), rdx = 0. */
+                u64 rb = b;
+                if (op >= 31)
+                    rb = a >> 32;
+                try w_op_i64_const(&m, (i64)a);
+                try w_op_local_set(&m, c.gpr + SW_RAX);
+                try w_op_i64_const(&m, (i64)rb);
+                try w_op_local_set(&m, c.gpr + SW_RBX);
+                try w_op_i64_const(&m, 0);
+                try w_op_local_set(&m, c.gpr + SW_RDX);
+                try sw_prelude(&m, &c, w, pre_cf(op));
+                if (op <= 12) {
+                    try wa_alu(&m, &c, alu_op_of(op), c.gpr + SW_RAX,
+                               wa_reg(c.gpr + SW_RBX), w);
+                } else if (op <= 22) {
+                    WaCount k = {0};
+                    if (op <= 17)
+                        k = wa_count_imm((i64)b);
+                    else
+                        k = wa_count_cl(c.gpr + SW_RBX);
+                    try wa_shift(&m, &c, shift_op_of(op), c.gpr + SW_RAX, w, k);
+                } else if (op == 23) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_IMUL2, c.gpr + SW_RAX,
+                                  c.gpr + SW_RBX, 0, w);
+                } else if (op == 24) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_IMUL3, c.gpr + SW_RAX,
+                                  c.gpr + SW_RAX, (i64)b, w);
+                } else if (op == 25) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_MUL1, 0, c.gpr + SW_RBX, 0, w);
+                } else if (op == 26) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_IMUL1, 0, c.gpr + SW_RBX, 0, w);
+                } else if (op == 27) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_DIV, 0, c.gpr + SW_RBX, 0, w);
+                } else if (op == 28) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_IDIV, 0, c.gpr + SW_RBX, 0, w);
+                } else if (op == 29) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_CDQ, 0, 0, 0, w);
+                } else if (op == 30) {
+                    try wa_muldiv(&m, &c, &h, alu.WA_CDQE, 0, 0, 0, w);
+                } else if (op == 31) {
+                    try wa_setcc(&m, &c, c.gpr + SW_RAX, (u8)b);
+                } else if (op == 32) {
+                    try wa_cmovcc(&m, &c, c.gpr + SW_RAX, c.gpr + SW_RBX,
+                                  (u8)b);
+                } else {
+                    /* The branch itself: t1 = 0, and the fallthrough sets 1. */
+                    try w_op_i64_const(&m, 0);
+                    try w_op_local_set(&m, c.t1);
+                    try w_op_block(&m, encode.WT_VOID);
+                    try wa_jcc(&m, &c, 0, (u8)b);
+                    try w_op_i64_const(&m, 1);
+                    try w_op_local_set(&m, c.t1);
+                    try w_op_end(&m);
+                }
+                /* The record, laid out exactly like tests/fixtures/alu.c's
+                 * struct Rec: op, w, a, b, r0, r1, the five modelled flags,
+                 * zero. r0 is rax (the setcc/cmov result included) except for
+                 * the branch, which records its taken/not-taken boolean; r1 is
+                 * rdx for the mul/div/sign-extend family and zero otherwise. */
+                u32 base = SW_REC_BASE + nrec * SW_REC_SIZE;
+                try sw_store_imm(&m, base, 0, (i64)op);
+                try sw_store_imm(&m, base, 8, (i64)w);
+                try sw_store_imm(&m, base, 16, (i64)a);
+                try sw_store_imm(&m, base, 24, (i64)b);
+                if (op == 33) {
+                    try sw_store(&m, base, 32, c.t1);
+                    try sw_store_imm(&m, base, 40, 0);
+                } else {
+                    try sw_store(&m, base, 32, c.gpr + SW_RAX);
+                    if (op >= 23 && op <= 30)
+                        try sw_store(&m, base, 40, c.gpr + SW_RDX);
+                    else
+                        try sw_store_imm(&m, base, 40, 0);
+                }
+                try wa_flush(&m, &c);
+                try w_op_i32_const(&m, 0);
+                try w_op_load(&m, encode.WOP_I64_LOAD, 3, (u64)flags.WA_OFF_RFLAGS);
+                try w_op_i64_const(&m, (i64)(u64)flags.WA_FW_MODELED);
+                try sw_e(&m, encode.WOP_I64_AND);
+                /* div/idiv leave the arithmetic flags undefined: the fixture
+                 * records none, so neither does this side. */
+                if (op == 27 || op == 28) {
+                    try w_op_i64_const(&m, 0);
+                    try sw_e(&m, encode.WOP_I64_AND);
+                }
+                try w_op_local_set(&m, c.t1);
+                /* Same contract as the fixture: OF is defined only for a shift
+                 * or rotate count of 1, so the record masks it above that. */
+                if (op >= 13 && op <= 22) {
+                    u32 bits = (u32)w * 8;
+                    u64 cnt = b & (bits == 64 ? 0x3f : 0x1f);
+                    if (cnt > 1) {
+                        try w_op_local_get(&m, c.t1);
+                        try w_op_i64_const(&m, (i64)(u64)~2048ull);
+                        try sw_e(&m, encode.WOP_I64_AND);
+                        try w_op_local_set(&m, c.t1);
+                    }
+                }
+                try sw_store(&m, base, 48, c.t1);
+                try sw_store_imm(&m, base, 56, 0);
+                nrec++;
+                v++;
+            }
+        }
+        op++;
+    }
+    /* One write of the whole record buffer, then exit_group(0). */
+    try sw_syscall(&m, imp, 1, 1, SW_REC_BASE, (i64)nrec * SW_REC_SIZE);
+    try w_op_drop(&m);
+    try sw_syscall(&m, imp, 231, 0, 0, 0);
+    try w_op_drop(&m);
+    w_end_body(&m) catch ex {
+        return 12;
+    };
+    fprintf(stderr, "alu_emit: %llu vectors\n", (unsigned long long)nrec);
+    return sw_finish(&m, out, fn);
+}
+
+/* Export `_start`, validate and write the module. w_finish_module takes its
+ * output through an out-parameter: c6c pads missing arguments with zeros, so
+ * `w_finish_module(&m)` would store through a NULL pointer. */
+static int!error sw_finish(WModule *m, const char *out, u32 fn)
+{
+    w_export(m, "_start", encode.WK_FUNC, fn) catch ex {
+        return 13;
+    };
+    WBytes wasm = {0};
+    w_finish_module(m, &wasm) catch ex {
+        return 14;
+    };
+    WStats st = {0};
+    w_validate_stats(m, &st) catch ex {
+        return 15;
+    };
+    FILE *f = fopen(out, "wb");
+    if (f == 0) {
+        fprintf(stderr, "alu_emit: cannot write %s\n", out);
+        return 16;
+    }
+    if (fwrite(wasm.data, 1, (size_t)wasm.len, f) != (size_t)wasm.len) {
+        fclose(f);
+        return 17;
+    }
+    fclose(f);
+    fprintf(stderr, "alu_emit: %s: %llu bytes, %llu bodies\n", out,
+            (unsigned long long)wasm.len, (unsigned long long)st.bodies);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        fprintf(stderr, "usage: alu_emit <out.wasm> [minop maxop | div0 | idivmin]\n");
+        return 2;
+    }
+    u32 minop = 0;
+    u32 maxop = 33;
+    u32 trapkind = 0;
+    if (argc >= 3 && strcmp(argv[2], "div0") == 0)
+        trapkind = 1;
+    else if (argc >= 3 && strcmp(argv[2], "idivmin") == 0)
+        trapkind = 2;
+    else if (argc >= 4) {
+        minop = (u32)atoi(argv[2]);
+        maxop = (u32)atoi(argv[3]);
+    }
+    emit_all(argv[1], minop, maxop, trapkind) catch ex {
+        fprintf(stderr, "alu_emit: %s (id %d)\n",
+                ex.msg == 0 ? "failed" : ex.msg, (int)ex.id);
+        return 1;
+    };
+    return 0;
+}
