@@ -33,11 +33,13 @@
  * merged here into one numbering with no duplicate case labels: item 3 owns
  * 20-24, item 2 owns 25-26, item 6 owns 27-28.
  *
- *  20  mmap bump accounting: 16 MiB -> -ENOMEM, then MMAP_SIZE-4096 -> the
- *      window base, then one more page -> -ENOMEM (item 3's mmap guard)
- *  21  mmap guard trap: map MMAP_SIZE-4096, touch its last 8 bytes, print
+ *  20  mmap bump accounting: one page more than the whole window -> -ENOMEM,
+ *      then the usable window -> the window base, then one more page ->
+ *      -ENOMEM (item 3's mmap guard)
+ *  21  mmap guard trap: map the usable window, touch its last 8 bytes, print
  *      "last-ok", then read the guard page one byte past it (expected trap)
- *  22  heap window guard: read HEAP_BASE+HEAP_SIZE (expected trap)
+ *  22  heap window guard: read HEAP_BASE + heap data (expected trap; that is
+ *      the last page before RT_BASE)
  *  23  rt window guard: read RT_BASE+RT_SIZE (expected trap)
  *  24  stack pad: read the pad above the initial top (must work, print
  *      "pad-ok"), then read STACK_SIZE+4096+16 past the stack base (expected
@@ -87,13 +89,17 @@
 #define MAP_ANONYMOUS 0x20
 
 /* The guest layout the window guard modes address.  These mirror
- * src/x64/machine.c6 / src/x64/link.c6 and the power-of-two window table the
- * lifter emits in --soft-mmu mode; tests/mmu_host.mjs derives the same numbers
- * from @x64_mmu_win_* and fails first if the layout moves. */
+ * src/x64/machine.c6 (soft_mmu_heap_size / soft_mmu_mmap_base /
+ * soft_mmu_mmap_size) and the power-of-two window table the lifter emits in
+ * --soft-mmu mode; tests/mmu_host.mjs derives the same numbers from
+ * @x64_mmu_win_* and fails first if the layout moves.  All three places move
+ * together or the guard modes stop pointing at guard pages. */
 #define WIN_HEAP_BASE 0x04000000ULL
-#define WIN_HEAP_SIZE 0x00400000ULL
-#define WIN_MMAP_BASE 0x05000000ULL
-#define WIN_MMAP_DATA 0x0000fff000ULL /* MMAP_SIZE (16 MiB) - one 4 KiB guard page */
+#define WIN_HEAP_DATA 0x0001fff000ULL /* 32 MiB - 4 KiB: guard starts here, at
+                                       * the last page before RT_BASE */
+#define WIN_MMAP_BASE 0x80000000ULL
+#define WIN_MMAP_DATA 0x007fff000ULL  /* usable: the 128 MiB window - 4 KiB */
+#define WIN_MMAP_TOTAL 0x008000000ULL /* the whole window, guard page included */
 #define WIN_RT_BASE 0x06000000ULL
 #define WIN_RT_SIZE 0x0000010000ULL
 #define WIN_STACK_TOP 0x7fffff810000ULL /* base + STACK_SIZE */
@@ -376,9 +382,14 @@ void _start(void)
         write_all("\n", 1);
         break;
     case 17:
-        /* 8 MiB working set: 2048 pages, twice the 1024-entry inline L1, so
-         * every access after the first pass is an L1 conflict.  The inline
-         * 2 MiB block TLB is what keeps this loop off the C helper. */
+        /* 8 MiB working set: 2048 pages over the 4096-set inline L1, so every
+         * page owns its own set -- after the warm-up pass the loop is
+         * L1-resident and the inline 2 MiB block TLB only serves the residual
+         * first-touch misses (the counters in tests/mmu_host.mjs check that:
+         * block-TLB hits stay under 4096 and the helper is never called).  The
+         * loop runs at MMU_TEST_VA, which tests/mmu_sw.sh sets to 0x30000000:
+         * outside every emitted window, so the host's map is a plain mapping
+         * rather than a demand window's PTE range. */
         for (i = 0; i < 2048; i++)
             p[(u64)i * 512] = (u64)i;
         sum = 0;
@@ -403,10 +414,12 @@ void _start(void)
     case 20: {
         /* Item 3, mmap bump accounting: the emitted mmap window keeps its top
          * page as an unmapped guard, so the bump allocator can never hand out
-         * the page at MMAP_BASE + MMAP_SIZE - 4096.  MMAP_BASE + MMAP_SIZE is
-         * exactly RT_BASE, so before the guard that overflow aliased the
-         * runtime window.  The three returns are the whole contract. */
-        long a = raw_mmap(16ULL * 1024 * 1024, PROT_READ | PROT_WRITE);
+         * the page at MMAP_BASE + usable.  The window is 128 MiB (usable
+         * 128 MiB - 4 KiB), so the three returns are: one page more than the
+         * whole window -> -ENOMEM, the whole usable window -> the window base,
+         * and one more page -> -ENOMEM again.  The three returns are the whole
+         * contract. */
+        long a = raw_mmap(WIN_MMAP_TOTAL, PROT_READ | PROT_WRITE);
         long b = raw_mmap(WIN_MMAP_DATA, PROT_READ | PROT_WRITE);
         long c = raw_mmap(4096, PROT_READ | PROT_WRITE);
         puthex((u64)a);
@@ -419,20 +432,21 @@ void _start(void)
     }
     case 21: {
         /* Item 3, mmap guard: the last mapped byte is usable, one byte past
-         * the window's data is a trap, not the first byte of @x64_rt. */
+         * the window's data is a trap. */
         long b = raw_mmap(WIN_MMAP_DATA, PROT_READ | PROT_WRITE);
         store64((u64)b + WIN_MMAP_DATA - 8, 0x7766554433221100ULL);
         puthex(load64((u64)b + WIN_MMAP_DATA - 8));
         write_all(" last-ok\n", 9);
-        /* b + MMAP_SIZE - 4096: the guard page inside the window. */
+        /* b + usable: the guard page inside the window. */
         old = load64((u64)b + WIN_MMAP_DATA);
         puthex(old);
         write_all("\n", 1);
         break;
     }
     case 22:
-        /* Item 3, heap guard: one byte past the heap window's data. */
-        old = load64(WIN_HEAP_BASE + WIN_HEAP_SIZE);
+        /* Item 3, heap guard: one byte past the heap window's data, i.e. the
+         * last page before RT_BASE. */
+        old = load64(WIN_HEAP_BASE + WIN_HEAP_DATA);
         puthex(old);
         write_all("\n", 1);
         break;

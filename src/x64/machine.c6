@@ -1337,25 +1337,45 @@ bool mmu_fast_enabled(void)
  * The layout rules the lifter enforces on every row (lf_mmu_win_size) are:
  * base + data must leave one unmapped guard page inside a power-of-two span,
  * and the rows' data ranges must not overlap (x64_mmu.c dem_find tests the data
- * range, first row wins).  Both new windows satisfy them:
+ * range, first row wins).  The second rule is what bounds the heap: the runtime
+ * window is frozen at RT_BASE = 0x06000000 (x64.link, 64 KiB), so a heap row
+ * that reached past it would contain every rt address and dem_find would
+ * resolve rt to a heap demand page -- the rt row would be dead, its data would
+ * only read because it aliased heap RAM, and its guard page would read as
+ * demand zero instead of trapping.  The heap therefore stops one page below
+ * RT_BASE:
  *
- *   heap  0x04000000 + 128 MiB  -> data [64 MiB, 192 MiB), span [0, 256 MiB),
- *                                  guard page at 192 MiB; the module slots
- *                                  start at MODULE_BASE (256 MiB).
- *   mmap  0x80000000 + 1 GiB+4K -> data [2 GiB, 3 GiB), usable 1 GiB,
- *                                  span [2 GiB, 4 GiB), guard page at 3 GiB.
+ *   heap  0x04000000 + 32 MiB-4K -> data [64 MiB, 96 MiB), span [64 MiB,
+ *                                  96 MiB), guard page 0x05FFF000 (the last
+ *                                  page before RT_BASE).  Brk still grows to
+ *                                  32 MiB - 4 KiB, eight times the plain
+ *                                  HEAP_SIZE, and RT_BASE is outside every
+ *                                  heap byte, so the rt row stays reachable.
+ *   mmap  0x80000000 + 128 MiB   -> data [2 GiB, 2 GiB + 128 MiB - 4 KiB),
+ *                                  usable 128 MiB - 4 KiB, span [2 GiB,
+ *                                  2 GiB + 128 MiB), guard page 0x87FF000.
+ *                                  Small enough that a test can map the whole
+ *                                  window and then bump into the guard
+ *                                  (tests/fixtures/mmu_sw.c modes 20/21); at
+ *                                  1 GiB that end-to-end check cost 1 GiB of
+ *                                  real frames, so it could not be run.
  *
- * The mmap base is a span-aligned slot on purpose: a power-of-two span holding
- * 1 GiB + one guard page is 2 GiB, so a base below 2 GiB would widen the span
- * down to 0 (harmless, but it hides which bytes the window really owns) instead
- * of starting at its own base.  The window sits far above the 16 module slots
- * (256..512 MiB) and far below the stack (0x7fffff010000).  MMAP_SIZE is one
- * page larger than the usable bytes because the emitter maps MMAP_SIZE - one
- * page: the top page of the window is the guard that turns a bump-allocator
- * overrun into a trap (lf_mmu_win_size, x64_mmu_mmap_limit). */
+ * The mmap base is span-aligned on purpose: a power-of-two span holding the
+ * data plus one guard page is the span itself, so a base below 2 GiB would
+ * widen the span down to 0 (harmless, but it hides which bytes the window
+ * really owns) instead of starting at its own base.  The window sits far above
+ * the 16 module slots (256..512 MiB) and far below the stack
+ * (0x7fffff010000).  `mmap_size` counts the whole window and the emitter maps
+ * `size - one page`, so the top page of the window is the guard that turns a
+ * bump-allocator overrun into a trap (lf_mmu_win_size, x64_mmu_mmap_limit).
+ *
+ * These are the numbers the emitted table carries, so the tests read them back
+ * (tests/mmu_host.mjs windowAt/x64_mmu_window_get) instead of repeating them;
+ * tests/fixtures/mmu_sw.c cannot include this file, so its WIN_* constants are
+ * the same values with a comment pointing here. */
 u64 soft_mmu_heap_size(void)
 {
-    return 134217728;            /* 128 MiB of brk address space */
+    return 33550336;             /* 32 MiB - 4 KiB: guard page ends at RT_BASE */
 }
 
 u64 soft_mmu_mmap_base(void)
@@ -1365,7 +1385,7 @@ u64 soft_mmu_mmap_base(void)
 
 u64 soft_mmu_mmap_size(void)
 {
-    return 1073745920;           /* 1 GiB usable + one guard page */
+    return 134217728;            /* 128 MiB window: 128 MiB - 4 KiB usable */
 }
 
 /* Item 1: the plain window.  src/x64/lift.c6 sets it from the emitted window

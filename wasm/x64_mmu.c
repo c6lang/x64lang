@@ -217,6 +217,14 @@ extern void *memset(void *dst, int c, x64_usize n);
 #define X64_MMU_FAULT_OOB 3
 #define X64_MMU_FAULT_NOMEM 4
 
+/* x64_mmu_map()'s "this range is a demand window" refusal.  Distinct from -1
+ * ("could not map it") so the caller can tell a layout conflict -- which no
+ * amount of memory would fix -- from a plain allocation failure.  A kind-1/2
+ * window's PTEs belong to the bootstrap (dem_seed); mapping over them used to
+ * be accepted and then silently undone (or, for a 2 MiB request, turned into a
+ * huge chunk that failed the bootstrap and trapped the emitted _start). */
+#define X64_MMU_ERR_WINDOW (-2)
+
 /* Range-operation kinds for the chunked engine. */
 #define X64_MMU_OP_PROTECT 0
 #define X64_MMU_OP_UNMAP 1
@@ -2243,7 +2251,14 @@ static int dem_find(u64 vaddr, u64 *w_out)
  * from 3092 frames / 12.66 MB to 0.  Nothing else in this file has to know
  * about demand pages: they are present, uniformly protected and summarised by
  * 64 KiB block exactly like an eager map's pages, so mprotect, munmap, map's
- * overlap check and fork all keep their old cost and their old meaning. */
+ * overlap check and fork all keep their old cost and their old meaning.
+ *
+ * Seeding is *additive*: a page that already has a real mapping (present and
+ * not a demand marker) keeps it, and a 2 MiB chunk that a host map installed
+ * before the bootstrap is demoted to a leaf table first (chunk_demote, the same
+ * structural split the COW path uses -- no frame is touched).  Without those
+ * two rules a map inside a window either leaked its frames or failed the whole
+ * bootstrap, and the emitted _start turned that into a reason-3 trap. */
 static int dem_seed(u32 pid)
 {
     u64 i;
@@ -2269,30 +2284,41 @@ static int dem_seed(u32 pid)
         while (p < npages) {
             u64 va = base + p * X64_MMU_PAGE_SIZE;
             u64 chunk = va & ~(u64)X64_MMU_CHUNK_MASK;
+            X64MmuChunk st;
             u32 leaf_idx = 0;
-            u32 *pt = walk_leaf(pid, chunk, 1, &leaf_idx);
+            u32 *pt;
             u32 idx = (u32)((va - chunk) >> X64_MMU_PAGE_SHIFT);
             u32 cnt = (u32)(npages - p);
             u8 *blk;
             X64MmuBits *bits;
             u32 k;
+            /* The chunk may already exist -- a host x64_mmu_map() or a
+             * sys_mmap can run before the bootstrap -- and a 2 MiB map is one
+             * *huge* entry, which walk_leaf() cannot seed pages through.  Ask
+             * chunk_lookup() first and demote a huge chunk, so a pre-existing
+             * mapping keeps its frames instead of failing the bootstrap. */
+            if (chunk_lookup(pid, chunk, X64_WALK_CREATE, &st) != 0)
+                return -1;
+            if (st.kind == X64_CHUNK_HUGE) {
+                if (chunk_demote(pid, &st) != 0)
+                    return -1;
+            } else if (st.kind != X64_CHUNK_LEAF) {
+                if (chunk_lookup(pid, chunk, X64_WALK_CREATE | X64_WALK_LEAF,
+                                 &st) != 0
+                    || st.kind != X64_CHUNK_LEAF)
+                    return -1;
+            }
+            leaf_idx = st.leaf_idx;
+            pt = pt_at(leaf_idx);
             if (pt == 0)
                 return -1;
             if (cnt > X64_MMU_PT_ENTRIES - idx)
                 cnt = (u32)X64_MMU_PT_ENTRIES - idx;
-            for (k = 0; k < cnt; k++) {
-                pt[idx + k] = flags;
-                /* Item 5: the bitsets are an exact mirror of the PTEs, so a
-                 * seeded marker has to be published there too (present +
-                 * writable + demand). */
-                bits = bits_at(leaf_idx);
-                if (bits != 0)
-                    bits_apply(bits, idx + k, flags);
-            }
             /* Every PTE of a fully covered 64 KiB block carries this window's
              * protection, so the block summary is valid exactly as it is after
              * an eager map.  A block the window does not fully cover stays
-             * mixed. */
+             * mixed, and so does one that holds a mapping this seed must not
+             * overwrite (the per-page loop below clears it again). */
             blk = blk_at(leaf_idx);
             if (blk != 0) {
                 for (k = 0; k < cnt;) {
@@ -2306,6 +2332,26 @@ static int dem_seed(u32 pid)
                         k++;
                     }
                 }
+            }
+            bits = bits_at(leaf_idx);
+            for (k = 0; k < cnt; k++) {
+                u32 j = idx + k;
+                /* Already mapped (present, not a demand marker): that PTE is
+                 * the guest's, its frame is live, and replacing it with a
+                 * marker would leak the frame and make the guest read zeroes
+                 * where it stored.  Leave it alone. */
+                if ((pt[j] & X64_PTE_PRESENT) != 0
+                    && (pt[j] & X64_PTE_DEMAND) == 0) {
+                    if (blk != 0)
+                        blk[j / X64_MMU_BLK_PAGES] = 0;
+                    continue;
+                }
+                pt[j] = flags;
+                /* Item 5: the bitsets are an exact mirror of the PTEs, so a
+                 * seeded marker has to be published there too (present +
+                 * writable + demand). */
+                if (bits != 0)
+                    bits_apply(bits, j, flags);
             }
             p += cnt;
         }
@@ -3265,6 +3311,41 @@ X64_MMU_ENTRY i64 x64_mmu_mmap_limit(void)
     return 0;
 }
 
+/* True when [vaddr, vaddr + size) touches the *data* range of an emitted
+ * kind-1/2 window.  Those PTEs are dem_seed()'s: the bootstrap seeds them as
+ * demand markers, materialises a kind-1 image as one run and lets a kind-2 page
+ * resolve on first touch.  A host map there is therefore never a mapping of its
+ * own -- it is either overwritten by the seed (the frame leaks and the guest
+ * reads zeroes) or, for a 2 MiB request, installed as a huge chunk that the
+ * seed then has to demote.  Both are silent layout conflicts, so x64_mmu_map()
+ * refuses the range for the pid the bootstrap seeds (pid 0).  Kind 3 (the mmap
+ * window) is deliberately not here: that window exists so sys_mmap can map into
+ * it.
+ *
+ * The test is on the data range, exactly like dem_find(), and reads the emitted
+ * table rather than the bootstrap's copy of it, so it also fires for a map that
+ * runs *before* the bootstrap. */
+static int mmu_range_hits_win(u64 vaddr, u64 size)
+{
+    u64 n = mmu_win_count();
+    u64 i;
+    for (i = 0; i < n; i++) {
+        u64 base = x64_mmu_win_base[i];
+        u64 data = x64_mmu_win_data[i];
+        u64 kind = x64_mmu_win_kind[i];
+        if (kind != 1 && kind != 2)
+            continue;
+        if (data == 0 || base >= X64_MMU_VA_LIMIT)
+            continue;
+        if (data > X64_MMU_VA_LIMIT - base)
+            data = X64_MMU_VA_LIMIT - base;
+        if (vaddr + size <= base || vaddr >= base + data)
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
 static int mmu_map_backed_impl(u32 pid, u64 vaddr, u64 size, u32 prot,
                                const void *backing, u64 backing_len)
 {
@@ -3288,6 +3369,18 @@ static int mmu_map_backed_impl(u32 pid, u64 vaddr, u64 size, u32 prot,
     npages = rounded / X64_MMU_PAGE_SIZE;
     if (npages > 0x7fffffffull)
         return -1;
+
+    /* A demand window owns its own PTEs (see mmu_range_hits_win): the
+     * bootstrap seeds pid 0's, so a map there is either undone by dem_seed()
+     * (the frame leaks, the guest reads zeroes) or -- for a whole 2 MiB
+     * request -- installed as a huge chunk the seed cannot walk through.  Name
+     * that conflict here instead of trapping at the next _start.  Another pid's
+     * address space has no seeded windows: it either inherited pid 0's markers
+     * (then the range is already present and the overlap check below answers
+     * -1) or is unrelated, so its window rows stay mappable -- which is what
+     * the item-1 per-pid plain test relies on. */
+    if (pid == 0 && mmu_range_hits_win(vaddr, rounded))
+        return X64_MMU_ERR_WINDOW;
 
     /* Reject an overlapping map before allocating anything. */
     if (mmu_range_any_present(pid, vaddr, npages))

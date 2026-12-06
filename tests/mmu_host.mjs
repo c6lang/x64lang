@@ -419,7 +419,12 @@ async function testInlineL2Wide() {
     const g = await loadGuest(`${dir}/bench-wide-mmu.wasm`);
     const e = g.ex;
     e.x64_mmu_init();
-    const WIDE = 0x0000000008000000n;   /* 2 MiB aligned, outside every window */
+    /* 0x30000000 (768 MiB): 2 MiB aligned, outside every emitted window (the
+     * heap window is [0x04000000, 0x06000000) now) and outside the module
+     * slots [0x10000000, 0x20000000).  A map inside a window is refused
+     * (X64_MMU_ERR_WINDOW), and before that rule it installed a huge chunk the
+     * bootstrap could not seed. */
+    const WIDE = 0x0000000030000000n;
     const SIZE = 8n * 1024n * 1024n;
     const N = 204800;
     check(map(g, 0, WIDE, SIZE, RW) === 0, 'map 8 MiB (2048 pages) in one call');
@@ -451,7 +456,7 @@ async function testInlineL2Wide() {
  * "got faster", and only the counter separates them. */
 async function testInlineL1Capacity() {
     console.log('\n== inline L1 capacity: 4096 sets (16 MiB fits, 32 MiB conflicts)');
-    const WIDE = 0x0000000008000000n;
+    const WIDE = 0x0000000030000000n;   /* outside every window, see testInlineL2Wide */
     const N = 204800;
     const wide = await loadGuest(`${dir}/bench-wide4096-mmu.wasm`);
     wide.ex.x64_mmu_init();
@@ -1010,16 +1015,18 @@ function windowAt(g, i) {
 
 /* The item-3 window layout: the base is the data base (the ELF base for the
  * image, the machine.c6 constant for the rest), the span is the power-of-two
- * window that holds it, and the data is what the bootstrap maps.  Heap and rt
- * double their span so the guard page is *inside* the window; the mmap span
- * stays MMAP_SIZE and gives up its top page instead, because MMAP_BASE +
- * MMAP_SIZE is exactly RT_BASE.  The guard modes in tests/fixtures/mmu_sw.c
- * address these numbers; if the layout moves, this table fails first. */
+ * window that holds it, and the data is what the bootstrap maps.  Every row
+ * here keeps its guard page *inside* its span (span >= data + 4 KiB), and no
+ * two rows' data ranges overlap -- the heap's stops one page below RT_BASE on
+ * purpose, because dem_find() resolves by data range and a heap row covering
+ * 0x06000000 would swallow the rt window.  The guard modes in
+ * tests/fixtures/mmu_sw.c address these numbers; if the layout moves, this
+ * table fails first. */
 const WANT_WINDOWS = [
     { name: 'image', base: 0x00400000n, span: null, data: null, kind: 1 },
     { name: 'stack', base: 0x7fffff010000n, span: 0x1000000n, data: 0x801000n, kind: 2 },
-    { name: 'heap', base: 0x04000000n, span: 0x800000n, data: 0x400000n, kind: 2 },
-    { name: 'mmap', base: 0x05000000n, span: 0x1000000n, data: 0xfff000n, kind: 3 },
+    { name: 'heap', base: 0x04000000n, span: 0x2000000n, data: 0x1fff000n, kind: 2 },
+    { name: 'mmap', base: 0x80000000n, span: 0x8000000n, data: 0x7fff000n, kind: 3 },
     { name: 'rt', base: 0x06000000n, span: 0x20000n, data: 0x10000n, kind: 2 },
 ];
 
@@ -1091,6 +1098,54 @@ async function testWindowTable() {
         'the slack below the stack window base is unmapped');
 }
 
+/* Item 1's layout rule, enforced where the caller can see it: a host map into
+ * a kind-1/2 window's data range is refused with X64_MMU_ERR_WINDOW (-2).  The
+ * bootstrap owns those PTEs, so before this check a mapping there was either
+ * silently replaced by a demand marker (leaking its frame) or -- for a request
+ * of a whole 2 MiB chunk -- installed as a huge entry that dem_seed() could not
+ * seed, which failed the bootstrap and turned the emitted _start into a
+ * reason-3 trap at address 0.  The ranges are read back from the emitted table,
+ * so this test follows the layout instead of repeating it. */
+async function testWindowMapRefused() {
+    console.log('\n== item 1: a map inside a demand window is refused');
+    const g = await loadGuest(`${dir}/mmu-all.wasm`);
+    g.ex.x64_mmu_init();
+    const rows = [];
+    for (let i = 0; i < windowCount(g); i++) rows.push(windowAt(g, i));
+    const IMAGE = 0, HEAP = 2, MMAP = 3, RT = 4;
+    check(rows.length > RT, `the fixture emits the five-row window table (got ${rows.length})`);
+    const REFUSED = -2;   /* X64_MMU_ERR_WINDOW, wasm/x64_mmu.c */
+    const hex = (v) => `0x${v.toString(16)}`;
+    check(map(g, 0, rows[HEAP].base, 4096n, RW) === REFUSED,
+        `a 4 KiB map at the heap window base (${hex(rows[HEAP].base)}) is refused`);
+    /* The request that used to break the bootstrap: one whole 2 MiB chunk. */
+    check(map(g, 0, rows[HEAP].base, 2n * 1024n * 1024n, RW) === REFUSED,
+        'a 2 MiB map inside the heap window is refused (no huge chunk to demote)');
+    check(map(g, 0, rows[RT].base, 4096n, RW) === REFUSED,
+        `a map at the rt window base (${hex(rows[RT].base)}) is refused`);
+    check(map(g, 0, rows[IMAGE].base, 4096n, RW) === REFUSED,
+        `a map at the image window base (${hex(rows[IMAGE].base)}) is refused`);
+    /* Nothing was half-installed: the bootstrap still seeds every window and
+     * the heap is still a demand window afterwards. */
+    check(Number(g.ex.x64_mmu_bootstrap()) === 0,
+        'x64_mmu_bootstrap still succeeds after the refused maps');
+    check(translate(g, 0, rows[HEAP].base) === null
+        && apiLoad(g, 0, rows[HEAP].base).rc === 0,
+        'the heap window is still a demand window after the refusals');
+    /* The other two answers stay what they were: a range outside every row is a
+     * plain mapping, and the kind-3 mmap window is sys_mmap's to map. */
+    check(map(g, 0, 0x30000000n, 4096n, RW) === 0,
+        'a map outside every window still succeeds');
+    check(map(g, 0, rows[MMAP].base, 4096n, RW) === 0,
+        `a map in the mmap window (${hex(rows[MMAP].base)}, kind 3) still succeeds`);
+    /* The refusal is pid 0's: only the bootstrap's own address space is seeded.
+     * Another pid has no window PTEs (it either forked the markers, which the
+     * overlap check answers, or has no address space at all), so mapping the
+     * same range there stays legal -- the item-1 per-pid plain test does it. */
+    check(map(g, 1, rows[IMAGE].base, 4096n, RW) === 0,
+        'another pid may still map the image window range (it has no seeded window)');
+}
+
 /* Item 3's guard pages through real lifted guest accesses (modes 20-24 of
  * tests/fixtures/mmu_sw.c), not the API: the trap record must name the guard
  * address, because that is what a window overrun used to turn into a silent
@@ -1114,7 +1169,7 @@ async function testWindowGuards() {
         return r;
     };
 
-    trapAt(22, 0x04400000n, 'heap guard');            /* HEAP_BASE + HEAP_SIZE */
+    trapAt(22, 0x05fff000n, 'heap guard');            /* HEAP_BASE + heap data */
     trapAt(23, 0x06010000n, 'rt guard');              /* RT_BASE + RT_SIZE */
 
     /* The stack pad: the 4 KiB above the initial top is mapped (the
@@ -1140,12 +1195,15 @@ async function testWindowGuards() {
         `mmap guard: the last mapped bytes are usable (${JSON.stringify(r.out)})`);
     check(r.code === 134 && /bad guest address/.test(r.err),
         `mmap guard: one byte past the window data traps (code ${r.code})`);
-    check(m.fault().type === 1 && m.fault().vaddr === 0x05fff000n,
-        `mmap guard: fault at MMAP_BASE+MMAP_SIZE-4096 (got 0x${m.fault().vaddr.toString(16)})`);
+    check(m.fault().type === 1 && m.fault().vaddr === 0x87fff000n,
+        `mmap guard: fault at MMAP_BASE + usable (got 0x${m.fault().vaddr.toString(16)})`);
 
-    /* mmap bump accounting: 16 MiB cannot fit any more (the window gives up
-     * its top page), the full usable window maps at MMAP_BASE, and one more
-     * page is -ENOMEM instead of wrapping into @x64_rt. */
+    /* mmap bump accounting: one page more than the whole window cannot fit
+     * (the window gives up its top page to the guard), the full usable window
+     * maps at MMAP_BASE, and one more page is -ENOMEM instead of wrapping past
+     * the window.  The window is 128 MiB, small enough to map for real; the
+     * numbers come from tests/fixtures/mmu_sw.c's WIN_MMAP_* (machine.c6
+     * soft_mmu_mmap_size). */
     const a = await loadGuest(`${dir}/mmu-all.wasm`);
     a.ex.x64_mmu_init();
     map(a, 0, CMD, 4096n, RW);
@@ -1153,15 +1211,17 @@ async function testWindowGuards() {
     r = a.run();
     const ENOMEM = 'fffffffffffffff4';   /* -12 */
     check(r.code === 0
-        && r.out === `${ENOMEM} 0000000005000000 ${ENOMEM}\n`,
-        `mmap bump: 16 MiB -ENOMEM, MMAP_SIZE-4096 -> MMAP_BASE, +1 page -ENOMEM`
+        && r.out === `${ENOMEM} 0000000080000000 ${ENOMEM}\n`,
+        `mmap bump: >window -ENOMEM, usable -> MMAP_BASE, +1 page -ENOMEM`
         + ` (${JSON.stringify(r.out)})`);
-    check(apiLoad(a, 0, 0x05ffe000n).rc === 0,
+    check(apiLoad(a, 0, 0x87ffe000n).rc === 0,
         'the last page of the usable mmap window is mapped');
-    check(apiLoad(a, 0, 0x05fff000n).rc === -1 && a.fault().type === 1,
-        'the guard page past the last mapping is unmapped, not the rt window');
+    check(apiLoad(a, 0, 0x87fff000n).rc === -1 && a.fault().type === 1,
+        'the guard page past the last mapping is unmapped');
+    check(apiLoad(a, 0, 0x88000000n).rc === -1 && a.fault().type === 1,
+        'the first byte past the mmap window span is unmapped too');
     check(apiLoad(a, 0, 0x06000000n).rc === 0,
-        'the byte past the mmap window is the (separately mapped) rt window');
+        'the rt window is still mapped on its own, below the mmap window');
 }
 
 function medianTime(g, setup, runs = 3) {
@@ -1211,7 +1271,9 @@ function pct(times, p) {
  * derive them from the table, so a layout change fails here with a name. */
 const DATA_SENTINEL = 0x1122334455667788n;  /* g_data in tests/fixtures/mmu_sw.c */
 const G_DATA_VA = 0x0000000000403060n;      /* its address in mmu-all.native */
-const HEAP_LAST_PAGE = 0x00000000043ff000n; /* HEAP_BASE + HEAP_SIZE - 4096 */
+const HEAP_LAST_PAGE = 0x00000000043ff000n; /* a page in the heap window (the
+                                             * plain window's last page); the
+                                             * soft window reaches 0x05fff000 */
 const STACK_LAST_WORD = 0x00007fffff80fff8n;/* last 8 bytes of the stack window */
 
 async function testItem1LazyWindows() {
@@ -1419,7 +1481,7 @@ async function benchmark() {
         map(g, 0, CMD, 4096n, RW);
         setCmd(g, 0, g === hotBase ? 6 : 7);
     }
-    const WIDE = 0x0000000008000000n;
+    const WIDE = 0x0000000030000000n;   /* the bench fixtures' MMU_TEST_VA */
     const WIDE_SIZE = 8n * 1024n * 1024n;
     const WIDE_N = 204800;
     for (const g of [wideMmu, wideBase]) {
@@ -2913,7 +2975,10 @@ async function testDemandVsHugeMerge() {
         + ' not a huge entry');
     check(translate(g, 0, heap.base) === null,
         'its pages are markers: no translation before the first touch');
-    check(map(g, 0, heap.base, CH, RW) === -1,
+    /* -2 is X64_MMU_ERR_WINDOW: the range is a demand window, which is a
+     * different answer from "the pages are already present" (-1) and is what
+     * names the conflict instead of leaving it to the next bootstrap. */
+    check(map(g, 0, heap.base, CH, RW) === -2,
         'mapping a whole 2 MiB chunk over a demand window is refused');
     check(chunkKind(g, 0, heap.base) === 1,
         'the refused map did not turn the window chunk into a huge entry');
@@ -3010,6 +3075,7 @@ async function main() {
     await testInlineL2CrossPid();
     await testDefaultWindows();
     await testWindowTable();
+    await testWindowMapRefused();
     await testWindowGuards();
     await testItem1LazyWindows();
     await testDemandVsHugeMerge();

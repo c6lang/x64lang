@@ -410,14 +410,27 @@ kind 3 那一行的 `data` 作为 bump 上限。每行描述一个窗口
 `addr & ~(span-1) == base & ~(span-1)` 比较就能判定「落在哪个窗口」，而越过
 `data` 一个字节必然因为 PTE 不存在而 fault，不会落进下一个窗口。
 
-由此得到的布局（数据量不变，只有 `span` 和 guard 变了）：stack 是 16 MiB 窗口
-（数据仍是 `STACK_SIZE + 4 KiB`，`0x7fffff810000` 的栈顶不动，pad 仍在映射区内，
-只有 `STACK_SIZE + 4096 + 16` 才进 guard）；heap 用 8 MiB 窗口映射 4 MiB 数据；
-rt 用 128 KiB 窗口映射 64 KiB 数据；mmap 保持 16 MiB 窗口但让出最后一页，bump
-上限变成 `MMAP_SIZE - 4 KiB`——因为 `MMAP_BASE + MMAP_SIZE` 正好是 `RT_BASE`，
-没有这页 guard 时记账溢出会静默别名进 rt 窗口。默认（非 soft-MMU）模式的
-`@x64_addr` 窗口表一个字节都没动，`tests/expected/default-artifacts.sha256`
-是这条约束的门禁。
+由此得到的布局（image / stack / heap / mmap / rt 五行，TLS 程序再加一行，全部由
+`src/x64/machine.c6` 的 `soft_mmu_heap_size` / `soft_mmu_mmap_base` /
+`soft_mmu_mmap_size` 决定）：stack 是 16 MiB 窗口（数据是 `STACK_SIZE + 4 KiB`，
+`0x7fffff810000` 的栈顶不动，pad 仍在映射区内，只有 `STACK_SIZE + 4096 + 16` 才进
+guard）；heap 是 32 MiB 窗口 `[0x04000000, 0x06000000)`，数据 32 MiB − 4 KiB，
+guard 页 `0x05FFF000`——它**必须**停在 `RT_BASE`（`0x06000000`）之前一页：`dem_find()`
+按 *data* 区间判定窗口、先命中者胜，一个跨过 `RT_BASE` 的 heap 行会把 rt 行整个吞掉
+（rt 数据只能靠别名 heap 的 demand 页读到，rt 的 guard 页读成 0 而不是 fault）；
+rt 用 128 KiB 窗口映射 64 KiB 数据；mmap 是 `0x80000000` 起的 128 MiB 窗口，让出最后
+一页，bump 上限 `x64_mmu_mmap_limit()` = 该行数据 = 128 MiB − 4 KiB，guard 页
+`0x87FFF000`。mmap 窗口取 128 MiB 而不是 1 GiB 是为了可测：端到端验证「越界即 trap」
+的 fixture（模式 20/21）必须真的把整个窗口映射出来，128 MiB 页框可以接受，1 GiB
+不行。各行 data 区间两两不重叠，模块槽 `[0x10000000, 0x20000000)` 落在 heap 与 mmap
+之间的空档里。默认（非 soft-MMU）模式的 `@x64_addr` 窗口表一个字节都没动，
+`tests/expected/default-artifacts.sha256` 是这条约束的门禁。
+
+另外，`x64_mmu_map()` 会拒绝落在 kind 1/2 窗口 data 区间里的映射（pid 0，返回
+`X64_MMU_ERR_WINDOW` = -2）：那些 PTE 属于 bootstrap（`dem_seed`），覆盖它们要么在
+下一次 bootstrap 时被换成 demand 标记（页框泄漏、guest 读到 0），要么（整 2 MiB
+的请求）装进一个 `dem_seed` 走不进去的 huge chunk，让 `_start` 变成 reason 3 trap。
+kind 3 的 mmap 窗口不在此列——它本来就是 `sys_mmap` 的地盘。
 
 ### 4a.1 多级 TLB
 
