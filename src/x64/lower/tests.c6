@@ -716,7 +716,7 @@ test "无 fixup 的 call 0 降成 dispatcher 陷阱和 unreachable" {
     return 0;
 }
 
-test "无 fixup 的 jmp 0 走 dispatcher 的尾调" {
+test "无 fixup 的 jmp 0 在分支自己的地址上抛 reason 4" {
     u8 code[5] = {0xe9, 0xfb, 0xef, 0xbf, 0xff};
     u8[:] view = {code, 5};
     Insn ins = {0};
@@ -728,13 +728,20 @@ test "无 fixup 的 jmp 0 走 dispatcher 的尾调" {
         x64.ir.release(&b);
         return err(2, "a direct jmp to address 0 must lower, not fail the lift");
     };
-    bool tail_ok = strstr(b.p, "call void @__x64_call(i64 0, ptr %st)\n  ret void\n") != 0;
+    /* The trap names the branch's own address (0x401000), not the target 0:
+     * that is the address every other trap record carries, and it is the one
+     * the direct backend reports for the same bytes. */
+    bool trap_ok = strstr(b.p, "call void @__x64_trap(i64 4198400, i64 4)\n  unreachable\n")
+                   != 0;
     bool no_br = strstr(b.p, "br label") == 0;
+    bool no_null_call = strstr(b.p, "@__x64_call(i64 0") == 0;
     x64.ir.release(&b);
-    if (!tail_ok)
-        return err(3, "a null tail branch must dispatch 0 and return");
+    if (!trap_ok)
+        return err(3, "a null tail branch must trap with reason 4 at its own address");
+    if (!no_null_call)
+        return err(4, "a null tail branch has no callee to dispatch");
     if (!no_br)
-        return err(4, "a null tail branch must not branch to a guest block label");
+        return err(5, "a null tail branch must not branch to a guest block label");
     return 0;
 }
 

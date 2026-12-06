@@ -484,6 +484,20 @@ differential poprm "pop r/m" tests/fixtures/poprm.c
 # in the matrix, so a wrong flag combination cannot hide in one cc.
 differential jcc "condition codes" tests/fixtures/jcc.c
 
+# --- 1f. the widening-coverage batch ---------------------------------------
+# The families the direct backend gained after the first two coverage batches.
+# alu_rmr/adcimm/accimm pin the `r/m, r` and accumulator-immediate spellings of
+# group 1; alu_rev pins the other half of the direction bit (`r, r/m` with a
+# memory source), which no gcc -O1 output produces on its own.
+differential alu_rev "group-1 r, r/m" tests/fixtures/alu_rev.c
+# cmpxchg: the *unlocked* 0f b0/0f b1 forms with a register and a memory
+# destination at all four widths, both outcomes, and all five flags. The locked
+# form is atomics.c (tests/m4_atomics.sh).
+differential cmpxchg "unlocked cmpxchg" tests/fixtures/cmpxchg.c
+# A guarded direct `jmp 0`: an undefined weak function resolved to null, which
+# is a reason-4 trap at run time, never a lift-time refusal.
+differential nulljmp "the guarded null tail jump" tests/fixtures/nulljmp.c
+
 # --- 2. trap paths --------------------------------------------------------
 say "trap paths: divide error (#DE) is reason 2"
 # The divide error covers a zero divisor and a quotient that does not fit; the
@@ -499,6 +513,13 @@ say "trap paths: undefined instruction (#UD) is reason 3"
 # lift to the same @__x64_trap reason 3 and the runtime's exit 132.
 trap_check ud2 tests/fixtures/ud2.c "" 132 3
 trap_check int3 tests/fixtures/ud2.c -DUSE_INT3 133 3
+
+say "trap paths: a taken null jump is reason 4 (bad target)"
+# A direct branch to address 0 has no callee: the native ELF dies with SIGSEGV
+# (139) because no code is mapped there, and the lifted program takes the
+# dispatcher's reason-4 trap. The same reason covers the "address matches no
+# block" case of an indirect jump (jumptable_bad).
+trap_check nulljmp_live tests/fixtures/nulljmp.c -DTAKEN 139 4
 
 say "trap paths: privileged instruction (#GP) is reason 5"
 # hlt in ring 3 raises #GP(0); Linux delivers SIGSEGV, so the native run is

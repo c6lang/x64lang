@@ -357,6 +357,12 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         }
         return row.base + wins.brk.used;
     }
+    case 16: /* ioctl: this host has no terminal, no interface table and no
+                other device behind a descriptor, and the honest answer for that
+                is -ENOTTY. A program that probes its stdin (busybox does, with
+                TCGETS 0x5401) falls back to its non-tty behaviour instead of
+                stopping, and nothing is invented on the guest's behalf. */
+        return -25n;
     case 60: /* exit */
     case 231: /* exit_group */
         throw new X64Exit(Number(a1));

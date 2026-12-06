@@ -891,8 +891,23 @@ static void!error emit_cmpxchg(Lifter *l, Insn *ins)
     u32 neww = x64.machine.tnew(l);
     try ir.put(l->out, f"  {r_tmp(neww)} = select i1 {r_tmp(eq)}, {r_ty(size)}");
     try x64.machine.line(l, f" {r_tmp(sw)}, {r_ty(size)} {r_tmp(tw)}");
+    if (ins->dst.kind == K_MEM) {
+        u32 new64 = try x64.machine.from_w(l, neww, size);
+        try x64.machine.store_operand(l, ins, &ins->dst, new64);
+        return 0;
+    }
+    /* A *register* destination that loses the comparison is not written at all:
+     * the whole 64-bit slot keeps the value it had, including the upper half of
+     * a 32-bit form. Reconstructing the slot from a width-sized write would
+     * clear that upper half, which is a write the instruction does not perform
+     * -- the same rule emit_bitscan follows for a zero source. */
     u32 new64 = try x64.machine.from_w(l, neww, size);
-    try x64.machine.store_operand(l, ins, &ins->dst, new64);
+    u32 old64 = try x64.machine.load_reg(l, ins->dst.reg, 8);
+    u32 wv = try x64.machine.reg_write_value(l, size, new64, old64);
+    u32 val = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(val)} = select i1 {r_tmp(eq)}, i64 ");
+    try x64.machine.line(l, f"{r_tmp(wv)}, i64 {r_tmp(old64)}");
+    try x64.machine.store_reg(l, ins->dst.reg, 8, val);
 }
 
 /* xadd r/m, r: TEMP = DEST + SRC; SRC = DEST; DEST = TEMP. It is the only ALU

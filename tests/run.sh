@@ -5650,6 +5650,120 @@ d6_case movmsk "$FIXTURES/movmsk"
 # `not` forms its data setup runs through.
 d6_case xorpd "$FIXTURES/xorpd"
 
+say "D6: the multiply/divide, bit, scan, shift, cmpxchg and flag families"
+# The M1 differential fixtures `insns` and `wide16` are *not* legible to the
+# direct backend: both spell 32-bit address-size (`0x67`) forms, which the direct
+# lowering refuses by name ("32-bit address-size override is not in the direct
+# subset"). Their IR legs (tests/insns.sh) still cover the families, and the
+# direct backend's own record of the same families is the i128/cdqo/bitops/
+# bitscan/dblshift/alu_rev/cmpxchg set below, so no d6_case is omitted silently.
+# i128: the 64x64 -> 128 products and the wide divides, which the direct backend
+# computes from 32-bit halves instead of a 128-bit type.
+d6_case i128 "$FIXTURES/i128"
+# cdqo: cdq/cqo + idiv, the sign extension that feeds the signed divide.
+d6_case cdqo "$FIXTURES/cdqo"
+# bitops: bt/bts/btr/btc at every width, register and memory destinations, the
+# register-offset bit string (including a negative offset), imm8 masking and the
+# LOCK forms.
+d6_case bitops "$FIXTURES/bitops"
+# bitscan: bsf/bsr at every width, with the zero source whose destination must
+# stay untouched and whose only defined flag is ZF.
+d6_case bitscan "$FIXTURES/bitscan"
+# dblshift: shld/shrd at every width, both count sources, a masked count of zero
+# (no flag change) and counts past the operand width.
+d6_case dblshift "$FIXTURES/dblshift"
+# alu_rev: the `r, r/m` half of the group-1 direction bit with a memory source,
+# including adc/sbb seeded from both carry states (clc/stc) and the 32-bit write
+# that clears the upper half.
+d6_case alu_rev "$FIXTURES/alu_rev"
+# cmpxchg: the unlocked compare-and-exchange with a register and a memory
+# destination at all four widths, both outcomes, all five flags.
+d6_case cmpxchg "$FIXTURES/cmpxchg"
+# nulljmp: a guarded direct `jmp 0` (an undefined weak function resolved to
+# null), which must lift as the reason-4 trap, not refuse the function.
+d6_case nulljmp "$FIXTURES/nulljmp"
+
+say "D6: cpuid answers the documented model through the direct backend"
+# cpuid never matches the host (the guest is a fixed model, docs/semantics.md
+# 2.10), so this leg compares the direct module's stdout with
+# tests/expected/cpuid.out like the IR leg does, not with the native run.
+if lock ./"$BUILD/x64lang" "$FIXTURES/cpuid" -o "$D2OUT/cpuid.wasm" \
+        --backend=direct --soft-mmu --stats >"$D2OUT/cpuid.emit.out" \
+        2>"$D2OUT/cpuid.emit.err"; then
+    ok "cpuid: --backend=direct --soft-mmu emitted the module"
+else
+    cat "$D2OUT/cpuid.emit.err"
+    bad "cpuid: the direct backend refused the cpuid fixture"
+fi
+if grep -qE "$d2_stats_re" "$D2OUT/cpuid.emit.err"; then
+    ok "cpuid: $(grep -E '^x64lang: stats backend=' "$D2OUT/cpuid.emit.err" | tail -1)"
+else
+    bad "cpuid: the direct stats line does not report unsupported_insns=0"
+fi
+if lock "$NODE" tests/direct_host.mjs "$D2OUT/cpuid.wasm" --expect-exit 0 \
+        --save-out "$D2OUT/cpuid.direct.out" >"$D2OUT/cpuid.host.log" 2>&1; then
+    if cmp -s "$EXPECTED/cpuid.out" "$D2OUT/cpuid.direct.out"; then
+        ok "cpuid: the direct module prints the documented leaves"
+    else
+        diff -u "$EXPECTED/cpuid.out" "$D2OUT/cpuid.direct.out" | head -20
+        bad "cpuid: the direct module does not print the documented leaves"
+    fi
+else
+    cat "$D2OUT/cpuid.host.log"
+    bad "cpuid: the direct module did not exit 0"
+fi
+
+# d6_trap <tag> <fixture> <native status> <reason> <reason text>
+# The direct backend's trap paths, mirroring tests/insns.sh's `trap_check`: the
+# native run's status is recorded as evidence (a lifted run never reproduces a
+# host signal) and the assertion is the module's exit 132, the reason number and
+# the guest address in the diagnostic.
+d6_trap() {
+    local tag=$1
+    local elf=$2
+    local want=$3
+    local reason=$4
+    local text=$5
+    local native_rc=0
+    lock "$elf" >/dev/null 2>/dev/null || native_rc=$?
+    if [ "$native_rc" -eq "$want" ]; then
+        ok "$tag: the native run exits $native_rc (128 + signal)"
+    else
+        bad "$tag: the native run exits $native_rc, want $want"
+    fi
+    if ! lock ./"$BUILD/x64lang" "$elf" -o "$D2OUT/$tag.wasm" \
+            --backend=direct --soft-mmu >"$D2OUT/$tag.emit.out" \
+            2>"$D2OUT/$tag.emit.err"; then
+        cat "$D2OUT/$tag.emit.err"
+        bad "$tag: --backend=direct --soft-mmu failed"
+        return 1
+    fi
+    if lock "$NODE" tests/direct_host.mjs "$D2OUT/$tag.wasm" --expect-exit 132 \
+            --save-err "$D2OUT/$tag.direct.err" >"$D2OUT/$tag.host.log" 2>&1; then
+        ok "$tag: the direct module exited 132 through @__x64_trap"
+    else
+        cat "$D2OUT/$tag.host.log"
+        bad "$tag: the direct module did not exit 132"
+    fi
+    if grep -q "reason $reason ($text)" "$D2OUT/$tag.direct.err"; then
+        ok "$tag: the diagnostic names reason $reason ($text)"
+    else
+        cat "$D2OUT/$tag.direct.err" 2>/dev/null
+        bad "$tag: no 'reason $reason ($text)' in the trap report"
+    fi
+    return 0
+}
+
+say "D6: the divide error and the null branch trap through the direct backend"
+# A zero divisor and a quotient that does not fit are both #DE: the native ELF
+# dies with SIGFPE (136) and the direct module reports reason 2. The two widths
+# take separate paths in the lowering (the 64-bit one is the shift/subtract
+# loop), so both are run.
+d6_trap divzero "$FIXTURES/divzero" 136 2 "divide error"
+d6_trap idivovf "$FIXTURES/idivovf" 136 2 "divide error"
+# A taken `jmp 0` has no callee: SIGSEGV natively (139), reason 4 here.
+d6_trap nulljmp_live "$FIXTURES/nulljmp_live" 139 4 "unknown control-flow target"
+
 say "D6: a misaligned packed SSE operand traps through the direct backend"
 # The native run dies with SIGSEGV (139); the lifted module must exit 132 with
 # reason 6 and name the guest address, exactly like the IR chain's trap leg.

@@ -1378,6 +1378,19 @@ void!error emit_insn(Lifter *l, Insn *ins)
         try x64.machine.flags_set_cf(l, ncf);
         return 0;
     }
+    case M_CLC:
+    case M_STC: {
+        /* CF = 0 (clc) or CF = 1 (stc), with every other rflags bit left as it
+         * was: flags_set_cf owns exactly bit 0. The value is a constant, which
+         * is why no operand is read. */
+        u32 c = x64.machine.tnew(l);
+        if (ins->mnem == M_STC)
+            try x64.machine.line(l, f"  {r_tmp(c)} = icmp eq i64 0, 0");
+        else
+            try x64.machine.line(l, f"  {r_tmp(c)} = icmp ne i64 0, 0");
+        try x64.machine.flags_set_cf(l, c);
+        return 0;
+    }
     case M_NOP:
         return 0;
     case M_JMP: {
@@ -1395,7 +1408,7 @@ void!error emit_insn(Lifter *l, Insn *ins)
          * whose text starts at 0) is a real intra-function branch and keeps
          * the normal path. */
         if (target == 0 && x64.machine.find_insn(l, target) < 0) {
-            try emit_null_branch(l, (u64)ins->addr + (u64)ins->len, 1);
+            try emit_null_branch(l, (u64)ins->addr + (u64)ins->len, (u64)ins->addr, 1);
             return 0;
         }
         /* A tail jump to a --lift-all skip: there is no lifted entry to branch
@@ -1513,7 +1526,7 @@ void!error emit_insn(Lifter *l, Insn *ins)
              * have returned it, so reaching here means 0 is not a case the
              * dispatcher can call. */
             if (target == 0) {
-                try emit_null_branch(l, (u64)ins->addr + (u64)ins->len, 0);
+                try emit_null_branch(l, (u64)ins->addr + (u64)ins->len, 0, 0);
                 return 0;
             }
             return err(x64.machine.CALL,

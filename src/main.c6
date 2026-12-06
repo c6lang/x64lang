@@ -93,6 +93,12 @@ struct Cli {
     bool survey;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
+    /* --argv: the process argv the direct backend bakes into the initial
+     * stack. The IR path takes argv from createRuntime(); a self-contained
+     * wasm module has no process to inherit one from, so the driver hands the
+     * strings to x64.wasm.module. Zero means "the fixture default". */
+    char **program_argv;
+    u32 program_argc;
     bool no_cache;
     bool done;      /* --version, --help or --notice already produced output */
 };
@@ -105,7 +111,7 @@ static void usage(void)
     printf("usage: x64lang <exe> [-o <out>] [--backend=<ir|direct>]\n");
     printf("               [--lib <path>]... [--lib-path <dir>]... [--lift-all]\n");
     printf("               [--dump-ir] [--stats] [--dump-symbols]\n");
-    printf("               [--cache-dir <dir>] [--no-cache]\n");
+    printf("               [--cache-dir <dir>] [--no-cache] [--argv a,b,c]\n");
     printf("\n");
     printf("options:\n");
     printf("  -o <path>        write the artifact: the .wasm by default, the LLVM IR\n");
@@ -349,6 +355,59 @@ static int fail_input(const char *input, const char *fallback, const char *msg)
 }
 
 /* Options with a separate argument reject a missing one with a usage error. */
+/* --argv a,b,c: split on commas into the process argv. The strings are stored
+ * in one heap copy that lives for the whole run, because the module keeps the
+ * pointers until the artifact is written. An empty element is a legal empty
+ * argument (``--argv echo,,x`` has three), which is why the split is by hand
+ * instead of by a tokenizer that collapses them. */
+static int parse_argv_list(const char *text, Cli *c)
+{
+    if (c->program_argc != 0) {
+        fprintf(stderr, "x64lang: --argv given more than once\n");
+        return 2;
+    }
+    if (text == 0)
+        return 2;
+    u32 n = 1;
+    const char *p = text;
+    while (*p != 0) {
+        if (*p == ',')
+            n++;
+        p++;
+    }
+    if (n > 64) {
+        fprintf(stderr, "x64lang: --argv names more than 64 arguments\n");
+        return 2;
+    }
+    char **v = calloc((usize)n, sizeof(char *));
+    if (v == 0) {
+        fprintf(stderr, "x64lang: out of memory for --argv\n");
+        return 2;
+    }
+    usize len = strlen(text);
+    char *copy = calloc(len + 1ull, 1);
+    if (copy == 0) {
+        fprintf(stderr, "x64lang: out of memory for --argv\n");
+        return 2;
+    }
+    memcpy(copy, text, len);
+    u32 k = 0;
+    char *s = copy;
+    while (k < n) {
+        v[k] = s;
+        k++;
+        while (*s != 0 && *s != ',')
+            s++;
+        if (*s == ',') {
+            *s = 0;
+            s++;
+        }
+    }
+    c->program_argv = v;
+    c->program_argc = n;
+    return 0;
+}
+
 static int need_arg(int argc, int i, const char *what, const char *kind)
 {
     if (i + 1 < argc)
@@ -561,6 +620,23 @@ static int parse_args(int argc, char **argv, Cli *c)
             }
             c->cache_dir = argv[i + 1];
             i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--argv") == 0 || strncmp(arg, "--argv=", 7) == 0) {
+            const char *text = 0;
+            if (arg[6] == '=') {
+                text = arg + 7;
+                i++;
+            } else {
+                int rc = need_arg(argc, i, "--argv", "a comma-separated argv");
+                if (rc != 0)
+                    return rc;
+                text = argv[i + 1];
+                i += 2;
+            }
+            int rc = parse_argv_list(text, c);
+            if (rc != 0)
+                return rc;
             continue;
         }
         if (strcmp(arg, "--no-cache") == 0) {
@@ -1365,6 +1441,13 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     soft.lift_all = c->lift_all ? 1 : 0;
     if (c->soft_mmu)
         direct_soft_windows(&soft, lk);
+    /* --argv: the module bakes the initial stack, so the process arguments are
+     * handed over before the artifact is emitted. Without it the stack carries
+     * the fixture default (["prog","alpha","beta"]). */
+    if (c->program_argc != 0)
+        wm_set_proc(c->program_argv, c->program_argc) catch ex {
+            return fail_input(c->input, "cannot set --argv", ex.msg);
+        };
     if (c->survey) {
         /* Survey: every function, refusals counted instead of fatal, no
          * artifact. The module is built and thrown away, so the numbers come

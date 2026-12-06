@@ -691,22 +691,27 @@ bool is_null_direct_branch(Insn *ins)
     return ins->dst.kind == K_REL && ins->dst.disp == 0;
 }
 
-/* Emit the null branch's runtime path: dispatch the literal 0 to the frozen
- * @__x64_call(i64, ptr) dispatcher, which traps with reason 4 when it runs.
- * A direct call pushes the guest return address exactly like a call to a real
- * entry -- the hardware push happens before the null target faults -- and
- * closes its block with `unreachable` (the unknown arm never returns to the
- * caller); a tail jump keeps the M2 call+return tail shape and pushes
- * nothing, because a jmp has no call effect. */
-static void!error emit_null_branch(Lifter *l, u64 retaddr, bool tail)
+/* Emit the null branch's runtime path. A direct *call* dispatches the literal
+ * 0 to the frozen @__x64_call(i64, ptr) dispatcher, which traps with reason 4
+ * when it runs; it pushes the guest return address first, exactly like a call
+ * to a real entry -- the hardware push happens before the null target faults --
+ * and closes its block with `unreachable` (the unknown arm never returns to the
+ * caller). A tail `jmp 0` instead goes straight to @__x64_trap(where, 4) with
+ * the branch's own address: it has no call effect, so it pushes nothing, and
+ * naming the *target* would name 0, which locates nothing. The two backends
+ * report the same address for the same fixture that way (the direct backend's
+ * block tail sets rip to the branch's address before trapping). */
+static void!error emit_null_branch(Lifter *l, u64 retaddr, u64 where, bool tail)
 {
     if (!tail)
         try x64.machine.emit_call_push(l, retaddr);
-    try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
-    if (tail)
-        try x64.machine.line(l, "  ret void");
-    else
+    if (tail) {
+        try x64.machine.line(l, f"  call void @__x64_trap(i64 {ir.ref_u64(where)}, i64 4)");
         try x64.machine.line(l, "  unreachable");
+        return 0;
+    }
+    try x64.machine.line(l, "  call void @__x64_call(i64 0, ptr %st)");
+    try x64.machine.line(l, "  unreachable");
     return 0;
 }
 

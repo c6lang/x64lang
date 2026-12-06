@@ -187,12 +187,14 @@ static u32 wb_find_insn(WInsn *ins, u32 n, u64 addr)
  *   every JCC/JMP target inside the function is a leader
  *   the instruction after a JCC/JMP/RET is a leader (its fall-through)
  *
- * The one difference is a `jmp` whose target is *outside* the function: that is
+ * The one difference is a branch whose target is *outside* the function: that is
  * a tail call into another lifted function, which blocks.c6 lowers as a wasm
  * call plus a return, so it marks nothing here. The lifter sees the same
- * address because it lifts whole programs; a JCC to another function, on the
- * other hand, would be a conditional tail call, which neither shape can
- * express, so it is refused here by name. */
+ * addresses because it lifts whole programs, and it seeds a conditional branch
+ * target as an entry of its own (lf_follow_cond_branch), which is exactly the
+ * entry this backend then calls: a `jcc` that leaves the function is lowered as
+ * the *conditional* call+ret (the taken edge calls and returns, the
+ * fall-through stays here), the same shape the IR chain uses. */
 static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr)
 {
     w->bid = calloc((usize)n, sizeof(u32));
@@ -217,12 +219,10 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
                 return err(SHAPE, "control-flow instruction without a resolved target");
             u64 target = (u64)in->dst.disp;
             if (target < entry || target >= end_addr) {
-                if (in->mnem != (int)WM_JMP)
-                    return err(UNSUPPORTED,
-                               "conditional branch out of the function is not in the direct subset");
-                /* a `jmp` to another lifted function is a tail call: no leader
-                 * inside this function, but the next instruction is still the
-                 * jump's fall-through (dead code or an indirect target) */
+                /* A branch to another lifted function is a tail call: the
+                 * `jmp` form is unconditional, the `jcc` form is the
+                 * conditional call+ret wb_plain emits. Neither marks a leader
+                 * inside this function, and both fall through. */
                 flow = 1;
             } else {
                 u32 k = wb_find_insn(ins, n, target);
@@ -285,14 +285,17 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
         }
         case WM_JCC: {
             u64 target = (u64)in->dst.disp;
-            u32 k = wb_find_insn(ins, w->nin, target);
-            if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE)
-                return err(SHAPE, "branch target is not a block start");
-            b->succ[0] = w->bid[k];
-            b->nsucc = 1;
+            if (target >= entry && target < end_addr) {
+                u32 k = wb_find_insn(ins, w->nin, target);
+                if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE)
+                    return err(SHAPE, "branch target is not a block start");
+                b->succ[0] = w->bid[k];
+                b->nsucc = 1;
+            }
+            /* outside: a conditional tail call, no successor on that edge */
             if (last + 1 < w->nin) {
-                b->succ[1] = i + 1;
-                b->nsucc = 2;
+                b->succ[b->nsucc] = i + 1;
+                b->nsucc = b->nsucc + 1;
                 b->has_fall = 1;
             }
             break;
@@ -768,8 +771,21 @@ static u32 wb_target(WEmit *e, WInsn *in)
 static void!error wb_tail(WEmit *e, WInsn *in)
 {
     u32 callee = wl_find_fn(e->l, (u64)in->dst.disp);
-    if (callee == 0)
+    if (callee == 0) {
+        /* A direct branch to address 0: the linker resolved an undefined weak
+         * function to null and a static link dropped the relocation that named
+         * it. There is no callee to call, so this is the dispatcher's
+         * reason-4 trap at the branch's own address -- the same shape the IR
+         * chain emits, and the same rule the lifter follows when it declines to
+         * seed 0 as an entry (lf_follow_branch). Only exactly 0 qualifies: any
+         * other address is a function this plan is missing, and that stays the
+         * hard error below. */
+        if (in->dst.disp == 0) {
+            try wl_set_rip(e->m, in->addr);
+            return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
+        }
         return err(UNSUPPORTED, "jump target is neither a block of this function nor a lifted function");
+    }
     try wl_set_rip(e->m, in->addr);
     return wl_tailcall(e->m, e->l, callee);
 }
@@ -822,9 +838,20 @@ static void!error wb_plain(WEmit *e, u32 pos)
     switch (in->mnem) {
     case WM_JCC: {
         u32 t = wb_target(e, in);
-        if (t == (u32)WBN_NONE)
-            return err(UNSUPPORTED,
-                       "conditional branch to another function is not in the direct subset");
+        if (t == (u32)WBN_NONE) {
+            /* The taken edge leaves the function: a conditional tail call. The
+             * condition is materialised first (it reads the flags the previous
+             * instruction left pending), then the callee is called and this
+             * frame returns, exactly the shape the IR chain gives the same
+             * instruction. The fall-through edge continues in this function. */
+            try wl_cond(e->m, e->l, in->cc);
+            try w_op_if(e->m, WT_VOID);
+            try wb_tail(e, in);
+            try w_op_end(e->m);
+            if (fall == (u32)WBN_NONE)
+                return wb_off_end(e);
+            return wb_br(e, fall, 0);
+        }
         if (fall != (u32)WBN_NONE && t == fall) {
             /* Both edges go to the same block: no consumer of the flags, so
              * neither the condition nor the materialisation is needed. */

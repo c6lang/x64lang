@@ -85,9 +85,11 @@ enum WConst {
      * wm_build refuses an image that does not fit instead of growing it. */
     W_GUEST_PAGES = 453,
     /* Guest stack top: the top of that memory, 16-byte aligned, less the room
-     * the initial `[argc][argv][NULL][envp][NULL]` block occupies above rsp
-     * (7 quadwords = 56 B, plus slack). */
-    W_STACK_TOP_BIAS = 80,
+     * the initial stack block occupies above rsp: `[argc][argv...][NULL]
+     * [envp...][NULL]` plus the eleven auxv pairs (ten values and AT_NULL).
+     * The bias is a fixed 256 bytes with room to spare, and it keeps rsp
+     * 16-byte aligned, which is what the guest entry point assumes. */
+    W_STACK_TOP_BIAS = 256,
     /* The spill block (x64.wasm.lower's WL_GPR_BASE..WL_FPK): 16 GPRs plus the
      * packed flag word. It lives in the page below every fixture's first
      * PT_LOAD, so no guest image and no guest stack ever names it. */
@@ -101,9 +103,14 @@ enum WConst {
     /* The lowest address the module's own bookkeeping uses. A PT_LOAD that
      * covers it would be overwritten by the module's own segments. */
     W_LOW_LIMIT = 0x1000,
-    /* argv/envp the initial stack is built from (tests/m3_args.sh's values). */
-    W_INIT_ARGC = 3,
-    W_INIT_NENV = 1,
+    /* The process image: the strings argv and envp point at live in the
+     * module's own scratch row, below W_LOW_LIMIT. W_PROC_MAX is the argv
+     * limit, W_PROC_TEXT_MAX the bytes those strings and the AT_RANDOM seed may
+     * take (0xe00 = W_ARGV_BASE..W_LOW_LIMIT). Nothing is truncated: a longer
+     * image is a hard error, not a silent cut. */
+    W_PROC_MAX = 64,
+    W_PROC_TEXT_MAX = 0xe00,
+    W_AT_RANDOM_LEN = 16,
     /* SHF_EXECINSTR, from the ELF gABI: the only sections that carry code. */
     W_SHF_EXEC = 0x4,
     /* SHT_PROGBITS. */
@@ -590,10 +597,16 @@ static const struct WSysPtr WM_SYS_PTR[] = {
     {0, 2, 3},      /* read(fd, buf, count) */
     {1, 2, 3},      /* write(fd, buf, count) */
     {2, 1, 0},      /* open(path, flags, mode) */
-    {4, 2, 0},      /* stat(path, buf) */
+    {4, 1, 0},      /* stat(path, buf): the path */
+    {4, 2, 0},      /* stat(path, buf): the buffer */
     {5, 2, 0},      /* fstat(fd, buf) */
-    {6, 2, 0},      /* lstat(path, buf) */
-    {16, 2, 0},     /* ioctl(fd, request, arg) */
+    {6, 1, 0},      /* lstat(path, buf): the path */
+    {6, 2, 0},      /* lstat(path, buf): the buffer */
+    /* ioctl's third argument is the buffer; the second is the request number,
+     * which is a constant like TCGETS 0x5401 and must never be translated --
+     * doing so was a wrong answer with a trap on top (the request went through
+     * the window lookup as if it were a one-byte pointer). */
+    {16, 3, 0},     /* ioctl(fd, request, arg) */
     {21, 1, 0},     /* access(path, mode) */
     {79, 1, 0},     /* getcwd(buf, size) */
     {82, 1, 0},     /* rename(old, new) */
@@ -601,15 +614,17 @@ static const struct WSysPtr WM_SYS_PTR[] = {
     {83, 1, 0},     /* mkdir(path, mode) */
     {84, 1, 0},     /* rmdir(path) */
     {87, 1, 0},     /* unlink(path) */
-    {89, 2, 0},     /* readlink(path, buf, size) */
+    {89, 1, 0},     /* readlink(path, buf, size): the path */
+    {89, 2, 0},     /* readlink(path, buf, size): the buffer */
     {90, 1, 0},     /* chmod(path, mode) */
     {92, 1, 0},     /* chown(path, owner, group) */
     {96, 1, 0},     /* gettimeofday(tv, tz) */
-    {160, 1, 0},    /* setrlimit(resource, rlim) */
+    {160, 2, 0},    /* setrlimit(resource, rlim): the rlim, not the resource */
     {228, 2, 0},    /* clock_gettime(clk, ts) */
     {257, 2, 0},    /* openat(dirfd, path, flags, mode) */
-    {258, 1, 0},    /* mkdirat(dirfd, path, mode) */
-    {262, 3, 0},    /* newfstatat(dirfd, path, buf, flags) */
+    {258, 2, 0},    /* mkdirat(dirfd, path, mode): the path */
+    {262, 2, 0},    /* newfstatat(dirfd, path, buf, flags): the path */
+    {262, 3, 0},    /* newfstatat(dirfd, path, buf, flags): the buffer */
     {318, 1, 2},    /* getrandom(buf, len, flags) */
 };
 
@@ -969,6 +984,20 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     try w_op(m, WOP_I64_EXTEND_I32_U);
     try w_op_local_set(m, 8);
     try w_op_else(m);
+    /* The multiply family: CF = OF = the overflow predicate the lowering
+     * computed and carried in the prev_cf slot (the same auxiliary channel
+     * adc/sbb use for the incoming carry); ZF/SF/PF stay the derived ones. */
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_MUL);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 4);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 7);
+    try w_op_local_get(m, 7);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
     /* Everything else: CF is inherited (0 for AND/OR/XOR/TEST, which the
      * lowering passes as FK_LOGIC with prev_cf = 0, and the preserved CF for
      * inc/dec). AND/OR/XOR/TEST clear OF architecturally; inc/dec set it when
@@ -996,8 +1025,10 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     try w_op(m, WOP_I64_EXTEND_I32_U);
     try w_op_local_set(m, 8);
     try w_op_end(m);
-    /* One `end` closes the non-logic guard inside this branch; the five after
-     * it close sbb / adc / sub / add / shift, in that order. */
+    /* That `end` closes the multiply branch's else; the next closes the
+     * non-logic guard inside the generic branch, and the five after them close
+     * sbb / adc / sub / add / shift, in that order. */
+    try w_op_end(m);
     try w_op_end(m);
     try w_op_end(m);
     try w_op_end(m);
@@ -1063,42 +1094,154 @@ static void!error wm_body_wrapper(WModule *m, u32 fn, u32 entry_fn, u64 entry_en
 
 /* ---- the initial stack ------------------------------------------------- */
 
-/* The Linux-shaped initial stack at rsp: argc, argv (NULL terminated), envp
- * (NULL terminated). The strings live at W_ARGV_BASE, which is where the
- * pointers point. In --soft-mmu the block is written at the *host offset* of
- * the guest rsp the entry frame starts with, so the same guest bytes come out
- * of a window that is no longer identical to its address. */
-static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft)
+/* --argv: the process argv the initial stack is built from. The default is the
+ * fixture list tests/m3_args.sh gives the IR chain's createRuntime(), so the
+ * `args` fixture produces the same bytes on both paths; the driver overrides it
+ * (wm_set_proc) so a real program can be started with its applet and
+ * arguments. envp stays the fixture's single entry: the model has no
+ * environment to inherit. */
+static char *wm_argv_default[] = {"prog", "alpha", "beta", 0};
+static char *wm_envp_default[] = {"FOO=bar", 0};
+static char **wm_argv = wm_argv_default;
+static u32 wm_argc = 3;
+static u32 wm_envc = 1;
+
+/* The AT_RANDOM seed: the same deterministic pair wasm/x64_runtime.c writes for
+ * the IR chain (X64_AT_RANDOM_SEED), so a guest that hashes it sees one value
+ * on both paths. Determinism is the point: a fixture may not depend on the
+ * host's entropy. */
+static const u64 W_AT_RANDOM_SEED = 0x9e3779b97f4a7c15ull;
+
+void!error wm_set_proc(char **argv, u32 nargv)
+{
+    if (nargv > (u32)W_PROC_MAX)
+        return err(SHAPE, "--argv names more than 64 arguments");
+    wm_argv = argv;
+    wm_argc = nargv;
+    return 0;
+}
+
+/* Copy one NUL-terminated string into the process-image buffer. The buffer is
+ * zeroed, so the NUL after each string is already there. */
+static u64 wm_put_str(u8[:] text, u64 at, const char *s)
+{
+    u64 i = 0;
+    while (s[i] != 0) {
+        text[at + i] = (u8)s[i];
+        i++;
+    }
+    return at + i + 1ull;
+}
+
+/* The Linux-shaped initial stack: at rsp the `[argc][argv...][NULL][envp...]
+ * [NULL]` pointer block, then the eleven auxv pairs and AT_NULL, and the
+ * strings plus the AT_RANDOM seed in the module's untouched low page. The auxv
+ * is the exact vector wasm/x64_runtime.c's proc_build_stack writes for the IR
+ * chain (docs/m3-design.md 2.3): AT_PHDR/AT_PHENT/AT_PHNUM from the ELF header,
+ * AT_ENTRY from e_entry, AT_BASE 0 (no interpreter), AT_PAGESZ 4096, AT_CLKTCK
+ * 100, AT_SECURE 0, AT_RANDOM pointing at the seed above and AT_EXECFN at
+ * argv[0]. A real program (busybox) reads this vector during startup, so an
+ * empty one is not an option.
+ *
+ * In --soft-mmu the block is written at the *host offset* of the guest rsp the
+ * entry frame starts with, so the same guest bytes come out of a window that is
+ * no longer identical to its address. */
+static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft, Elf *e)
 {
     u64 top = mem->soft ? mem->stack_top : wm_stack_top();
-    u8 block[64] = {0};
+    u8 text[(usize)W_PROC_TEXT_MAX] = {0};
+    u64 av[(usize)W_PROC_MAX] = {0};
+    u64 ev[(usize)W_PROC_MAX] = {0};
+    u64 at = 0;
+    u32 i = 0;
+    while (i < wm_argc) {
+        av[i] = (u64)W_ARGV_BASE + at;
+        at = wm_put_str(text, at, wm_argv[i]);
+        if (at + (u64)W_AT_RANDOM_LEN >= (u64)W_PROC_TEXT_MAX)
+            return err(SHAPE, "--argv's strings do not fit the process image");
+        i++;
+    }
+    if (wm_envc > (u32)W_PROC_MAX)
+        return err(SHAPE, "the environment does not fit the process image");
+    i = 0;
+    while (i < wm_envc) {
+        ev[i] = (u64)W_ARGV_BASE + at;
+        at = wm_put_str(text, at, wm_envp_default[i]);
+        if (at + (u64)W_AT_RANDOM_LEN >= (u64)W_PROC_TEXT_MAX)
+            return err(SHAPE, "the environment does not fit the process image");
+        i++;
+    }
+    /* AT_RANDOM's bytes live after the strings, in the same window. */
+    u64 rnd = (u64)W_ARGV_BASE + at;
+    u8 seed[(usize)W_AT_RANDOM_LEN] = {0};
+    u64 k = 0;
+    while (k < 8) {
+        seed[k] = (u8)(W_AT_RANDOM_SEED >> (k * 8ull));
+        seed[8 + k] = (u8)(W_AT_RANDOM_SEED >> (k * 8ull));
+        k++;
+    }
+    /* The pointer block, then the auxv. */
+    u64 words[1 + (usize)W_PROC_MAX + 1 + (usize)W_PROC_MAX + 1 + 22] = {0};
     u64 n = 0;
-    u64 *qv = (u64 *)block;
-    qv[n++] = (u64)W_INIT_ARGC;
-    qv[n++] = (u64)W_ARGV_BASE + 0ull;      /* "prog"  */
-    qv[n++] = (u64)W_ARGV_BASE + 5ull;      /* "alpha" */
-    qv[n++] = (u64)W_ARGV_BASE + 11ull;     /* "beta"  */
-    qv[n++] = 0;
-    qv[n++] = (u64)W_ARGV_BASE + 16ull;     /* "FOO=bar" */
-    qv[n++] = 0;
-    u8[:] bytes = {block, n * 8ull};
-    u64 at = top;
+    words[n++] = (u64)wm_argc;
+    i = 0;
+    while (i < wm_argc) {
+        words[n++] = av[i];
+        i++;
+    }
+    words[n++] = 0;
+    i = 0;
+    while (i < wm_envc) {
+        words[n++] = ev[i];
+        i++;
+    }
+    words[n++] = 0;
+    u64 phdr = e != 0 ? e->image_base + e->phoff : 0;
+    u64 phentsize = e != 0 ? (u64)e->phentsize : 0;
+    u64 phnum = e != 0 ? (u64)e->phnum : 0;
+    u64 entry = e != 0 ? e->entry : 0;
+    words[n++] = 3;                 /* AT_PHDR */
+    words[n++] = phdr;
+    words[n++] = 4;                 /* AT_PHENT */
+    words[n++] = phentsize;
+    words[n++] = 5;                 /* AT_PHNUM */
+    words[n++] = phnum;
+    words[n++] = 6;                 /* AT_PAGESZ */
+    words[n++] = 4096;
+    words[n++] = 7;                 /* AT_BASE: no interpreter */
+    words[n++] = 0;
+    words[n++] = 9;                 /* AT_ENTRY */
+    words[n++] = entry;
+    words[n++] = 17;                /* AT_CLKTCK */
+    words[n++] = 100;
+    words[n++] = 23;                /* AT_SECURE */
+    words[n++] = 0;
+    words[n++] = 25;                /* AT_RANDOM */
+    words[n++] = rnd;
+    words[n++] = 31;                /* AT_EXECFN */
+    words[n++] = wm_argc > 0 ? av[0] : 0;
+    words[n++] = 0;                 /* AT_NULL */
+    words[n++] = 0;
+    /* Where the block starts: the guest rsp itself, or its host offset. */
+    u64 dst = top;
     if (mem->soft) {
         u64 base = 0;
-        u32 i = 0;
-        while (i < mem->nwin) {
-            if (mem->win[i].kind != (u32)W_WIN_KIND_SCRATCH
+        u32 j = 0;
+        while (j < mem->nwin) {
+            if (mem->win[j].kind != (u32)W_WIN_KIND_SCRATCH
                     && soft->stack_base != 0
-                    && mem->win[i].base == soft->stack_base)
-                base = mem->win[i].base;
-            i++;
+                    && mem->win[j].base == soft->stack_base)
+                base = mem->win[j].base;
+            j++;
         }
-        at = mem->stack_host + (top - base);
+        dst = mem->stack_host + (top - base);
     }
-    try w_data(m, at, bytes);
-    static const char strings[] = "prog\0alpha\0beta\0FOO=bar\0";
-    u8[:] sbytes = {(u8 *)strings, sizeof(strings) - 1ull};
-    return w_data(m, (u64)W_ARGV_BASE, sbytes);
+    u8[:] block = {(u8 *)words, n * 8ull};
+    try w_data(m, dst, block);
+    u8[:] sbytes = {text, at};
+    try w_data(m, (u64)W_ARGV_BASE, sbytes);
+    u8[:] rbytes = {seed, (u64)W_AT_RANDOM_LEN};
+    return w_data(m, rnd, rbytes);
 }
 
 /* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
@@ -1370,8 +1513,12 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
             Insn *in = &f->insn[i];
             i++;
             u32 target = (u32)WBN_NONE;
-            if ((in->mnem == (int)M_CALL || in->mnem == (int)M_JMP)
-                    && in->dst.kind == (int)K_REL) {
+            if ((in->mnem == (int)M_CALL || in->mnem == (int)M_JMP
+                    || in->mnem == (int)M_JCC) && in->dst.kind == (int)K_REL) {
+                /* A relative conditional branch that leaves its function is a
+                 * conditional tail call: the lifter seeded the target as an
+                 * entry of its own, so this edge has to pull it into the module
+                 * exactly like a `jmp`/`call` target. */
                 target = wm_fn_slot(fns, n, (u64)in->dst.disp);
             } else {
                 target = wm_operand_fn(fns, n, &in->dst);
@@ -1515,7 +1662,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
             tbl[i] = guest_base + i;
             i++;
         }
-        try w_table(m, nemit, 0, 0);
+    try w_table(m, nemit, 0, 0);
         try w_elem(m, 0, tbl, nemit);
     }
     try w_memory(m, mem.pages, 0, 0);
@@ -1671,7 +1818,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         try wm_window_table(m, &mem);
     if (img->e != 0)
         try wm_data_image(m, img->e, &mem);
-    try wm_initial_stack(m, &mem, &soft);
+    try wm_initial_stack(m, &mem, &soft, img->e);
     st->insns = l.insns;
     st->syscalls = l.syscalls;
     st->funcs = nemit + 3 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
@@ -1892,7 +2039,7 @@ test "软 MMU 窗口表：guest 基址排序、紧凑宿主偏移、栈行定位
     }
     if (mem.stack_host != mem.win[3].host)
         return err(8, "the stack row is not the one the CLI named");
-    if (mem.stack_top != 0x7fffff010000ull + 0x801000ull - 80ull)
+    if (mem.stack_top != 0x7fffff010000ull + 0x801000ull - 256ull)
         return err(9, "rsp is not the stack window's top less the entry bias");
     if (mem.pages == 0 || mem.bytes != (u64)mem.pages * 65536ull)
         return err(10, "the memory size is not a whole number of wasm pages");
