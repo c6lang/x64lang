@@ -694,26 +694,31 @@ static void!error wm_body_syscall_helper(WModule *m, u32 fn, bool soft, u32 xlat
  * fk = kind | width_bits << 8, with the operand width in bits (8/16/32/64).
  * Returns bit 0 CF, 1 ZF, 2 SF, 3 OF, 4 PF -- the five flags this backend
  * defines, computed once per materialisation instead of once per instruction.
- * Locals 5..9 are scratch: mask, sign, cf, of, t. */
+ * Locals 5..11 are scratch: mask, sign, cf, of, t (also the kind), bits, and
+ * the shift operand ""s" the CF formula works on.
+ *
+ * For the shift kinds (FK_SHL/FK_SHR/FK_SAR) `a` is the masked operand, `b` the
+ * masked count and `r` the result; the lowering only records one of those kinds
+ * when the count is nonzero, so the formulas below may assume b >= 1. */
 static void!error wm_body_flags_helper(WModule *m, u32 fn)
 {
     WLocal locs[1] = {0};
-    locs[0].count = 5;
+    locs[0].count = 7;
     locs[0].type = WT_I64;
     try w_begin_body(m, fn, locs, 1);
-    /* t = width in bits; mask = -1 >> (64 - width); sign = 1 << (width - 1) */
+    /* bits = width in bits; mask = -1 >> (64 - bits); sign = 1 << (bits - 1) */
     try w_op_local_get(m, 3);
     try w_op_i64_const(m, 8);
     try w_op(m, WOP_I64_SHR_U);
-    try w_op_local_set(m, 9);
+    try w_op_local_set(m, 10);
     try w_op_i64_const(m, -1);
     try w_op_i64_const(m, 64);
-    try w_op_local_get(m, 9);
+    try w_op_local_get(m, 10);
     try w_op(m, WOP_I64_SUB);
     try w_op(m, WOP_I64_SHR_U);
     try w_op_local_set(m, 5);
     try w_op_i64_const(m, 1);
-    try w_op_local_get(m, 9);
+    try w_op_local_get(m, 10);
     try w_op_i64_const(m, 1);
     try w_op(m, WOP_I64_SUB);
     try w_op(m, WOP_I64_SHL);
@@ -727,6 +732,115 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     try w_op_i64_const(m, 0xff);
     try w_op(m, WOP_I64_AND);
     try w_op_local_set(m, 9);
+    /* The shift kinds first: they need `bits` and the masked count, and their
+     * CF/OF are their own formulas rather than an ALU one. */
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SHL);
+    try w_op(m, WOP_I64_GE_U);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SAR);
+    try w_op(m, WOP_I64_LE_U);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, WT_VOID);
+    /* cf = the last bit shifted out: shl pushes bit (bits-1) of (a << (b-1)),
+     * shr/sar push bit (b-1) of the operand. The count is masked by the
+     * lowering and never 0 here, so (b-1) & 63 is a safe wasm shift count. */
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SHL);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_i64_const(m, 63);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_SHL);
+    try w_op_local_get(m, 10);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 7);
+    try w_op_else(m);
+    /* shr/sar push bit (b-1) out. shr's operand is the zero-extended masked
+     * value, but sar keeps replicating the sign bit past the operand width, so
+     * its operand is sign-extended first: `sar al, 9` shifts the sign out nine
+     * times and leaves CF = 1 for a negative byte, which a zero-extended
+     * operand would report as 0. */
+    try w_op_local_get(m, 0);
+    try w_op_local_set(m, 11);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SAR);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 11);
+    try w_op_i64_const(m, 64);
+    try w_op_local_get(m, 10);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHL);
+    try w_op_i64_const(m, 64);
+    try w_op_local_get(m, 10);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHR_S);
+    try w_op_local_set(m, 11);
+    try w_op_end(m);
+    try w_op_local_get(m, 11);
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_i64_const(m, 63);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 7);
+    try w_op_end(m);
+    /* of is only defined for a count of 1: sign(r) ^ cf for shl,
+     * sign(r) ^ sign(a) for shr, and 0 for sar. */
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 10);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 8);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SHL);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 8);
+    try w_op_local_get(m, 7);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SHR);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 8);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 10);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, 8);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_else(m);
     try w_op_local_get(m, 9);
     try w_op_i64_const(m, (i64)FK_ADD);
     try w_op(m, WOP_I64_EQ);
@@ -775,9 +889,93 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     try w_op(m, WOP_I64_EXTEND_I32_U);
     try w_op_local_set(m, 8);
     try w_op_else(m);
-    /* inc/dec keep CF; OF = the result/operand reaching the sign bit alone */
+    /* adc: CF = r < a, plus the one corner the wrapped-sum test misses: with
+     * b == MAX and CF in, the true sum wraps by exactly 2^64 and r == a.
+     * OF is the add formula, on the result the carry-in already produced. */
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_ADC);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_LT_U);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 5);
+    try w_op(m, WOP_I64_EQ);
+    try w_op(m, WOP_I32_AND);
+    try w_op_local_get(m, 4);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I32_AND);
+    try w_op(m, WOP_I32_OR);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 7);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I64_XOR);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
+    /* sbb: CF = a < b, or the wrapped difference smaller than the borrow in.
+     * OF is the sub formula, on the result the borrow already produced. */
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_SBB);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, WT_VOID);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I64_LT_U);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_get(m, 5);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, 4);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_LT_U);
+    try w_op(m, WOP_I32_OR);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 7);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I64_XOR);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, 6);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 8);
+    try w_op_else(m);
+    /* Everything else: CF is inherited (0 for AND/OR/XOR/TEST, which the
+     * lowering passes as FK_LOGIC with prev_cf = 0, and the preserved CF for
+     * inc/dec). AND/OR/XOR/TEST clear OF architecturally; inc/dec set it when
+     * the result/operand reaches the sign bit alone. */
     try w_op_local_get(m, 4);
     try w_op_local_set(m, 7);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, 8);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, (i64)FK_LOGIC);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, WT_VOID);
     try w_op_local_get(m, 9);
     try w_op_i64_const(m, (i64)FK_DEC);
     try w_op(m, WOP_I64_EQ);
@@ -792,8 +990,12 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     try w_op(m, WOP_I64_EQ);
     try w_op(m, WOP_I64_EXTEND_I32_U);
     try w_op_local_set(m, 8);
-    /* Three `if`s were opened (add / sub / dec): the dec one was closed right
-     * above, so exactly two ends are left before the pack. */
+    try w_op_end(m);
+    /* One `end` closes the non-logic guard inside this branch; the five after
+     * it close sbb / adc / sub / add / shift, in that order. */
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_end(m);
     try w_op_end(m);
     try w_op_end(m);
     /* pack: cf | zf<<1 | sf<<2 | of<<3 | pf<<4 */
@@ -1087,6 +1289,59 @@ static int wm_try_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
 /* Mark every function reachable from the entry through a direct call or a tail
  * jump. A call whose target is not a function the plan knows stays unmarked: the
  * lowering reports it by name when it reaches it. */
+/* The function entry an operand *names*, or WBN_NONE. A function whose address
+ * is only taken -- `lea f(%rip), %rax`, `mov $f, %rax`, a pointer stored in a
+ * table -- is never the destination of a direct branch, so the direct-call walk
+ * below cannot see it, and an indirect call through that pointer would find no
+ * lifted body and trap. Both spellings are matched here (an immediate operand,
+ * and a RIP-relative memory operand whose decoder-resolved displacement is the
+ * absolute address) so the walk can mark the function as reachable. */
+static u32 wm_operand_fn(WFnState *fns, u32 n, Operand *o)
+{
+    u32 slot = (u32)WBN_NONE;
+    if (o->kind == (int)K_IMM)
+        slot = wm_fn_slot(fns, n, o->imm);
+    else if (o->kind == (int)K_MEM && o->rip && o->reg == (u8)REG_NONE)
+        slot = wm_fn_slot(fns, n, (u64)o->disp);
+    /* A slot the plan marked `skip` is not a function start: it has no body to
+     * lift, so it must never become reachable. */
+    if (slot != (u32)WBN_NONE && fns[slot].skip)
+        return (u32)WBN_NONE;
+    return slot;
+}
+
+/* Mark every function whose address occurs as a pointer-sized word in a
+ * loadable segment: a static binary's function-pointer tables (`{f, g}`,
+ * op-structs, ifunc resolvers) live in .data/.rodata as absolute addresses and
+ * are the only record that those functions exist. A word that merely happens to
+ * equal a function entry only lifts a function the guest really has, so a false
+ * positive costs code size, never correctness. */
+static void!error wm_mark_data_ptrs(Elf *e, WFnState *fns, u32 n, u32 *stack, u32 *sp)
+{
+    u32 s = 0;
+    while (s < e->nseg) {
+        Segment *seg = &e->segs[s];
+        s++;
+        if (seg->type != (u32)x64.elf.PT_LOAD || seg->filesz < 8)
+            continue;
+        u8[:] bytes = {e->raw + seg->off, seg->filesz};
+        u64 off = 0;
+        while (off + 8 <= (u64)bytes.len) {
+            u64 v = 0;
+            memcpy(&v, bytes.data + off, 8);
+            u32 slot = wm_fn_slot(fns, n, v);
+            if (slot != (u32)WBN_NONE && fns[slot].skip)
+                slot = (u32)WBN_NONE;
+            if (slot != (u32)WBN_NONE && !fns[slot].reach) {
+                fns[slot].reach = 1;
+                stack[(*sp)++] = slot;
+            }
+            off += 8;
+        }
+    }
+    return 0;
+}
+
 static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry_slot)
 {
     u32 *stack = calloc((usize)n + 1, sizeof(u32));
@@ -1096,6 +1351,8 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
     u32 sp = 0;
     fns[entry_slot].reach = 1;
     stack[sp++] = entry_slot;
+    if (img->e != 0 && !img->blob.data)
+        try wm_mark_data_ptrs(img->e, fns, n, stack, &sp);
     while (sp > 0) {
         u32 slot = stack[--sp];
         WFnState *f = &fns[slot];
@@ -1107,11 +1364,15 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
         while (i < f->ninsn) {
             Insn *in = &f->insn[i];
             i++;
-            if (in->mnem != (int)M_CALL && in->mnem != (int)M_JMP)
-                continue;
-            if (in->dst.kind != (int)K_REL)
-                continue;
-            u32 target = wm_fn_slot(fns, n, (u64)in->dst.disp);
+            u32 target = (u32)WBN_NONE;
+            if ((in->mnem == (int)M_CALL || in->mnem == (int)M_JMP)
+                    && in->dst.kind == (int)K_REL) {
+                target = wm_fn_slot(fns, n, (u64)in->dst.disp);
+            } else {
+                target = wm_operand_fn(fns, n, &in->dst);
+                if (target == (u32)WBN_NONE)
+                    target = wm_operand_fn(fns, n, &in->src);
+            }
             if (target == (u32)WBN_NONE)
                 continue;
             if (fns[target].reach)
@@ -1231,6 +1492,27 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         i++;
     }
     try w_func(m, void_ty);
+    /* The indirect-branch table: slot j is the lifted function whose entry is
+     * l.fns[j].addr, which is what a `call *r/m` maps a runtime guest address
+     * onto (x64.wasm.lower's wl_call_ind). Every lifted function has the same
+     * () -> () type, so one table and one call_indirect cover all of them, and
+     * the indices are contiguous from guest_base. A module with no indirect
+     * call still carries the table: it is one funcref vector, and building it
+     * unconditionally keeps the emission independent of which instruction a
+     * function happens to contain. */
+    {
+        u32 *tbl = calloc((usize)nemit, sizeof(u32));
+        if (tbl == 0)
+            return err(OOM, "out of memory for the funcref table");
+        defer free(tbl);
+        i = 0;
+        while (i < nemit) {
+            tbl[i] = guest_base + i;
+            i++;
+        }
+        try w_table(m, nemit, 0, 0);
+        try w_elem(m, 0, tbl, nemit);
+    }
     try w_memory(m, mem.pages, 0, 0);
     /* Global indices are x64.wasm.lower's WG_*: fs_base, gs_base, expect, then
      * (soft mode only) the one-entry window cache and the table address. */
@@ -1285,6 +1567,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     l.fns = tab;
     l.nfn = nt;
+    l.void_ty = void_ty;
     try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
                                (u32)W_FN_XLATE);
     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);

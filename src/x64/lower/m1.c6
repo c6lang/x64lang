@@ -432,6 +432,38 @@ static void!error commit_shift_flags(Lifter *l, u32 nonzero, u32 zf, u32 sf, u32
     try x64.machine.line(l, f"  store i64 {r_tmp(fin)}, ptr {r_tmp(l->fr.flg_p)}");
 }
 
+/* One i1 flag out of an already-loaded flags word (`bit` is its RFLAGS bit). */
+static u32!error old_flag(Lifter *l, u32 word, u64 bit)
+{
+    u32 m = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(m)} = and i64 {r_tmp(word)}, {r_u64(bit)}");
+    u32 b = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(b)} = icmp ne i64 {r_tmp(m)}, 0");
+    return b;
+}
+
+/* Commit the flags a rotate leaves behind: only CF and OF move, so ZF/SF/PF
+ * are copied out of the old flags word instead of being re-derived from the
+ * result. `rol $1, %al` on a zero operand rotates to zero and *keeps* the ZF
+ * and SF of whatever produced the operand before it; a result-derived ZF would
+ * wrongly report 1. Intel documents ZF/SF/PF as unaffected by rol/ror, which is
+ * why this cannot reuse commit_shift_flags' five-flag commit. */
+static void!error commit_rotate_flags(Lifter *l, u32 nonzero, u32 cf, u32 of)
+{
+    u32 old = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(old)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+    u32 zf = try old_flag(l, old, 64);
+    u32 sf = try old_flag(l, old, 128);
+    u32 pf = try old_flag(l, old, 4);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+    u32 nw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(nw)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+    u32 fin = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(fin)} = select i1 {r_tmp(nonzero)},");
+    try x64.machine.line(l, f" i64 {r_tmp(nw)}, i64 {r_tmp(old)}");
+    try x64.machine.line(l, f"  store i64 {r_tmp(fin)}, ptr {r_tmp(l->fr.flg_p)}");
+}
+
 /* rsp -= size and store the size-byte value through @x64_store_addr (the SMC
  * check runs on every guest store, m2-design.md 9.3). `size` is the operand
  * size: 8 for the default push, 2 for an 0x66 push (rsp moves by 2). */
@@ -1219,13 +1251,23 @@ static void!error emit_shift(Lifter *l, Insn *ins, int kind)
     try x64.machine.line(l, f"  {r_tmp(nz)} = icmp ne i64 {r_tmp(count)}, 0");
     u32 v = try x64.machine.operand_val(l, ins, &ins->dst);
     u32 xw = try x64.machine.to_w(l, v, size);
+    /* sar replicates the sign bit past the operand width, so the bit its CF
+     * reads has to come from the sign-extended operand: `sar al, 9` shifts the
+     * sign out nine times (CF = 1 for a negative byte), which the zero-extended
+     * operand would report as 0. shr's missing bits are zeros, so its CF reads
+     * the zero-extended value. */
+    u32 xs = 0;
+    u32 cfbase = v;
+    if (kind == 2) {
+        xs = try sext_w_to_i64(l, v, size);
+        cfbase = xs;
+    }
     u32 sh = x64.machine.tnew(l);
     if (kind == 0) {
         try x64.machine.line(l, f"  {r_tmp(sh)} = shl i64 {r_tmp(v)}, {r_tmp(count)}");
     } else if (kind == 1) {
         try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i64 {r_tmp(v)}, {r_tmp(count)}");
     } else {
-        u32 xs = try sext_w_to_i64(l, v, size);
         try x64.machine.line(l, f"  {r_tmp(sh)} = ashr i64 {r_tmp(xs)}, {r_tmp(count)}");
     }
     u32 res = try trunc_to(l, sh, size);
@@ -1252,7 +1294,7 @@ static void!error emit_shift(Lifter *l, Insn *ins, int kind)
         u32 nb = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(nb)} = and i64 {r_tmp(n)}, 63");
         u32 bitv = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(bitv)} = lshr i64 {r_tmp(v)}, {r_tmp(nb)}");
+        try x64.machine.line(l, f"  {r_tmp(bitv)} = lshr i64 {r_tmp(cfbase)}, {r_tmp(nb)}");
         u32 bit = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(bit)} = and i64 {r_tmp(bitv)}, 1");
         cf = x64.machine.tnew(l);
@@ -1404,9 +1446,9 @@ static void!error emit_double_shift(Lifter *l, Insn *ins, bool left)
  * W-1, so n = 0 gives m = 0 and the result x|x without ever shifting by W
  * (which would be poison for an i64 operand). CF is the last bit rotated out,
  * which Intel defines as the result's LSB for rol and its MSB for ror; OF is
- * architecturally defined only for a count of 1. PF/SF/ZF come from the
- * result, and the width arithmetic keeps the upper bits out of them: the
- * result is truncated to the operand width before any of them is computed.
+ * architecturally defined only for a count of 1. ZF/SF/PF are *not* touched:
+ * a rotate leaves those three exactly as they were, so they are carried over
+ * from the old flags word (see commit_rotate_flags).
  * kind: 0 = rol, 1 = ror. */
 static void!error emit_rotate(Lifter *l, Insn *ins, int kind)
 {
@@ -1477,12 +1519,7 @@ static void!error emit_rotate(Lifter *l, Insn *ins, int kind)
     try x64.machine.line(l, f"  {r_tmp(one)} = icmp eq i64 {r_tmp(cmask)}, 1");
     u32 of = x64.machine.tnew(l);
     try x64.machine.line(l, f"  {r_tmp(of)} = and i1 {r_tmp(one)}, {r_tmp(of0)}");
-    u32 zf = x64.machine.tnew(l);
-    try x64.machine.emit_icmp0(l, "eq", size, zf, res);
-    u32 sf = x64.machine.tnew(l);
-    try x64.machine.emit_icmp0(l, "slt", size, sf, res);
-    u32 pf = try x64.machine.parity_of(l, res, size);
-    try commit_shift_flags(l, nz, zf, sf, cf, of, pf);
+    try commit_rotate_flags(l, nz, cf, of);
     u32 res64 = try x64.machine.from_w(l, res, size);
     try x64.machine.store_operand(l, ins, &ins->dst, res64);
 }

@@ -136,6 +136,9 @@ enum WMnem {
     WM_MOVSXD_ALIAS = 27,   /* XCHG's decoder value; named for the mirror test */
     WM_NEG = 29,
     WM_CDQ = 37,
+    WM_SHL = 38,
+    WM_SHR = 39,
+    WM_SAR = 40,
     WM_SETCC = 41,
     WM_CMOVCC = 42,
     WM_UD2 = 43,
@@ -144,6 +147,10 @@ enum WMnem {
     WM_CALL_IND = 60,
     WM_JMP_IND = 61,
     WM_HLT = 63,
+    WM_ROL = 72,
+    WM_ROR = 73,
+    WM_ADC = 76,
+    WM_SBB = 77,
     WM_POP_RM = 79,
     WM_CWDE = 80,
     WM_CBW = 74,
@@ -194,13 +201,21 @@ enum WLayout {
     WL_FPK = 24,
     WL_PC = 25,
     WL_TMP3 = 26,
-    WL_NLOCALS = 27,
+    WL_IDX = 27,      /* the indirect call's table slot, which has to survive
+                       * the spill (WL_TMP2 does not) */
+    WL_NLOCALS = 28,
 };
 
 /* The lazy flag state word: bits 0..7 are the kind, bits 8..15 the operand
  * width in bits. FK_INVALID means "no flag-writing instruction has run since
  * the last materialisation"; FK_MAT means the packed word in WL_FPK is already
- * current and the helper need not run again. */
+ * current and the helper need not run again.
+ *
+ * The shift kinds are appended and never renumbered: the module's own flag
+ * helper tests these values. A rotate has no kind on purpose -- rol/ror rewrite
+ * CF and OF only, so the lowering patches the packed word in place instead of
+ * replacing all five flags, which would relabel ZF/SF/PF that a rotate leaves
+ * alone (src/x64/wasm/alu.c6's wa_shift commits exactly the same subset). */
 enum WFlagKind {
     FK_INVALID = 0,
     FK_ADD = 1,
@@ -209,6 +224,11 @@ enum WFlagKind {
     FK_INC = 4,
     FK_DEC = 5,
     FK_MAT = 6,
+    FK_SHL = 7,
+    FK_SHR = 8,
+    FK_SAR = 9,
+    FK_ADC = 10,
+    FK_SBB = 11,
 };
 
 /* Packed-flag bits in WL_FPK (SPEC §3.3's CF/OF/ZF/SF/PF, x86 order). */
@@ -261,6 +281,8 @@ struct WLower {
     u32 win_count;
     WFnEntry *fns;        /* sorted function table, for call targets */
     u32 nfn;
+    u32 void_ty;          /* the wasm type index every lifted function has:
+                           * () -> (), which is also call_indirect's type */
     /* Counters the stats line reports. */
     u32 insns;
     u32 syscalls;
@@ -461,6 +483,55 @@ static void!error wl_put_gpr(WModule *m, u8 reg, u8 size)
     default:
         return err(SHAPE, "x86 GPR write width must be 1, 2, 4 or 8");
     }
+}
+
+/* AH/CH/DH/BH: the decoder names the byte in bits 8..15 of RAX/RCX/RDX/RBX with
+ * the legacy slot 0..3 and sets `high`, because an 8-bit code 4..7 without REX
+ * is AH..BH and *with* REX is SPL..DIL. A byte operand with `high` is therefore
+ * not the register's low byte, and the write merges instead of replacing. */
+static void!error wl_get_high(WModule *m, u8 reg)
+{
+    try w_op_local_get(m, wl_local(reg));
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_i64_const(m, 0xff);
+    return w_op(m, WOP_I64_AND);
+}
+
+/* Write a byte into bits 8..15 of the register and leave 0..7 and 16..63
+ * alone. WL_TMP3 is free here: every caller has finished its addressing (a
+ * store keeps its address in WL_TMP, never in TMP3) and its value computation
+ * before it writes a register. */
+static void!error wl_put_high(WModule *m, u8 reg)
+{
+    try w_op_local_set(m, (u32)WL_TMP3);
+    try w_op_local_get(m, wl_local(reg));
+    try w_op_i64_const(m, -65281);      /* ~0xff00 */
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, (u32)WL_TMP3);
+    try w_op_i64_const(m, 0xff);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    return w_op_local_set(m, wl_local(reg));
+}
+
+/* Read a GPR operand: its local, or the AH..BH byte when `high` names one. */
+static void!error wl_push_gpr(WModule *m, u8 reg, bool high)
+{
+    if (high)
+        return wl_get_high(m, reg);
+    return wl_get_gpr(m, reg);
+}
+
+/* Write a GPR operand. `size` is the architectural write width, so wl_put_gpr's
+ * merge policy applies to a low byte and a high byte merges at bits 8..15. */
+static void!error wl_pop_gpr(WModule *m, u8 reg, bool high, u8 size)
+{
+    if (high)
+        return wl_put_high(m, reg);
+    return wl_put_gpr(m, reg, size);
 }
 
 /* Push `size` bytes from guest memory as the i64 accumulator shape, sign- or
@@ -1113,14 +1184,14 @@ static void!error wl_mov(WModule *m, WLower *l, WInsn *ins)
     if (dst->kind == (int)WKO_REG) {
         if (dst->file != 0)
             return err(UNSUPPORTED, "xmm/vector register destination");
-        if (dst->high)
-            return err(UNSUPPORTED, "AH/CH/DH/BH destination is not in the direct subset");
+        if (dst->high && dst->size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
         if (src->kind == (int)WKO_IMM) {
             try w_op_i64_const(m, (i64)src->imm);
         } else if (src->kind == (int)WKO_REG) {
             if (src->file != 0)
                 return err(UNSUPPORTED, "xmm/vector register source");
-            try wl_get_gpr(m, src->reg);
+            try wl_push_gpr(m, src->reg, src->high != 0);
         } else if (src->kind == (int)WKO_MEM) {
             try wl_set_rip(m, ins->addr);
             try wl_addr(m, ins, src, ins->seg);
@@ -1128,7 +1199,7 @@ static void!error wl_mov(WModule *m, WLower *l, WInsn *ins)
         } else {
             return err(SHAPE, wl_unsupported(ins));
         }
-        return wl_put_gpr(m, dst->reg, dst->size);
+        return wl_pop_gpr(m, dst->reg, dst->high != 0, dst->size);
     }
     if (dst->kind == (int)WKO_MEM) {
         try wl_set_rip(m, ins->addr);
@@ -1136,7 +1207,7 @@ static void!error wl_mov(WModule *m, WLower *l, WInsn *ins)
         if (src->kind == (int)WKO_IMM)
             try w_op_i64_const(m, (i64)src->imm);
         else if (src->kind == (int)WKO_REG && src->file == 0)
-            try wl_get_gpr(m, src->reg);
+            try wl_push_gpr(m, src->reg, src->high != 0);
         else
             return err(SHAPE, wl_unsupported(ins));
         return wl_store(m, l, dst->size);
@@ -1161,18 +1232,26 @@ static void!error wl_widen(WModule *m, WLower *l, WInsn *ins, bool sign)
         try wl_addr(m, ins, src, ins->seg);
         try wl_load(m, l, src->size, sign);
     } else if (src->kind == (int)WKO_REG && src->file == 0) {
-        if (src->high)
-            return err(UNSUPPORTED, "AH/CH/DH/BH source is not in the direct subset");
-        try wl_get_gpr(m, src->reg);
-        /* The local keeps its own width: sign-extending from it is the only
-         * case that changes value, and movzx needs nothing. */
+        if (src->high && src->size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte source");
+        try wl_push_gpr(m, src->reg, src->high != 0);
+        /* A byte or word register write *merges* into the 64-bit register, so
+         * the local's upper bits are architecturally live data, not padding:
+         * movzx has to cut the source down to its own width before it widens,
+         * and movsx extends from the source's own sign bit. (The old comment
+         * here claimed the local "keeps its own width" and skipped the mask;
+         * that is only true for a value the producer masked itself.) */
+        if (src->size < 8) {
+            try w_op_i64_const(m, (i64)wl_mask(src->size));
+            try w_op(m, WOP_I64_AND);
+        }
         if (sign) {
             if (src->size == 1)
                 try w_op(m, WOP_I64_EXTEND8_S);
             else if (src->size == 2)
                 try w_op(m, WOP_I64_EXTEND16_S);
             else if (src->size == 4)
-                try w_op(m, WOP_I32_WRAP_I64);
+                try w_op(m, WOP_I64_EXTEND32_S);
         }
     } else {
         return err(SHAPE, wl_unsupported(ins));
@@ -1210,8 +1289,10 @@ static void!error wl_alu(WModule *m, WLower *l, WInsn *ins, u32 op, u32 kind,
     bool need_mask = size < 8;
     bool mem = dst->kind == (int)WKO_MEM;
     if (dst->kind == (int)WKO_REG) {
-        if (dst->file != 0 || dst->high)
-            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+        if (dst->file != 0)
+            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
+        if (dst->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
     } else if (!mem) {
         return err(SHAPE, wl_unsupported(ins));
     }
@@ -1220,7 +1301,7 @@ static void!error wl_alu(WModule *m, WLower *l, WInsn *ins, u32 op, u32 kind,
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
         try wl_mem_load_tmp(m, l, size, 0);
     } else {
-        try wl_get_gpr(m, dst->reg);
+        try wl_push_gpr(m, dst->reg, dst->high != 0);
     }
     if (need_mask) {
         try w_op_i64_const(m, (i64)mask);
@@ -1231,9 +1312,9 @@ static void!error wl_alu(WModule *m, WLower *l, WInsn *ins, u32 op, u32 kind,
     if (src->kind == (int)WKO_IMM) {
         try w_op_i64_const(m, (i64)src->imm);
     } else if (src->kind == (int)WKO_REG && src->file == 0) {
-        if (src->high)
-            return err(UNSUPPORTED, "AH/CH/DH/BH source is not in the direct subset");
-        try wl_get_gpr(m, src->reg);
+        if (src->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte source");
+        try wl_push_gpr(m, src->reg, src->high != 0);
     } else {
         return err(SHAPE, wl_unsupported(ins));
     }
@@ -1253,7 +1334,7 @@ static void!error wl_alu(WModule *m, WLower *l, WInsn *ins, u32 op, u32 kind,
     } else if (mem) {
         try wl_store(m, l, size);
     } else {
-        try wl_put_gpr(m, dst->reg, size);
+        try wl_pop_gpr(m, dst->reg, dst->high != 0, size);
     }
     try wl_flags_set(m, kind, size);
     try w_op_i64_const(m, 0);
@@ -1271,8 +1352,10 @@ static void!error wl_incdec(WModule *m, WLower *l, WInsn *ins, bool dec)
     bool need_mask = size < 8;
     bool mem = dst->kind == (int)WKO_MEM;
     if (dst->kind == (int)WKO_REG) {
-        if (dst->file != 0 || dst->high)
-            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+        if (dst->file != 0)
+            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
+        if (dst->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
     } else if (!mem) {
         return err(SHAPE, wl_unsupported(ins));
     }
@@ -1287,7 +1370,7 @@ static void!error wl_incdec(WModule *m, WLower *l, WInsn *ins, bool dec)
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
         try wl_mem_load_tmp(m, l, size, 0);
     } else {
-        try wl_get_gpr(m, dst->reg);
+        try wl_push_gpr(m, dst->reg, dst->high != 0);
     }
     if (need_mask) {
         try w_op_i64_const(m, (i64)mask);
@@ -1304,7 +1387,7 @@ static void!error wl_incdec(WModule *m, WLower *l, WInsn *ins, bool dec)
     if (mem) {
         try wl_store(m, l, size);
     } else {
-        try wl_put_gpr(m, dst->reg, size);
+        try wl_pop_gpr(m, dst->reg, dst->high != 0, size);
     }
     try wl_flags_set(m, dec ? (u32)FK_DEC : (u32)FK_INC, size);
     return 0;
@@ -1319,8 +1402,10 @@ static void!error wl_neg(WModule *m, WLower *l, WInsn *ins)
     bool need_mask = size < 8;
     bool mem = dst->kind == (int)WKO_MEM;
     if (dst->kind == (int)WKO_REG) {
-        if (dst->file != 0 || dst->high)
-            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+        if (dst->file != 0)
+            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
+        if (dst->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
     } else if (!mem) {
         return err(SHAPE, wl_unsupported(ins));
     }
@@ -1329,7 +1414,7 @@ static void!error wl_neg(WModule *m, WLower *l, WInsn *ins)
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
         try wl_mem_load_tmp(m, l, size, 0);
     } else {
-        try wl_get_gpr(m, dst->reg);
+        try wl_push_gpr(m, dst->reg, dst->high != 0);
     }
     if (need_mask) {
         try w_op_i64_const(m, (i64)mask);
@@ -1348,11 +1433,344 @@ static void!error wl_neg(WModule *m, WLower *l, WInsn *ins)
     if (mem) {
         try wl_store(m, l, size);
     } else {
-        try wl_put_gpr(m, dst->reg, size);
+        try wl_pop_gpr(m, dst->reg, dst->high != 0, size);
     }
     try wl_flags_set(m, (u32)FK_SUB, size);
     try w_op_i64_const(m, 0);
     try w_op_local_set(m, (u32)WL_FCF);
+    return 0;
+}
+
+/* adc/sbb r/m, r/imm: the group-1 add/sub form with the incoming CF added in.
+ *
+ * The result is r = a + b + CF (adc) or a - b - CF (sbb); the flag helper owns
+ * the CF/OF formulas because they need the carry that came in, which is why the
+ * kind carries it through WL_FCF instead of the 0 the plain add/sub use. */
+static void!error wl_carry(WModule *m, WLower *l, WInsn *ins, bool sbb)
+{
+    WOperand *dst = &ins->dst;
+    WOperand *src = &ins->src;
+    u8 size = dst->size;
+    u64 mask = wl_mask(size);
+    bool need_mask = size < 8;
+    bool mem = dst->kind == (int)WKO_MEM;
+    if (size != src->size || size == 0)
+        return err(SHAPE, "an adc/sbb form needs matching operand widths");
+    if (dst->kind == (int)WKO_REG) {
+        if (dst->file != 0)
+            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
+        if (dst->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
+    } else if (!mem) {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    /* The carry in is the packed CF bit, and it has to be current before this
+     * instruction replaces the flag state. */
+    try wl_flags_materialise(m, l);
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, (i64)WFB_CF);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, (u32)WL_FCF);
+    if (mem) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+        try wl_mem_load_tmp(m, l, size, 0);
+    } else {
+        try wl_push_gpr(m, dst->reg, dst->high != 0);
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FA);
+    if (src->kind == (int)WKO_IMM) {
+        try w_op_i64_const(m, (i64)src->imm);
+    } else if (src->kind == (int)WKO_REG && src->file == 0) {
+        if (src->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte source");
+        try wl_push_gpr(m, src->reg, src->high != 0);
+    } else {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FB);
+    if (sbb) {
+        try w_op(m, WOP_I64_SUB);
+    } else {
+        try w_op(m, WOP_I64_ADD);
+    }
+    try w_op_local_get(m, (u32)WL_FCF);
+    if (sbb) {
+        try w_op(m, WOP_I64_SUB);
+    } else {
+        try w_op(m, WOP_I64_ADD);
+    }
+    if (need_mask) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FR);
+    if (mem) {
+        try wl_store(m, l, size);
+    } else {
+        try wl_pop_gpr(m, dst->reg, dst->high != 0, size);
+    }
+    try wl_flags_set(m, sbb ? (u32)FK_SBB : (u32)FK_ADC, size);
+    return 0;
+}
+
+/* The group-2 shift and rotate operations, in this module's own numbering: the
+ * dispatch rows map the decoder's Mnem values onto these. */
+enum WShiftOp {
+    WS_SHL = 0,
+    WS_SHR = 1,
+    WS_SAR = 2,
+    WS_ROL = 3,
+    WS_ROR = 4,
+};
+
+/* Push bit `bit` of local `local` as an i64 0/1. */
+static void!error wl_bit_of(WModule *m, u32 local, u32 bit)
+{
+    try w_op_local_get(m, local);
+    try w_op_i64_const(m, (i64)bit);
+    try w_op(m, WOP_I64_SHR_U);
+    try w_op_i64_const(m, 1);
+    return w_op(m, WOP_I64_AND);
+}
+
+/* Commit the flags one shift or rotate leaves behind, from fa (the masked
+ * operand), fb (the masked count) and fr (the result).
+ *
+ * shl/shr/sar replace all five flags, so they hand a lazy kind to the helper
+ * in module.c6 (__w_flags). rol/ror rewrite CF and OF only and leave ZF/SF/PF
+ * exactly as they were, so they patch the packed word the operator materialised
+ * instead of relabelling it from the result.
+ *
+ * The formulas are the ones src/x64/wasm/alu.c6 derives (wa_push_shift_cf /
+ * wa_push_shift_of) and the IR chain's emit_shift/emit_rotate commit:
+ *
+ *   cf = the last bit shifted out: bit (count-1) of the operand for shr/sar,
+ *        bit (W-count) of the operand for shl (bit W-1 of a << (count-1)),
+ *        and the bit that wrapped for a rotate (result bit 0 / bit W-1).
+ *   of = the count-1 formula, gated on count == 1 because a larger count
+ *        leaves it architecturally undefined:
+ *          shl, rol: sign(r) ^ cf   shr: sign(r) ^ sign(a)
+ *          ror:      sign(r) ^ bit(W-2) of r        sar: 0 */
+static void!error wl_shift_flags(WModule *m, u32 op, u8 size)
+{
+    u32 bits = (u32)size * 8;
+    u32 cf = (u32)WFB_CF;
+    u32 of = (u32)WFB_OF;
+    if (op != (u32)WS_ROL && op != (u32)WS_ROR) {
+        if (op == (u32)WS_SHL) {
+            try wl_flags_set(m, (u32)FK_SHL, size);
+        } else if (op == (u32)WS_SHR) {
+            try wl_flags_set(m, (u32)FK_SHR, size);
+        } else {
+            try wl_flags_set(m, (u32)FK_SAR, size);
+        }
+        /* A shift ignores the incoming CF; keeping the local at 0 matches the
+         * add/sub producers and makes the state word self-describing. */
+        try w_op_i64_const(m, 0);
+        return w_op_local_set(m, (u32)WL_FCF);
+    }
+    /* cf: rol = bit 0 of the result, ror = the result's top bit. */
+    if (op == (u32)WS_ROL) {
+        try wl_bit_of(m, (u32)WL_FR, 0);
+    } else {
+        try wl_bit_of(m, (u32)WL_FR, bits - 1u);
+    }
+    try w_op_local_set(m, (u32)WL_TMP3);
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_local_get(m, (u32)WL_FB);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_bit_of(m, (u32)WL_FR, bits - 1u);
+    if (op == (u32)WS_ROL) {
+        try w_op_local_get(m, (u32)WL_TMP3);
+    } else {
+        try wl_bit_of(m, (u32)WL_FR, bits - 2u);
+    }
+    try w_op(m, WOP_I64_XOR);
+    try w_op_local_set(m, (u32)WL_TMP);
+    try w_op_end(m);
+    /* Patch CF and OF in place: (fpk & ~(CF|OF)) | cf | of << 3. */
+    try w_op_local_get(m, (u32)WL_FPK);
+    try w_op_i64_const(m, -1 - (i64)(cf | of));
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_get(m, (u32)WL_TMP3);
+    try w_op(m, WOP_I64_OR);
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op_i64_const(m, 3);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    return w_op_local_set(m, (u32)WL_FPK);
+}
+
+/* shl/shr/sar/rol/ror r/m, 1 | imm8 | cl. `op` is one of enum WShiftOp.
+ *
+ * The count is masked the way the hardware masks it -- 0x3f for a 64-bit
+ * operand, 0x1f for every other width -- so `shl $64, %eax` still *writes* the
+ * destination (at width 4 that clears the upper half of the register) while
+ * leaving all five flags alone. That "masked count 0 changes nothing" rule is
+ * why a runtime count guards its flag update, and why a shift whose immediate
+ * mask is 0 never touches fa/fb/fr at all: the previous producer's lazy flag
+ * state must survive untouched. */
+static void!error wl_shift(WModule *m, WLower *l, WInsn *ins, u32 op)
+{
+    WOperand *dst = &ins->dst;
+    WOperand *cnt = &ins->src;
+    u8 size = dst->size;
+    u64 mask = wl_mask(size);
+    u32 bits = (u32)size * 8;
+    u64 cmask = size >= 8 ? 63ull : 31ull;
+    bool is_cl = cnt->kind == (int)WKO_REG;
+    bool mem = dst->kind == (int)WKO_MEM;
+    bool rot = op == (u32)WS_ROL || op == (u32)WS_ROR;
+    bool writes = is_cl || ((cnt->imm & cmask) != 0ull);
+    if (size != 1 && size != 2 && size != 4 && size != 8)
+        return err(SHAPE, "a shift needs an operand width of 1/2/4/8");
+    if (dst->kind == (int)WKO_REG) {
+        if (dst->file != 0)
+            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
+        if (dst->high && size != 1)
+            return err(SHAPE, "AH/CH/DH/BH is a one-byte destination");
+    } else if (!mem) {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    if (is_cl) {
+        if (cnt->reg != (u8)WK_RCX || cnt->size != 1 || cnt->file != 0)
+            return err(SHAPE, wl_unsupported(ins));
+    } else if (cnt->kind != (int)WKO_IMM) {
+        return err(SHAPE, wl_unsupported(ins));
+    }
+    if (!writes) {
+        /* Masked count 0: write the destination back unchanged (a 32-bit form
+         * still clears the upper half) and leave every flag, and the lazy
+         * operands of the producer before it, alone. */
+        if (mem) {
+            try wl_set_rip(m, ins->addr);
+            try wl_addr_into_tmp(m, ins, dst, ins->seg);
+            try wl_mem_load_tmp(m, l, size, 0);
+            return wl_store(m, l, size);
+        }
+        try wl_push_gpr(m, dst->reg, dst->high != 0);
+        return wl_pop_gpr(m, dst->reg, dst->high != 0, size);
+    }
+    /* A rotate patches the packed word, and a runtime count needs the "count 0
+     * keeps every flag" guard: both have to start from current flags. */
+    if (rot || is_cl)
+        try wl_flags_materialise(m, l);
+    if (mem) {
+        try wl_set_rip(m, ins->addr);
+        try wl_addr_into_tmp(m, ins, dst, ins->seg);
+        try wl_mem_load_tmp(m, l, size, 0);
+    } else {
+        try wl_push_gpr(m, dst->reg, dst->high != 0);
+    }
+    if (size < 8) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_set(m, (u32)WL_FA);
+    if (is_cl) {
+        try wl_get_gpr(m, (u8)WK_RCX);
+        try w_op_i64_const(m, (i64)cmask);
+        try w_op(m, WOP_I64_AND);
+    } else {
+        try w_op_i64_const(m, (i64)(cnt->imm & cmask));
+    }
+    try w_op_local_set(m, (u32)WL_FB);
+    switch (op) {
+    case (u32)WS_SHL:
+        try w_op_local_get(m, (u32)WL_FA);
+        try w_op_local_get(m, (u32)WL_FB);
+        try w_op(m, WOP_I64_SHL);
+        break;
+    case (u32)WS_SHR:
+        try w_op_local_get(m, (u32)WL_FA);
+        try w_op_local_get(m, (u32)WL_FB);
+        try w_op(m, WOP_I64_SHR_U);
+        break;
+    case (u32)WS_SAR: {
+        /* Sign-extend to 64 bits, shift arithmetically, then truncate back:
+         * the operand is zero-extended in fa, so a plain shr_s would lose the
+         * sign the arithmetic shift has to replicate. */
+        u32 s = 64u - bits;
+        try w_op_local_get(m, (u32)WL_FA);
+        if (s != 0) {
+            try w_op_i64_const(m, (i64)s);
+            try w_op(m, WOP_I64_SHL);
+            try w_op_i64_const(m, (i64)s);
+            try w_op(m, WOP_I64_SHR_S);
+        }
+        try w_op_local_get(m, (u32)WL_FB);
+        try w_op(m, WOP_I64_SHR_S);
+        if (s != 0) {
+            try w_op_i64_const(m, (i64)s);
+            try w_op(m, WOP_I64_SHL);
+            try w_op_i64_const(m, (i64)s);
+            try w_op(m, WOP_I64_SHR_S);
+        }
+        break;
+    }
+    default: {
+        /* rol/ror inside the operand width: n = count & (W-1), then
+         * (a << n) | (a >> ((W - n) & 63)) for rol and the swap for ror. n == 0
+         * makes the second shift a shift by W: 0 for a zero-extended operand,
+         * and at width 8 wasm masks the count, giving a | a == a. */
+        try w_op_local_get(m, (u32)WL_FB);
+        try w_op_i64_const(m, (i64)(bits - 1u));
+        try w_op(m, WOP_I64_AND);
+        try w_op_local_set(m, (u32)WL_TMP3);
+        try w_op_local_get(m, (u32)WL_FA);
+        try w_op_local_get(m, (u32)WL_TMP3);
+        if (op == (u32)WS_ROL) {
+            try w_op(m, WOP_I64_SHL);
+        } else {
+            try w_op(m, WOP_I64_SHR_U);
+        }
+        try w_op_local_get(m, (u32)WL_FA);
+        try w_op_i64_const(m, (i64)bits);
+        try w_op_local_get(m, (u32)WL_TMP3);
+        try w_op(m, WOP_I64_SUB);
+        try w_op_i64_const(m, 63);
+        try w_op(m, WOP_I64_AND);
+        if (op == (u32)WS_ROL) {
+            try w_op(m, WOP_I64_SHR_U);
+        } else {
+            try w_op(m, WOP_I64_SHL);
+        }
+        try w_op(m, WOP_I64_OR);
+        break;
+    }
+    }
+    if (size < 8) {
+        try w_op_i64_const(m, (i64)mask);
+        try w_op(m, WOP_I64_AND);
+    }
+    try w_op_local_tee(m, (u32)WL_FR);
+    if (mem) {
+        try wl_store(m, l, size);
+    } else {
+        try wl_pop_gpr(m, dst->reg, dst->high != 0, size);
+    }
+    if (is_cl) {
+        try w_op_local_get(m, (u32)WL_FB);
+        try w_op_i64_const(m, 0);
+        try w_op(m, WOP_I64_NE);
+        try w_op_if(m, (u8)WT_VOID);
+        try wl_shift_flags(m, op, size);
+        try w_op_end(m);
+    } else {
+        try wl_shift_flags(m, op, size);
+    }
     return 0;
 }
 
@@ -1365,8 +1783,8 @@ void!error wl_read_rm(WModule *m, WLower *l, WInsn *ins, WOperand *op, bool sign
         try wl_addr(m, ins, op, ins->seg);
         return wl_load(m, l, op->size, sign);
     }
-    if (op->kind == (int)WKO_REG && op->file == 0 && !op->high)
-        return wl_get_gpr(m, op->reg);
+    if (op->kind == (int)WKO_REG && op->file == 0)
+        return wl_push_gpr(m, op->reg, op->high != 0);
     return err(UNSUPPORTED, wl_unsupported(ins));
 }
 
@@ -1377,8 +1795,8 @@ static void!error wl_setcc(WModule *m, WLower *l, WInsn *ins)
     if (dst->size != 1)
         return err(SHAPE, "setcc has a one-byte destination");
     if (dst->kind == (int)WKO_REG) {
-        if (dst->file != 0 || dst->high)
-            return err(UNSUPPORTED, "xmm/AH destination is not in the direct subset");
+        if (dst->file != 0)
+            return err(UNSUPPORTED, "xmm destination is not in the direct subset");
     } else if (dst->kind == (int)WKO_MEM) {
         try wl_set_rip(m, ins->addr);
         try wl_addr_into_tmp(m, ins, dst, ins->seg);
@@ -1389,7 +1807,7 @@ static void!error wl_setcc(WModule *m, WLower *l, WInsn *ins)
     try w_op(m, WOP_I64_EXTEND_I32_U);
     if (dst->kind == (int)WKO_MEM)
         return wl_store(m, l, 1);
-    return wl_put_gpr(m, dst->reg, 1);
+    return wl_pop_gpr(m, dst->reg, dst->high != 0, 1);
 }
 
 /* cmovcc r, r/m: the destination keeps its value unless the condition holds. */
@@ -1571,6 +1989,73 @@ static void!error wl_call(WModule *m, WLower *l, WInsn *ins, u32 callee)
     return wl_reload(m, l);
 }
 
+/* call *r/m (and a direct call to an address the plan does not lift): the
+ * target is a runtime guest address, so the wasm `call` it becomes needs a
+ * runtime function index. Every lifted function
+ * is a slot of the module's single funcref table (module.c6 emits slot j for
+ * l->fns[j], and every lifted function has the same () -> () type), so the
+ * address becomes a slot with a branch-free select chain and one
+ * `call_indirect` runs it -- the same shape wb_jmp_ind uses to turn an
+ * indirect jump into a block id.
+ *
+ * The chain starts at the sentinel slot `nfn`, one past the last lifted
+ * function, and an address that matches no lifted entry keeps it: the guard
+ * below reports that as the reason-4 trap (WT_BAD_TARGET) the IR chain's
+ * dispatcher also reports for an unknown target. Nothing is guessed and
+ * nothing falls through silently.
+ *
+ * Intel reads the target operand *before* the return address is pushed, which
+ * is why the operand is read first: `call *(%rsp)` must load from the old rsp.
+ * The guest call frame, the flag materialisation, the spill/reload and the
+ * return-address bookkeeping are wl_call's, so a callee cannot tell an
+ * indirect call from a direct one.
+ *
+ * `indirect` is false for a `call rel32` whose target is not a lifted entry
+ * (address 0 in a reloc-free binary is the canonical case): the same dispatch
+ * runs with a constant target, so such a call reports the reason-4 trap the IR
+ * chain's dispatcher reports instead of refusing the whole function. */
+static void!error wl_call_table(WModule *m, WLower *l, WInsn *ins, bool indirect)
+{
+    try wl_set_rip(m, ins->addr);
+    if (indirect) {
+        try wl_read_rm(m, l, ins, &ins->dst, 0);
+    } else {
+        try w_op_i64_const(m, (i64)ins->dst.disp);
+    }
+    try w_op_local_set(m, (u32)WL_TMP2);
+    /* Resolve the slot now, before the call frame is pushed: the chain only
+     * reads WL_TMP2, and the result has to live in WL_IDX because the flag
+     * materialisation and the spill own WL_TMP/WL_TMP2/WL_TMP3. */
+    try w_op_i64_const(m, (i64)l->nfn);
+    try w_op_local_set(m, (u32)WL_IDX);
+    u32 j = 0;
+    while (j < l->nfn) {
+        try w_op_i32_const(m, (i32)j);
+        try w_op_local_get(m, (u32)WL_IDX);
+        try w_op(m, WOP_I32_WRAP_I64);
+        try w_op_local_get(m, (u32)WL_TMP2);
+        try w_op_i64_const(m, (i64)l->fns[j].addr);
+        try w_op(m, WOP_I64_EQ);
+        try w_op_select(m);
+        try w_op(m, WOP_I64_EXTEND_I32_U);
+        try w_op_local_set(m, (u32)WL_IDX);
+        j++;
+    }
+    try wl_push_ret(m, l, ins);
+    try wl_flags_materialise(m, l);
+    try wl_spill(m, l);
+    try w_op_local_get(m, (u32)WL_IDX);
+    try w_op_i64_const(m, (i64)l->nfn);
+    try w_op(m, WOP_I64_GE_U);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_trap(m, l, (u32)WT_BAD_TARGET);
+    try w_op_end(m);
+    try w_op_local_get(m, (u32)WL_IDX);
+    try w_op(m, WOP_I32_WRAP_I64);
+    try w_op_call_indirect(m, l->void_ty, 0);
+    return wl_reload(m, l);
+}
+
 /* jmp rel to another function: the outer frame's return address stays on the
  * guest stack (a tail call pushes nothing), so the callee's entry check still
  * matches and its `ret` returns to *our* caller. */
@@ -1709,6 +2194,7 @@ enum WDKind {
     WD_MOV, WD_LEA, WD_WIDEN, WD_SIGN, WD_ALU, WD_INCDEC, WD_NEG,
     WD_SETCC, WD_CMOVCC, WD_PUSH, WD_POP, WD_LEAVE, WD_CALL, WD_RET,
     WD_SYSCALL, WD_CMC, WD_NOP, WD_TRAP_UD, WD_TRAP_PRIV, WD_CFLOW,
+    WD_SHIFT, WD_CARRY, WD_CALL_IND,
 };
 
 struct WDRow {
@@ -1744,6 +2230,15 @@ static const struct WDRow WD_ROWS[] = {
     {WM_INC, WD_INCDEC, 0, 0, 0},
     {WM_DEC, WD_INCDEC, 0, 0, 1},
     {WM_NEG, WD_NEG, 0, 0, 0},
+    /* group-2 shifts and rotates: `op` is enum WShiftOp */
+    {WM_SHL, WD_SHIFT, (u16)WS_SHL, 0, 0},
+    {WM_SHR, WD_SHIFT, (u16)WS_SHR, 0, 0},
+    {WM_SAR, WD_SHIFT, (u16)WS_SAR, 0, 0},
+    {WM_ROL, WD_SHIFT, (u16)WS_ROL, 0, 0},
+    {WM_ROR, WD_SHIFT, (u16)WS_ROR, 0, 0},
+    /* add/sub with the incoming CF: `write` is 1 for sbb */
+    {WM_ADC, WD_CARRY, 0, 0, 0},
+    {WM_SBB, WD_CARRY, 0, 0, 1},
     {WM_SETCC, WD_SETCC, 0, 0, 0},
     {WM_CMOVCC, WD_CMOVCC, 0, 0, 0},
     {WM_PUSH, WD_PUSH, 0, 0, 0},
@@ -1753,6 +2248,7 @@ static const struct WDRow WD_ROWS[] = {
     {WM_POP_RM, WD_POP, 0, 0, 0},
     {WM_LEAVE, WD_LEAVE, 0, 0, 0},
     {WM_CALL, WD_CALL, 0, 0, 0},
+    {WM_CALL_IND, WD_CALL_IND, 0, 0, 0},
     {WM_RET, WD_RET, 0, 0, 0},
     {WM_RET_IMM, WD_RET, 0, 0, 0},
     {WM_SYSCALL, WD_SYSCALL, 0, 0, 0},
@@ -1825,6 +2321,12 @@ void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
     case WD_NEG:
         try wl_neg(m, l, ins);
         break;
+    case WD_SHIFT:
+        try wl_shift(m, l, ins, (u32)WD_ROWS[row].op);
+        break;
+    case WD_CARRY:
+        try wl_carry(m, l, ins, WD_ROWS[row].write != 0);
+        break;
     case WD_SETCC:
         try wl_setcc(m, l, ins);
         break;
@@ -1844,11 +2346,18 @@ void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
         if (ins->dst.kind != (int)WKO_REL)
             return err(UNSUPPORTED, wl_unsupported(ins));
         u32 callee = wl_find_fn(l, (u64)ins->dst.disp);
-        if (callee == 0)
-            return err(SHAPE, wl_unsupported(ins));
+        if (callee == 0) {
+            /* Not a lifted entry: dispatch the constant target through the
+             * table, whose unknown arm is the reason-4 trap. */
+            try wl_call_table(m, l, ins, 0);
+            break;
+        }
         try wl_call(m, l, ins, callee);
         break;
     }
+    case WD_CALL_IND:
+        try wl_call_table(m, l, ins, 1);
+        break;
     case WD_RET:
         try wl_ret(m, l, ins);
         break;

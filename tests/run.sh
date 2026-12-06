@@ -5146,7 +5146,7 @@ fi
 # --- D2: the direct wasm32 backend (--backend=direct) ----------------------
 # The D2 emitter writes wasm32 straight from the decoded x86-64, with no LLVM
 # IR and no clang in the path (src/x64/wasm/{encode,lower,blocks,module}.c6).
-# These legs pin what D2 claims: the four fixtures emit, pass
+# These legs pin what D2 claims: the seven fixtures emit, pass
 # WebAssembly.validate, and run under the shipped Node host with stdout,
 # stderr and the exit code byte-for-byte equal to the IR chain's own module for
 # the same ELF. The block model's buckets are asserted to add up rather than to
@@ -5155,7 +5155,7 @@ fi
 # (wasm/encode, wasm/lower, wasm/blocks); wasm/module imports x64.decode, so its
 # own tests are asserted by name here instead of through the shared counter,
 # which a decoder-side failure would trip.
-say "D2: the direct backend emits, validates and runs the four fixtures"
+say "D2: the direct backend emits, validates and runs the seven fixtures"
 D2OUT="$BUILD/d2"
 mkdir -p "$D2OUT"
 # Several legs below assert that a path was NOT written (the default path's .ll,
@@ -5242,6 +5242,15 @@ fi
 d2_case "$FIXTURES/hello" hello 0 "$D2OUT/stdin-empty.txt"
 d2_case "$FIXTURES/sumloop" sumloop 55 "$D2OUT/stdin-empty.txt"
 d2_case "$FIXTURES/aluops" aluops 45 "$D2OUT/stdin-empty.txt"
+# The shift/rotate and extension fixtures are the two hardest self-checks the
+# direct backend has: every record prints its result and its flags, and the
+# extension fixture seeds every high half with live bits. They are built by
+# tests/insns.sh, which runs earlier in this suite.
+d2_case "$FIXTURES/shiftcov" shiftcov 0 "$D2OUT/stdin-empty.txt"
+d2_case "$FIXTURES/widen" widen 0 "$D2OUT/stdin-empty.txt"
+# The indirect-call fixture is the one leg that exercises the module's funcref
+# table: every call in it goes through a runtime guest address.
+d2_case "$FIXTURES/callind" callind 0 "$D2OUT/stdin-empty.txt"
 # The direct module carries the process-mode initial stack inside its own data
 # section; the IR module gets it from the loader, so the reference run needs the
 # same argv and env spelled out or it would see argc=0.

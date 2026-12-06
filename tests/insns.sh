@@ -413,6 +413,38 @@ differential bitops "bit test" tests/fixtures/bitops.c
 # of the wrong width or through the wrong address cannot hide.
 differential dblshift "double-precision shift" tests/fixtures/dblshift.c
 
+# --- 1c5a. the group-2 shift/rotate differential -------------------------
+# D3/D1/C1 + imm8/1/CL at 8/16/32/64 bits for shl, shr, sar, rol and ror, over
+# twelve boundary operands (0, 1, 0x80, 0x7f, all ones, the sign bit, ...) and
+# sixteen masked counts (0, 1, W-1, W, W+1, 63, 64, 65, ...). The record prints
+# the result *and* the five flags as setcc reads them, composed by the fixture
+# itself, so a wrong CF (the last bit shifted out), a rotate that re-derives
+# ZF/SF/PF from its result instead of leaving them alone, or an sar that reads
+# CF from a zero-extended operand on a count past the operand width is a byte
+# difference. OF is printed only for masked counts <= 1, because the
+# architecture leaves it undefined for everything else.
+differential shiftcov "shift and rotate flags" tests/fixtures/shiftcov.c
+
+# --- 1c5b. the extension differential ------------------------------------
+# 0F B6/B7/BE/BF and 63 /r, register and memory sources, at all four
+# destination widths, from a register whose high half is *live* before the
+# narrow write: a byte or word write merges, so movzx has to cut the source
+# down before it widens and movsxd has to sign-extend the 32-bit source rather
+# than zero-extend it. The high-byte sources cover the AH/CH/DH/BH byte, and the
+# memory cases pin the load width.
+differential widen "sign and zero extension" tests/fixtures/widen.c
+
+# --- 1c5c. the indirect call differential --------------------------------
+# FF /2 in all four operand shapes a static binary uses -- `call *tab(,%rax,8)`
+# (a switch table), `call *8(%rbx)` (a function pointer in an object), a plain
+# register, and a target recomputed from memory each iteration -- with every
+# callee in the same lifted binary, so the lowering has to turn a runtime guest
+# address into a lifted function. The record prints each callee's result and the
+# caller's own value across the call, and one case recurses through a function
+# pointer, which pins the guest call frame. A target that is not a lifted entry
+# must trap with reason 4 rather than fall through, which the trap legs pin.
+differential callind "indirect call" tests/fixtures/callind.c
+
 # --- 1c6. the sign-mask differential -------------------------------------
 # 0F 50 / 66 0F 50 (MOVMSKPS/MOVMSKPD) with +0/-0, -1.0/+1.0, infinities,
 # positive and negative NaNs, every lane selected, r32 and REX.W r64
