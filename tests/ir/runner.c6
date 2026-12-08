@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: MIT */
+/* tests/ir/runner.c6 — parser driver for tests/ir/errors.sh. */
+/* usage: runner <file.ll>
+ *
+ * parse_text() reads the file and print_module() writes the normalized module
+ * to stdout. A parse error prints the parser's own `file:line: message
+ * [source line]` diagnostic to stderr and exits 1. The C99 emitter is not
+ * involved, so this driver works while the emitter is still being written;
+ * tests/ir/errors.sh compiles it with
+ *
+ *   c6c -I src -o <tmp>/runner tests/ir/runner.c6
+ *
+ * and calls it once per fixture under tests/ir/bad/. It reads only the file it
+ * is given and never writes an output file.
+ */
+#include <stdio.h>
+
+import x64.types;
+import x64.ir;
+import x64.c99.ast;
+import x64.c99.parse;
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: runner <file.ll>\n");
+        return 2;
+    }
+    IrModule m = parse_text(argv[1]) catch e {
+        fprintf(stderr, "%s\n", e.msg);
+        return 1;
+    };
+    Buf b = {0};
+    ir.init(&b, 1 << 12) catch e {
+        fprintf(stderr, "%s: output buffer: %s\n", argv[1], e.msg);
+        ast.release(&m);
+        return 3;
+    };
+    print_module(&m, &b);
+    if (b.p != 0 && b.len != 0)
+        fwrite(b.p, 1, (usize)b.len, stdout);
+    ir.release(&b);
+    ast.release(&m);
+    return 0;
+}

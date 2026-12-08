@@ -1,0 +1,1371 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/emit_int.c6 - C99 integer instruction group. */
+/* x64.c99.emit_int: LLVM IR -> C99 integer ALU, compare, select, conversions.
+ *
+ * Semantics (docs/c99-design.md 4.2): every integer operation is unsigned and
+ * wraps at its IR width. Signed behaviour is explicit and never depends on
+ * implementation-defined conversion or right shift:
+ *
+ *   - sdiv/srem divide magnitudes and re-apply the sign;
+ *   - ashr is a logical shift plus an explicit sign fill;
+ *   - signed icmp compares (a ^ sign) with (b ^ sign), which is exactly the
+ *     two's-complement order at every width.
+ *
+ * i128 values are a struct (x64c_u128), so no C operator touches them
+ * directly: arithmetic, division, shifts, comparisons and the narrow
+ * conversions all call the frozen support layer (src/x64/c99/support).
+ * Integer constants are printed by put_const_as(), which spells an i128
+ * constant as x64c_u128_make(lo, hi).
+ *
+ * `icmp`/`select` also take `ptr` operands: the lifted IR compares a pointer
+ * with null and selects between two pointers, and relational pointer compares
+ * go through uintptr_t (C only defines relational order on integers).
+ *
+ * Opcodes that belong to another group return 0. Every shape this group owns
+ * but cannot spell is a hard error with its IR line, never a silent skip.
+ */
+module x64.c99;
+
+
+
+/* ---- frozen helpers from emit.c6 ---- */
+
+
+/* Forward declaration so the test blocks (which precede the implementation,
+ * see below) can call the dispatcher. */
+static bool!error emit_int_insn(Emit *e, IrInsn *in);
+
+/* ---- unit tests ---------------------------------------------------------
+ *
+ * The test blocks are placed BEFORE the implementation on purpose: c6c 0.7.0
+ * mis-links a module whose exported function is defined before a `test` block
+ * in the same file (the export keeps `defined = 0` and the whole -test link
+ * reports it as a missing symbol). Tests first keeps every group symbol live.
+ */
+
+static void int_test_emit_reset(Emit *e, IrModule *m, x64.ir.Buf *b)
+{
+    memset(e, 0, sizeof(Emit));
+    e->out = b;
+    e->m = m;
+    e->tmp = 100;
+    e->indent = 0;
+    e->line = 1;
+}
+
+static char int_g_diag[4096];
+
+/* The Buf is released by a defer while the error propagates, so a failure
+ * message must be copied into static storage first. */
+static const char *int_diag_of(const char *s)
+{
+    u32 i = 0;
+    if (s == 0)
+        return "no output";
+    while (s[i] != 0 && i + 1 < sizeof(int_g_diag)) {
+        int_g_diag[i] = s[i];
+        i++;
+    }
+    int_g_diag[i] = 0;
+    return int_g_diag;
+}
+
+static bool!error int_expect_int_text(IrModule *m, IrInsn *in, const char *want)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 0);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    int_test_emit_reset(&e, m, &b);
+    bool got = try emit_int_insn(&e, in);
+    if (!got)
+        return err(1, "emit_int_insn did not claim its own opcode");
+    if (b.p == 0 || strcmp(b.p, want) != 0)
+        return err(2, int_diag_of(b.p));
+    return 0;
+}
+
+static bool int_emit_fails(Emit *e, IrInsn *in)
+{
+    bool failed = 0;
+    emit_int_insn(e, in) catch ex {
+        (void)ex;
+        failed = 1;
+        return 1;
+    };
+    return failed;
+}
+
+static IrInsn *int_test_binop(IrModule *m, u8 op, Ty *ty, Val *a, Val *b)!error
+{
+    IrInsn *in = try insn_new(m, op);
+    const char *res[1] = {"t1"};
+    try insn_set_results(m, in, res, 1);
+    in->ty = ty;
+    in->nops = 2;
+    in->ops[0] = a;
+    in->ops[1] = b;
+    in->line = 7;
+    return in;
+}
+
+test "整数算术 8/16/32/64 位的文本形状" {
+    IrModule m = {0};
+    defer release(&m);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    Ty *i8 = try ty_int(&m, 8);
+    Ty *i16 = try ty_int(&m, 16);
+    Ty *i32 = try ty_int(&m, 32);
+    Ty *i64 = try ty_int(&m, 64);
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_ADD, i8, a, b),
+                        "t1 = (uint8_t)((((uint64_t)a & 255ull) + ((uint64_t)b & 255ull)));\n");
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_SUB, i16, a, b),
+                        "t1 = (uint16_t)((((uint64_t)a & 65535ull) - "
+                        "((uint64_t)b & 65535ull)));\n");
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_MUL, i32, a, b),
+                        "t1 = (uint32_t)((((uint64_t)a & 4294967295ull) * "
+                        "((uint64_t)b & 4294967295ull)));\n");
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_ADD, i64, a, b),
+                        "t1 = (((uint64_t)a) + ((uint64_t)b));\n");
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_AND, i64, a, b),
+                        "t1 = (((uint64_t)a) & ((uint64_t)b));\n");
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_XOR, i32, a, b),
+                        "t1 = (uint32_t)((((uint64_t)a & 4294967295ull) ^ "
+                        "((uint64_t)b & 4294967295ull)));\n");
+    return 0;
+}
+
+test "移位、除法和取余的显式语义" {
+    IrModule m = {0};
+    defer release(&m);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    Ty *i8 = try ty_int(&m, 8);
+    Ty *i64 = try ty_int(&m, 64);
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    int_test_emit_reset(&e, &m, &buf);
+    IrInsn *shl = try int_test_binop(&m, OP_SHL, i8, a, b);
+    try emit_int_insn(&e, shl);
+    if (strstr(buf.p, ">= 8ull ? 0ull :") == 0 || strstr(buf.p, "<<") == 0)
+        return err(1, int_diag_of(buf.p));
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    IrInsn *lshr = try int_test_binop(&m, OP_LSHR, i64, a, b);
+    try emit_int_insn(&e, lshr);
+    if (strstr(buf.p, ">= 64ull ? 0ull :") == 0 || strstr(buf.p, ">>") == 0)
+        return err(2, int_diag_of(buf.p));
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    IrInsn *udiv = try int_test_binop(&m, OP_UDIV, i64, a, b);
+    try emit_int_insn(&e, udiv);
+    if (strstr(buf.p, "== 0ull ? 0ull :") == 0 || strstr(buf.p, " / ") == 0)
+        return err(3, int_diag_of(buf.p));
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    IrInsn *urem = try int_test_binop(&m, OP_UREM, i8, a, b);
+    try emit_int_insn(&e, urem);
+    if (strstr(buf.p, "== 0ull ? 0ull :") == 0 || strstr(buf.p, " % ") == 0)
+        return err(4, int_diag_of(buf.p));
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    IrInsn *ash = try int_test_binop(&m, OP_ASHR, i64, a, b);
+    try emit_int_insn(&e, ash);
+    try int_expect_int_text(&m, ash,
+        "t1 = (((uint64_t)b) >= 64ull ? ((((uint64_t)a) >> 63) & 1ull ? "
+        "~0ull : 0ull) : ((((uint64_t)a) >> ((uint64_t)b)) | "
+        "((((uint64_t)a) >> 63) & 1ull ? (~0ull ^ (~0ull >> ((uint64_t)b))) "
+        ": 0ull)));\n");
+    return 0;
+}
+
+test "sdiv/srem 用符号-绝对值且不依赖实现定义行为" {
+    IrModule m = {0};
+    defer release(&m);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    Ty *i64 = try ty_int(&m, 64);
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    int_test_emit_reset(&e, &m, &buf);
+    IrInsn *in = try int_test_binop(&m, OP_SDIV, i64, a, b);
+    try emit_int_insn(&e, in);
+    try int_expect_int_text(&m, in,
+        "uint64_t t100 = ((uint64_t)a);\n"
+        "uint64_t t101 = ((uint64_t)b);\n"
+        "uint64_t t102 = (t100 >> 63) & 1ull;\n"
+        "uint64_t t103 = (t101 >> 63) & 1ull;\n"
+        "uint64_t t104 = t102 ? ((0ull - t100) & ~0ull) : t100;\n"
+        "uint64_t t105 = t103 ? ((0ull - t101) & ~0ull) : t101;\n"
+        "t1 = (uint64_t)(t101 == 0ull ? 0ull : (t102 != t103 ? "
+        "((uint64_t)(0ull - (t104 / t105)) & ~0ull) : "
+        "((uint64_t)((t104 / t105) & ~0ull))));\n");
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    IrInsn *rem = try int_test_binop(&m, OP_SREM, i64, a, b);
+    try emit_int_insn(&e, rem);
+    try int_expect_int_text(&m, rem,
+        "uint64_t t100 = ((uint64_t)a);\n"
+        "uint64_t t101 = ((uint64_t)b);\n"
+        "uint64_t t102 = (t100 >> 63) & 1ull;\n"
+        "uint64_t t103 = (t101 >> 63) & 1ull;\n"
+        "uint64_t t104 = t102 ? ((0ull - t100) & ~0ull) : t100;\n"
+        "uint64_t t105 = t103 ? ((0ull - t101) & ~0ull) : t101;\n"
+        "t1 = (uint64_t)(t101 == 0ull ? 0ull : (t102 ? "
+        "((uint64_t)(0ull - (t104 % t105)) & ~0ull) : "
+        "((uint64_t)((t104 % t105) & ~0ull))));\n");
+    return 0;
+}
+
+test "i128 算术全部走支持层" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i128 = try ty_int(&m, 128);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    const char *fns[10] = {"x64c_u128_add", "x64c_u128_sub", "x64c_u128_mul",
+                           "x64c_u128_udiv", "x64c_u128_sdiv", "x64c_u128_urem",
+                           "x64c_u128_srem", "x64c_u128_shl", "x64c_u128_lshr",
+                           "x64c_u128_ashr"};
+    u8 ops[10] = {OP_ADD, OP_SUB, OP_MUL, OP_UDIV, OP_SDIV, OP_UREM, OP_SREM,
+                  OP_SHL, OP_LSHR, OP_ASHR};
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    u32 i = 0;
+    while (i < 10) {
+        int_test_emit_reset(&e, &m, &buf);
+        buf.len = 0;
+        buf.p[0] = 0;
+        IrInsn *in = try int_test_binop(&m, ops[i], i128, a, b);
+        try emit_int_insn(&e, in);
+        if (strstr(buf.p, fns[i]) == 0)
+            return err(1, int_diag_of(buf.p));
+        i++;
+    }
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    IrInsn *in = try int_test_binop(&m, OP_AND, i128, a, b);
+    try emit_int_insn(&e, in);
+    if (strstr(buf.p, "x64c_u128_make(x64c_u128_lo(a) & x64c_u128_lo(b)") == 0)
+        return err(2, int_diag_of(buf.p));
+    return 0;
+}
+
+test "icmp 十个谓词与 i128 谓词" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i64 = try ty_int(&m, 64);
+    Ty *i8 = try ty_int(&m, 8);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    u8 preds[10] = {ICMP_EQ, ICMP_NE, ICMP_UGT, ICMP_UGE, ICMP_ULT,
+                    ICMP_ULE, ICMP_SGT, ICMP_SGE, ICMP_SLT, ICMP_SLE};
+    /* Exact text for every predicate at i64, so a wrong operator or a swapped
+     * operand cannot slip through. Signed order flips the sign bit first. */
+    const char *want[10] = {
+        "t1 = (uint8_t)(((uint64_t)a) == ((uint64_t)b));\n",
+        "t1 = (uint8_t)(((uint64_t)a) != ((uint64_t)b));\n",
+        "t1 = (uint8_t)(((uint64_t)a) > ((uint64_t)b));\n",
+        "t1 = (uint8_t)(((uint64_t)a) >= ((uint64_t)b));\n",
+        "t1 = (uint8_t)(((uint64_t)a) < ((uint64_t)b));\n",
+        "t1 = (uint8_t)(((uint64_t)a) <= ((uint64_t)b));\n",
+        "t1 = (uint8_t)((((uint64_t)a) ^ 9223372036854775808ull) > "
+        "(((uint64_t)b) ^ 9223372036854775808ull));\n",
+        "t1 = (uint8_t)((((uint64_t)a) ^ 9223372036854775808ull) >= "
+        "(((uint64_t)b) ^ 9223372036854775808ull));\n",
+        "t1 = (uint8_t)((((uint64_t)a) ^ 9223372036854775808ull) < "
+        "(((uint64_t)b) ^ 9223372036854775808ull));\n",
+        "t1 = (uint8_t)((((uint64_t)a) ^ 9223372036854775808ull) <= "
+        "(((uint64_t)b) ^ 9223372036854775808ull));\n"
+    };
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    u32 i = 0;
+    while (i < 10) {
+        int_test_emit_reset(&e, &m, &buf);
+        buf.len = 0;
+        buf.p[0] = 0;
+        IrInsn *in = try insn_new(&m, OP_ICMP);
+        const char *res[1] = {"t1"};
+        try insn_set_results(&m, in, res, 1);
+        in->ty = i64;
+        in->pred = preds[i];
+        in->nops = 2;
+        in->ops[0] = a;
+        in->ops[1] = b;
+        try int_expect_int_text(&m, in, want[i]);
+        i++;
+    }
+    IrInsn *slt = try insn_new(&m, OP_ICMP);
+    const char *res[1] = {"t1"};
+    try insn_set_results(&m, slt, res, 1);
+    slt->ty = i8;
+    slt->pred = ICMP_SLT;
+    slt->nops = 2;
+    slt->ops[0] = a;
+    slt->ops[1] = b;
+    try int_expect_int_text(&m, slt,
+                        "t1 = (uint8_t)((((uint64_t)a & 255ull) ^ 128ull) < "
+                        "(((uint64_t)b & 255ull) ^ 128ull));\n");
+    Ty *i128 = try ty_int(&m, 128);
+    IrInsn *w = try insn_new(&m, OP_ICMP);
+    try insn_set_results(&m, w, res, 1);
+    w->ty = i128;
+    w->pred = ICMP_SGT;
+    w->nops = 2;
+    w->ops[0] = a;
+    w->ops[1] = b;
+    try int_expect_int_text(&m, w, "t1 = (uint8_t)x64c_u128_slt(b, a);\n");
+    w->pred = ICMP_EQ;
+    try int_expect_int_text(&m, w, "t1 = (uint8_t)x64c_u128_eq(a, b);\n");
+    w->pred = ICMP_UGE;
+    try int_expect_int_text(&m, w, "t1 = (uint8_t)x64c_u128_ule(b, a);\n");
+    return 0;
+}
+
+test "指针 icmp 与 select 比较地址" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *i1 = try ty_int(&m, 1);
+    Val *p = try val_ssa(&m, "p");
+    Val *q = try val_ssa(&m, "q");
+    Val *nul = try val_null(&m);
+    IrInsn *eq = try int_test_binop(&m, OP_ICMP, ptr, p, nul);
+    eq->pred = ICMP_EQ;
+    try int_expect_int_text(&m, eq, "t1 = (uint8_t)(p == ((uint8_t *)0));\n");
+    IrInsn *ugt = try int_test_binop(&m, OP_ICMP, ptr, p, q);
+    ugt->pred = ICMP_UGT;
+    try int_expect_int_text(&m, ugt,
+                        "t1 = (uint8_t)((uint64_t)(uintptr_t)p > "
+                        "(uint64_t)(uintptr_t)q);\n");
+    IrInsn *slt = try int_test_binop(&m, OP_ICMP, ptr, p, q);
+    slt->pred = ICMP_SLT;
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    int_test_emit_reset(&e, &m, &buf);
+    if (!int_emit_fails(&e, slt))
+        return err(1, "signed pointer order must be a hard error");
+    IrInsn *sel = try insn_new(&m, OP_SELECT);
+    const char *res[1] = {"t1"};
+    try insn_set_results(&m, sel, res, 1);
+    sel->ty = ptr;
+    sel->ty2 = i1;
+    sel->nops = 3;
+    sel->ops[0] = try val_ssa(&m, "c");
+    sel->ops[1] = p;
+    sel->ops[2] = nul;
+    try int_expect_int_text(&m, sel, "t1 = (c ? p : ((uint8_t *)0));\n");
+    return 0;
+}
+
+test "select 标量/i128 与向量归属" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i64 = try ty_int(&m, 64);
+    Ty *i1 = try ty_int(&m, 1);
+    Ty *i128 = try ty_int(&m, 128);
+    Val *c = try val_ssa(&m, "c");
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    IrInsn *in = try insn_new(&m, OP_SELECT);
+    const char *res[1] = {"t1"};
+    try insn_set_results(&m, in, res, 1);
+    in->ty = i64;
+    in->ty2 = i1;
+    in->nops = 3;
+    in->ops[0] = c;
+    in->ops[1] = a;
+    in->ops[2] = b;
+    try int_expect_int_text(&m, in, "t1 = (c ? a : b);\n");
+    IrInsn *w = try insn_new(&m, OP_SELECT);
+    try insn_set_results(&m, w, res, 1);
+    w->ty = i128;
+    w->ty2 = i1;
+    w->nops = 3;
+    w->ops[0] = c;
+    w->ops[1] = a;
+    w->ops[2] = b;
+    try int_expect_int_text(&m, w, "t1 = (c ? a : b);\n");
+    Ty *v = try ty_vec(&m, 4, try ty_int(&m, 32));
+    IrInsn *vec = try insn_new(&m, OP_SELECT);
+    try insn_set_results(&m, vec, res, 1);
+    vec->ty = v;
+    vec->ty2 = i1;
+    vec->nops = 3;
+    vec->ops[0] = c;
+    vec->ops[1] = a;
+    vec->ops[2] = b;
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    int_test_emit_reset(&e, &m, &buf);
+    bool got = try emit_int_insn(&e, vec);
+    if (got || buf.len != 0)
+        return err(1, "vector select must be left to emit_fp");
+    return 0;
+}
+
+test "转换 zext/sext/trunc 的 i128 分支" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i8 = try ty_int(&m, 8);
+    Ty *i64 = try ty_int(&m, 64);
+    Ty *i128 = try ty_int(&m, 128);
+    Val *a = try val_ssa(&m, "a");
+    IrInsn *in = try insn_new(&m, OP_ZEXT);
+    const char *res[1] = {"t1"};
+    try insn_set_results(&m, in, res, 1);
+    in->ty = i64;
+    in->ty2 = i128;
+    in->nops = 1;
+    in->ops[0] = a;
+    try int_expect_int_text(&m, in, "t1 = x64c_u128_zext64(a);\n");
+    IrInsn *sx = try insn_new(&m, OP_SEXT);
+    try insn_set_results(&m, sx, res, 1);
+    sx->ty = i8;
+    sx->ty2 = i64;
+    sx->nops = 1;
+    sx->ops[0] = a;
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    int_test_emit_reset(&e, &m, &buf);
+    try int_expect_int_text(&m, sx,
+                        "t1 = (uint64_t)(int64_t)((((uint64_t)a & 255ull) ^ "
+                        "128ull) - 128ull);\n");
+    IrInsn *zx = try insn_new(&m, OP_ZEXT);
+    try insn_set_results(&m, zx, res, 1);
+    zx->ty = i8;
+    zx->ty2 = i64;
+    zx->nops = 1;
+    zx->ops[0] = a;
+    try int_expect_int_text(&m, zx, "t1 = (uint64_t)a;\n");
+    IrInsn *tn = try insn_new(&m, OP_TRUNC);
+    try insn_set_results(&m, tn, res, 1);
+    tn->ty = i64;
+    tn->ty2 = i8;
+    tn->nops = 1;
+    tn->ops[0] = a;
+    try int_expect_int_text(&m, tn, "t1 = (uint8_t)a;\n");
+    IrInsn *tr = try insn_new(&m, OP_TRUNC);
+    try insn_set_results(&m, tr, res, 1);
+    tr->ty = i128;
+    tr->ty2 = i64;
+    tr->nops = 1;
+    tr->ops[0] = a;
+    try int_expect_int_text(&m, tr, "t1 = x64c_u128_trunc64(a);\n");
+    return 0;
+}
+
+test "整数常量按 i128 形式打印" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i128 = try ty_int(&m, 128);
+    Val *a = try val_ssa(&m, "a");
+    Val *k = try val_int(&m, 0);
+    k->ival = 5;
+    k->ival_hi = 1;
+    IrInsn *in = try int_test_binop(&m, OP_ADD, i128, a, k);
+    try int_expect_int_text(&m, in, "t1 = x64c_u128_add(a, x64c_u128_make(5ull, 1ull));\n");
+    return 0;
+}
+
+test "整数组拒绝缺失结果与错误谓词" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i64 = try ty_int(&m, 64);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    IrInsn *in = try insn_new(&m, OP_ADD);
+    in->ty = i64;
+    in->nops = 2;
+    in->ops[0] = a;
+    in->ops[1] = b;
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    int_test_emit_reset(&e, &m, &buf);
+    if (!int_emit_fails(&e, in))
+        return err(1, "add without result must fail");
+    IrInsn *cmp = try insn_new(&m, OP_ICMP);
+    const char *res[1] = {"t1"};
+    try insn_set_results(&m, cmp, res, 1);
+    cmp->ty = i64;
+    cmp->pred = PRED_NONE;
+    cmp->nops = 2;
+    cmp->ops[0] = a;
+    cmp->ops[1] = b;
+    int_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    if (!int_emit_fails(&e, cmp))
+        return err(2, "icmp without a predicate must fail");
+    return 0;
+}
+/* ---- type and literal helpers ------------------------------------------ */
+
+static bool int_ty_is_vector(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r != 0 && r->kind == TY_VEC;
+}
+
+static bool int_ty_is_int(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r != 0 && r->kind == TY_INT;
+}
+
+/* Pointer operands reach icmp/select too: the lifter compares `ptr` values
+ * against null and selects between them (`select i1 %c, ptr %a, ptr %b`). */
+static bool int_ty_is_ptr(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r != 0 && r->kind == TY_PTR;
+}
+
+/* Integer width of `t`, or false for anything this group does not own. */
+static bool int_bits_of(Ty *t, u8 *bits)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0 || r->kind != TY_INT)
+        return 0;
+    if (r->bits != 1 && r->bits != 8 && r->bits != 16 && r->bits != 32
+            && r->bits != 64 && r->bits != 128)
+        return 0;
+    *bits = r->bits;
+    return 1;
+}
+
+/* Copy a c_name()/c_tmp() ring slot into a local buffer; the ring may be
+ * advanced by later calls while the copied name is still in use. */
+static void int_copy_local(char *d, u32 cap, const char *s)
+{
+    u32 i = 0;
+    while (s != 0 && s[i] != 0 && i + 1 < cap) {
+        d[i] = s[i];
+        i++;
+    }
+    d[i] = 0;
+}
+
+static void int_put_mask_ull(Emit *e, u8 bits)
+{
+    if (bits >= 64) {
+        put_str(e, "~0ull");
+        return;
+    }
+    u64 m = ((u64)1 << bits) - 1;
+    put_u64(e, m);
+    put_str(e, "ull");
+}
+
+static void int_put_sign_ull(Emit *e, u8 bits)
+{
+    u64 s = (u64)1 << (bits - 1);
+    put_u64(e, s);
+    put_str(e, "ull");
+}
+
+/* `(uint64_t)<v>` masked to the IR width. Narrow negative constants arrive as
+ * a 64-bit two's-complement spelling (e.g. `-(1ull)`), so every consumer that
+ * looks at order or at the high bits must mask first. */
+static void int_put_width_val(Emit *e, u8 bits, Ty *ty, Val *v)
+{
+    put_str(e, "((uint64_t)");
+    put_const_as(e, ty, v);
+    if (bits < 64) {
+        put_str(e, " & ");
+        int_put_mask_ull(e, bits);
+    }
+    put_str(e, ")");
+}
+
+static void int_put_result_head(Emit *e, IrInsn *in)
+{
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, " = ");
+}
+
+/* ---- i128 --------------------------------------------------------------- */
+
+static const char *int_u128_binop_name(u8 op)
+{
+    if (op == OP_ADD)
+        return "x64c_u128_add";
+    if (op == OP_SUB)
+        return "x64c_u128_sub";
+    if (op == OP_MUL)
+        return "x64c_u128_mul";
+    if (op == OP_UDIV)
+        return "x64c_u128_udiv";
+    if (op == OP_SDIV)
+        return "x64c_u128_sdiv";
+    if (op == OP_UREM)
+        return "x64c_u128_urem";
+    if (op == OP_SREM)
+        return "x64c_u128_srem";
+    return 0;
+}
+
+/* Shift count for x64c_u128_shl/lshr/ashr: those take x64c_u32 and define
+ * n >= 128 as 0 / full sign fill, so an i128 count whose high half is set (or
+ * whose low half is >= 128) is clamped to 128 instead of truncating. */
+static void int_put_u128_shift_count(Emit *e, Val *v)
+{
+    put_str(e, "((x64c_u128_hi(");
+    put_value(e, v);
+    put_str(e, ") != 0ull || x64c_u128_lo(");
+    put_value(e, v);
+    put_str(e, ") >= 128ull) ? 128u : (x64c_u32)x64c_u128_lo(");
+    put_value(e, v);
+    put_str(e, "))");
+}
+
+static bool!error int_emit_binop_128(Emit *e, IrInsn *in)
+{
+    if (in->op == OP_AND || in->op == OP_OR || in->op == OP_XOR) {
+        const char *sym = "&";
+        if (in->op == OP_OR)
+            sym = "|";
+        if (in->op == OP_XOR)
+            sym = "^";
+        int_put_result_head(e, in);
+        put_str(e, "x64c_u128_make(x64c_u128_lo(");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ") ");
+        put_str(e, sym);
+        put_str(e, " x64c_u128_lo(");
+        put_const_as(e, in->ty, in->ops[1]);
+        put_str(e, "), x64c_u128_hi(");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ") ");
+        put_str(e, sym);
+        put_str(e, " x64c_u128_hi(");
+        put_const_as(e, in->ty, in->ops[1]);
+        put_str(e, "));");
+        put_line(e, "");
+        return 1;
+    }
+    if (in->op == OP_SHL || in->op == OP_LSHR || in->op == OP_ASHR) {
+        const char *fn = "x64c_u128_shl";
+        if (in->op == OP_LSHR)
+            fn = "x64c_u128_lshr";
+        if (in->op == OP_ASHR)
+            fn = "x64c_u128_ashr";
+        int_put_result_head(e, in);
+        put_str(e, fn);
+        put_str(e, "(");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ", ");
+        int_put_u128_shift_count(e, in->ops[1]);
+        put_str(e, ");");
+        put_line(e, "");
+        return 1;
+    }
+    const char *fn = int_u128_binop_name(in->op);
+    if (fn == 0)
+        return err(3, emit_error("unsupported i128 arithmetic opcode", in->line));
+    int_put_result_head(e, in);
+    put_str(e, fn);
+    put_str(e, "(");
+    put_const_as(e, in->ty, in->ops[0]);
+    put_str(e, ", ");
+    put_const_as(e, in->ty, in->ops[1]);
+    put_str(e, ");");
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- scalar binary arithmetic ------------------------------------------ */
+
+/* sdiv/srem: divide magnitudes, then re-apply the sign. The temporaries are
+ * block-scope C declarations at the point of use (C99 allows mixed
+ * declarations and statements). Nothing here depends on signed overflow or on
+ * implementation-defined right shift; b == 0 is defined as 0 (the lifter traps
+ * before it, and a bug must not turn into SIGFPE -- see the support header). */
+static bool!error int_emit_signed_divrem(Emit *e, IrInsn *in, u8 bits)
+{
+    bool is_rem = in->op == OP_SREM;
+    char tmp_a[NAME_SLOT] = {0};
+    char tmp_b[NAME_SLOT] = {0};
+    char sign_a[NAME_SLOT] = {0};
+    char sign_b[NAME_SLOT] = {0};
+    char mag_a[NAME_SLOT] = {0};
+    char mag_b[NAME_SLOT] = {0};
+    int_copy_local(tmp_a, (u32)NAME_SLOT, c_tmp(e));
+    int_copy_local(tmp_b, (u32)NAME_SLOT, c_tmp(e));
+    int_copy_local(sign_a, (u32)NAME_SLOT, c_tmp(e));
+    int_copy_local(sign_b, (u32)NAME_SLOT, c_tmp(e));
+    int_copy_local(mag_a, (u32)NAME_SLOT, c_tmp(e));
+    int_copy_local(mag_b, (u32)NAME_SLOT, c_tmp(e));
+    put_indent(e);
+    put_str(e, "uint64_t ");
+    put_str(e, tmp_a);
+    put_str(e, " = ");
+    int_put_width_val(e, bits, in->ty, in->ops[0]);
+    put_str(e, ";");
+    put_line(e, "");
+    put_indent(e);
+    put_str(e, "uint64_t ");
+    put_str(e, tmp_b);
+    put_str(e, " = ");
+    int_put_width_val(e, bits, in->ty, in->ops[1]);
+    put_str(e, ";");
+    put_line(e, "");
+    put_indent(e);
+    put_str(e, "uint64_t ");
+    put_str(e, sign_a);
+    put_str(e, " = (");
+    put_str(e, tmp_a);
+    put_str(e, " >> ");
+    put_u64(e, (u64)(bits - 1));
+    put_str(e, ") & 1ull;");
+    put_line(e, "");
+    put_indent(e);
+    put_str(e, "uint64_t ");
+    put_str(e, sign_b);
+    put_str(e, " = (");
+    put_str(e, tmp_b);
+    put_str(e, " >> ");
+    put_u64(e, (u64)(bits - 1));
+    put_str(e, ") & 1ull;");
+    put_line(e, "");
+    put_indent(e);
+    put_str(e, "uint64_t ");
+    put_str(e, mag_a);
+    put_str(e, " = ");
+    put_str(e, sign_a);
+    put_str(e, " ? ((0ull - ");
+    put_str(e, tmp_a);
+    put_str(e, ") & ");
+    int_put_mask_ull(e, bits);
+    put_str(e, ") : ");
+    put_str(e, tmp_a);
+    put_str(e, ";");
+    put_line(e, "");
+    put_indent(e);
+    put_str(e, "uint64_t ");
+    put_str(e, mag_b);
+    put_str(e, " = ");
+    put_str(e, sign_b);
+    put_str(e, " ? ((0ull - ");
+    put_str(e, tmp_b);
+    put_str(e, ") & ");
+    int_put_mask_ull(e, bits);
+    put_str(e, ") : ");
+    put_str(e, tmp_b);
+    put_str(e, ";");
+    put_line(e, "");
+    int_put_result_head(e, in);
+    if (bits >= 64)
+        put_str(e, "(uint64_t)");
+    else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty));
+        put_str(e, ")");
+    }
+    put_str(e, "(");
+    put_str(e, tmp_b);
+    put_str(e, " == 0ull ? 0ull : (");
+    put_str(e, sign_a);
+    if (!is_rem) {
+        put_str(e, " != ");
+        put_str(e, sign_b);
+    }
+    put_str(e, " ? (");
+    if (bits >= 64)
+        put_str(e, "(uint64_t)");
+    else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty));
+        put_str(e, ")");
+    }
+    put_str(e, "(0ull - (");
+    put_str(e, mag_a);
+    put_str(e, is_rem ? " % " : " / ");
+    put_str(e, mag_b);
+    put_str(e, ")) & ");
+    int_put_mask_ull(e, bits);
+    put_str(e, ") : (");
+    if (bits >= 64)
+        put_str(e, "(uint64_t)");
+    else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty));
+        put_str(e, ")");
+    }
+    put_str(e, "((");
+    put_str(e, mag_a);
+    put_str(e, is_rem ? " % " : " / ");
+    put_str(e, mag_b);
+    put_str(e, ") & ");
+    int_put_mask_ull(e, bits);
+    put_str(e, "))));");
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_binop_scalar(Emit *e, IrInsn *in, u8 bits)
+{
+    if (in->op == OP_SDIV || in->op == OP_SREM)
+        return int_emit_signed_divrem(e, in, bits);
+    if (in->op == OP_UDIV || in->op == OP_UREM) {
+        const char *sym = in->op == OP_UDIV ? " / " : " % ";
+        int_put_result_head(e, in);
+        if (bits < 64) {
+            put_str(e, "(");
+            put_str(e, c_type(e, in->ty));
+            put_str(e, ")");
+        }
+        put_str(e, "(");
+        int_put_width_val(e, bits, in->ty, in->ops[1]);
+        put_str(e, " == 0ull ? 0ull : ");
+        int_put_width_val(e, bits, in->ty, in->ops[0]);
+        put_str(e, sym);
+        int_put_width_val(e, bits, in->ty, in->ops[1]);
+        put_str(e, ");");
+        put_line(e, "");
+        return 1;
+    }
+    if (in->op == OP_SHL || in->op == OP_LSHR || in->op == OP_ASHR) {
+        int_put_result_head(e, in);
+        if (bits < 64) {
+            put_str(e, "(");
+            put_str(e, c_type(e, in->ty));
+            put_str(e, ")");
+        }
+        put_str(e, "(");
+        int_put_width_val(e, bits, in->ty, in->ops[1]);
+        put_str(e, " >= ");
+        put_u64(e, (u64)bits);
+        put_str(e, "ull ? ");
+        if (in->op == OP_ASHR) {
+            put_str(e, "((");
+            int_put_width_val(e, bits, in->ty, in->ops[0]);
+            put_str(e, " >> ");
+            put_u64(e, (u64)(bits - 1));
+            put_str(e, ") & 1ull ? ");
+            int_put_mask_ull(e, bits);
+            put_str(e, " : 0ull)");
+        } else {
+            put_str(e, "0ull");
+        }
+        put_str(e, " : (");
+        if (in->op == OP_ASHR) {
+            put_str(e, "(");
+            int_put_width_val(e, bits, in->ty, in->ops[0]);
+            put_str(e, " >> ");
+            int_put_width_val(e, bits, in->ty, in->ops[1]);
+            put_str(e, ") | ((");
+            int_put_width_val(e, bits, in->ty, in->ops[0]);
+            put_str(e, " >> ");
+            put_u64(e, (u64)(bits - 1));
+            put_str(e, ") & 1ull ? (");
+            int_put_mask_ull(e, bits);
+            put_str(e, " ^ (");
+            int_put_mask_ull(e, bits);
+            put_str(e, " >> ");
+            int_put_width_val(e, bits, in->ty, in->ops[1]);
+            put_str(e, ")) : 0ull)");
+        } else {
+            put_str(e, "(");
+            int_put_width_val(e, bits, in->ty, in->ops[0]);
+            put_str(e, in->op == OP_SHL ? " << " : " >> ");
+            int_put_width_val(e, bits, in->ty, in->ops[1]);
+            put_str(e, ") & ");
+            int_put_mask_ull(e, bits);
+        }
+        put_str(e, "));");
+        put_line(e, "");
+        return 1;
+    }
+    const char *sym = 0;
+    if (in->op == OP_ADD)
+        sym = "+";
+    else if (in->op == OP_SUB)
+        sym = "-";
+    else if (in->op == OP_MUL)
+        sym = "*";
+    else if (in->op == OP_AND)
+        sym = "&";
+    else if (in->op == OP_OR)
+        sym = "|";
+    else if (in->op == OP_XOR)
+        sym = "^";
+    if (sym == 0)
+        return err(3, emit_error("unsupported integer arithmetic opcode", in->line));
+    int_put_result_head(e, in);
+    if (bits < 64) {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty));
+        put_str(e, ")(");
+    }
+    put_str(e, "(");
+    int_put_width_val(e, bits, in->ty, in->ops[0]);
+    put_str(e, " ");
+    put_str(e, sym);
+    put_str(e, " ");
+    int_put_width_val(e, bits, in->ty, in->ops[1]);
+    put_str(e, ")");
+    if (bits == 1)
+        put_str(e, " & 1ull");
+    if (bits < 64)
+        put_str(e, ")");
+    put_str(e, ";");
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_binop(Emit *e, IrInsn *in)
+{
+    if (!int_ty_is_int(in->ty))
+        return 0;
+    u8 bits = 0;
+    if (!int_bits_of(in->ty, &bits))
+        return err(3, emit_error("integer arithmetic on an unsupported type", in->line));
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(3, emit_error("integer arithmetic without a result", in->line));
+    if (in->nops < 2 || in->ops[0] == 0 || in->ops[1] == 0)
+        return err(3, emit_error("integer arithmetic needs two operands", in->line));
+    if (bits == 128)
+        return int_emit_binop_128(e, in);
+    return int_emit_binop_scalar(e, in, bits);
+}
+
+/* ---- icmp --------------------------------------------------------------- */
+
+static const char *int_u128_icmp_name(u8 pred)
+{
+    if (pred == ICMP_EQ)
+        return "x64c_u128_eq";
+    if (pred == ICMP_NE)
+        return "x64c_u128_ne";
+    if (pred == ICMP_ULT || pred == ICMP_UGT)
+        return "x64c_u128_ult";
+    if (pred == ICMP_ULE || pred == ICMP_UGE)
+        return "x64c_u128_ule";
+    if (pred == ICMP_SLT || pred == ICMP_SGT)
+        return "x64c_u128_slt";
+    if (pred == ICMP_SLE || pred == ICMP_SGE)
+        return "x64c_u128_sle";
+    return 0;
+}
+
+static bool int_icmp_swaps(u8 pred)
+{
+    return pred == ICMP_UGT || pred == ICMP_UGE || pred == ICMP_SGT
+           || pred == ICMP_SGE;
+}
+
+static bool!error int_emit_icmp(Emit *e, IrInsn *in)
+{
+    if (int_ty_is_vector(in->ty))
+        return 0;
+    bool is_ptr = int_ty_is_ptr(in->ty);
+    if (!is_ptr && !int_ty_is_int(in->ty))
+        return 0;
+    u8 bits = 0;
+    if (!is_ptr && !int_bits_of(in->ty, &bits))
+        return err(3, emit_error("icmp on an unsupported type", in->line));
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(3, emit_error("icmp without a result", in->line));
+    if (in->nops < 2 || in->ops[0] == 0 || in->ops[1] == 0)
+        return err(3, emit_error("icmp needs two operands", in->line));
+    if (in->pred == PRED_NONE || in->pred < ICMP_EQ || in->pred > ICMP_SLE)
+        return err(3, emit_error("unsupported icmp predicate", in->line));
+    Val *a = in->ops[0];
+    Val *b = in->ops[1];
+    if (is_ptr) {
+        if (in->pred != ICMP_EQ && in->pred != ICMP_NE
+                && in->pred != ICMP_ULT && in->pred != ICMP_ULE
+                && in->pred != ICMP_UGT && in->pred != ICMP_UGE)
+            return err(3, emit_error("signed order on a pointer operand", in->line));
+        int_put_result_head(e, in);
+        if (in->pred == ICMP_EQ || in->pred == ICMP_NE) {
+            put_str(e, "(uint8_t)(");
+            put_const_as(e, in->ty, a);
+            put_str(e, in->pred == ICMP_EQ ? " == " : " != ");
+            put_const_as(e, in->ty, b);
+            put_str(e, ");");
+        } else {
+            /* Relational comparison is only defined on integers in C, so go
+             * through uintptr_t and compare the numeric addresses. */
+            put_str(e, "(uint8_t)((uint64_t)(uintptr_t)");
+            put_const_as(e, in->ty, a);
+            if (in->pred == ICMP_ULT)
+                put_str(e, " < ");
+            else if (in->pred == ICMP_ULE)
+                put_str(e, " <= ");
+            else if (in->pred == ICMP_UGT)
+                put_str(e, " > ");
+            else
+                put_str(e, " >= ");
+            put_str(e, "(uint64_t)(uintptr_t)");
+            put_const_as(e, in->ty, b);
+            put_str(e, ");");
+        }
+        put_line(e, "");
+        return 1;
+    }
+    int_put_result_head(e, in);
+    if (bits == 128) {
+        const char *fn = int_u128_icmp_name(in->pred);
+        if (fn == 0)
+            return err(3, emit_error("unsupported i128 icmp predicate", in->line));
+        put_str(e, "(uint8_t)");
+        put_str(e, fn);
+        put_str(e, "(");
+        if (int_icmp_swaps(in->pred)) {
+            put_const_as(e, in->ty, b);
+            put_str(e, ", ");
+            put_const_as(e, in->ty, a);
+        } else {
+            put_const_as(e, in->ty, a);
+            put_str(e, ", ");
+            put_const_as(e, in->ty, b);
+        }
+        put_str(e, ");");
+        put_line(e, "");
+        return 1;
+    }
+    put_str(e, "(uint8_t)(");
+    if (in->pred == ICMP_EQ || in->pred == ICMP_NE) {
+        int_put_width_val(e, bits, in->ty, a);
+        put_str(e, in->pred == ICMP_EQ ? " == " : " != ");
+        int_put_width_val(e, bits, in->ty, b);
+    } else if (in->pred == ICMP_ULT || in->pred == ICMP_ULE
+               || in->pred == ICMP_UGT || in->pred == ICMP_UGE) {
+        int_put_width_val(e, bits, in->ty, a);
+        if (in->pred == ICMP_ULT)
+            put_str(e, " < ");
+        else if (in->pred == ICMP_ULE)
+            put_str(e, " <= ");
+        else if (in->pred == ICMP_UGT)
+            put_str(e, " > ");
+        else
+            put_str(e, " >= ");
+        int_put_width_val(e, bits, in->ty, b);
+    } else {
+        /* Signed order = unsigned order after flipping the sign bit. */
+        put_str(e, "(");
+        int_put_width_val(e, bits, in->ty, a);
+        put_str(e, " ^ ");
+        int_put_sign_ull(e, bits);
+        put_str(e, ")");
+        if (in->pred == ICMP_SLT)
+            put_str(e, " < (");
+        else if (in->pred == ICMP_SLE)
+            put_str(e, " <= (");
+        else if (in->pred == ICMP_SGT)
+            put_str(e, " > (");
+        else
+            put_str(e, " >= (");
+        int_put_width_val(e, bits, in->ty, b);
+        put_str(e, " ^ ");
+        int_put_sign_ull(e, bits);
+        put_str(e, ")");
+    }
+    put_str(e, ");");
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- select ------------------------------------------------------------- */
+
+static bool!error int_emit_select(Emit *e, IrInsn *in)
+{
+    if (int_ty_is_vector(in->ty) || int_ty_is_vector(in->ty2))
+        return 0;
+    if (!int_ty_is_int(in->ty) && !int_ty_is_ptr(in->ty))
+        return 0;
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(3, emit_error("select without a result", in->line));
+    if (in->nops < 3 || in->ops[0] == 0 || in->ops[1] == 0 || in->ops[2] == 0)
+        return err(3, emit_error("select needs a condition and two values", in->line));
+    int_put_result_head(e, in);
+    put_str(e, "(");
+    put_const_as(e, in->ty2, in->ops[0]);
+    put_str(e, " ? ");
+    put_const_as(e, in->ty, in->ops[1]);
+    put_str(e, " : ");
+    put_const_as(e, in->ty, in->ops[2]);
+    put_str(e, ");");
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- conversions -------------------------------------------------------- */
+
+static bool!error int_emit_zext(Emit *e, IrInsn *in)
+{
+    if (int_ty_is_vector(in->ty) || int_ty_is_vector(in->ty2))
+        return 0;
+    u8 sb = 0;
+    u8 db = 0;
+    if (!int_bits_of(in->ty, &sb) || !int_bits_of(in->ty2, &db))
+        return 0;
+    if (in->nres < 1 || in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("zext without a result or operand", in->line));
+    if (sb >= db)
+        return err(3, emit_error("zext source is not narrower than the target", in->line));
+    int_put_result_head(e, in);
+    if (db == 128) {
+        if (sb == 1) {
+            put_str(e, "x64c_u128_make(");
+            int_put_width_val(e, 1, in->ty, in->ops[0]);
+            put_str(e, ", 0ull);");
+        } else {
+            put_str(e, "x64c_u128_zext");
+            put_u64(e, (u64)sb);
+            put_str(e, "(");
+            put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ");");
+        }
+    } else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ";");
+    }
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_sext(Emit *e, IrInsn *in)
+{
+    if (int_ty_is_vector(in->ty) || int_ty_is_vector(in->ty2))
+        return 0;
+    u8 sb = 0;
+    u8 db = 0;
+    if (!int_bits_of(in->ty, &sb) || !int_bits_of(in->ty2, &db))
+        return 0;
+    if (in->nres < 1 || in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("sext without a result or operand", in->line));
+    if (sb >= db)
+        return err(3, emit_error("sext source is not narrower than the target", in->line));
+    int_put_result_head(e, in);
+    if (db == 128) {
+        if (sb == 1) {
+            put_str(e, "(");
+            int_put_width_val(e, 1, in->ty, in->ops[0]);
+            put_str(e, " ? x64c_u128_make(~0ull, ~0ull) : x64c_u128_make(0ull, 0ull));");
+        } else {
+            put_str(e, "x64c_u128_sext");
+            put_u64(e, (u64)sb);
+            put_str(e, "(");
+            put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ");");
+        }
+    } else if (sb == 1) {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")(0ull - ");
+        int_put_width_val(e, 1, in->ty, in->ops[0]);
+        put_str(e, ");");
+    } else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")(int64_t)((");
+        int_put_width_val(e, sb, in->ty, in->ops[0]);
+        put_str(e, " ^ ");
+        int_put_sign_ull(e, sb);
+        put_str(e, ") - ");
+        int_put_sign_ull(e, sb);
+        put_str(e, ");");
+    }
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_trunc(Emit *e, IrInsn *in)
+{
+    if (int_ty_is_vector(in->ty) || int_ty_is_vector(in->ty2))
+        return 0;
+    u8 sb = 0;
+    u8 db = 0;
+    if (!int_bits_of(in->ty, &sb) || !int_bits_of(in->ty2, &db))
+        return 0;
+    if (in->nres < 1 || in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("trunc without a result or operand", in->line));
+    if (db >= sb)
+        return err(3, emit_error("trunc target is not narrower than the source", in->line));
+    int_put_result_head(e, in);
+    if (sb == 128) {
+        if (db == 1) {
+            put_str(e, "(uint8_t)(x64c_u128_lo(");
+            put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ") & 1ull);");
+        } else {
+            put_str(e, "x64c_u128_trunc");
+            put_u64(e, (u64)db);
+            put_str(e, "(");
+            put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ");");
+        }
+    } else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ";");
+    }
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_bitcast(Emit *e, IrInsn *in)
+{
+    Ty *s = ty_resolve(in->ty);
+    Ty *d = ty_resolve(in->ty2);
+    if (s == 0 || d == 0)
+        return err(3, emit_error("bitcast without both types", in->line));
+    /* Vector, floating and i128 bitcasts belong to emit_fp.c6. */
+    if (s->kind == TY_VEC || d->kind == TY_VEC)
+        return 0;
+    if ((s->kind == TY_INT && s->bits == 128)
+            || (d->kind == TY_INT && d->bits == 128))
+        return 0;
+    if (s->kind == TY_FP || d->kind == TY_FP)
+        return 0;
+    bool s_int = s->kind == TY_INT;
+    bool s_ptr = s->kind == TY_PTR;
+    bool d_int = d->kind == TY_INT;
+    bool d_ptr = d->kind == TY_PTR;
+    if ((!s_int && !s_ptr) || (!d_int && !d_ptr))
+        return err(3, emit_error("bitcast between non-scalar types", in->line));
+    if (in->nres < 1 || in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("bitcast without a result or operand", in->line));
+    if (ty_size(in->ty) != ty_size(in->ty2))
+        return err(3, emit_error("bitcast operand sizes differ", in->line));
+    int_put_result_head(e, in);
+    if (s_ptr && d_ptr) {
+        put_const_as(e, in->ty, in->ops[0]);
+    } else if (s_int && d_int) {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")");
+        put_const_as(e, in->ty, in->ops[0]);
+    } else if (s_ptr && d_int) {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")(uintptr_t)");
+        put_const_as(e, in->ty, in->ops[0]);
+    } else {
+        put_str(e, "(uint8_t *)(uintptr_t)");
+        put_const_as(e, in->ty, in->ops[0]);
+    }
+    put_str(e, ";");
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_ptrtoint(Emit *e, IrInsn *in)
+{
+    u8 db = 0;
+    if (!int_bits_of(in->ty2, &db))
+        return 0;
+    if (in->nres < 1 || in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("ptrtoint without a result or operand", in->line));
+    int_put_result_head(e, in);
+    if (db == 128) {
+        put_str(e, "x64c_u128_zext64((uint64_t)(uintptr_t)");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ");");
+    } else {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty2));
+        put_str(e, ")(uintptr_t)");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ";");
+    }
+    put_line(e, "");
+    return 1;
+}
+
+static bool!error int_emit_inttoptr(Emit *e, IrInsn *in)
+{
+    u8 sb = 0;
+    if (!int_bits_of(in->ty, &sb))
+        return 0;
+    if (in->nres < 1 || in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("inttoptr without a result or operand", in->line));
+    int_put_result_head(e, in);
+    if (sb == 128) {
+        put_str(e, "(uint8_t *)(uintptr_t)x64c_u128_lo(");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ");");
+    } else {
+        put_str(e, "(uint8_t *)(uintptr_t)");
+        put_const_as(e, in->ty, in->ops[0]);
+        put_str(e, ";");
+    }
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- dispatch ----------------------------------------------------------- */
+
+static bool!error emit_int_insn(Emit *e, IrInsn *in)
+{
+    if (in == 0)
+        return err(3, "integer instruction group: null instruction");
+    e->line = in->line;
+    switch (in->op) {
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_UDIV:
+    case OP_SDIV:
+    case OP_UREM:
+    case OP_SREM:
+    case OP_SHL:
+    case OP_LSHR:
+    case OP_ASHR:
+    case OP_AND:
+    case OP_OR:
+    case OP_XOR:
+        return int_emit_binop(e, in);
+    case OP_ICMP:
+        return int_emit_icmp(e, in);
+    case OP_SELECT:
+        return int_emit_select(e, in);
+    case OP_ZEXT:
+        return int_emit_zext(e, in);
+    case OP_SEXT:
+        return int_emit_sext(e, in);
+    case OP_TRUNC:
+        return int_emit_trunc(e, in);
+    case OP_BITCAST:
+        return int_emit_bitcast(e, in);
+    case OP_PTRTOINT:
+        return int_emit_ptrtoint(e, in);
+    case OP_INTTOPTR:
+        return int_emit_inttoptr(e, in);
+    }
+    return 0;
+}
+

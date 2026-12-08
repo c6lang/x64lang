@@ -29,6 +29,12 @@ import x64.diag;
 
 - `module` 必须是文件第一个声明（SPDX/注释可在前），模块名必须等于路径：
   `src/x64/elf.c6` -> `module x64.elf;`。
+- 例外（父文件 + part）：一个模块的实现拆到子目录的多份 part 时，父文件
+  （`src/x64/lift.c6`、`src/x64/c99.c6`）声明 `module <父路径>;` 并
+  `#include "<dir>/<part>.c6"` 把 part 拉进同一个编译单元，part 也就写父模块名
+  （`src/x64/c99/ast.c6` -> `module x64.c99;`），且**永远不单独编译**——c6c 的
+  `import` 只共享声明，跨模块调用在链接期是未定义符号（`docs/c99-design.md` §6.6）。
+  新拆的模块走这个模式，不要再退回"一份 part 一个模块"。
 - `import` 只放在文件顶部；禁止循环 import；禁止巨型单文件。
 - `main.c6` 是唯一不带 `module` 的文件；只做 CLI 参数/文件 I/O/调用库。
 - 不复制 c6os、McSema、RetDec、Remill 的代码；只参考公开语义/文档，保留出处。

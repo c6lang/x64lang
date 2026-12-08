@@ -1,0 +1,3733 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/parse.c6 — LLVM IR text parser (the C99 backend's front half). */
+/* x64.c99.parse: LLVM IR text -> x64.c99.ast.IrModule, and back to text.
+ *
+ * The C99 backend consumes the LLVM IR text that x64.lift emits, not clang's
+ * output and not arbitrary IR from the internet: this parser accepts exactly
+ * the shapes the lifter produces (see docs/c99-design.md 3) and answers with a
+ * hard error -- file:line, the offending token and the source line -- for
+ * anything else. It never skips a statement or guesses an operand.
+ *
+ * The lexer is hand written and newline-insensitive on purpose: the lifter wraps
+ * long IR lines at 100 columns by moving the tail of one instruction onto the
+ * next physical line (`%t6 = icmp uge i64 %t5,` / `32`), and LLVM's own parser
+ * treats a newline as white space, so instruction boundaries come from the
+ * grammar, never from line breaks. Line numbers are still tracked per token
+ * because every diagnostic and every IrInsn.line carries one.
+ *
+ * Public interface (frozen by docs/c99-design.md 6):
+ *   IrModule!error parse_text(const char *path);
+ *   IrModule!error parse_bytes(const u8 *p, u64 n);
+ *   void print_module(IrModule *m, Buf *out);
+ *
+ * parse_into() is the same parser with an out-parameter instead of an aggregate
+ * return. Tests and the emitter's error path use it because a `catch` whose
+ * expression is an aggregate-returning call is a c6c 0.6.7 crash (see
+ * docs/coding-style.md 15): `IrModule m = load("x") catch e {}` reads a null
+ * aggregate, while `try` on the same call is fine. parse_text/parse_bytes are
+ * thin wrappers over parse_into, and every error path in this file is unit
+ * tested through parse_into.
+ *
+ * print_module prints canonical LLVM IR: parse -> print -> parse -> print is a
+ * byte-for-byte fixed point (tests/ir/roundtrip.sh) and the first output is
+ * accepted by llvm-as. It is the parser's self-check and the sample the emitter
+ * author reads.
+ *
+ * Streaming interface (docs/c99-design.md 6.4) for modules too big to hold:
+ *   void!error scan_surface(IrModule *m, const char *path);
+ *   Function *read_function(IrModule *m, u32 index)!error;
+ *   void release_function(IrModule *m, Function *f);
+ *   void release_stream(IrModule *m);
+ *   u32 stream_nfuncs(IrModule *m);
+ *   StreamFunc *stream_func(IrModule *m, u32 index);
+ *   u64 stream_size(IrModule *m);
+ *
+ * parse_into() reads the whole text and builds the whole tree, so its peak
+ * memory follows the guest's total size. scan_surface() walks the file once
+ * through a bounded 1 MiB line reader and keeps only the module surface --
+ * typedefs, globals, declarations, attribute groups and, for every `define`,
+ * the signature plus the byte range of its body. read_function() parses one
+ * recorded body into an arena of its own; release_function() drops that arena
+ * and leaves the signature in place. A driver that prints or lowers each
+ * function before reading the next therefore holds the surface plus one
+ * function, not the module.
+ *
+ * The two paths agree by construction: print_module() over a module filled by
+ * the streaming path is byte identical to print_module() over parse_into() of
+ * the same file (tests/ir/stream.sh, 124 modules including llvm-as). Functions
+ * keep their input order, attribute groups still print last, and every IrInsn.line
+ * is a file line number, as with a whole-file parse.
+ */
+module x64.c99;
+
+
+
+enum Error {
+    OK = 0,
+    OOM = 1,
+    IO = 2,
+    SYNTAX = 3,
+    UNSUPPORTED = 4,
+    TOO_BIG = 5,
+};
+
+enum Limit {
+    /* Inputs the lifter produces are 20 KiB - 2.4 MiB; the bound keeps a
+     * hostile or wrong file from asking for unbounded memory. */
+    IR_FILE_MAX = 32 * 1024 * 1024,
+    IR_TOK_MAX = 8 * 1024 * 1024,
+    DIAG_MAX = 512,
+    DIAG_LINE_MAX = 120,
+    ATTR_TEXT_MAX = 192,
+};
+
+/* ---- tokens ------------------------------------------------------------- */
+
+enum TokKind {
+    TK_EOF = 0,
+    TK_ID = 1,      /* identifier or keyword; sval = text */
+    TK_LOCAL = 2,   /* %name; sval = name without '%' */
+    TK_GLOBAL = 3,  /* @name; sval = name without '@' */
+    TK_INT = 4,     /* [neg]digits; ival/ival_hi = magnitude */
+    TK_FLOAT = 5,   /* decimal or 0x spelling; sval = text, fbits = pattern */
+    TK_STR = 6,     /* c"..." ; sval = decoded bytes, slen = length */
+    TK_QSTR = 7,    /* "..."  ; sval = inner text (attributes, sections) */
+    TK_PUNCT = 8,   /* punct = the character */
+    TK_ATTRNUM = 9, /* #N; ival = N */
+    TK_ELLIPSIS = 10, /* ... */
+};
+
+struct Tok {
+    u8 kind;
+    u8 neg;
+    u8 hex;
+    u8 punct;
+    u32 line;
+    u32 off;   /* source offset of the first character */
+    u32 end;   /* source offset just past the token */
+    u64 ival;
+    u64 ival_hi;
+    u64 fbits;
+    const char *sval;
+    u32 slen;
+};
+
+struct Lex {
+    const u8 *src;
+    u64 len;
+    u64 at;
+    u32 line;
+};
+
+struct Parser {
+    IrModule *m;
+    Lex lx;
+    Tok *toks;
+    u32 ntoks;
+    u32 cap_toks;
+    u32 at;
+    const char *path;
+    /* Line number of the first byte in lx.src. 1 for a whole file, and the
+     * item's own line when the streaming passes hand the lexer one top-level
+     * item or one function body: token lines stay file lines either way. */
+    u32 base_line;
+};
+
+/* ---- diagnostics ------------------------------------------------------- */
+
+static char parse_g_diag[DIAG_MAX];
+
+/* Copy up to `max` bytes, then NUL; returns the new offset. */
+static u32 parse_put_text(char *dst, u32 at, const char *s, u32 max)
+{
+    u32 i = 0;
+    while (s[i] != 0 && at + 1 < max) {
+        dst[at] = s[i];
+        at++;
+        i++;
+    }
+    dst[at] = 0;
+    return at;
+}
+
+static u32 parse_put_num(char *dst, u32 at, u64 v, u32 max)
+{
+    char dig[24] = {0};
+    u32 n = 0;
+    if (v == 0) {
+        dig[0] = '0';
+        n = 1;
+    }
+    while (v != 0) {
+        dig[n] = (char)('0' + (int)(v % 10));
+        n++;
+        v = v / 10;
+    }
+    while (n > 0 && at + 1 < max) {
+        n--;
+        dst[at] = dig[n];
+        at++;
+    }
+    dst[at] = 0;
+    return at;
+}
+
+/* The raw source line `line` (1-based), trimmed and truncated, for the tail of
+ * an error message. Empty when the line cannot be found. */
+static const char *parse_source_line(Lex *lx, u32 line)
+{
+    static char g_line[DIAG_LINE_MAX + 1];
+    u32 want = line == 0 ? 1 : line;
+    u32 cur = 1;
+    u64 i = 0;
+    while (i < lx->len && cur < want) {
+        if (lx->src[i] == '\n')
+            cur++;
+        i++;
+    }
+    while (i < lx->len && (lx->src[i] == ' ' || lx->src[i] == '\t'))
+        i++;
+    u32 at = 0;
+    while (i < lx->len && lx->src[i] != '\n' && lx->src[i] != '\r' && at < DIAG_LINE_MAX) {
+        g_line[at] = (char)lx->src[i];
+        at++;
+        i++;
+    }
+    while (at > 0 && (g_line[at - 1] == ' ' || g_line[at - 1] == '\t'))
+        at--;
+    g_line[at] = 0;
+    return g_line;
+}
+
+/* Map a file line number back to the line index inside lx.src: the streaming
+ * passes lex one item (or one function body) at a time and initialise lx.line
+ * with the item's file line, so the source text for a diagnostic has to be
+ * looked up relative to that base. 0 means "not in this span". */
+static u32 parse_rel_line(Parser *p, u32 line)
+{
+    if (p->base_line <= 1)
+        return line;
+    if (line < p->base_line)
+        return 0;
+    return line - p->base_line + 1;
+}
+
+/* "<path>:<line>: <what> [<source line>]" in a module-static buffer, the same
+ * one-buffer convention as x64.diag: the CLI copies the message immediately. */
+static const char *parse_diag_at(Parser *p, u32 line, const char *what)
+{
+    u32 at = 0;
+    at = parse_put_text(parse_g_diag, at, p->path == 0 ? "<ir>" : p->path, DIAG_MAX);
+    at = parse_put_text(parse_g_diag, at, ":", DIAG_MAX);
+    at = parse_put_num(parse_g_diag, at, line, DIAG_MAX);
+    at = parse_put_text(parse_g_diag, at, ": ", DIAG_MAX);
+    at = parse_put_text(parse_g_diag, at, what, DIAG_MAX);
+    const char *src = parse_source_line(&p->lx, parse_rel_line(p, line));
+    if (src[0] != 0) {
+        at = parse_put_text(parse_g_diag, at, " [", DIAG_MAX);
+        at = parse_put_text(parse_g_diag, at, src, DIAG_MAX - 2);
+        at = parse_put_text(parse_g_diag, at, "]", DIAG_MAX);
+    }
+    return parse_g_diag;
+}
+
+/* "<what> '<token text>'" for the common "unexpected thing" message. */
+static const char *parse_diag_tok(Parser *p, u32 line, const char *what, const char *tok)
+{
+    static char g_tmp[DIAG_MAX];
+    u32 at = 0;
+    at = parse_put_text(g_tmp, at, what, DIAG_MAX);
+    at = parse_put_text(g_tmp, at, " '", DIAG_MAX);
+    at = parse_put_text(g_tmp, at, tok, DIAG_MAX - 2);
+    at = parse_put_text(g_tmp, at, "'", DIAG_MAX);
+    return parse_diag_at(p, line, g_tmp);
+}
+
+/* ---- lexer -------------------------------------------------------------- */
+
+static bool parse_is_space(u8 c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static bool parse_is_digit(u8 c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool parse_is_hex(u8 c)
+{
+    return parse_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* '-' is legal inside an LLVM name but never starts one here: at the start of
+ * a token it means a negative constant, which the number scanner owns. */
+static bool parse_is_ident_start(u8 c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || c == '_' || c == '$' || c == '.';
+}
+
+static bool parse_is_ident_char(u8 c)
+{
+    return parse_is_ident_start(c) || parse_is_digit(c) || c == '-';
+}
+
+static u8 parse_hex_val(u8 c)
+{
+    if (c >= '0' && c <= '9')
+        return (u8)(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return (u8)(c - 'a' + 10);
+    return (u8)(c - 'A' + 10);
+}
+
+/* Multiply a 128-bit magnitude by ten and add one digit; 0 on overflow. */
+static bool parse_mag_add_digit(u64 *hi, u64 *lo, u32 d)
+{
+    u64 a = *lo >> 32;
+    u64 b = *lo & 0xffffffffULL;
+    u64 pa = a * 10;
+    u64 pb = b * 10;
+    u64 low = (pa << 32) + pb;
+    u64 carry = (pa >> 32) + (low < pb ? 1 : 0);
+    const u64 max = 0xffffffffffffffffULL;
+    if (*hi > (max - carry) / 10)
+        return 0;
+    u64 high = *hi * 10 + carry;
+    u64 nlow = low + (u64)d;
+    if (nlow < low) {
+        if (high == max)
+            return 0;
+        high++;
+    }
+    *hi = high;
+    *lo = nlow;
+    return 1;
+}
+
+/* Arena copy of source[from, to). */
+static const char *parse_copy_span(Parser *p, u64 from, u64 to)!error
+{
+    if (to < from || to > p->lx.len)
+        return err(SYNTAX, parse_diag_at(p, p->lx.line, "internal span out of bounds"));
+    u64 n = to - from;
+    char *d = alloc(p->m, n + 1);
+    if (n != 0)
+        memcpy(d, p->lx.src + from, (usize)n);
+    d[n] = 0;
+    return d;
+}
+
+static void!error parse_push_tok(Parser *p, Tok t)!error
+{
+    if (p->ntoks == p->cap_toks) {
+        u32 cap = p->cap_toks == 0 ? 1024 : p->cap_toks * 2;
+        if (cap > (u32)IR_TOK_MAX)
+            return err(TOO_BIG, parse_diag_at(p, t.line, "too many tokens in the IR"));
+        Tok *nt = realloc(p->toks, (usize)cap * sizeof(Tok));
+        if (nt == 0)
+            return err(OOM, "out of memory growing the IR token array");
+        p->toks = nt;
+        p->cap_toks = cap;
+    }
+    p->toks[p->ntoks] = t;
+    p->ntoks++;
+    return 0;
+}
+
+/* Advance past the closing quote of a "..." or c"..." body starting at `at`
+ * (the first body byte). Returns the offset of the closing quote, or 0 when the
+ * body is unterminated. A backslash escapes the next byte. */
+static u64 parse_scan_quote(Lex *lx, u64 at)
+{
+    u64 i = at;
+    while (i < lx->len) {
+        u8 c = lx->src[i];
+        if (c == '\\') {
+            if (i + 1 >= lx->len)
+                return 0;
+            i = i + 2;
+            continue;
+        }
+        if (c == '"')
+            return i;
+        if (c == '\n')
+            return 0;
+        i++;
+    }
+    return 0;
+}
+
+/* ---- lexer: names, numbers, strings ------------------------------------- */
+
+static void!error parse_lex_sigil(Parser *p, Tok *t)!error
+{
+    u8 c = p->lx.src[p->lx.at];
+    p->lx.at++;
+    u64 from = p->lx.at;
+    while (p->lx.at < p->lx.len && parse_is_ident_char(p->lx.src[p->lx.at]))
+        p->lx.at++;
+    if (p->lx.at == from)
+        return err(SYNTAX, parse_diag_at(p, t->line, "empty name after the sigil"));
+    t->kind = c == '%' ? TK_LOCAL : TK_GLOBAL;
+    t->sval = try parse_copy_span(p, from, p->lx.at);
+    return 0;
+}
+
+static void!error parse_lex_number(Parser *p, Tok *t)!error
+{
+    Lex *lx = &p->lx;
+    u64 from = lx->at;
+    if (lx->src[lx->at] == '-') {
+        t->neg = 1;
+        lx->at++;
+    }
+    if (lx->at + 1 < lx->len && lx->src[lx->at] == '0'
+        && (lx->src[lx->at + 1] == 'x' || lx->src[lx->at + 1] == 'X')) {
+        /* Hexadecimal floating point: LLVM prints double/float/half constants
+         * this way (0x3FE0..., 0xH3C00 for half). Keep the spelling and the bit
+         * pattern; the writer prints the spelling back verbatim. */
+        lx->at += 2;
+        if (lx->at < lx->len) {
+            u8 cc = lx->src[lx->at];
+            if (cc == 'H' || cc == 'K' || cc == 'L' || cc == 'M')
+                lx->at++;
+        }
+        u64 digits = 0;
+        u64 bits = 0;
+        while (lx->at < lx->len && parse_is_hex(lx->src[lx->at])) {
+            if (digits < 16)
+                bits = (bits << 4) | (u64)parse_hex_val(lx->src[lx->at]);
+            digits++;
+            lx->at++;
+        }
+        if (digits == 0 || digits > 16)
+            return err(UNSUPPORTED, parse_diag_at(p, t->line, "hex float constant width"));
+        t->kind = TK_FLOAT;
+        t->hex = 1;
+        t->fbits = bits;
+        t->sval = try parse_copy_span(p, from, lx->at);
+        return 0;
+    }
+    while (lx->at < lx->len && parse_is_digit(lx->src[lx->at]))
+        lx->at++;
+    bool is_fp = 0;
+    if (lx->at < lx->len && lx->src[lx->at] == '.') {
+        is_fp = 1;
+        lx->at++;
+        while (lx->at < lx->len && parse_is_digit(lx->src[lx->at]))
+            lx->at++;
+    }
+    if (lx->at < lx->len && (lx->src[lx->at] == 'e' || lx->src[lx->at] == 'E')) {
+        u64 save = lx->at;
+        lx->at++;
+        if (lx->at < lx->len && (lx->src[lx->at] == '+' || lx->src[lx->at] == '-'))
+            lx->at++;
+        if (lx->at < lx->len && parse_is_digit(lx->src[lx->at])) {
+            is_fp = 1;
+            while (lx->at < lx->len && parse_is_digit(lx->src[lx->at]))
+                lx->at++;
+        } else {
+            lx->at = save;
+        }
+    }
+    t->sval = try parse_copy_span(p, from, lx->at);
+    if (!is_fp) {
+        u64 hi = 0;
+        u64 lo = 0;
+        u64 i = from + (t->neg ? 1 : 0);
+        while (i < lx->at) {
+            if (!parse_mag_add_digit(&hi, &lo, (u32)(lx->src[i] - '0')))
+                return err(UNSUPPORTED,
+                           parse_diag_at(p, t->line, "integer constant wider than 128 bits"));
+            i++;
+        }
+        t->kind = TK_INT;
+        t->ival = lo;
+        t->ival_hi = hi;
+        return 0;
+    }
+    /* Decimal floating point: the writer keeps the spelling, and the bit
+     * pattern is filled in for consumers that want the value. */
+    const char *text = t->sval;
+    double d = strtod(text, 0);
+    u64 bits = 0;
+    memcpy(&bits, &d, 8);
+    if (t->neg && bits == 0)
+        bits = 0x8000000000000000ULL; /* -0.0: keep the sign strtod may drop */
+    t->kind = TK_FLOAT;
+    t->fbits = bits;
+    return 0;
+}
+
+static void!error parse_lex_cstring(Parser *p, Tok *t)!error
+{
+    Lex *lx = &p->lx;
+    lx->at++; /* the 'c' */
+    u64 body = lx->at + 1;
+    u64 close = parse_scan_quote(lx, body);
+    if (close == 0)
+        return err(SYNTAX, parse_diag_at(p, t->line, "unterminated c\"...\" constant"));
+    u8 *buf = alloc(p->m, close - body + 1);
+    u32 n = 0;
+    u64 i = body;
+    while (i < close) {
+        u8 c = lx->src[i];
+        if (c == '\\' && i + 1 < close) {
+            u8 e = lx->src[i + 1];
+            if (parse_is_hex(e) && i + 2 < close && parse_is_hex(lx->src[i + 2])) {
+                buf[n] = (u8)((parse_hex_val(e) << 4) | parse_hex_val(lx->src[i + 2]));
+                n++;
+                i = i + 3;
+                continue;
+            }
+            if (e == 'n')
+                buf[n] = 10;
+            else if (e == 't')
+                buf[n] = 9;
+            else if (e == 'r')
+                buf[n] = 13;
+            else if (e == '\\')
+                buf[n] = '\\';
+            else if (e == '"')
+                buf[n] = '"';
+            else if (e == '0')
+                buf[n] = 0;
+            else
+                return err(UNSUPPORTED, parse_diag_at(p, t->line, "unsupported c\"...\" escape"));
+            n++;
+            i = i + 2;
+            continue;
+        }
+        buf[n] = c;
+        n++;
+        i++;
+    }
+    t->kind = TK_STR;
+    t->sval = (const char *)buf;
+    t->slen = n;
+    lx->at = close + 1;
+    return 0;
+}
+
+static void!error parse_lex_qstring(Parser *p, Tok *t)!error
+{
+    Lex *lx = &p->lx;
+    u64 body = lx->at + 1;
+    u64 close = parse_scan_quote(lx, body);
+    if (close == 0)
+        return err(SYNTAX, parse_diag_at(p, t->line, "unterminated quoted string"));
+    t->kind = TK_QSTR;
+    t->sval = try parse_copy_span(p, body, close);
+    t->slen = (u32)(close - body);
+    lx->at = close + 1;
+    return 0;
+}
+
+/* Lex one token; the caller has already skipped white space and comments. */
+static void!error parse_lex_one(Parser *p)!error
+{
+    Lex *lx = &p->lx;
+    Tok t = {0};
+    t.line = lx->line;
+    t.off = (u32)lx->at;
+    u8 c = lx->src[lx->at];
+    if (c == '%' || c == '@') {
+        try parse_lex_sigil(p, &t);
+    } else if (c == '#') {
+        lx->at++;
+        u64 from = lx->at;
+        u64 hi = 0;
+        u64 lo = 0;
+        while (lx->at < lx->len && parse_is_digit(lx->src[lx->at])) {
+            if (!parse_mag_add_digit(&hi, &lo, (u32)(lx->src[lx->at] - '0')))
+                return err(UNSUPPORTED,
+                           parse_diag_at(p, t.line, "attribute group number wider than 128 bits"));
+            lx->at++;
+        }
+        if (lx->at == from)
+            return err(SYNTAX, parse_diag_at(p, t.line, "expected a number after '#'"));
+        t.kind = TK_ATTRNUM;
+        t.ival = lo;
+        t.ival_hi = hi;
+    } else if (c == '"') {
+        try parse_lex_qstring(p, &t);
+    } else if (c == 'c' && lx->at + 1 < lx->len && lx->src[lx->at + 1] == '"') {
+        try parse_lex_cstring(p, &t);
+    } else if (parse_is_digit(c) || (c == '-' && lx->at + 1 < lx->len && parse_is_digit(lx->src[lx->at + 1]))) {
+        try parse_lex_number(p, &t);
+    } else if (c == '.' && lx->at + 2 < lx->len && lx->src[lx->at + 1] == '.'
+               && lx->src[lx->at + 2] == '.') {
+        /* Must precede the identifier branch: parse_is_ident_start() accepts '.' and
+         * parse_is_ident_char() accepts it inside a name, so otherwise "..." would
+         * lex as the identifier "...". */
+        lx->at += 3;
+        t.kind = TK_ELLIPSIS;
+    } else if (parse_is_ident_start(c)) {
+        u64 from = lx->at;
+        while (lx->at < lx->len && parse_is_ident_char(lx->src[lx->at]))
+            lx->at++;
+        t.kind = TK_ID;
+        t.sval = try parse_copy_span(p, from, lx->at);
+    } else if (c == ',' || c == '=' || c == '(' || c == ')' || c == '[' || c == ']'
+               || c == '{' || c == '}' || c == '<' || c == '>' || c == ':'
+               || c == '*' || c == '!') {
+        lx->at++;
+        t.kind = TK_PUNCT;
+        t.punct = c;
+    } else {
+        char bad[2] = {0, 0};
+        bad[0] = (char)c;
+        return err(SYNTAX, parse_diag_tok(p, t.line, "unexpected character", bad));
+    }
+    t.end = (u32)lx->at;
+    try parse_push_tok(p, t);
+    return 0;
+}
+
+static void!error parse_lex_all(Parser *p)!error
+{
+    Lex *lx = &p->lx;
+    while (1) {
+        bool more = 1;
+        while (more) {
+            more = 0;
+            if (lx->at >= lx->len)
+                break;
+            u8 c = lx->src[lx->at];
+            if (c == '\n') {
+                lx->line++;
+                lx->at++;
+                more = 1;
+                continue;
+            }
+            if (parse_is_space(c)) {
+                lx->at++;
+                more = 1;
+                continue;
+            }
+            if (c == ';') {
+                while (lx->at < lx->len && lx->src[lx->at] != '\n')
+                    lx->at++;
+                more = 1;
+                continue;
+            }
+        }
+        if (lx->at >= lx->len) {
+            Tok t = {0};
+            t.kind = TK_EOF;
+            t.line = lx->line;
+            try parse_push_tok(p, t);
+            return 0;
+        }
+        try parse_lex_one(p);
+    }
+}
+
+/* ---- token access ------------------------------------------------------- */
+
+static Tok *parse_tok_at(Parser *p, u32 i)
+{
+    if (i >= p->ntoks)
+        return &p->toks[p->ntoks - 1]; /* the EOF token is always last */
+    return &p->toks[i];
+}
+
+static Tok *parse_peek(Parser *p)
+{
+    return parse_tok_at(p, p->at);
+}
+
+static Tok *parse_peek2(Parser *p)
+{
+    return parse_tok_at(p, p->at + 1);
+}
+
+static Tok *parse_advance(Parser *p)
+{
+    Tok *t = parse_peek(p);
+    if (p->at + 1 < p->ntoks)
+        p->at++;
+    return t;
+}
+
+static bool parse_at_punct(Parser *p, u8 c)
+{
+    Tok *t = parse_peek(p);
+    return t->kind == TK_PUNCT && t->punct == c;
+}
+
+static bool parse_at_id(Parser *p, const char *s)
+{
+    Tok *t = parse_peek(p);
+    return t->kind == TK_ID && strcmp(t->sval, s) == 0;
+}
+
+static bool parse_at_ellipsis(Parser *p)
+{
+    return parse_peek(p)->kind == TK_ELLIPSIS;
+}
+
+/* Token text for an error message. The buffer is static per call site because
+ * diag_* copies it into its own message buffer immediately. */
+static const char *parse_tok_text(Tok *t)
+{
+    static char g_tok[24];
+    if (t->kind == TK_EOF)
+        return "end of file";
+    if (t->kind == TK_ELLIPSIS)
+        return "...";
+    if (t->kind == TK_PUNCT) {
+        g_tok[0] = (char)t->punct;
+        g_tok[1] = 0;
+        return g_tok;
+    }
+    if (t->kind == TK_ATTRNUM) {
+        u32 at = parse_put_text(g_tok, 0, "#", 24);
+        parse_put_num(g_tok, at, t->ival, 24);
+        return g_tok;
+    }
+    if (t->sval != 0)
+        return t->sval;
+    return "?";
+}
+
+/* `#N` must fit the u32 id in ast.AttrGroup: wrapping is worse than refusing,
+ * and 18446744073709551616 would otherwise become #0. */
+static u32 parse_attr_num(Parser *p, Tok *t)!error
+{
+    if (t->kind != TK_ATTRNUM)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected an attribute group number", parse_tok_text(t)));
+    if (t->ival_hi != 0 || t->ival > 0xffffffffULL)
+        return err(TOO_BIG, parse_diag_at(p, t->line, "attribute group number is too large"));
+    return (u32)t->ival;
+}
+
+static void!error parse_expect_punct(Parser *p, u8 c)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_PUNCT && t->punct == c) {
+        parse_advance(p);
+        return 0;
+    }
+    char want[2] = {0, 0};
+    want[0] = (char)c;
+    return err(SYNTAX, parse_diag_tok(p, t->line, "expected", want));
+}
+
+static void!error parse_expect_id(Parser *p, const char *word)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_ID && strcmp(t->sval, word) == 0) {
+        parse_advance(p);
+        return 0;
+    }
+    return err(SYNTAX, parse_diag_tok(p, t->line, "expected", word));
+}
+
+static const char *parse_expect_name(Parser *p, u8 kind, const char *what)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind != kind)
+        return err(SYNTAX, parse_diag_tok(p, t->line, what, parse_tok_text(t)));
+    parse_advance(p);
+    return t->sval;
+}
+
+/* ---- types -------------------------------------------------------------- */
+
+/* Any `i<N>` with 1 <= N <= 128 is accepted here, because the lifter does emit
+ * widths outside the set docs/c99-design.md 3 lists: movmsk.ll turns an
+ * `<N x i1>` mask into an integer with `bitcast <4 x i1> to i4` (and `to i2`),
+ * and a module that cannot be read is worse than one whose emitter has to
+ * refuse the width. Which widths the emitter can name in C is c_type()'s
+ * business, not the parser's. */
+static bool parse_int_type_bits(const char *s, u8 *bits)
+{
+    if (s[0] != 'i' || s[1] == 0)
+        return 0;
+    u64 v = 0;
+    u32 i = 1;
+    while (s[i] != 0) {
+        if (!parse_is_digit((u8)s[i]))
+            return 0;
+        v = v * 10 + (u64)(s[i] - '0');
+        if (v > 128)
+            return 0;
+        i++;
+    }
+    if (v == 0)
+        return 0;
+    *bits = (u8)v;
+    return 1;
+}
+
+static bool parse_type_starts(Parser *p)
+{
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_PUNCT)
+        return t->punct == '<' || t->punct == '[' || t->punct == '{';
+    if (t->kind != TK_ID)
+        return 0;
+    if (strcmp(t->sval, "ptr") == 0 || strcmp(t->sval, "void") == 0
+        || strcmp(t->sval, "float") == 0 || strcmp(t->sval, "double") == 0
+        || strcmp(t->sval, "half") == 0)
+        return 1;
+    u8 bits = 0;
+    return parse_int_type_bits(t->sval, &bits);
+}
+
+/* Comma count at nesting depth zero from token `from` up to the closing
+ * delimiter; used to size an exact arena allocation before parsing members. */
+static u32 parse_count_commas(Parser *p, u32 from)
+{
+    u32 depth = 0;
+    u32 commas = 0;
+    u32 i = from;
+    while (i < p->ntoks) {
+        Tok *t = &p->toks[i];
+        if (t->kind == TK_EOF)
+            break;
+        if (t->kind == TK_PUNCT) {
+            u8 c = t->punct;
+            if (c == '<' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == '>' || c == ']' || c == '}') {
+                if (depth == 0)
+                    break;
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                commas++;
+            }
+        }
+        i++;
+    }
+    return commas;
+}
+
+/* Number of comma separated items that start at token `from`, 0 when the
+ * delimiter is immediate (an empty `{}` / `[]`). */
+static u32 parse_count_items(Parser *p, u32 from, u8 close)
+{
+    Tok *first = parse_tok_at(p, from);
+    if (first->kind == TK_PUNCT && first->punct == close)
+        return 0;
+    return parse_count_commas(p, from) + 1;
+}
+
+static Ty *parse_type(Parser *p)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_PUNCT && t->punct == '<') {
+        parse_advance(p);
+        Tok *n = parse_peek(p);
+        if (n->kind == TK_INT && n->neg)
+            return err(SYNTAX, parse_diag_tok(p, n->line, "negative vector lane count", parse_tok_text(n)));
+        if (n->kind != TK_INT || n->ival == 0 || n->ival > 0xffff)
+            return err(SYNTAX, parse_diag_tok(p, n->line, "expected a vector lane count", parse_tok_text(n)));
+        parse_advance(p);
+        try parse_expect_id(p, "x");
+        Ty *elem = try parse_type(p);
+        try parse_expect_punct(p, '>');
+        return ty_vec(p->m, (u32)n->ival, elem);
+    }
+    if (t->kind == TK_PUNCT && t->punct == '[') {
+        parse_advance(p);
+        Tok *n = parse_peek(p);
+        if (n->kind == TK_INT && n->neg)
+            return err(SYNTAX,
+                       parse_diag_tok(p, n->line, "negative array element count", parse_tok_text(n)));
+        if (n->kind != TK_INT || n->ival_hi != 0 || n->ival > 0xffffffffULL)
+            return err(SYNTAX,
+                       parse_diag_tok(p, n->line, "expected an array element count", parse_tok_text(n)));
+        parse_advance(p);
+        try parse_expect_id(p, "x");
+        Ty *elem = try parse_type(p);
+        try parse_expect_punct(p, ']');
+        return ty_arr(p->m, (u32)n->ival, elem);
+    }
+    if (t->kind == TK_PUNCT && t->punct == '{') {
+        u32 from = p->at + 1;
+        u32 n = parse_count_items(p, from, '}');
+        parse_advance(p);
+        Ty **fields = 0;
+        if (n != 0) {
+            fields = (Ty **)alloc(p->m, (u64)n * sizeof(Ty *));
+            u32 i = 0;
+            while (i < n) {
+                if (i != 0)
+                    try parse_expect_punct(p, ',');
+                fields[i] = try parse_type(p);
+                i++;
+            }
+        }
+        try parse_expect_punct(p, '}');
+        return ty_struct(p->m, fields, n);
+    }
+    if (t->kind == TK_LOCAL) {
+        u32 i = 0;
+        while (i < p->m->ntypedefs) {
+            if (strcmp(p->m->typedefs[i]->name, t->sval) == 0) {
+                parse_advance(p);
+                return ty_named(p->m, t->sval, p->m->typedefs[i]->ty);
+            }
+            i++;
+        }
+        return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unknown named type", t->sval));
+    }
+    if (t->kind != TK_ID)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected a type", parse_tok_text(t)));
+    if (strcmp(t->sval, "void") == 0) {
+        parse_advance(p);
+        return ty_void(p->m);
+    }
+    if (strcmp(t->sval, "ptr") == 0) {
+        parse_advance(p);
+        return ty_ptr(p->m);
+    }
+    if (strcmp(t->sval, "float") == 0) {
+        parse_advance(p);
+        return ty_fp(p->m, 32);
+    }
+    if (strcmp(t->sval, "double") == 0) {
+        parse_advance(p);
+        return ty_fp(p->m, 64);
+    }
+    if (strcmp(t->sval, "half") == 0) {
+        parse_advance(p);
+        return ty_fp(p->m, 16);
+    }
+    u8 bits = 0;
+    if (parse_int_type_bits(t->sval, &bits)) {
+        parse_advance(p);
+        return ty_int(p->m, bits);
+    }
+    return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported type", t->sval));
+}
+
+/* ---- values ------------------------------------------------------------- */
+
+static Val *parse_value(Parser *p, Ty *ty)!error;
+
+/* `<ty> <value>`: the fully typed form used by call arguments, select
+ * operands, switch cases and aggregate members. */
+static Val *parse_typed_value(Parser *p)!error
+{
+    Ty *ty = try parse_type(p);
+    return parse_value(p, ty);
+}
+
+static Val *parse_agg_value(Parser *p, u8 kind, u8 close)!error
+{
+    u32 from = p->at + 1;
+    u32 n = parse_count_items(p, from, close);
+    parse_advance(p);
+    Val **items = 0;
+    Ty **item_ty = 0;
+    if (n != 0) {
+        items = (Val **)alloc(p->m, (u64)n * sizeof(Val *));
+        item_ty = (Ty **)alloc(p->m, (u64)n * sizeof(Ty *));
+        u32 i = 0;
+        while (i < n) {
+            if (i != 0)
+                try parse_expect_punct(p, ',');
+            Ty *ity = try parse_type(p);
+            item_ty[i] = ity;
+            items[i] = try parse_value(p, ity);
+            i++;
+        }
+    }
+    try parse_expect_punct(p, close);
+    return val_agg(p->m, kind, items, item_ty, n);
+}
+
+/* One constant or reference. `ty` is the type the caller already parsed; it is
+ * stored on the value but not re-checked, because the writer prints the type
+ * from the instruction, not from the value. */
+static Val *parse_value(Parser *p, Ty *ty)!error
+{
+    Tok *t = parse_peek(p);
+    Val *v = 0;
+    if (t->kind == TK_LOCAL) {
+        parse_advance(p);
+        v = try val_ssa(p->m, t->sval);
+    } else if (t->kind == TK_GLOBAL) {
+        parse_advance(p);
+        v = try val_global(p->m, t->sval);
+    } else if (t->kind == TK_INT) {
+        parse_advance(p);
+        v = try val_int_signed(p->m, t->ival, t->neg != 0);
+        v->ival_hi = t->ival_hi;
+    } else if (t->kind == TK_FLOAT) {
+        parse_advance(p);
+        v = try val_int(p->m, 0);
+        v->kind = VAL_FP;
+        v->neg = t->neg;
+        v->hex = t->hex;
+        v->fbits = t->fbits;
+        v->text = t->sval;
+    } else if (t->kind == TK_STR) {
+        parse_advance(p);
+        v = try val_str(p->m, (const u8 *)t->sval, t->slen);
+    } else if (t->kind == TK_PUNCT && t->punct == '<') {
+        v = try parse_agg_value(p, VAL_VEC, '>');
+    } else if (t->kind == TK_PUNCT && t->punct == '[') {
+        v = try parse_agg_value(p, VAL_ARR, ']');
+    } else if (t->kind == TK_PUNCT && t->punct == '{') {
+        v = try parse_agg_value(p, VAL_STRUCT, '}');
+    } else if (t->kind == TK_ID) {
+        if (strcmp(t->sval, "zeroinitializer") == 0) {
+            v = try val_zero(p->m);
+        } else if (strcmp(t->sval, "undef") == 0) {
+            v = try val_undef(p->m);
+        } else if (strcmp(t->sval, "poison") == 0) {
+            v = try val_poison(p->m);
+        } else if (strcmp(t->sval, "null") == 0) {
+            v = try val_null(p->m);
+        } else if (strcmp(t->sval, "true") == 0) {
+            v = try val_int(p->m, 1);
+        } else if (strcmp(t->sval, "false") == 0) {
+            v = try val_int(p->m, 0);
+        } else {
+            return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported value", t->sval));
+        }
+        parse_advance(p);
+    } else {
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected a value", parse_tok_text(t)));
+    }
+    v->ty = ty;
+    return v;
+}
+
+/* ---- attributes --------------------------------------------------------- */
+
+/* Attribute words the lifter puts in the text. They are stored verbatim and
+ * parse_printed back, and nothing in the backend reads them: semantics are ignorable
+ * by contract, but dropping them would change the text and silence a genuine
+ * mismatch. */
+static const char *const ATTR_WORDS[] = {
+    "noalias", "nocapture", "readonly", "writeonly", "readnone", "immarg",
+    "noundef", "nonnull", "signext", "zeroext", "inreg", "returned",
+    "byval", "byref", "sret", "swiftself", "swiftasync",
+    "noinline", "norecurse", "nounwind", "nosync", "willreturn",
+    "mustprogress", "noreturn", "cold", "hot", "alwaysinline",
+    "optnone", "speculatable", "strictfp", "sanitize_address",
+};
+
+static bool parse_is_attr_word(const char *s)
+{
+    u32 n = 0;
+    while (n < sizeof(ATTR_WORDS) / sizeof(ATTR_WORDS[0])) {
+        if (strcmp(ATTR_WORDS[n], s) == 0)
+            return 1;
+        n++;
+    }
+    return 0;
+}
+
+static void!error parse_attr_append(Parser *p, char *buf, u32 *at, const char *w)!error
+{
+    u64 n = strlen(w);
+    if (*at + n + 2 >= ATTR_TEXT_MAX)
+        return err(TOO_BIG, parse_diag_at(p, parse_peek(p)->line, "too much attribute text"));
+    if (*at != 0)
+        buf[(*at)++] = ' ';
+    u64 i = 0;
+    while (i < n) {
+        buf[*at] = w[i];
+        (*at)++;
+        i++;
+    }
+    buf[*at] = 0;
+    return 0;
+}
+
+/* Collect `attr` words (and `align N`) into one arena string, or 0 when the
+ * instructions that follow have no attribute. */
+static const char *parse_attrs(Parser *p)!error
+{
+    char buf[ATTR_TEXT_MAX] = {0};
+    u32 at = 0;
+    bool any = 0;
+    while (1) {
+        Tok *t = parse_peek(p);
+        if (t->kind != TK_ID)
+            break;
+        if (strcmp(t->sval, "align") == 0) {
+            parse_advance(p);
+            Tok *n = parse_peek(p);
+            if (n->kind != TK_INT)
+                return err(SYNTAX, parse_diag_tok(p, n->line, "expected an alignment", parse_tok_text(n)));
+            if (n->neg)
+                return err(SYNTAX, parse_diag_tok(p, n->line, "negative alignment", parse_tok_text(n)));
+            char num[24] = {0};
+            parse_put_num(num, 0, n->ival, 24);
+            parse_advance(p);
+            try parse_attr_append(p, buf, &at, "align");
+            try parse_attr_append(p, buf, &at, num);
+            any = 1;
+            continue;
+        }
+        if (!parse_is_attr_word(t->sval))
+            break;
+        parse_advance(p);
+        try parse_attr_append(p, buf, &at, t->sval);
+        any = 1;
+    }
+    if (!any)
+        return 0;
+    return dup_str(p->m, buf);
+}
+
+/* Trailing `#N` or attribute words of a call / declaration / definition. */
+static const char *parse_trailing_attrs(Parser *p)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_ATTRNUM) {
+        u32 id = try parse_attr_num(p, t);
+        char num[24] = {0};
+        parse_put_num(num, 0, id, 24);
+        parse_advance(p);
+        char buf[32] = {0};
+        u32 at = parse_put_text(buf, 0, "#", 32);
+        parse_put_text(buf, at, num, 32);
+        return dup_str(p->m, buf);
+    }
+    return parse_attrs(p);
+}
+
+/* ---- instructions ------------------------------------------------------- */
+
+static void!error parse_need_result(Parser *p, IrInsn *in)!error
+{
+    if (in->nres == 0)
+        return err(SYNTAX, parse_diag_at(p, in->line, "this instruction needs a result name"));
+    return 0;
+}
+
+static void!error parse_no_result(Parser *p, IrInsn *in)!error
+{
+    if (in->nres != 0)
+        return err(SYNTAX, parse_diag_at(p, in->line, "this instruction cannot have a result name"));
+    return 0;
+}
+
+/* `op ty a, b` */
+static IrInsn *parse_binop(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    in->ty = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty);
+    try parse_expect_punct(p, ',');
+    in->ops[1] = try parse_value(p, in->ty);
+    in->nops = 2;
+    return in;
+}
+
+/* `icmp pred ty a, b` */
+static IrInsn *parse_cmp(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    Tok *t = parse_peek(p);
+    if (t->kind != TK_ID)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected a comparison predicate", parse_tok_text(t)));
+    u8 pred = pred_of(in->op, t->sval);
+    if (pred == PRED_NONE)
+        return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported comparison predicate", t->sval));
+    parse_advance(p);
+    in->pred = pred;
+    in->ty = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty);
+    try parse_expect_punct(p, ',');
+    in->ops[1] = try parse_value(p, in->ty);
+    in->nops = 2;
+    return in;
+}
+
+/* `op ty a to ty2` */
+static IrInsn *parse_cast(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    in->ty = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty);
+    in->nops = 1;
+    try parse_expect_id(p, "to");
+    in->ty2 = try parse_type(p);
+    return in;
+}
+
+/* `select ty2 cond, ty a, ty b` — the value type is repeated before `b`. */
+static IrInsn *parse_select(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    in->ty2 = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty2);
+    try parse_expect_punct(p, ',');
+    in->ty = try parse_type(p);
+    in->ops[1] = try parse_value(p, in->ty);
+    try parse_expect_punct(p, ',');
+    try parse_type(p);
+    in->ops[2] = try parse_value(p, in->ty);
+    in->nops = 3;
+    return in;
+}
+
+/* `, align N` after a load/store/alloca; also rejects any other trailing
+ * attribute instead of dropping it. */
+static IrInsn *parse_align_tail(Parser *p, IrInsn *in)!error
+{
+    while (parse_at_punct(p, ',')) {
+        parse_advance(p);
+        Tok *t = parse_peek(p);
+        if (t->kind != TK_ID)
+            return err(SYNTAX,
+                       parse_diag_tok(p, t->line, "expected an attribute after ','", parse_tok_text(t)));
+        if (strcmp(t->sval, "align") != 0)
+            return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported memory attribute", t->sval));
+        parse_advance(p);
+        Tok *n = parse_peek(p);
+        if (n->kind == TK_INT && n->neg)
+            return err(SYNTAX, parse_diag_tok(p, n->line, "negative alignment", parse_tok_text(n)));
+        if (n->kind != TK_INT || n->ival == 0 || n->ival > 0xffff)
+            return err(SYNTAX, parse_diag_tok(p, n->line, "expected an alignment", parse_tok_text(n)));
+        in->align = (u32)n->ival;
+        parse_advance(p);
+    }
+    return in;
+}
+
+/* `load [volatile] ty, ty2 ptr` */
+static IrInsn *parse_load(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    if (parse_at_id(p, "volatile")) {
+        in->is_volatile = 1;
+        parse_advance(p);
+    } else if (parse_at_id(p, "atomic")) {
+        return err(UNSUPPORTED, parse_diag_at(p, in->line, "atomic load is outside the C99 subset"));
+    }
+    in->ty = try parse_type(p);
+    try parse_expect_punct(p, ',');
+    in->ty2 = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty2);
+    in->nops = 1;
+    return parse_align_tail(p, in);
+}
+
+/* `store [volatile] ty v, ty2 ptr` */
+static IrInsn *parse_store(Parser *p, IrInsn *in)!error
+{
+    try parse_no_result(p, in);
+    if (parse_at_id(p, "volatile")) {
+        in->is_volatile = 1;
+        parse_advance(p);
+    } else if (parse_at_id(p, "atomic")) {
+        return err(UNSUPPORTED, parse_diag_at(p, in->line, "atomic store is outside the C99 subset"));
+    }
+    in->ty = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty);
+    try parse_expect_punct(p, ',');
+    in->ty2 = try parse_type(p);
+    in->ops[1] = try parse_value(p, in->ty2);
+    in->nops = 2;
+    return parse_align_tail(p, in);
+}
+
+/* `alloca ty` */
+static IrInsn *parse_alloca(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    if (parse_at_id(p, "inalloca") || parse_at_id(p, "swifterror") || parse_at_id(p, "addrspace"))
+        return err(UNSUPPORTED, parse_diag_at(p, in->line, "unsupported alloca form"));
+    in->ty = try parse_type(p);
+    return parse_align_tail(p, in);
+}
+
+/* `getelementptr [inbounds] ty, ty2 ptr, ity idx, ...` */
+static IrInsn *parse_gep(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    if (parse_at_id(p, "inbounds")) {
+        in->is_inbounds = 1;
+        parse_advance(p);
+    }
+    in->ty = try parse_type(p);
+    try parse_expect_punct(p, ',');
+    in->ty2 = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty2);
+    in->nops = 1;
+    while (parse_at_punct(p, ',')) {
+        parse_advance(p);
+        if (in->nidx >= IR_MAX_GEP)
+            return err(TOO_BIG, parse_diag_at(p, in->line, "too many getelementptr indices"));
+        if (!parse_type_starts(p))
+            return err(SYNTAX,
+                       parse_diag_tok(p, parse_peek(p)->line, "expected an index type", parse_tok_text(parse_peek(p))));
+        in->gep_ty[in->nidx] = try parse_type(p);
+        in->gep_idx[in->nidx] = try parse_value(p, in->gep_ty[in->nidx]);
+        in->nidx++;
+    }
+    return in;
+}
+
+/* C6 case labels are constant expressions that cannot name an imported
+ * enum, so the per-opcode dispatch below is an if-chain. */
+static IrInsn *parse_mem(Parser *p, IrInsn *in)!error
+{
+    if (in->op == OP_LOAD)
+        return parse_load(p, in);
+    if (in->op == OP_STORE)
+        return parse_store(p, in);
+    if (in->op == OP_ALLOCA)
+        return parse_alloca(p, in);
+    if (in->op == OP_GEP)
+        return parse_gep(p, in);
+    return err(BAD_OP, "not a memory instruction");
+}
+
+/* ---- control flow ------------------------------------------------------- */
+
+/* `br label %l` or `br i1 %c, label %t, label %f` */
+static IrInsn *parse_br(Parser *p, IrInsn *in)!error
+{
+    try parse_no_result(p, in);
+    if (parse_at_id(p, "label")) {
+        parse_advance(p);
+        in->target_true = try parse_expect_name(p, TK_LOCAL, "expected a branch target");
+        return in;
+    }
+    in->ty = try parse_type(p);
+    in->cond = try parse_value(p, in->ty);
+    try parse_expect_punct(p, ',');
+    try parse_expect_id(p, "label");
+    in->target_true = try parse_expect_name(p, TK_LOCAL, "expected a branch target");
+    try parse_expect_punct(p, ',');
+    try parse_expect_id(p, "label");
+    in->target_false = try parse_expect_name(p, TK_LOCAL, "expected a branch target");
+    return in;
+}
+
+/* `switch ty v, label %d [ ty c, label %l ... ]` */
+static IrInsn *parse_switch(Parser *p, IrInsn *in)!error
+{
+    try parse_no_result(p, in);
+    in->ty = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty);
+    in->nops = 1;
+    try parse_expect_punct(p, ',');
+    try parse_expect_id(p, "label");
+    in->switch_default = try parse_expect_name(p, TK_LOCAL, "expected the default label");
+    try parse_expect_punct(p, '[');
+    /* Size the case array exactly: count the `label` keywords up to the
+     * closing bracket at depth zero. */
+    u32 cap = 0;
+    u32 i = p->at;
+    u32 depth = 0;
+    while (i < p->ntoks) {
+        Tok *t = &p->toks[i];
+        if (t->kind == TK_EOF)
+            break;
+        if (t->kind == TK_PUNCT) {
+            if (t->punct == '[' || t->punct == '{' || t->punct == '<')
+                depth++;
+            else if (t->punct == ']' || t->punct == '}' || t->punct == '>') {
+                if (depth == 0)
+                    break;
+                depth--;
+            }
+        }
+        if (depth == 0 && t->kind == TK_ID && strcmp(t->sval, "label") == 0)
+            cap++;
+        i++;
+    }
+    Case *cases = 0;
+    if (cap != 0)
+        cases = (Case *)alloc(p->m, (u64)cap * sizeof(Case));
+    in->cases = cases;
+    u32 n = 0;
+    while (!parse_at_punct(p, ']')) {
+        if (parse_peek(p)->kind == TK_EOF)
+            return err(SYNTAX, parse_diag_at(p, in->line, "unterminated switch case list"));
+        Ty *cty = try parse_type(p);
+        Val *cv = try parse_value(p, cty);
+        try parse_expect_punct(p, ',');
+        try parse_expect_id(p, "label");
+        const char *lab = try parse_expect_name(p, TK_LOCAL, "expected a case label");
+        if (n >= cap)
+            return err(TOO_BIG, parse_diag_at(p, in->line, "too many switch cases"));
+        cases[n].ty = cty;
+        cases[n].val = cv;
+        cases[n].label = lab;
+        n++;
+        if (parse_at_punct(p, ','))
+            parse_advance(p);
+    }
+    try parse_expect_punct(p, ']');
+    in->ncase = n;
+    return in;
+}
+
+/* `ret void` or `ret ty v` */
+static IrInsn *parse_ret(Parser *p, IrInsn *in)!error
+{
+    try parse_no_result(p, in);
+    if (parse_at_id(p, "void")) {
+        parse_advance(p);
+        return in;
+    }
+    in->ty = try parse_type(p);
+    in->ret_val = try parse_value(p, in->ty);
+    return in;
+}
+
+/* `call [attrs] retty callee(args) [attrs]` */
+static IrInsn *parse_call(Parser *p, IrInsn *in)!error
+{
+    in->ty = try parse_type(p);
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_GLOBAL) {
+        in->callee = try val_global(p->m, t->sval);
+    } else if (t->kind == TK_LOCAL) {
+        in->callee = try val_ssa(p->m, t->sval);
+    } else {
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected a callee", parse_tok_text(t)));
+    }
+    parse_advance(p);
+    bool is_void = in->ty->kind == TY_VOID;
+    if (is_void && in->nres != 0)
+        return err(SYNTAX, parse_diag_at(p, in->line, "a call returning void cannot bind a result"));
+    if (!is_void && in->nres == 0)
+        return err(SYNTAX, parse_diag_at(p, in->line, "a call returning a value must bind a result"));
+    try parse_expect_punct(p, '(');
+    u32 n = 0;
+    bool first = 1;
+    while (!parse_at_punct(p, ')')) {
+        if (!first)
+            try parse_expect_punct(p, ',');
+        first = 0;
+        if (n >= IR_MAX_ARG)
+            return err(TOO_BIG, parse_diag_at(p, in->line, "too many call arguments"));
+        Ty *aty = try parse_type(p);
+        in->arg_attr[n] = try parse_attrs(p);
+        in->arg_ty[n] = aty;
+        in->args[n] = try parse_value(p, aty);
+        n++;
+    }
+    try parse_expect_punct(p, ')');
+    in->nargs = (u8)n;
+    in->attrs = try parse_trailing_attrs(p);
+    return in;
+}
+
+/* `phi ty [ v, %blk ], [ v, %blk ]` */
+static IrInsn *parse_phi(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    in->ty = try parse_type(p);
+    while (parse_at_punct(p, '[')) {
+        if (in->nphi >= IR_MAX_PHI)
+            return err(TOO_BIG, parse_diag_at(p, in->line, "too many phi incoming pairs"));
+        parse_advance(p);
+        in->phi_val[in->nphi] = try parse_value(p, in->ty);
+        try parse_expect_punct(p, ',');
+        in->phi_blk[in->nphi] = try parse_expect_name(p, TK_LOCAL, "expected a phi predecessor block");
+        try parse_expect_punct(p, ']');
+        in->nphi++;
+        if (parse_at_punct(p, ','))
+            parse_advance(p);
+    }
+    if (in->nphi == 0)
+        return err(SYNTAX, parse_diag_at(p, in->line, "phi without incoming values"));
+    return in;
+}
+
+/* ---- vector and aggregate instructions ---------------------------------- */
+
+/* Bare integer indices of extractvalue/insertvalue, appended to ops[]. */
+static IrInsn *parse_plain_indices(Parser *p, IrInsn *in)!error
+{
+    while (parse_at_punct(p, ',')) {
+        parse_advance(p);
+        Tok *t = parse_peek(p);
+        if (t->kind != TK_INT)
+            return err(SYNTAX, parse_diag_tok(p, t->line, "expected an aggregate index", parse_tok_text(t)));
+        if (in->nops >= IR_MAX_OPS)
+            return err(TOO_BIG, parse_diag_at(p, in->line, "too many aggregate indices"));
+        in->ops[in->nops] = try val_int(p->m, t->ival);
+        in->nops++;
+        parse_advance(p);
+    }
+    return in;
+}
+
+static IrInsn *parse_vecins(Parser *p, IrInsn *in)!error
+{
+    try parse_need_result(p, in);
+    if (in->op == OP_EXTRACTELEMENT) {
+        in->ty = try parse_type(p);
+        in->ops[0] = try parse_value(p, in->ty);
+        try parse_expect_punct(p, ',');
+        in->idx_ty = try parse_type(p);
+        in->ops[1] = try parse_value(p, in->idx_ty);
+        in->nops = 2;
+        return in;
+    }
+    if (in->op == OP_INSERTELEMENT) {
+        in->ty = try parse_type(p);
+        in->ops[0] = try parse_value(p, in->ty);
+        try parse_expect_punct(p, ',');
+        in->ty2 = try parse_type(p);
+        in->ops[1] = try parse_value(p, in->ty2);
+        try parse_expect_punct(p, ',');
+        in->idx_ty = try parse_type(p);
+        in->ops[2] = try parse_value(p, in->idx_ty);
+        in->nops = 3;
+        return in;
+    }
+    if (in->op == OP_SHUFFLEVECTOR) {
+        in->ty = try parse_type(p);
+        in->ops[0] = try parse_value(p, in->ty);
+        try parse_expect_punct(p, ',');
+        try parse_type(p);
+        in->ops[1] = try parse_value(p, in->ty);
+        try parse_expect_punct(p, ',');
+        in->ty2 = try parse_type(p);
+        in->ops[2] = try parse_value(p, in->ty2);
+        in->nops = 3;
+        return in;
+    }
+    if (in->op == OP_EXTRACTVALUE) {
+        in->ty = try parse_type(p);
+        in->ops[0] = try parse_value(p, in->ty);
+        in->nops = 1;
+        return parse_plain_indices(p, in);
+    }
+    if (in->op == OP_INSERTVALUE) {
+        in->ty = try parse_type(p);
+        in->ops[0] = try parse_value(p, in->ty);
+        try parse_expect_punct(p, ',');
+        in->ty2 = try parse_type(p);
+        in->ops[1] = try parse_value(p, in->ty2);
+        in->nops = 2;
+        return parse_plain_indices(p, in);
+    }
+    return err(BAD_OP, "not a vector instruction");
+}
+
+/* ---- atomics ------------------------------------------------------------ */
+
+/* ast.atop_of() returns this for a name outside its AT_INFO table. */
+enum { AT_UNKNOWN = 0xff };
+
+static u8 parse_order(Parser *p)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind != TK_ID)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected a memory ordering", parse_tok_text(t)));
+    u8 ord = order_of(t->sval);
+    if (ord == ORD_NONE)
+        return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported memory ordering", t->sval));
+    parse_advance(p);
+    return ord;
+}
+
+static IrInsn *parse_atomic(Parser *p, IrInsn *in)!error
+{
+    if (in->op == OP_FENCE) {
+        try parse_no_result(p, in);
+        if (parse_at_id(p, "syncscope"))
+            return err(UNSUPPORTED, parse_diag_at(p, in->line, "syncscope is outside the C99 subset"));
+        in->order = try parse_order(p);
+        return in;
+    }
+    try parse_need_result(p, in);
+    if (parse_at_id(p, "volatile")) {
+        in->is_volatile = 1;
+        parse_advance(p);
+    }
+    if (in->op == OP_ATOMICRMW) {
+        Tok *t = parse_peek(p);
+        if (t->kind != TK_ID)
+            return err(SYNTAX, parse_diag_tok(p, t->line, "expected an atomicrmw operator", parse_tok_text(t)));
+        u8 at = atop_of(t->sval);
+        if (at == AT_UNKNOWN)
+            return err(UNSUPPORTED,
+                       parse_diag_tok(p, t->line, "unsupported atomicrmw operator", t->sval));
+        in->pred = at;
+        parse_advance(p);
+    } else if (parse_at_id(p, "weak")) {
+        in->is_weak = 1;
+        parse_advance(p);
+        if (parse_at_id(p, "volatile")) {
+            in->is_volatile = 1;
+            parse_advance(p);
+        }
+    }
+    in->ty2 = try parse_type(p);
+    in->ops[0] = try parse_value(p, in->ty2);
+    try parse_expect_punct(p, ',');
+    in->ty = try parse_type(p);
+    in->ops[1] = try parse_value(p, in->ty);
+    in->nops = 2;
+    if (in->op == OP_CMPXCHG) {
+        try parse_expect_punct(p, ',');
+        try parse_type(p);
+        in->ops[2] = try parse_value(p, in->ty);
+        in->nops = 3;
+        in->order = try parse_order(p);
+        in->order_fail = try parse_order(p);
+        return in;
+    }
+    in->order = try parse_order(p);
+    return in;
+}
+
+/* ---- instruction entry -------------------------------------------------- */
+
+static IrInsn *parse_insn(Parser *p)!error
+{
+    u32 line = parse_peek(p)->line;
+    const char *res0 = 0;
+    const char *res1 = 0;
+    if (parse_peek(p)->kind == TK_LOCAL) {
+        res0 = parse_peek(p)->sval;
+        parse_advance(p);
+        if (parse_at_punct(p, ',')) {
+            parse_advance(p);
+            res1 = try parse_expect_name(p, TK_LOCAL, "expected the second result name");
+        }
+        try parse_expect_punct(p, '=');
+    }
+    Tok *t = parse_peek(p);
+    if (t->kind != TK_ID)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected an instruction opcode", parse_tok_text(t)));
+    u8 op = op_of(t->sval);
+    if (op == OP_NONE)
+        return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported instruction", t->sval));
+    parse_advance(p);
+    IrInsn *in = try insn_new(p->m, op);
+    in->line = line;
+    if (res0 != 0) {
+        in->res[0] = res0;
+        in->nres = 1;
+    }
+    if (res1 != 0) {
+        in->res[1] = res1;
+        in->nres = 2;
+    }
+    if (in->nres == 2 && op != OP_CMPXCHG)
+        return err(SYNTAX, parse_diag_at(p, line, "only cmpxchg has two results"));
+    u8 cls = op_class(op);
+    if (cls == CLS_BINOP || cls == CLS_FBINOP)
+        return parse_binop(p, in);
+    if (cls == CLS_ICMP || cls == CLS_FCMP)
+        return parse_cmp(p, in);
+    if (cls == CLS_CAST)
+        return parse_cast(p, in);
+    if (cls == CLS_SELECT)
+        return parse_select(p, in);
+    if (cls == CLS_MEM)
+        return parse_mem(p, in);
+    if (cls == CLS_VEC)
+        return parse_vecins(p, in);
+    if (cls == CLS_ATOMIC)
+        return parse_atomic(p, in);
+    if (cls == CLS_TERM) {
+        if (op == OP_BR)
+            return parse_br(p, in);
+        if (op == OP_SWITCH)
+            return parse_switch(p, in);
+        if (op == OP_RET)
+            return parse_ret(p, in);
+        if (op == OP_UNREACHABLE) {
+            try parse_no_result(p, in);
+            return in;
+        }
+        if (op == OP_CALL)
+            return parse_call(p, in);
+        return parse_phi(p, in);
+    }
+    return err(BAD_OP, "instruction opcode has no operand parser");
+}
+
+/* ---- top level ---------------------------------------------------------- */
+
+/* `%name = type { ... }` */
+static void!error parse_typedef(Parser *p)!error
+{
+    Tok *t = parse_peek(p);
+    const char *name = t->sval;
+    parse_advance(p);
+    try parse_expect_punct(p, '=');
+    try parse_expect_id(p, "type");
+    Ty *ty = try parse_type(p);
+    try typedef_add(p->m, name, ty);
+    return 0;
+}
+
+/* Words a global variable may carry that this backend does not model. They are
+ * refused one by one rather than skipped, so a new lifter shape shows up here
+ * with its own name instead of being silently dropped. */
+static bool parse_is_refused_global_word(const char *s)
+{
+    static const char *const WORDS[] = {
+        "dso_local", "dso_preemptable", "hidden", "protected", "default",
+        "thread_local", "externally_initialized", "local_unnamed_addr",
+        "extern_weak", "appending", "addrspace",
+    };
+    u32 i = 0;
+    while (i < sizeof(WORDS) / sizeof(WORDS[0])) {
+        if (strcmp(WORDS[i], s) == 0)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* True when the token could begin a value, i.e. the global has an
+ * initializer. A following `@name =` is a new global, not an initializer. */
+static bool parse_value_starts(Parser *p)
+{
+    Tok *t = parse_peek(p);
+    if (t->kind == TK_INT || t->kind == TK_FLOAT || t->kind == TK_STR
+        || t->kind == TK_LOCAL)
+        return 1;
+    if (t->kind == TK_PUNCT)
+        return t->punct == '<' || t->punct == '[' || t->punct == '{';
+    if (t->kind == TK_GLOBAL) {
+        Tok *n = parse_peek2(p);
+        return !(n->kind == TK_PUNCT && n->punct == '=');
+    }
+    if (t->kind == TK_ID)
+        return strcmp(t->sval, "zeroinitializer") == 0 || strcmp(t->sval, "undef") == 0
+            || strcmp(t->sval, "poison") == 0 || strcmp(t->sval, "null") == 0
+            || strcmp(t->sval, "true") == 0 || strcmp(t->sval, "false") == 0;
+    return 0;
+}
+
+/* `@name = [linkage] [unnamed_addr] (global|constant) ty [init] [, align N]` */
+static void!error parse_global(Parser *p)!error
+{
+    Tok *t = parse_peek(p);
+    u32 line = t->line;
+    const char *name = t->sval;
+    parse_advance(p);
+    try parse_expect_punct(p, '=');
+    u8 link = LINK_EXTERNAL;
+    t = parse_peek(p);
+    if (t->kind == TK_ID) {
+        u8 l = linkage_of(t->sval);
+        if (l != 0xff) {
+            link = l;
+            parse_advance(p);
+        }
+    }
+    bool unnamed = 0;
+    t = parse_peek(p);
+    if (t->kind == TK_ID && parse_is_refused_global_word(t->sval))
+        return err(UNSUPPORTED, parse_diag_tok(p, line, "unsupported global attribute", t->sval));
+    if (t->kind == TK_ID && strcmp(t->sval, "unnamed_addr") == 0) {
+        unnamed = 1;
+        parse_advance(p);
+    }
+    t = parse_peek(p);
+    if (t->kind != TK_ID)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "expected `global' or `constant'", parse_tok_text(t)));
+    if (parse_is_refused_global_word(t->sval))
+        return err(UNSUPPORTED, parse_diag_tok(p, line, "unsupported global attribute", t->sval));
+    bool is_const = 0;
+    if (strcmp(t->sval, "constant") == 0) {
+        is_const = 1;
+    } else if (strcmp(t->sval, "global") != 0) {
+        return err(UNSUPPORTED, parse_diag_tok(p, t->line, "unsupported global variable kind", t->sval));
+    }
+    parse_advance(p);
+    Ty *ty = try parse_type(p);
+    Val *init = 0;
+    if (parse_value_starts(p))
+        init = try parse_value(p, ty);
+    Global *g = try global_add(p->m, name, ty, init);
+    g->linkage = link;
+    g->unnamed_addr = unnamed ? 1 : 0;
+    g->is_constant = is_const ? 1 : 0;
+    g->line = line;
+    if (parse_at_punct(p, ',')) {
+        parse_advance(p);
+        Tok *a = parse_peek(p);
+        if (a->kind != TK_ID || strcmp(a->sval, "align") != 0)
+            return err(UNSUPPORTED,
+                       parse_diag_tok(p, a->line, "unsupported global attribute", parse_tok_text(a)));
+        parse_advance(p);
+        Tok *n = parse_peek(p);
+        if (n->kind == TK_INT && n->neg)
+            return err(SYNTAX, parse_diag_tok(p, n->line, "negative alignment", parse_tok_text(n)));
+        if (n->kind != TK_INT || n->ival == 0 || n->ival > 0xffff)
+            return err(SYNTAX, parse_diag_tok(p, n->line, "expected an alignment", parse_tok_text(n)));
+        g->align = (u32)n->ival;
+        parse_advance(p);
+        if (parse_at_punct(p, ','))
+            return err(UNSUPPORTED, parse_diag_at(p, line, "more than one global attribute"));
+    }
+    return 0;
+}
+
+/* `( ty [attrs] [%name] , ... [ , ... ] )` shared by declarations and
+ * definitions; exactly one of `d` and `f` is non-null. */
+static void!error parse_params(Parser *p, Decl *d, Function *f)!error
+{
+    try parse_expect_punct(p, '(');
+    bool first = 1;
+    while (!parse_at_punct(p, ')')) {
+        if (!first)
+            try parse_expect_punct(p, ',');
+        first = 0;
+        if (parse_at_ellipsis(p)) {
+            parse_advance(p);
+            if (d != 0)
+                d->vararg = 1;
+            if (f != 0)
+                f->vararg = 1;
+            break;
+        }
+        Ty *ty = try parse_type(p);
+        const char *attrs = try parse_attrs(p);
+        const char *name = 0;
+        if (parse_peek(p)->kind == TK_LOCAL) {
+            name = parse_peek(p)->sval;
+            parse_advance(p);
+        }
+        Param *pa = try param_new(p->m, ty, name, attrs);
+        if (d != 0)
+            try decl_param(d, pa);
+        else
+            try func_param(f, pa);
+    }
+    try parse_expect_punct(p, ')');
+    return 0;
+}
+
+/* `declare [linkage] retty @name(params) [attrs]` */
+static void!error parse_decl(Parser *p)!error
+{
+    u32 line = parse_peek(p)->line;
+    parse_advance(p); /* `declare` */
+    Tok *t = parse_peek(p);
+    u8 link = LINK_EXTERNAL;
+    if (t->kind == TK_ID) {
+        u8 l = linkage_of(t->sval);
+        if (l != 0xff) {
+            link = l;
+            parse_advance(p);
+        }
+    }
+    Ty *ret = try parse_type(p);
+    const char *name = try parse_expect_name(p, TK_GLOBAL, "expected a declared function name");
+    Decl *d = try decl_add(p->m, name, ret);
+    d->linkage = link;
+    d->line = line;
+    try parse_params(p, d, 0);
+    d->attrs = try parse_trailing_attrs(p);
+    return 0;
+}
+
+/* Instructions up to the closing brace of a definition. */
+static void!error parse_body(Parser *p, Function *f)!error
+{
+    Block *b = 0;
+    while (1) {
+        Tok *t = parse_peek(p);
+        if (t->kind == TK_PUNCT && t->punct == '}') {
+            parse_advance(p);
+            return 0;
+        }
+        if (t->kind == TK_EOF)
+            return err(SYNTAX, parse_diag_at(p, f->line, "unterminated function body"));
+        Tok *n = parse_peek2(p);
+        bool is_label = n->kind == TK_PUNCT && n->punct == ':'
+            && (t->kind == TK_ID || t->kind == TK_INT);
+        if (is_label) {
+            if (t->kind == TK_INT) {
+                char num[24] = {0};
+                parse_put_num(num, 0, t->ival, 24);
+                b = try block_add(f, p->m, try dup_str(p->m, num));
+            } else {
+                b = try block_add(f, p->m, t->sval);
+            }
+            b->line = t->line;
+            parse_advance(p);
+            try parse_expect_punct(p, ':');
+            continue;
+        }
+        if (b == 0)
+            return err(SYNTAX,
+                       parse_diag_tok(p, t->line, "instruction before the first block label",
+                                parse_tok_text(t)));
+        IrInsn *in = try parse_insn(p);
+        try block_add_insn(b, in);
+    }
+}
+
+/* `define [linkage] retty @name(params) [attrs] [#N]` up to, but not
+ * including, the `{` of the body. The streaming surface pass stops here: the
+ * body becomes a byte range that read_function() parses later (docs/c99-
+ * design.md 6.4), and the Function node this builds is the surface's record of
+ * the signature. */
+static void!error parse_func_head(Parser *p, Function **out)!error
+{
+    u32 line = parse_peek(p)->line;
+    parse_advance(p); /* `define` */
+    Tok *t = parse_peek(p);
+    u8 link = LINK_EXTERNAL;
+    if (t->kind == TK_ID) {
+        u8 l = linkage_of(t->sval);
+        if (l != 0xff) {
+            link = l;
+            parse_advance(p);
+        }
+    }
+    Ty *ret = try parse_type(p);
+    const char *name = try parse_expect_name(p, TK_GLOBAL, "expected a defined function name");
+    Function *f = try func_add(p->m, name, ret);
+    f->linkage = link;
+    f->line = line;
+    f->attr_group = 0xffffffff;
+    try parse_params(p, 0, f);
+    const char *attrs = try parse_attrs(p);
+    t = parse_peek(p);
+    if (t->kind == TK_ATTRNUM) {
+        f->attr_group = try parse_attr_num(p, t);
+        parse_advance(p);
+        const char *more = try parse_attrs(p);
+        if (more != 0) {
+            if (attrs == 0)
+                attrs = more;
+            else
+                return err(UNSUPPORTED, parse_diag_at(p, line, "attributes after #N are not supported"));
+        }
+    }
+    f->attrs = attrs;
+    *out = f;
+    return 0;
+}
+
+/* `define [linkage] retty @name(params) [attrs] [#N] { ... }` */
+static void!error parse_func(Parser *p)!error
+{
+    Function *f = 0;
+    try parse_func_head(p, &f);
+    try parse_expect_punct(p, '{');
+    return parse_body(p, f);
+}
+
+/* `attributes #N = { "word", ... }` */
+static void!error parse_attr_group(Parser *p)!error
+{
+    u32 line = parse_peek(p)->line;
+    parse_advance(p); /* `attributes` */
+    Tok *t = parse_peek(p);
+    u32 id = try parse_attr_num(p, t);
+    parse_advance(p);
+    try parse_expect_punct(p, '=');
+    try parse_expect_punct(p, '{');
+    char buf[ATTR_TEXT_MAX] = {0};
+    u32 at = parse_put_text(buf, 0, "{", ATTR_TEXT_MAX);
+    bool empty = 1;
+    while (!parse_at_punct(p, '}')) {
+        if (parse_peek(p)->kind == TK_EOF)
+            return err(SYNTAX, parse_diag_at(p, line, "unterminated attribute group"));
+        Tok *w = parse_peek(p);
+        if (w->kind == TK_PUNCT && w->punct == ',') {
+            parse_advance(p);
+            continue;
+        }
+        if (at == 1) {
+            at = parse_put_text(buf, at, " ", ATTR_TEXT_MAX);
+            empty = 0;
+        } else {
+            at = parse_put_text(buf, at, ", ", ATTR_TEXT_MAX);
+        }
+        if (w->kind == TK_QSTR) {
+            at = parse_put_text(buf, at, "\"", ATTR_TEXT_MAX);
+            at = parse_put_text(buf, at, w->sval, ATTR_TEXT_MAX - 1);
+            at = parse_put_text(buf, at, "\"", ATTR_TEXT_MAX);
+        } else if (w->kind == TK_ID || w->kind == TK_INT) {
+            at = parse_put_text(buf, at, w->sval, ATTR_TEXT_MAX);
+        } else {
+            return err(UNSUPPORTED,
+                       parse_diag_tok(p, w->line, "unsupported attribute group member", parse_tok_text(w)));
+        }
+        parse_advance(p);
+    }
+    try parse_expect_punct(p, '}');
+    if (empty)
+        at = parse_put_text(buf, at, " ", ATTR_TEXT_MAX);
+    parse_put_text(buf, at, " }", ATTR_TEXT_MAX);
+    try attr_group_add(p->m, id, try dup_str(p->m, buf));
+    return 0;
+}
+
+/* ---- entry points ------------------------------------------------------- */
+
+void!error parse_into(IrModule *m, const u8 *p, u64 n, const char *path)!error
+{
+    if (n > (u64)IR_FILE_MAX)
+        return err(TOO_BIG, "the IR text is larger than 32 MiB");
+    Parser ps = {0};
+    ps.m = m;
+    ps.path = path;
+    ps.base_line = 1;
+    ps.lx.src = p;
+    ps.lx.len = n;
+    ps.lx.line = 1;
+    defer free(ps.toks);
+    try parse_lex_all(&ps);
+    while (1) {
+        Tok *t = parse_peek(&ps);
+        if (t->kind == TK_EOF)
+            return 0;
+        if (t->kind == TK_LOCAL) {
+            try parse_typedef(&ps);
+            continue;
+        }
+        if (t->kind == TK_GLOBAL) {
+            try parse_global(&ps);
+            continue;
+        }
+        if (t->kind == TK_ID) {
+            if (strcmp(t->sval, "declare") == 0) {
+                try parse_decl(&ps);
+                continue;
+            }
+            if (strcmp(t->sval, "define") == 0) {
+                try parse_func(&ps);
+                continue;
+            }
+            if (strcmp(t->sval, "attributes") == 0) {
+                try parse_attr_group(&ps);
+                continue;
+            }
+            return err(UNSUPPORTED,
+                       parse_diag_tok(&ps, t->line, "unsupported top-level construct", t->sval));
+        }
+        return err(SYNTAX, parse_diag_tok(&ps, t->line, "unexpected top-level token", parse_tok_text(t)));
+    }
+}
+
+/* Read the whole file into a malloc block. */
+static u8 *parse_read_file(const char *path, u64 *len_out)!error
+{
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return err(IO, "cannot open the IR file");
+    defer fclose(f);
+    if (fseek(f, 0, SEEK_END) != 0)
+        return err(IO, "cannot seek the IR file");
+    long size = ftell(f);
+    if (size < 0)
+        return err(IO, "cannot measure the IR file");
+    if ((u64)size > (u64)IR_FILE_MAX)
+        return err(TOO_BIG, "the IR file is larger than 32 MiB");
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return err(IO, "cannot rewind the IR file");
+    u64 n = (u64)size;
+    u8 *buf = malloc((usize)(n == 0 ? 1 : n));
+    if (buf == 0)
+        return err(OOM, "out of memory reading the IR file");
+    if (n != 0 && fread(buf, 1, (usize)n, f) != (usize)n) {
+        free(buf);
+        return err(IO, "short read on the IR file");
+    }
+    *len_out = n;
+    return buf;
+}
+
+IrModule!error parse_text(const char *path)!error
+{
+    IrModule m = {0};
+    u64 n = 0;
+    /* Note the two `catch` blocks and the absence of `try`: a `try` inside a
+     * function that returns an aggregate is a c6c 0.6.7 code generation
+     * segfault (docs/coding-style.md 15), and parse_text returns a IrModule. */
+    u8 *buf = parse_read_file(path, &n) catch e {
+        return err(e.id, e.msg);
+    };
+    parse_into(&m, buf, n, path) catch e {
+        free(buf);
+        release(&m);
+        return err(e.id, e.msg);
+    };
+    free(buf);
+    return m;
+}
+
+IrModule!error parse_bytes(const u8 *p, u64 n)!error
+{
+    IrModule m = {0};
+    parse_into(&m, p, n, "<memory>") catch e {
+        release(&m);
+        return err(e.id, e.msg);
+    };
+    return m;
+}
+
+/* ---- printing ----------------------------------------------------------- */
+
+/* Blank line separating two sections of the output. */
+static void!error parse_blank(Buf *out)!error
+{
+    return ir.put(out, "\n");
+}
+
+static void!error parse_format_blocks(Function *f, Buf *out)!error
+{
+    u32 i = 0;
+    while (i < f->nblocks) {
+        Block *b = f->blocks[i];
+        try block_label_print(b, out);
+        try ir.put(out, "\n");
+        u32 j = 0;
+        while (j < b->ninsns) {
+            try ir.put(out, "  ");
+            try insn_print(b->insns[j], out);
+            try ir.put(out, "\n");
+            j++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static void!error parse_format_func(Function *f, Buf *out)!error
+{
+    try func_print_head(f, out);
+    try ir.put(out, "\n");
+    try parse_format_blocks(f, out);
+    return ir.put(out, "}\n");
+}
+
+/* The module in canonical order: type definitions, global variables,
+ * declarations, definitions, attribute groups. Sections and items keep the
+ * input order, so the output is a fixed point: printing a module that was
+ * parsed from a printing of itself produces the same bytes. */
+static void!error parse_format_module(IrModule *m, Buf *out)!error
+{
+    try ir.put(out, "; x64lang C99 backend IR (normalized by x64.c99.parse)\n");
+    u32 i = 0;
+    if (m->ntypedefs != 0) {
+        try parse_blank(out);
+        while (i < m->ntypedefs) {
+            try typedef_print(m->typedefs[i], out);
+            try ir.put(out, "\n");
+            i++;
+        }
+    }
+    if (m->nglobals != 0) {
+        try parse_blank(out);
+        i = 0;
+        while (i < m->nglobals) {
+            try global_print(m->globals[i], out);
+            try ir.put(out, "\n");
+            i++;
+        }
+    }
+    if (m->ndecls != 0) {
+        try parse_blank(out);
+        i = 0;
+        while (i < m->ndecls) {
+            try decl_print(m->decls[i], out);
+            try ir.put(out, "\n");
+            i++;
+        }
+    }
+    if (m->nfuncs != 0) {
+        try parse_blank(out);
+        i = 0;
+        while (i < m->nfuncs) {
+            try parse_format_func(m->funcs[i], out);
+            if (i + 1 != m->nfuncs)
+                try parse_blank(out);
+            i++;
+        }
+    }
+    if (m->nattrs != 0) {
+        try parse_blank(out);
+        i = 0;
+        while (i < m->nattrs) {
+            try attr_group_print(m->attrs[i], out);
+            try ir.put(out, "\n");
+            i++;
+        }
+    }
+    return 0;
+}
+
+void print_module(IrModule *m, Buf *out)
+{
+    parse_format_module(m, out) catch e {
+        /* Out of memory in the output buffer: drop the partial text so callers
+         * never write a half-parse_printed module to disk. */
+        out->len = 0;
+        if (out->p != 0)
+            out->p[0] = 0;
+        return;
+    };
+    return;
+}
+
+/* ---- streaming reader --------------------------------------------------- */
+/* docs/c99-design.md 6.4: a 900 MB module must never be resident as a whole.
+ *
+ * Reader is a bounded, line-oriented cursor over one file: a fixed read buffer
+ * (READER_BUF, 1 MiB, by default) is refilled with fread() and reader_line()
+ * hands back one physical line at a time. A physical line can be longer than
+ * the buffer -- one c"..." constant cannot be split -- so the excess is
+ * accumulated in a separate growable buffer capped by READER_LINE_MAX. Nothing
+ * here mmaps the file or reads it with one call.
+ *
+ * No function here returns a struct through `T!error`: a fallible aggregate
+ * return is a c6c 0.6.7 miscompile (docs/coding-style.md 15), which is also why
+ * parse_into() exists. The surface comes back through the IrModule it fills, a
+ * body comes back as a Function* (read_function), and the rest is an
+ * out-parameter or a plain scalar. reader_line() answers a u8[:] because the
+ * design asks for that shape; its comment records the single-exit rule it
+ * follows so the slice never comes from a dead stack frame.
+ */
+
+enum ReaderLimit {
+    READER_BUF = 1024 * 1024,
+    READER_BUF_MIN = 64,
+    READER_LINE_MIN = 4096,
+    READER_LINE_MAX = 256 * 1024 * 1024,
+    /* Upper bound on the text of one definition: a corrupt range cannot ask
+     * for more, and a real function is orders of magnitude smaller. */
+    STREAM_FUNC_MAX = 512 * 1024 * 1024,
+};
+
+enum ReaderBad {
+    READER_OK = 0,
+    READER_OOM = 1,
+    READER_TOO_BIG = 2,
+    READER_IO = 3,
+};
+
+struct Reader {
+    FILE *f;
+    u8 *buf;      /* read buffer: READER_BUF bytes unless a test shrinks it */
+    u64 cap;
+    u64 len;      /* bytes valid in buf */
+    u64 at;       /* cursor inside buf */
+    u64 base;     /* file offset of buf[0] */
+    u64 size;     /* file size, 0 when it cannot be measured */
+    u8 *line;     /* the assembled physical line, NUL terminated */
+    u64 line_len;
+    u64 line_cap;
+    u64 line_off; /* file offset of the line most recently returned */
+    u32 line_no;  /* number of the next line to return */
+    u32 line_cur; /* number of the line most recently returned, 0 at EOF */
+    u8 bad;       /* READER_* */
+    bool eof;
+    bool done;
+};
+
+/* "<path>: <what>" for the failures that have no source line. */
+static const char *parse_diag_path_what(const char *path, const char *what)
+{
+    u32 at = parse_put_text(parse_g_diag, 0, path == 0 ? "<ir>" : path, DIAG_MAX);
+    at = parse_put_text(parse_g_diag, at, ": ", DIAG_MAX);
+    parse_put_text(parse_g_diag, at, what, DIAG_MAX);
+    return parse_g_diag;
+}
+
+/* "<path>:<line>: <what>" without the source-line suffix, for the surface
+ * scanner, which runs without a Lex of its own. */
+static const char *parse_diag_site(const char *path, u32 line, const char *what)
+{
+    u32 at = parse_put_text(parse_g_diag, 0, path == 0 ? "<ir>" : path, DIAG_MAX);
+    at = parse_put_text(parse_g_diag, at, ":", DIAG_MAX);
+    at = parse_put_num(parse_g_diag, at, line, DIAG_MAX);
+    at = parse_put_text(parse_g_diag, at, ": ", DIAG_MAX);
+    parse_put_text(parse_g_diag, at, what, DIAG_MAX);
+    return parse_g_diag;
+}
+
+static void parse_reader_line_free(Reader *r)
+{
+    if (r->line != 0)
+        free(r->line);
+    r->line = 0;
+    r->line_len = 0;
+    r->line_cap = 0;
+}
+
+void reader_close(Reader *r)
+{
+    if (r == 0)
+        return;
+    if (r->f != 0)
+        fclose(r->f);
+    if (r->buf != 0)
+        free(r->buf);
+    parse_reader_line_free(r);
+    r->f = 0;
+    r->buf = 0;
+    r->cap = 0;
+    r->len = 0;
+    r->at = 0;
+    r->done = 1;
+}
+
+/* Pull the next chunk into the read buffer; a short read means EOF. Failures
+ * are flagged in r->bad instead of returned: reader_line() hands back a slice,
+ * which is an aggregate, and a fallible aggregate return is a c6c 0.6.7
+ * miscompile (docs/coding-style.md 15). */
+static bool parse_reader_refill(Reader *r)
+{
+    r->base = r->base + r->len;
+    r->len = 0;
+    r->at = 0;
+    usize got = fread(r->buf, 1, (usize)r->cap, r->f);
+    r->len = (u64)got;
+    if (got < (usize)r->cap)
+        r->eof = 1;
+    if (got == 0 && ferror(r->f) != 0) {
+        r->bad = (u8)READER_IO;
+        return 0;
+    }
+    return 1;
+}
+
+/* Make room for `extra` more bytes in the line buffer. false on OOM or when
+ * the line would pass READER_LINE_MAX; r->bad says which. */
+static bool parse_reader_line_need(Reader *r, u64 extra)
+{
+    if (r->line_cap != 0 && r->line_len + extra + 1 <= r->line_cap)
+        return 1;
+    u64 cap = r->line_cap == 0 ? (u64)READER_LINE_MIN : r->line_cap;
+    while (cap < r->line_len + extra + 1) {
+        if (cap >= (u64)READER_LINE_MAX) {
+            r->bad = (u8)READER_TOO_BIG;
+            return 0;
+        }
+        cap = cap * 2;
+    }
+    u8 *np = (u8 *)realloc(r->line, (usize)cap);
+    if (np == 0) {
+        r->bad = (u8)READER_OOM;
+        return 0;
+    }
+    r->line = np;
+    r->line_cap = cap;
+    return 1;
+}
+
+static bool parse_reader_line_append(Reader *r, const u8 *p, u64 n)
+{
+    if (n == 0)
+        return 1;
+    if (!parse_reader_line_need(r, n))
+        return 0;
+    memcpy(r->line + r->line_len, p, (usize)n);
+    r->line_len = r->line_len + n;
+    r->line[r->line_len] = 0;
+    return 1;
+}
+
+/* Open `path` with a `buf_bytes` read buffer. Every failure leaves the Reader
+ * closed, so the caller has nothing to unwind. */
+void!error reader_open_buf(Reader *r, const char *path, u64 buf_bytes)!error
+{
+    memset(r, 0, sizeof(Reader));
+    r->line_no = 1;
+    if (buf_bytes < (u64)READER_BUF_MIN)
+        buf_bytes = (u64)READER_BUF_MIN;
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return err(IO, parse_diag_path_what(path, "cannot open the IR file"));
+    r->f = f;
+    errdefer reader_close(r);
+    r->cap = buf_bytes;
+    r->buf = (u8 *)malloc((usize)buf_bytes);
+    if (r->buf == 0)
+        return err(OOM, "out of memory for the IR read buffer");
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long size = ftell(f);
+        if (size > 0)
+            r->size = (u64)size;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return err(IO, parse_diag_path_what(path, "cannot rewind the IR file"));
+    if (!parse_reader_line_need(r, 0))
+        return err(OOM, "out of memory for the IR line buffer");
+    if (!parse_reader_refill(r))
+        return err(IO, parse_diag_path_what(path, "read error on the IR file"));
+    return 0;
+}
+
+void!error reader_open(Reader *r, const char *path)!error
+{
+    return reader_open_buf(r, path, (u64)READER_BUF);
+}
+
+/* The next physical line without its '\n' (and without a trailing '\r'), or an
+ * empty slice at EOF. reader_line_no() then answers 0. */
+/* One line without its `\n` (and without `\r`), or an empty slice at EOF;
+ * reader_line_no() then answers 0. The body below keeps a single exit: c6c
+ * 0.6.7 builds a slice return out of a stack temporary, and a frame with
+ * several `return <local slice>` statements hands back a pointer into the
+ * dead frame (valgrind: invalid read below the stack pointer), so this
+ * function assigns `out` in place and returns it once. */
+u8[:] reader_line(Reader *r)
+{
+    u8[:] out = {0, 0};
+    bool ok = 1;
+    if (r == 0 || r->done)
+        ok = 0;
+    if (ok) {
+        r->line_cur = 0;
+        if (r->at >= r->len && r->eof) {
+            r->done = 1;
+            ok = 0;
+        }
+    }
+    if (ok) {
+        r->line_len = 0;
+        r->line_off = r->base + r->at;
+        if (r->line != 0)
+            r->line[0] = 0;
+        while (1) {
+            if (r->at >= r->len) {
+                if (r->eof)
+                    break;
+                if (!parse_reader_refill(r)) {
+                    ok = 0;
+                    break;
+                }
+                if (r->len == 0 && r->eof)
+                    break;
+                continue;
+            }
+            u8 *chunk = r->buf + r->at;
+            u64 avail = r->len - r->at;
+            u64 i = 0;
+            while (i < avail && chunk[i] != '\n')
+                i++;
+            if (!parse_reader_line_append(r, chunk, i)) {
+                ok = 0;
+                break;
+            }
+            if (i < avail) {
+                r->at = r->at + i + 1;
+                break;
+            }
+            r->at = r->len;
+        }
+    }
+    if (ok) {
+        if (r->line_len != 0 && r->line[r->line_len - 1] == '\r')
+            r->line_len = r->line_len - 1;
+        if (r->line != 0)
+            r->line[r->line_len] = 0;
+        r->line_cur = r->line_no;
+        r->line_no = r->line_no + 1;
+        out.data = r->line;
+        out.len = r->line_len;
+    }
+    return out;
+}
+
+u32 reader_line_no(Reader *r)
+{
+    return r == 0 ? 0 : r->line_cur;
+}
+
+u64 reader_offset(Reader *r)
+{
+    return r == 0 ? 0 : r->line_off;
+}
+
+u64 reader_size(Reader *r)
+{
+    return r == 0 ? 0 : r->size;
+}
+
+u8 reader_bad(Reader *r)
+{
+    return r == 0 ? (u8)READER_OK : r->bad;
+}
+
+/* ---- stream session: the surface of one module --------------------------- */
+/* docs/c99-design.md 6.4 splits the work in two:
+ *
+ *   scan_surface()  one sequential pass over the file. Top-level items are cut
+ *                   out by a byte-level scanner that follows the lexer's rules
+ *                   (quotes, comments, bracket depth) and then handed to the
+ *                   existing single-item parsers, so type and constant parsing
+ *                   is not duplicated. A `define` is parsed only up to its `{`;
+ *                   the body is recorded as a byte range.
+ *   read_function() the second pass: one recorded range -> the function body
+ *                   parser -> a Function attached to the module, with every
+ *                   body node in a per-function arena that release_function()
+ *                   drops. Peak memory is the surface plus one function.
+ *
+ * The session is a single module-static because the interface in the design
+ * (`scan_surface`, `read_function(IrModule *, index)`) has no session handle:
+ * one module is streamed at a time. release_stream() drops it; scanning the
+ * same module with the same path again is a no-op (idempotent).
+ */
+
+struct StreamFunc {
+    Function *sig;    /* the signature node, owned by the module arena */
+    const char *name; /* without the '@'; points into the module arena */
+    u64 def_off;      /* the whole `define ... }` range */
+    u64 def_len;
+    u64 body_off;     /* everything between the braces */
+    u64 body_len;
+    u32 line;         /* line of `define` */
+    u32 body_line;    /* line of the first byte inside `{` */
+    IrModule *arena;    /* per-function arena for the body, 0 when not read */
+    bool live;        /* the arena holds a parsed body */
+};
+
+struct Surface {
+    IrModule *m;
+    char *path;       /* malloc'd copy of the scanned path */
+    u64 size;
+    StreamFunc *funcs;
+    u32 nfuncs;
+    u32 cap_funcs;
+    u32 last_read;    /* index read most recently: release_function() hint */
+    bool ready;       /* the pass finished; the signature pointers are valid */
+    /* Arena fingerprint of m at the end of the pass. A stack IrModule whose
+     * address is reused after an earlier one died must not be mistaken for the
+     * module a surface was scanned into: a fresh module has no chunks, so the
+     * fingerprint differs and the stale surface is dropped. */
+    u32 fp_nchunks;
+    u64 fp_used;
+    u32 fp_nfuncs;
+};
+
+static Surface g_surface;
+
+/* Drop the body of `f` and the block vector that points into it. The Function
+ * node itself stays: it is the surface's signature record. */
+static void parse_free_body(Function *f)
+{
+    if (f == 0)
+        return;
+    if (f->blocks != 0)
+        free(f->blocks);
+    f->blocks = 0;
+    f->nblocks = 0;
+    f->cap_blocks = 0;
+}
+
+static void parse_surface_drop_arena(StreamFunc *rec)
+{
+    if (rec->arena == 0)
+        return;
+    release(rec->arena);
+    free(rec->arena);
+    rec->arena = 0;
+    rec->live = 0;
+}
+
+/* Forget the session. The Function nodes and their block vectors belong to the
+ * module and are released by ast.release(); only the per-function arenas and
+ * the record table live here. */
+static void parse_surface_reset(void)
+{
+    u32 i = 0;
+    while (i < g_surface.nfuncs) {
+        parse_surface_drop_arena(&g_surface.funcs[i]);
+        i++;
+    }
+    if (g_surface.funcs != 0)
+        free(g_surface.funcs);
+    if (g_surface.path != 0)
+        free(g_surface.path);
+    memset(&g_surface, 0, sizeof(Surface));
+}
+
+u32 stream_nfuncs(IrModule *m)
+{
+    if (m == 0 || g_surface.m != m)
+        return 0;
+    return g_surface.nfuncs;
+}
+
+StreamFunc *stream_func(IrModule *m, u32 index)
+{
+    if (m == 0 || g_surface.m != m || index >= g_surface.nfuncs)
+        return 0;
+    return &g_surface.funcs[index];
+}
+
+u64 stream_size(IrModule *m)
+{
+    return (m != 0 && g_surface.m == m) ? g_surface.size : 0;
+}
+
+/* Append one zeroed record and answer it. */
+static StreamFunc *parse_surface_slot(void)!error
+{
+    if (g_surface.nfuncs == g_surface.cap_funcs) {
+        u32 cap = g_surface.cap_funcs == 0 ? 16 : g_surface.cap_funcs * 2;
+        StreamFunc *np = (StreamFunc *)realloc(g_surface.funcs,
+                                               (usize)cap * sizeof(StreamFunc));
+        if (np == 0)
+            return err(OOM, "out of memory growing the stream function table");
+        g_surface.funcs = np;
+        g_surface.cap_funcs = cap;
+    }
+    StreamFunc *rec = &g_surface.funcs[g_surface.nfuncs];
+    memset(rec, 0, sizeof(StreamFunc));
+    g_surface.nfuncs = g_surface.nfuncs + 1;
+    return rec;
+}
+
+/* The body of one definition is read back from the file, one bounded block at
+ * a time. `line` only feeds the diagnostic. */
+static void!error parse_read_span(const char *path, u64 off, u64 len, u32 line,
+                           u8 **out)!error
+{
+    *out = 0;
+    if (len > (u64)STREAM_FUNC_MAX)
+        return err(TOO_BIG, parse_diag_site(path, line, "one IR item is larger than 512 MiB"));
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return err(IO, parse_diag_path_what(path, "cannot reopen the IR file"));
+    defer fclose(f);
+    if (off > 0x7fffffffffffffffULL)
+        return err(TOO_BIG, parse_diag_site(path, line, "IR item offset is out of range"));
+    if (fseek(f, (long)off, SEEK_SET) != 0)
+        return err(IO, parse_diag_site(path, line, "cannot seek to the IR item"));
+    u8 *buf = (u8 *)malloc((usize)(len == 0 ? 1 : len));
+    if (buf == 0)
+        return err(OOM, "out of memory reading one IR item");
+    if (len != 0 && fread(buf, 1, (usize)len, f) != (usize)len) {
+        free(buf);
+        return err(IO, parse_diag_site(path, line, "short read on one IR item"));
+    }
+    *out = buf;
+    return 0;
+}
+
+/* ---- surface scanner ---------------------------------------------------- */
+
+enum ItemKind {
+    ITEM_OTHER = 0,
+    ITEM_TYPEDEF = 1,
+    ITEM_GLOBAL = 2,
+    ITEM_DECLARE = 3,
+    ITEM_DEFINE = 4,
+    ITEM_ATTRS = 5,
+};
+
+struct Scan {
+    IrModule *m;
+    const char *path;
+    u64 depth;
+    bool in_item;
+    bool in_quote;
+    u8 kind;          /* ITEM_* of the open item */
+    u64 item_off;
+    u32 item_line;
+    u64 item_end;     /* past the last byte of the current item */
+    u64 eof_off;      /* past the last byte of the file so far */
+    u64 brace_off;    /* offset of the first `{` at depth 0 of the item */
+    u64 brace_end;    /* offset of the matching `}` */
+    u32 brace_line;
+};
+
+/* What starts a top-level item. Character classes are the lexer's, and the
+ * word compare needs no allocation: the caller has the line in hand. */
+static u8 parse_item_kind(const u8 *s, u64 n)
+{
+    if (n == 0)
+        return (u8)ITEM_OTHER;
+    if (s[0] == '%')
+        return (u8)ITEM_TYPEDEF;
+    if (s[0] == '@')
+        return (u8)ITEM_GLOBAL;
+    if (!parse_is_ident_start(s[0]))
+        return (u8)ITEM_OTHER;
+    u64 i = 0;
+    while (i < n && parse_is_ident_char(s[i]))
+        i++;
+    if (i == 7 && memcmp(s, "declare", 7) == 0)
+        return (u8)ITEM_DECLARE;
+    if (i == 6 && memcmp(s, "define", 6) == 0)
+        return (u8)ITEM_DEFINE;
+    if (i == 10 && memcmp(s, "attributes", 10) == 0)
+        return (u8)ITEM_ATTRS;
+    return (u8)ITEM_OTHER;
+}
+
+/* Lex one byte range as a self-contained token stream: offsets are relative to
+ * the range and line numbers restart at `line`, so an item can be parsed
+ * without the rest of the file. */
+static void!error parse_scan_lex(const char *path, const u8 *buf, u64 len, u32 line,
+                           IrModule *m, Parser *p)!error
+{
+    memset(p, 0, sizeof(Parser));
+    p->m = m;
+    p->path = path;
+    p->base_line = line;
+    p->lx.src = buf;
+    p->lx.len = len;
+    p->lx.line = line;
+    return parse_lex_all(p);
+}
+
+static void!error parse_scan_end(Parser *p)!error
+{
+    Tok *t = parse_peek(p);
+    if (t->kind != TK_EOF)
+        return err(SYNTAX, parse_diag_tok(p, t->line, "unexpected token after the item",
+                                    parse_tok_text(t)));
+    return 0;
+}
+
+/* typedef / global / declare / attributes: read the item's bytes and run the
+ * existing single-item parser on them. */
+static void!error parse_scan_plain(Scan *s)!error
+{
+    u64 len = s->item_end - s->item_off;
+    u8 *buf = 0;
+    try parse_read_span(s->path, s->item_off, len, s->item_line, &buf);
+    defer free(buf);
+    Parser ps = {0};
+    defer free(ps.toks);
+    try parse_scan_lex(s->path, buf, len, s->item_line, s->m, &ps);
+    if (s->kind == (u8)ITEM_TYPEDEF)
+        try parse_typedef(&ps);
+    else if (s->kind == (u8)ITEM_GLOBAL)
+        try parse_global(&ps);
+    else if (s->kind == (u8)ITEM_DECLARE)
+        try parse_decl(&ps);
+    else
+        try parse_attr_group(&ps);
+    return parse_scan_end(&ps);
+}
+
+/* `define`: parse the signature only and record the two byte ranges. */
+static void!error parse_scan_define(Scan *s)!error
+{
+    if (s->brace_off == 0 || s->brace_end < s->brace_off)
+        return err(SYNTAX, parse_diag_site(s->path, s->item_line, "define without a body"));
+    u64 len = s->brace_off + 1 - s->item_off;
+    u8 *buf = 0;
+    try parse_read_span(s->path, s->item_off, len, s->item_line, &buf);
+    defer free(buf);
+    Parser ps = {0};
+    defer free(ps.toks);
+    try parse_scan_lex(s->path, buf, len, s->item_line, s->m, &ps);
+    Function *f = 0;
+    try parse_func_head(&ps, &f);
+    try parse_expect_punct(&ps, '{');
+    try parse_scan_end(&ps);
+    StreamFunc *rec = try parse_surface_slot();
+    rec->sig = f;
+    rec->name = f->name;
+    rec->line = s->item_line;
+    rec->def_off = s->item_off;
+    rec->def_len = s->item_end - s->item_off;
+    rec->body_off = s->brace_off + 1;
+    rec->body_len = s->brace_end - rec->body_off;
+    rec->body_line = s->brace_line;
+    rec->arena = 0;
+    rec->live = 0;
+    return 0;
+}
+
+static void!error parse_scan_item(Scan *s)!error
+{
+    if (s->kind == (u8)ITEM_DEFINE)
+        return parse_scan_define(s);
+    if (s->kind == (u8)ITEM_OTHER)
+        return err(UNSUPPORTED, parse_diag_site(s->path, s->item_line,
+                                         "unsupported top-level construct"));
+    return parse_scan_plain(s);
+}
+
+/* One physical line: cut it into top-level items using the lexer's rules --
+ * `;` starts a comment, `"`/`c"..."` hides delimiters, and the bracket depth
+ * says whether the item ends with the line. */
+static void!error parse_scan_line(Scan *s, u64 off, u8[:] line, u32 ln)!error
+{
+    u64 i = 0;
+    while (i < line.len) {
+        u8 c = line.data[i];
+        if (s->in_quote) {
+            if (c == '\\') {
+                i = i + 2;
+                continue;
+            }
+            if (c == '"')
+                s->in_quote = 0;
+            i = i + 1;
+            continue;
+        }
+        if (c == ';')
+            break;
+        if (!s->in_item) {
+            if (parse_is_space(c) || c == '\r') {
+                i = i + 1;
+                continue;
+            }
+            s->in_item = 1;
+            s->item_off = off + i;
+            s->item_line = ln;
+            s->brace_off = 0;
+            s->brace_end = 0;
+            s->kind = parse_item_kind(line.data + i, line.len - i);
+        }
+        if (c == '"') {
+            s->in_quote = 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == '<' || c == '[' || c == '{' || c == '(') {
+            if (c == '{' && s->depth == 0 && s->brace_off == 0) {
+                s->brace_off = off + i;
+                s->brace_line = ln;
+            }
+            s->depth = s->depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == '>' || c == ']' || c == '}' || c == ')') {
+            if (s->depth == 0)
+                return err(SYNTAX, parse_diag_site(s->path, ln, "unbalanced closing bracket"));
+            s->depth = s->depth - 1;
+            if (c == '}' && s->depth == 0 && s->brace_off != 0)
+                s->brace_end = off + i;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    if (s->in_quote)
+        return err(SYNTAX, parse_diag_site(s->path, ln, "unterminated quoted string"));
+    if (s->in_item && s->depth == 0) {
+        s->item_end = off + line.len;
+        try parse_scan_item(s);
+        s->in_item = 0;
+    }
+    return 0;
+}
+
+static void!error parse_scan_finish(Scan *s)!error
+{
+    if (s->in_quote)
+        return err(SYNTAX, parse_diag_site(s->path, s->item_line, "unterminated quoted string"));
+    if (!s->in_item)
+        return 0;
+    if (s->depth != 0)
+        return err(SYNTAX, parse_diag_site(s->path, s->item_line, "unterminated top-level item"));
+    s->item_end = s->eof_off; /* the last item with no newline after it */
+    return parse_scan_item(s);
+}
+
+/* Is the surface in g_surface the one scanned from `path` into `m`? The
+ * fingerprint makes the answer false for a IrModule whose address was recycled. */
+static bool parse_surface_matches(IrModule *m, const char *path)
+{
+    if (!g_surface.ready || g_surface.m != m || g_surface.path == 0)
+        return 0;
+    if (strcmp(g_surface.path, path) != 0)
+        return 0;
+    return m->nchunks == g_surface.fp_nchunks && m->used == g_surface.fp_used
+        && m->nfuncs == g_surface.fp_nfuncs;
+}
+
+/* The sequential pass itself: one line at a time, one item at a time through
+ * the same single-item parsers the whole-file path uses. */
+static void!error parse_scan_go(IrModule *m, const char *copy)!error
+{
+    Reader r = {0};
+    try reader_open(&r, copy);
+    defer reader_close(&r);
+    g_surface.size = reader_size(&r);
+    Scan s = {0};
+    s.m = m;
+    s.path = copy;
+    while (1) {
+        u8[:] line = reader_line(&r);
+        u32 ln = reader_line_no(&r);
+        if (ln == 0)
+            break;
+        try parse_scan_line(&s, reader_offset(&r), line, ln);
+        s.eof_off = reader_offset(&r) + line.len;
+    }
+    if (reader_bad(&r) == (u8)READER_OOM)
+        return err(OOM, "out of memory growing the IR line buffer");
+    if (reader_bad(&r) == (u8)READER_TOO_BIG)
+        return err(TOO_BIG, parse_diag_path_what(copy, "a physical line is longer than 256 MiB"));
+    if (reader_bad(&r) == (u8)READER_IO)
+        return err(IO, parse_diag_path_what(copy, "read error on the IR file"));
+    return parse_scan_finish(&s);
+}
+
+void!error scan_surface(IrModule *m, const char *path)!error
+{
+    if (m == 0 || path == 0)
+        return err(SYNTAX, "scan_surface needs a module and a path");
+    if (parse_surface_matches(m, path))
+        return 0; /* idempotent: the same file is already scanned into m */
+    parse_surface_reset();
+    u64 n = strlen(path);
+    char *copy = (char *)malloc((usize)n + 1);
+    if (copy == 0)
+        return err(OOM, "out of memory copying the IR path");
+    memcpy(copy, path, (usize)n);
+    copy[n] = 0;
+    g_surface.m = m;
+    g_surface.path = copy;
+    /* A failed pass leaves no session behind: the half-built surface is
+     * dropped, so the next call starts over and nothing of the failure
+     * survives to be parse_printed or read. */
+    parse_scan_go(m, copy) catch e {
+        parse_surface_reset();
+        return err(e.id, e.msg);
+    };
+    g_surface.ready = 1;
+    g_surface.fp_nchunks = m->nchunks;
+    g_surface.fp_used = m->used;
+    g_surface.fp_nfuncs = m->nfuncs;
+    return 0;
+}
+
+/* ---- entry points of the two passes ------------------------------------- */
+
+/* The body pass for one recorded definition. `arena` owns every node the body
+ * parser allocates; the signature lives in the module's own arena. */
+static void!error parse_recorded(IrModule *m, StreamFunc *rec, Function *f,
+                                 IrModule *arena)!error
+{
+    u8 *buf = 0;
+    try parse_read_span(g_surface.path, rec->body_off, rec->body_len + 1, rec->line, &buf);
+    defer free(buf);
+    /* parse_type() resolves `%name` through the module it is given, so the
+     * arena needs a mirror of the surface's type definitions. The Ty nodes
+     * themselves stay in the module arena and outlive the body. */
+    u32 i = 0;
+    while (i < m->ntypedefs) {
+        try typedef_add(arena, m->typedefs[i]->name, m->typedefs[i]->ty);
+        i++;
+    }
+    Parser ps = {0};
+    defer free(ps.toks);
+    try parse_scan_lex(g_surface.path, buf, rec->body_len + 1, rec->body_line, arena, &ps);
+    try parse_body(&ps, f);
+    return parse_scan_end(&ps);
+}
+
+/* Allocate the arena for one body and parse into it, cleaning up on failure.
+ * This is a separate function because c6c 0.6.7 miscompiles a `catch` inside a
+ * fallible function that returns a pointer: read_function() has to return
+ * rec->sig from a frame with no `catch` in it. */
+static void!error parse_read_one(IrModule *m, StreamFunc *rec, Function *f)!error
+{
+    IrModule *arena = (IrModule *)malloc(sizeof(IrModule));
+    if (arena == 0)
+        return err(OOM, "out of memory for a function arena");
+    memset(arena, 0, sizeof(IrModule));
+    parse_recorded(m, rec, f, arena) catch e {
+        parse_free_body(f);
+        release(arena);
+        free(arena);
+        rec->arena = 0;
+        rec->live = 0;
+        return err(e.id, e.msg);
+    };
+    rec->arena = arena;
+    rec->live = 1;
+    g_surface.last_read = (u32)(rec - g_surface.funcs);
+    return 0;
+}
+
+/* Second pass, one definition at a time: the body is parsed into a fresh
+ * per-function arena and attached to the Function node that the surface pass
+ * already put in m->funcs, so the parse_printed order is the input order.
+ *
+ * The `*` before the name matters: `Function!error f()` would declare a
+ * struct-by-value result and the caller reads a stack temporary as a pointer
+ * (c6c 0.6.7 accepts both spellings). */
+Function *read_function(IrModule *m, u32 index)!error
+{
+    if (m == 0 || !g_surface.ready || g_surface.m != m)
+        return err(SYNTAX, "read_function: no surface was scanned for this module");
+    if (index >= g_surface.nfuncs)
+        return err(SYNTAX, parse_diag_path_what(g_surface.path,
+                                         "read_function: index past the surface"));
+    StreamFunc *rec = &g_surface.funcs[index];
+    Function *f = rec->sig;
+    if (f == 0)
+        return err(SYNTAX, "read_function: the surface record has no signature");
+    /* Reading the same index twice replaces the first body. */
+    if (rec->live) {
+        parse_free_body(f);
+        parse_surface_drop_arena(rec);
+    }
+    try parse_read_one(m, rec, f);
+    return f;
+}
+
+/* Drop the body of one function and its per-function arena. The signature
+ * stays (it is part of the surface), and the Function node stays in the
+ * module: printing it again yields an empty body. */
+void release_function(IrModule *m, Function *f)
+{
+    if (f == 0 || m == 0 || g_surface.m != m || g_surface.nfuncs == 0)
+        return;
+    /* The streaming loop reads index i and releases it straight away, so the
+     * last-read hint answers in constant time; anything else is a search. */
+    StreamFunc *rec = 0;
+    if (g_surface.last_read < g_surface.nfuncs
+        && g_surface.funcs[g_surface.last_read].sig == f) {
+        rec = &g_surface.funcs[g_surface.last_read];
+    } else {
+        u32 i = 0;
+        while (i < g_surface.nfuncs) {
+            if (g_surface.funcs[i].sig == f) {
+                rec = &g_surface.funcs[i];
+                break;
+            }
+            i++;
+        }
+    }
+    if (rec == 0 || !rec->live)
+        return;
+    parse_free_body(f);
+    parse_surface_drop_arena(rec);
+}
+
+/* Drop the whole streaming session. Call it before ast.release(m): the
+ * per-function arenas are ours, while every Function node (and the block
+ * vector release_function() does not touch) belongs to the module arena. */
+void release_stream(IrModule *m)
+{
+    if (m != 0 && g_surface.m == m)
+        parse_surface_reset();
+}
+
+/* ---- tests -------------------------------------------------------------- */
+
+/* A parse helper for the tests: the module is the out-parameter so a failing
+ * case can report the parser's own message. */
+static void!error parse_str(IrModule *m, const char *s)!error
+{
+    return parse_into(m, (const u8 *)s, (u64)strlen(s), "<test>");
+}
+
+static char g_diff[DIAG_MAX];
+
+static void!error parse_check_text(Buf *got, const char *want)!error
+{
+    const char *have = got->p == 0 ? "" : got->p;
+    if (strcmp(have, want) == 0)
+        return 0;
+    u32 at = parse_put_text(g_diff, 0, "want: ", DIAG_MAX);
+    at = parse_put_text(g_diff, at, want, DIAG_MAX / 2);
+    at = parse_put_text(g_diff, at, " | got: ", DIAG_MAX);
+    parse_put_text(g_diff, at, have, DIAG_MAX);
+    return err(SYNTAX, g_diff);
+}
+
+/* Render the module and require `needle` in the text. Note the frame rule: a
+ * Buf local must not share a frame with a `catch` (c6c 0.6.7 resolves the
+ * buffer's address to the wrong stack slot there, which shows up as a bogus
+ * out-of-memory from ir.init). Every Buf lives in a helper like this one. */
+static void!error parse_check_contains(IrModule *m, const char *needle)!error
+{
+    Buf b = {0};
+    defer ir.release(&b);
+    try ir.init(&b, 1024);
+    try parse_format_module(m, &b);
+    if (b.p == 0 || strstr(b.p, needle) == 0) {
+        u32 at = parse_put_text(g_diff, 0, "missing: ", DIAG_MAX);
+        parse_put_text(g_diff, at, needle, DIAG_MAX);
+        return err(SYNTAX, g_diff);
+    }
+    return 0;
+}
+
+/* The complement of parse_check_contains, for shapes the module must not have. */
+static void!error parse_check_absent(IrModule *m, const char *needle)!error
+{
+    Buf b = {0};
+    defer ir.release(&b);
+    try ir.init(&b, 1024);
+    try parse_format_module(m, &b);
+    if (b.p != 0 && strstr(b.p, needle) != 0) {
+        u32 at = parse_put_text(g_diff, 0, "unexpected: ", DIAG_MAX);
+        parse_put_text(g_diff, at, needle, DIAG_MAX);
+        return err(SYNTAX, g_diff);
+    }
+    return 0;
+}
+
+/* Render, parse the rendering again and render it again: both texts must be
+ * byte identical. This is the property tests/ir/roundtrip.sh checks on the
+ * corpus, reduced to one module. */
+static void!error parse_check_stable(IrModule *m)!error
+{
+    Buf a = {0};
+    defer ir.release(&a);
+    try ir.init(&a, 1024);
+    try parse_format_module(m, &a);
+    IrModule m2 = {0};
+    defer release(&m2);
+    try parse_into(&m2, (const u8 *)a.p, a.len, "<reprint>");
+    Buf b = {0};
+    defer ir.release(&b);
+    try ir.init(&b, 1024);
+    try parse_format_module(&m2, &b);
+    if (a.len != b.len || memcmp(a.p, b.p, (usize)a.len) != 0)
+        return err(SYNTAX, "print_module is not a fixed point");
+    return 0;
+}
+
+test "常量：整数、浮点、向量、数组、结构" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "@i = global i128 170141183460469231731687303715884105727\n"
+        "@n = global i64 -9223372036854775808\n"
+        "@d = global double 1.5\n"
+        "@f = global float 0x3FF8000000000000\n"
+        "@h = global half 0xH3C00\n"
+        "@v = global <4 x i32> <i32 1, i32 -2, i32 3, i32 4294967295>\n"
+        "@a = global [3 x i8] [i8 1, i8 2, i8 3]\n"
+        "@s = global { i64, i1 } { i64 7, i1 true }\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    if (m.nglobals != 8)
+        return err(2, "global count");
+    Val *big = m.globals[0]->init;
+    if (big->kind != VAL_INT || big->ival_hi != 0x7fffffffffffffffULL
+        || big->ival != 0xffffffffffffffffULL)
+        return err(3, "i128 magnitude");
+    Val *neg = m.globals[1]->init;
+    if (neg->neg == 0 || neg->ival != 0x8000000000000000ULL)
+        return err(4, "negative i64 magnitude");
+    if (m.globals[2]->init->fbits != 0x3ff8000000000000ULL || m.globals[2]->init->hex != 0)
+        return err(5, "decimal double bits");
+    if (m.globals[3]->init->fbits != 0x3ff8000000000000ULL || m.globals[3]->init->hex == 0)
+        return err(6, "hex float bits");
+    if (m.globals[4]->init->text[0] != '0' || m.globals[4]->init->text[1] != 'x')
+        return err(7, "half spelling kept");
+    Val *vec = m.globals[5]->init;
+    if (vec->kind != VAL_VEC || vec->nitems != 4 || vec->items[3]->ival != 0xffffffffULL)
+        return err(8, "vector constant");
+    if (m.globals[6]->init->kind != VAL_ARR || m.globals[6]->init->nitems != 3)
+        return err(9, "array constant");
+    if (m.globals[7]->init->kind != VAL_STRUCT || m.globals[7]->init->nitems != 2)
+        return err(10, "struct constant");
+    return parse_check_stable(&m);
+}
+
+test "字符串常量按字节展开并打印回原拼写" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "@s = private unnamed_addr constant [4 x i8] c\"hi\\00\\ff\", align 1\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    Val *v = m.globals[0]->init;
+    if (v->kind != VAL_STR || v->nbytes != 4)
+        return err(2, "string length");
+    if (v->bytes[0] != 'h' || v->bytes[2] != 0 || v->bytes[3] != 0xff)
+        return err(3, "string bytes");
+    if (m.globals[0]->linkage != LINK_PRIVATE || m.globals[0]->is_constant == 0
+        || m.globals[0]->align != 1)
+        return err(4, "global attributes");
+    /* The writer spells every byte as two hex digits, which is the one
+     * spelling that survives parse -> print -> parse for any byte content. */
+    try parse_check_contains(&m, "c\"\\68\\69\\00\\ff\"");
+    return parse_check_stable(&m);
+}
+
+test "多行类型定义与多行全局初始化器" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "%x64.state = type { [16 x i64], i64,\n"
+        "                    i64, i1 }\n"
+        "\n"
+        "@x64_dispatch_addr = private constant [2 x i64] [\n"
+        "    i64 4198400,\n"
+        "    i64 4198408\n"
+        "], align 8\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    if (m.ntypedefs != 1 || m.typedefs[0]->ty->kind != TY_STRUCT
+        || m.typedefs[0]->ty->nfields != 4)
+        return err(2, "multi-line struct");
+    if (m.globals[0]->init->nitems != 2)
+        return err(3, "multi-line array");
+    if (ty_size(m.typedefs[0]->ty) != 16 * 8 + 8 + 8 + 1 + 7)
+        return err(4, "struct size");
+    return parse_check_stable(&m);
+}
+test "switch 的默认标签与每个 case 独立" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "define void @f(i32 %x) {\n"
+        "entry:\n"
+        "  switch i32 %x, label %d [\n"
+        "    i32 1, label %a\n"
+        "    i32 2, label %b\n"
+        "  ]\n"
+        "d:\n"
+        "  ret void\n"
+        "a:\n"
+        "  ret void\n"
+        "b:\n"
+        "  ret void\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    if (m.nfuncs != 1)
+        return err(2, "function count");
+    IrInsn *in = m.funcs[0]->blocks[0]->insns[0];
+    if (in->op != OP_SWITCH || in->ncase != 2 || strcmp(in->switch_default, "d") != 0)
+        return err(3, "switch");
+    if (strcmp(in->cases[0].label, "a") != 0 || strcmp(in->cases[1].label, "b") != 0)
+        return err(4, "case labels");
+    return parse_check_stable(&m);
+}
+
+test "phi 的入边与出边" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "define i64 @f(i64 %a) {\n"
+        "entry:\n"
+        "  br label %loop\n"
+        "loop:\n"
+        "  %p = phi i64 [ 0, %entry ], [ %n, %loop ]\n"
+        "  %n = add i64 %p, 1\n"
+        "  %c = icmp ult i64 %n, %a\n"
+        "  br i1 %c, label %loop, label %out\n"
+        "out:\n"
+        "  ret i64 %n\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    IrInsn *in = m.funcs[0]->blocks[1]->insns[0];
+    if (in->op != OP_PHI || in->nphi != 2)
+        return err(2, "phi");
+    if (strcmp(in->phi_blk[1], "loop") != 0)
+        return err(3, "phi block");
+    return parse_check_stable(&m);
+}
+
+test "call 直接与间接调用" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "declare i64 @__x64_syscall(ptr, i64)\n"
+        "\n"
+        "define i64 @f(i64 %n) {\n"
+        "entry:\n"
+        "  %r = call i64 @__x64_syscall(ptr @f, i64 %n)\n"
+        "  %v = call i64 @__x64_syscall(ptr null, i64 %r) #0\n"
+        "  ret i64 %v\n"
+        "}\n"
+        "attributes #0 = { \"noinline\" }\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    IrInsn *in = m.funcs[0]->blocks[0]->insns[0];
+    if (in->op != OP_CALL || in->nargs != 2)
+        return err(2, "call");
+    if (in->callee == 0 || strcmp(in->callee->name, "__x64_syscall") != 0)
+        return err(3, "callee");
+    if (in->args[0]->kind != VAL_GLOBAL || strcmp(in->args[0]->name, "f") != 0)
+        return err(4, "first argument");
+    IrInsn *in2 = m.funcs[0]->blocks[0]->insns[1];
+    if (in2->attrs == 0 || strcmp(in2->attrs, "#0") != 0)
+        return err(5, "attribute group");
+    return parse_check_stable(&m);
+}
+
+test "getelementptr 多索引与 inbounds" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "define ptr @f(ptr %p, i64 %i) {\n"
+        "entry:\n"
+        "  %a = getelementptr inbounds i8, ptr %p, i64 0, i64 %i\n"
+        "  ret ptr %a\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    IrInsn *in = m.funcs[0]->blocks[0]->insns[0];
+    if (in->op != OP_GEP || !in->is_inbounds || in->nidx != 2)
+        return err(2, "gep");
+    return parse_check_stable(&m);
+}
+
+test "未支持指令报出文件与行号" {
+    IrModule m = {0};
+    defer release(&m);
+    parse_str(&m, "define void @f() {\nentry:\n  %t = frobnicate i64 1\n  ret void\n}\n") catch e {
+        /* The message carries file:line and the source line, so the author of
+         * a new lifter shape can find it without a debugger. */
+        if (strstr(e.msg, "<test>:3:") == 0)
+            return err(1, e.msg);
+        if (strstr(e.msg, "frobnicate") == 0)
+            return err(2, e.msg);
+        return 0;
+    };
+    return err(3, "should not parse");
+}
+
+test "打印是固定点：混合模块" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "%x64.state = type { [16 x i64], i64 }\n"
+        "\n"
+        "@x64_g = private constant [2 x i64] [i64 1, i64 -2], align 8\n"
+        "\n"
+        "define i64 @f(i64 %a, i64 %b) {\n"
+        "entry:\n"
+        "  %t1 = add i64 %a, %b\n"
+        "  %t2 = icmp uge i64 %t1, 32\n"
+        "  %t3 = select i1 %t2, i64 %t1, i64 0\n"
+        "  ret i64 %t3\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    if (m.nglobals != 1 || m.nfuncs != 1 || m.ntypedefs != 1)
+        return err(2, "module shape");
+    try parse_check_contains(&m, "icmp uge");
+    try parse_check_contains(&m, "select i1");
+    try parse_check_absent(&m, "getelementptr");
+    return parse_check_stable(&m);
+}
+
+test "declare 与 define 的 ... 是独立 token 并记录 vararg" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "declare i32 @printf(ptr, ...)\n"
+        "\n"
+        "define void @g(ptr %p, ...) {\n"
+        "entry:\n"
+        "  ret void\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        return err(1, e.msg);
+    };
+    if (m.ndecls != 1 || m.decls[0]->vararg == 0 || m.decls[0]->nparams != 1)
+        return err(2, "declaration vararg");
+    if (m.nfuncs != 1 || m.funcs[0]->vararg == 0 || m.funcs[0]->nparams != 1)
+        return err(3, "definition vararg");
+    try parse_check_contains(&m, "declare i32 @printf(ptr, ...)");
+    try parse_check_contains(&m, "define void @g(ptr %p, ...)");
+    return parse_check_stable(&m);
+}
+
+test "负数数组长度被拒绝" {
+    IrModule m = {0};
+    defer release(&m);
+    parse_str(&m, "@a = global [-1 x i8] zeroinitializer\n") catch e {
+        if (strstr(e.msg, "<test>:1:") == 0 || strstr(e.msg, "negative array") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "accepted a negative array count");
+}
+
+test "负数向量 lane 数被拒绝" {
+    IrModule m = {0};
+    defer release(&m);
+    parse_str(&m, "@v = global <-1 x i32> zeroinitializer\n") catch e {
+        if (strstr(e.msg, "<test>:1:") == 0 || strstr(e.msg, "negative vector") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "accepted a negative vector lane count");
+}
+
+test "负数对齐被拒绝" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "define i64 @f(ptr %p) {\n"
+        "entry:\n"
+        "  %v = load i64, ptr %p, align -8\n"
+        "  ret i64 %v\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        if (strstr(e.msg, "<test>:3:") == 0 || strstr(e.msg, "negative alignment") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "accepted a negative alignment");
+}
+
+test "未知 atomicrmw 算子被拒绝" {
+    IrModule m = {0};
+    defer release(&m);
+    const char *ir =
+        "define i32 @f(ptr %p) {\n"
+        "entry:\n"
+        "  %v = atomicrmw foo i32 %p, i32 1 seq_cst\n"
+        "  ret i32 %v\n"
+        "}\n";
+    parse_str(&m, ir) catch e {
+        if (strstr(e.msg, "<test>:3:") == 0
+            || strstr(e.msg, "unsupported atomicrmw operator") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "accepted an unknown atomicrmw operator");
+}
+
+test "属性组编号超过 64 位被拒绝" {
+    IrModule a = {0};
+    defer release(&a);
+    parse_str(&a, "attributes #18446744073709551616 = { \"noinline\" }\n") catch e {
+        if (strstr(e.msg, "<test>:1:") == 0 || strstr(e.msg, "too large") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "accepted an attribute group number wider than 64 bits");
+}
+
+test "属性组编号超过 u32 被拒绝" {
+    IrModule m = {0};
+    defer release(&m);
+    parse_str(&m, "attributes #4294967296 = { \"noinline\" }\n") catch e {
+        if (strstr(e.msg, "<test>:1:") == 0 || strstr(e.msg, "too large") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "accepted an attribute group number wider than u32");
+}
+
+/* ---- streaming tests ---------------------------------------------------- */
+/* docs/c99-design.md 6.4 is only satisfied if the two passes and the whole
+ * module parse answer the same bytes. These cases pin that, plus the reader's
+ * buffering, the scanner's rule for quotes/comments/brackets, the per-function
+ * arena, and the line numbers of the second pass. */
+
+/* A module whose surface has every kind of top-level item, with the line
+ * numbers the tests below assert. */
+static const char *const SURFACE_FIXTURE =
+    "%x64.state = type { [2 x i64], i64 }\n"                          /* 1 */
+    "\n"                                                              /* 2 */
+    "@x64_g = private constant [2 x i64] [i64 1, i64 -2], align 8\n"  /* 3 */
+    "\n"                                                              /* 4 */
+    "declare i32 @printf(ptr, ...)\n"                                 /* 5 */
+    "\n"                                                              /* 6 */
+    "define i64 @f(i64 %a, i64 %b) {\n"                               /* 7 */
+    "entry:\n"                                                        /* 8 */
+    "  %t1 = add i64 %a, %b\n"                                        /* 9 */
+    "  ret i64 %t1\n"                                                 /* 10 */
+    "}\n"                                                             /* 11 */
+    "\n"                                                              /* 12 */
+    "define void @g(ptr %p) norecurse {\n"                            /* 13 */
+    "entry:\n"                                                        /* 14 */
+    "  ret void\n"                                                    /* 15 */
+    "}\n"                                                             /* 16 */
+    "\n"                                                              /* 17 */
+    "attributes #0 = { \"noinline\" }\n";                             /* 18 */
+
+/* Item boundaries that a naive line splitter gets wrong: a `}` in a comment, a
+ * `}` inside a c"..." constant, an escaped quote, a multi-line array, a `]` in
+ * a body, and a one-line empty body. */
+static const char *const TRICKY_FIXTURE =
+    "%pair = type { i64, i64 }        ; a comment with a closing brace: }\n"
+    "@s = global [3 x i8] c\"a}b\"\n"
+    "@q = global [3 x i8] c\"q\\22z\"\n"
+    "@arr = global [2 x i64] [\n"
+    "    i64 1,\n"
+    "    i64 2\n"
+    "], align 8\n"
+    "\n"
+    "define void @f() {\n"
+    "entry:\n"
+    "  ; a body comment with a brace: }\n"
+    "  switch i32 0, label %d [\n"
+    "    i32 1, label %e\n"
+    "  ]\n"
+    "d:\n"
+    "  ret void\n"
+    "e:\n"
+    "  ret void\n"
+    "}\n"
+    "\n"
+    "define void @g() {}\n";
+
+/* One body with an unimplemented opcode: the surface pass must not care, the
+ * body pass must name line 3. */
+static const char *const BAD_BODY_FIXTURE =
+    "define i32 @f(i32 %a) {\n"
+    "entry:\n"
+    "  %t = frobnicate i32 %a\n"
+    "  ret i32 %t\n"
+    "}\n";
+
+static void!error parse_write_tmp(const char *path, const char *text)!error
+{
+    FILE *f = fopen(path, "wb");
+    if (f == 0)
+        return err(IO, "cannot create the scratch IR file");
+    defer fclose(f);
+    u64 n = (u64)strlen(text);
+    if (n != 0 && fwrite(text, 1, (usize)n, f) != (usize)n)
+        return err(IO, "short write on the scratch IR file");
+    return 0;
+}
+
+/* print_module() swallows its error into an empty buffer, so a helper checks
+ * that the rendering actually happened. It owns the Buf and holds no `catch`:
+ * c6c 0.6.7 resolves a Buf address to the wrong slot in a frame that has one
+ * (docs/coding-style.md 15). */
+static void!error parse_printed(IrModule *m, Buf *out)!error
+{
+    try ir.init(out, 1 << 12);
+    print_module(m, out);
+    if (out->p == 0 || out->len == 0)
+        return err(SYNTAX, "print_module produced no text");
+    return 0;
+}
+
+static void!error parse_same_bytes(Buf *whole, Buf *stream)!error
+{
+    if (whole->len == stream->len
+        && (whole->len == 0 || memcmp(whole->p, stream->p, (usize)whole->len) == 0))
+        return 0;
+    u64 at = 0;
+    u64 lim = whole->len < stream->len ? whole->len : stream->len;
+    while (at < lim && whole->p[at] == stream->p[at])
+        at++;
+    u32 o = parse_put_text(g_diff, 0, "stream differs at byte ", DIAG_MAX);
+    o = parse_put_num(g_diff, o, at, DIAG_MAX);
+    o = parse_put_text(g_diff, o, " (whole ", DIAG_MAX);
+    o = parse_put_num(g_diff, o, whole->len, DIAG_MAX);
+    o = parse_put_text(g_diff, o, " bytes, stream ", DIAG_MAX);
+    o = parse_put_num(g_diff, o, stream->len, DIAG_MAX);
+    parse_put_text(g_diff, o, " bytes)", DIAG_MAX);
+    return err(SYNTAX, g_diff);
+}
+
+/* The core assertion: parse_text()+print_module() and scan_surface() +
+ * read_function()* + print_module() answer the same bytes. */
+static void!error parse_check_stream_equal(const char *path)!error
+{
+    u64 n = 0;
+    u8 *text = try parse_read_file(path, &n);
+    defer free(text);
+    IrModule whole = {0};
+    defer release(&whole);
+    try parse_into(&whole, text, n, path);
+
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    try scan_surface(&m, path);
+    u32 i = 0;
+    while (i < stream_nfuncs(&m)) {
+        try read_function(&m, i);
+        i++;
+    }
+
+    Buf a = {0};
+    defer ir.release(&a);
+    Buf b = {0};
+    defer ir.release(&b);
+    try parse_printed(&whole, &a);
+    try parse_printed(&m, &b);
+    return parse_same_bytes(&a, &b);
+}
+
+test "流式 Reader 按行返回并跨越读缓冲的边界" {
+    const char *path = "/tmp/x64lang-parse-reader.ll";
+    try parse_write_tmp(path, "ab\n\ncd\r\nef");
+    Reader r = {0};
+    try reader_open_buf(&r, path, 3);
+    defer reader_close(&r);
+    u8[:] l1 = reader_line(&r);
+    if (l1.len != 2 || l1.data[0] != 'a' || l1.data[1] != 'b')
+        return err(1, "line 1 bytes");
+    if (reader_line_no(&r) != 1 || reader_offset(&r) != 0)
+        return err(2, "line 1 number and offset");
+    u8[:] l2 = reader_line(&r);
+    if (l2.len != 0 || reader_line_no(&r) != 2)
+        return err(3, "an empty line is a line");
+    u8[:] l3 = reader_line(&r);
+    if (l3.len != 2 || l3.data[0] != 'c' || l3.data[1] != 'd' || reader_line_no(&r) != 3)
+        return err(4, "CRLF must not leak the carriage return");
+    u8[:] l4 = reader_line(&r);
+    if (l4.len != 2 || l4.data[0] != 'e' || reader_line_no(&r) != 4)
+        return err(5, "last line without a newline");
+    if (reader_offset(&r) != 8)
+        return err(6, "offset of the last line");
+    u8[:] l5 = reader_line(&r);
+    if (l5.len != 0 || reader_line_no(&r) != 0)
+        return err(7, "EOF answers an empty slice and line 0");
+    if (reader_size(&r) != 10 || reader_bad(&r) != 0)
+        return err(8, "file size and reader status");
+    return 0;
+}
+
+test "scan_surface 只解析表面：签名入模块，函数体只记区间" {
+    const char *path = "/tmp/x64lang-parse-surface.ll";
+    try parse_write_tmp(path, SURFACE_FIXTURE);
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    try scan_surface(&m, path);
+    if (m.ntypedefs != 1 || m.nglobals != 1 || m.ndecls != 1 || m.nattrs != 1)
+        return err(1, "the surface keeps typedefs, globals, decls, attribute groups");
+    if (m.nfuncs != 2 || stream_nfuncs(&m) != 2)
+        return err(2, "one Function head per define, in input order");
+    if (m.funcs[0]->nblocks != 0 || m.funcs[0]->blocks != 0)
+        return err(3, "scan_surface must not parse a function body");
+    if (m.funcs[0]->nparams != 2 || m.funcs[0]->vararg != 0)
+        return err(4, "the surface keeps the signature");
+    if (m.funcs[1]->vararg != 0 || m.funcs[1]->nparams != 1 || m.funcs[1]->attrs == 0)
+        return err(5, "trailing function attributes");
+    StreamFunc *rec = stream_func(&m, 0);
+    if (rec == 0 || strcmp(rec->name, "f") != 0 || rec->line != 7 || rec->body_line != 7)
+        return err(6, "record name and lines");
+    if (rec->body_off <= rec->def_off || rec->body_len == 0)
+        return err(7, "the body range sits inside the definition");
+    if (rec->def_len != rec->body_len + (rec->body_off - rec->def_off) + 1)
+        return err(8, "define + '{' + body + '}' is the whole definition");
+    if (stream_func(&m, 2) != 0 || stream_func(&m, 1)->body_len == 0)
+        return err(9, "out-of-range index and the second body range");
+    Function *f = try read_function(&m, 0);
+    if (f != m.funcs[0] || f->nblocks != 1 || f->blocks[0]->ninsns != 2)
+        return err(10, "the second pass fills the same Function node");
+    if (f->blocks[0]->insns[0]->line != 9 || f->blocks[0]->insns[1]->line != 10)
+        return err(11, "instruction line numbers are file line numbers");
+    return 0;
+}
+
+test "流式两遍打印与整模块解析逐字节相同" {
+    const char *path = "/tmp/x64lang-parse-equal.ll";
+    try parse_write_tmp(path, TRICKY_FIXTURE);
+    return parse_check_stream_equal(path);
+}
+
+test "扫描器不被字符串、注释与嵌套括号误导" {
+    const char *path = "/tmp/x64lang-parse-tricky.ll";
+    try parse_write_tmp(path, TRICKY_FIXTURE);
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    try scan_surface(&m, path);
+    if (m.ntypedefs != 1 || m.nglobals != 3 || m.nfuncs != 2)
+        return err(1, "top-level item count");
+    if (m.globals[0]->init == 0 || m.globals[0]->init->nbytes != 3)
+        return err(2, "a brace inside c\"...\" is data");
+    if (m.globals[1]->init == 0 || m.globals[1]->init->bytes[1] != '"')
+        return err(3, "an escaped quote inside c\"...\" is data");
+    if (m.globals[2]->init == 0 || m.globals[2]->init->nitems != 2)
+        return err(4, "a multi-line initializer is one item");
+    StreamFunc *rec = stream_func(&m, 0);
+    if (rec == 0 || rec->body_len == 0)
+        return err(5, "the switch body is not cut by its own ']'");
+    if (stream_func(&m, 1)->body_len != 0)
+        return err(7, "`define void @g() {}' has an empty body range");
+    try read_function(&m, 0);
+    if (m.funcs[0]->nblocks != 3 || m.funcs[0]->blocks[0]->ninsns != 1)
+        return err(6, "the body parses from its recorded range");
+    return parse_check_stream_equal(path);
+}
+
+test "release_function 释放函数体并保留签名，可重读" {
+    const char *path = "/tmp/x64lang-parse-release.ll";
+    try parse_write_tmp(path, SURFACE_FIXTURE);
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    try scan_surface(&m, path);
+    Function *f = try read_function(&m, 0);
+    try parse_check_contains(&m, "add i64 %a, %b");
+    release_function(&m, f);
+    if (f->blocks != 0 || f->nblocks != 0)
+        return err(1, "release_function must drop the body");
+    if (f->nparams != 2)
+        return err(2, "the signature is part of the surface");
+    try parse_check_absent(&m, "add i64");
+    Function *again = try read_function(&m, 0);
+    if (again != f || again->nblocks != 1 || again->blocks[0]->ninsns != 2)
+        return err(3, "a released index can be read again");
+    try parse_check_contains(&m, "add i64 %a, %b");
+    release_stream(&m);
+    if (stream_nfuncs(&m) != 0)
+        return err(4, "release_stream forgets the session");
+    return 0;
+}
+
+test "流式读函数失败时带行号且不留下半个函数体" {
+    const char *path = "/tmp/x64lang-parse-badbody.ll";
+    try parse_write_tmp(path, BAD_BODY_FIXTURE);
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    try scan_surface(&m, path);
+    if (m.nfuncs != 1)
+        return err(1, "the surface pass must accept an unsupported body opcode");
+    read_function(&m, 0) catch e {
+        if (strstr(e.msg, ":3:") == 0)
+            return err(2, e.msg);
+        if (strstr(e.msg, "frobnicate") == 0)
+            return err(3, e.msg);
+        if (m.funcs[0]->nblocks != 0 || m.funcs[0]->blocks != 0)
+            return err(4, "a failed body parse must not attach blocks");
+        release_stream(&m);
+        return 0;
+    };
+    return err(5, "an unsupported instruction must not parse");
+}
+
+test "scan_surface 幂等：同一模块同一文件重复扫描不重复表面" {
+    const char *path = "/tmp/x64lang-parse-idem.ll";
+    try parse_write_tmp(path, SURFACE_FIXTURE);
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    try scan_surface(&m, path);
+    u64 body_first = stream_func(&m, 0)->body_off;
+    u64 body_last = stream_func(&m, 1)->body_off;
+    try scan_surface(&m, path);
+    if (m.nfuncs != 2 || m.ntypedefs != 1 || m.nglobals != 1 || m.ndecls != 1)
+        return err(1, "a second scan must not duplicate the surface");
+    if (stream_nfuncs(&m) != 2 || stream_func(&m, 0)->body_off != body_first
+        || stream_func(&m, 1)->body_off != body_last)
+        return err(2, "a second scan must keep the recorded ranges");
+    return parse_check_stream_equal(path);
+}
+
+test "流式扫描拒绝未知的顶层构造并报出行号" {
+    const char *path = "/tmp/x64lang-parse-unknown.ll";
+    try parse_write_tmp(path, "declare void @f()\nmodule asm \"nop\"\n");
+    IrModule m = {0};
+    defer release(&m);
+    defer release_stream(&m);
+    scan_surface(&m, path) catch e {
+        if (strstr(e.msg, ":2:") == 0)
+            return err(1, e.msg);
+        return 0;
+    };
+    return err(2, "an unsupported top-level construct must not scan");
+}

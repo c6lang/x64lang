@@ -513,7 +513,16 @@ say "c6 unit tests (c6c -test)"
 # 512. The passes == N check still catches truncation inside a single closure:
 # the summary's N is clamped with the registry, so only the PASS lines a module
 # actually printed prove how many registered tests ran.
-unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower wasm/blocks wasm/flags wasm/alu"
+# The c99 backend is ONE module, not eight: `c99` -> src/x64/c99.c6, which
+# #includes src/x64/c99/{ast,parse,emit,emit_cf,emit_int,emit_mem,emit_fp,
+# emit_atomic}.c6 in dependency order and where every part declares
+# `module x64.c99;` (same pattern as src/x64/lift.c6). A part is only ever
+# #included: `-test src/x64/c99/ast.c6` on its own is a hard compile error
+# (`此处要 ';'`), and the per-group entry points are forward-declared in
+# emit.c6 and defined in sibling parts. So there is exactly one -test run
+# (`c99` -> src/x64/c99.c6), never a per-file one; a failure there is the same
+# hard failure (no new skip) the other modules get when they cannot compile.
+unit_modules="types diag elf link decode ir machine lower lift hash wasm/encode wasm/lower wasm/blocks wasm/flags wasm/alu c99"
 unit_tests=0
 unit_passes=0
 unit_failed=0
@@ -6601,6 +6610,90 @@ m4_narrow 38 tests/m4_atomics.sh 'PASS: m4 atomics'
 # --- M4 L39: a whole program as one loadable module ------------------------
 say "M4 L39: a static program lifts to one loadable program module (--program-module)"
 m4_narrow 39 tests/program_module.sh 'PASS: program module'
+
+# ===========================================================================
+# M4 L40-L42: the C99 backend gate. docs/c99-design.md §7.2/§7.4 names the
+# three legs: the core differential, the parser roundtrip (16 checked-in IR
+# files), and the sliced build (--max-ops 1) agreeing with both the default
+# slicing and the native reference. Like L37-L39 these are required: a missing
+# --backend=c99 or llvm-as is a failure, never a skip. The translator is still
+# under construction, so these legs are expected to be red today; the gate
+# must say so instead of passing silently.
+# ===========================================================================
+
+# c99_narrow <leg> <label> <pass-regex> <log> <command...>: run one child
+# harness under the inherited lock, require its PASS line, count its ok lines,
+# and dump the last 40 lines on failure. No skip path exists here.
+c99_narrow() {
+    local leg=$1 label=$2 pass_re=$3 log=$4
+    shift 4
+    local line
+    if lock "$@" >"$log" 2>&1; then
+        line=$(grep -E "$pass_re" "$log" | tail -1)
+        if [ -n "$line" ]; then
+            ok "L$leg $label: $line ($(grep -c '^ok:' "$log") ok lines)"
+            return 0
+        fi
+        tail -40 "$log"
+        bad "L$leg $label exited 0 without a line matching /$pass_re/ (log: $log)"
+        return 1
+    fi
+    tail -40 "$log"
+    bad "L$leg $label failed; this leg is required (log: $log)"
+    return 1
+}
+
+# --- M4 L40: the C99 core differential -------------------------------------
+say "M4 L40: c99 backend core differential (tests/c99/run.sh --core)"
+c99_narrow 40 "tests/c99/run.sh --core" \
+    '^PASS: c99 backend \([0-9]+ ok lines\)$' \
+    "$M3LOG/L40-c99-core.log" ./tests/c99/run.sh --core
+
+# --- M4 L41: the parser roundtrip ------------------------------------------
+# tests/ir/roundtrip.sh itself treats a missing llvm-as as "unchecked" and
+# exits 0; this leg makes the tool mandatory, as docs/coding-style.md §11
+# requires, and then requires every checked-in .ll to be a fixed point that
+# llvm-as accepts.
+say "M4 L41: parser roundtrip over tests/ir (16 files) with llvm-as"
+llvm_as=${LLVM_AS:-}
+if [ -z "$llvm_as" ]; then
+    for cand in $(ls -d /usr/lib/llvm-*/bin/llvm-as 2>/dev/null | sort -rV); do
+        if [ -x "$cand" ]; then llvm_as=$cand; break; fi
+    done
+fi
+if [ -z "$llvm_as" ]; then
+    llvm_as=$(command -v llvm-as 2>/dev/null || true)
+fi
+if [ -z "$llvm_as" ]; then
+    bad "L41 llvm-as is missing; the parser roundtrip's IR acceptance is required (set LLVM_AS=...)"
+else
+    nir=0
+    for f in tests/ir/*.ll; do
+        if [ -e "$f" ]; then nir=$((nir + 1)); fi
+    done
+    log="$M3LOG/L41-roundtrip.log"
+    if lock env LLVM_AS="$llvm_as" ./tests/ir/roundtrip.sh >"$log" 2>&1; then
+        rpass=$(sed -n 's/^roundtrip: \([0-9][0-9]*\) passed, [0-9][0-9]* failed, [0-9][0-9]* unchecked$/\1/p' "$log" | tail -1)
+        rfail=$(sed -n 's/^roundtrip: [0-9][0-9]* passed, \([0-9][0-9]*\) failed, [0-9][0-9]* unchecked$/\1/p' "$log" | tail -1)
+        runchecked=$(sed -n 's/^roundtrip: [0-9][0-9]* passed, [0-9][0-9]* failed, \([0-9][0-9]*\) unchecked$/\1/p' "$log" | tail -1)
+        if [ "${rpass:-0}" -eq "$nir" ] && [ "${rfail:-1}" -eq 0 ] \
+                && [ "${runchecked:-1}" -eq 0 ] && [ "$nir" -ge 16 ]; then
+            ok "L41 tests/ir/roundtrip.sh: $rpass/$nir .ll files are byte-exact fixed points; llvm-as accepted every printed module"
+        else
+            tail -40 "$log"
+            bad "L41 roundtrip: ${rpass:-?} passed, ${rfail:-?} failed, ${runchecked:-?} unchecked, want $nir/0/0 (llvm-as: $llvm_as)"
+        fi
+    else
+        tail -40 "$log"
+        bad "L41 tests/ir/roundtrip.sh failed (log: $log)"
+    fi
+fi
+
+# --- M4 L42: the slice-invariance leg --------------------------------------
+say "M4 L42: c99 backend sliced build (--max-ops 1) agrees with default and native"
+c99_narrow 42 "tests/c99/run.sh --slice-invariance" \
+    '^PASS: c99 backend \([0-9]+ ok lines\)$' \
+    "$M3LOG/L42-c99-slice.log" ./tests/c99/run.sh --slice-invariance
 
 # --- verdict ---------------------------------------------------------------
 # Close the transcript pipe first: after `wait` every ok: line above has been

@@ -1,0 +1,2511 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/ast.c6 — LLVM IR AST for the C99 backend (nodes + IR writer). */
+/* x64.c99.ast: the in-memory shape of one lifted LLVM module.
+ *
+ * The C99 backend is a format conversion: LLVM IR text in, C99 source out. This
+ * module is the middle layer. One IrModule holds every `%type` definition, global,
+ * `declare` and function body of one .ll file, and every node is reachable from
+ * it through plain pointers, so x64.c99.emit can walk the module without
+ * re-parsing text and without a visitor.
+ *
+ * Memory: every node is allocated from a per-module arena (chunks of
+ * ARENA_BLOCK bytes, non-moving). module_release() frees the arena and the few
+ * growable node vectors in one pass, so no node needs its own free and no node
+ * borrows the input text. A IrModule is therefore safe to hold as long as the
+ * emitter wants, and it is also what the unit tests build by hand through the
+ * constructors at the bottom of this file (ty_int(), val_int(), insn_new(), ...).
+ *
+ * Text: this module also owns the canonical LLVM IR writer (ty_print,
+ * val_print, insn_print, and the one-line printers for globals/declarations).
+ * The writer is deliberately the exact inverse of x64.c99.parse: parse -> print
+ * -> parse -> print reaches a fixed point byte for byte, which is what
+ * tests/ir/roundtrip.sh checks and what makes the AST trustworthy as the
+ * emitter's input.
+ *
+ * Not here: no file I/O, no interpretation of the IR, no C99 naming, no
+ * optimization. Anything outside the subset is either unrepresentable (the
+ * parser rejects it) or reported as a hard error by the writer.
+ *
+ * Field semantics the emitter depends on (per instruction, see struct IrInsn):
+ *   ty      result or value type. load: loaded type; store: stored type;
+ *           alloca: allocated type; cast: source type; gep: source element
+ *           type; ret: returned type; call: return type; icmp/fcmp: operand
+ *           type; select: value type; phi: incoming type; switch: cond type;
+ *           atomicrmw/cmpxchg: the value type (not the pointer type).
+ *   ty2     secondary type. load/store: pointer operand type; cast: target
+ *           type; select: condition type; extractelement/insertelement: index
+ *           or element type; shufflevector: mask type; gep: pointer type.
+ */
+module x64.c99;
+
+
+
+enum Error {
+    OK = 0,
+    OOM = 1,
+    BAD_OP = 2,
+    BAD_KIND = 3,
+    TOO_MANY = 4,
+};
+
+/* Fixed sizes of the per-instruction operand arrays. They are inline in
+ * IrInsn so the emitter can index them without chasing a second allocation;
+ * exceeding one is a hard error in the parser (the lifter never gets close:
+ * measured maxima over the 192 baseline modules are gep 3, args 8, phi 2). */
+enum Limit {
+    IR_MAX_OPS = 4,
+    IR_MAX_ARG = 8,
+    IR_MAX_GEP = 8,
+    IR_MAX_PHI = 8,
+    IR_MAX_RES = 2,
+    /* Arena chunk size: one chunk per ~500 instructions of the biggest
+     * baseline module, so big modules cost a handful of malloc calls. */
+    ARENA_BLOCK = 262144,
+};
+
+/* ---- type, value and instruction kinds ---------------------------------- */
+
+enum TyKind {
+    TY_VOID = 0,
+    TY_INT = 1,     /* bits: 1 8 16 32 64 128 */
+    TY_FP = 2,      /* bits: 16 (half) 32 (float) 64 (double) */
+    TY_PTR = 3,     /* opaque pointer, LLVM's `ptr` */
+    TY_VEC = 4,     /* <count x elem> */
+    TY_ARR = 5,     /* [count x elem] */
+    TY_STRUCT = 6,  /* { fields... } */
+    TY_NAMED = 7,   /* %name, resolved through `def` (a TY_STRUCT) */
+};
+
+enum ValKind {
+    VAL_SSA = 0,     /* %t12  (name without the sigil) */
+    VAL_INT = 1,     /* 42 / -1 / 18446744073709551615 */
+    VAL_FP = 2,      /* 0.5 / -0.5 / 0x3FE0000000000000 / 0xH3C00 */
+    VAL_ZERO = 3,    /* zeroinitializer */
+    VAL_UNDEF = 4,   /* undef */
+    VAL_POISON = 5,  /* poison */
+    VAL_NULL = 6,    /* null */
+    VAL_GLOBAL = 7,  /* @x64_mem (name without the sigil) */
+    VAL_LABEL = 8,   /* branch target (name without the sigil) */
+    VAL_VEC = 9,     /* <i32 0, i32 1> */
+    VAL_ARR = 10,    /* [i64 1, i64 2] */
+    VAL_STRUCT = 11, /* { i64 1, i1 0 } */
+    VAL_STR = 12,    /* c"\68\69" */
+};
+
+enum Link {
+    LINK_EXTERNAL = 0,   /* the default: nothing printed */
+    LINK_INTERNAL = 1,
+    LINK_PRIVATE = 2,
+    LINK_AVAILABLE_EXTERNALLY = 3,
+    LINK_LINKONCE = 4,
+    LINK_LINKONCE_ODR = 5,
+    LINK_WEAK = 6,
+    LINK_WEAK_ODR = 7,
+    LINK_APPENDING = 8,
+    LINK_EXTERN_WEAK = 9,
+    LINK_COMMON = 10,
+};
+
+/* icmp and fcmp share the `pred` field of IrInsn; the 1..15 / 32..47 split keeps
+ * a wrong pairing visible in a debugger instead of silently comparing. */
+enum Pred {
+    PRED_NONE = 0,
+    ICMP_EQ = 1, ICMP_NE = 2, ICMP_UGT = 3, ICMP_UGE = 4,
+    ICMP_ULT = 5, ICMP_ULE = 6, ICMP_SGT = 7, ICMP_SGE = 8,
+    ICMP_SLT = 9, ICMP_SLE = 10,
+    FCMP_FALSE = 32, FCMP_OEQ = 33, FCMP_OGT = 34, FCMP_OGE = 35,
+    FCMP_OLT = 36, FCMP_OLE = 37, FCMP_ONE = 38, FCMP_ORD = 39,
+    FCMP_UEQ = 40, FCMP_UGT = 41, FCMP_UGE = 42, FCMP_ULT = 43,
+    FCMP_ULE = 44, FCMP_UNE = 45, FCMP_UNO = 46, FCMP_TRUE = 47,
+};
+
+/* atomicrmw operands (LLVM's list; the lifter uses the integer subset). */
+enum AtOp {
+    AT_XCHG = 0, AT_ADD = 1, AT_SUB = 2, AT_AND = 3, AT_NAND = 4,
+    AT_OR = 5, AT_XOR = 6, AT_MAX = 7, AT_MIN = 8, AT_UMAX = 9,
+    AT_UMIN = 10, AT_FADD = 11, AT_FSUB = 12,
+};
+
+enum Order {
+    ORD_NONE = 0, ORD_UNORDERED = 1, ORD_MONOTONIC = 2, ORD_ACQUIRE = 3,
+    ORD_RELEASE = 4, ORD_ACQ_REL = 5, ORD_SEQ_CST = 6,
+};
+
+/* Opcodes. The order is the emitter's dispatch order in docs/c99-design.md 6.1
+ * (integer, fp, memory, control flow, atomic), but only the names are a
+ * contract: emit.c6 switches on these members, never on their numbers. */
+enum Op {
+    OP_NONE = 0,
+    OP_ADD, OP_SUB, OP_MUL, OP_UDIV, OP_SDIV, OP_UREM, OP_SREM,
+    OP_SHL, OP_LSHR, OP_ASHR, OP_AND, OP_OR, OP_XOR,
+    OP_FADD, OP_FSUB, OP_FMUL, OP_FDIV, OP_FREM,
+    OP_ICMP, OP_FCMP, OP_SELECT,
+    OP_ZEXT, OP_SEXT, OP_TRUNC, OP_BITCAST, OP_FPTRUNC, OP_FPEXT,
+    OP_FPTOSI, OP_FPTOUI, OP_SITOFP, OP_UITOFP, OP_PTRTOINT, OP_INTTOPTR,
+    OP_LOAD, OP_STORE, OP_ALLOCA, OP_GEP,
+    OP_BR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_CALL, OP_PHI,
+    OP_EXTRACTELEMENT, OP_INSERTELEMENT, OP_SHUFFLEVECTOR,
+    OP_EXTRACTVALUE, OP_INSERTVALUE,
+    OP_ATOMICRMW, OP_CMPXCHG, OP_FENCE,
+};
+
+/* Parsing/printing class of an opcode: which operand shape it has. */
+enum OpClass {
+    CLS_NONE = 0,
+    CLS_BINOP = 1,   /* op ty a, b */
+    CLS_FBINOP = 2,  /* op ty a, b (floating) */
+    CLS_ICMP = 3,    /* icmp pred ty a, b */
+    CLS_FCMP = 4,    /* fcmp pred ty a, b */
+    CLS_CAST = 5,    /* op ty a to ty2 */
+    CLS_SELECT = 6,  /* select ty2 cond, ty a, ty b */
+    CLS_MEM = 7,     /* load/store/alloca/gep */
+    CLS_TERM = 8,    /* br/switch/ret/unreachable/call/phi */
+    CLS_VEC = 9,     /* extract/insert element, shufflevector, *value */
+    CLS_ATOMIC = 10, /* atomicrmw/cmpxchg/fence */
+};
+
+/* ---- nodes -------------------------------------------------------------- */
+
+struct Ty {
+    u8 kind;          /* TY_* */
+    u8 bits;          /* TY_INT: 1..128; TY_FP: 16/32/64 */
+    u32 count;        /* TY_VEC lanes; TY_ARR elements */
+    u32 nfields;      /* TY_STRUCT members */
+    Ty *elem;         /* TY_VEC / TY_ARR element type */
+    Ty **fields;      /* TY_STRUCT member types */
+    const char *name; /* TY_NAMED: "x64.state" (no '%') */
+    Ty *def;          /* TY_NAMED: the TY_STRUCT it names */
+};
+
+struct Val {
+    u8 kind;          /* VAL_* */
+    u8 neg;           /* VAL_INT/VAL_FP: the spelling had a leading '-' */
+    u8 hex;           /* VAL_FP: the spelling was 0x... */
+    u64 ival;         /* VAL_INT: magnitude bits 0..63 (sign lives in `neg`) */
+    u64 ival_hi;      /* VAL_INT: magnitude bits 64..127 */
+    u64 fbits;        /* VAL_FP: bit pattern (double bits if the type is half
+                       * or float and the hex spelling carried 16 digits) */
+    const char *text; /* VAL_FP: source spelling, printed verbatim */
+    const char *name; /* VAL_SSA/VAL_GLOBAL/VAL_LABEL: name without the sigil */
+    Ty *ty;           /* the value's own type (items keep their own) */
+    Val **items;      /* VAL_VEC/VAL_ARR/VAL_STRUCT items */
+    Ty **item_ty;     /* VAL_VEC/VAL_ARR/VAL_STRUCT item types */
+    u32 nitems;
+    u8 *bytes;        /* VAL_STR decoded bytes */
+    u32 nbytes;
+};
+
+struct Case {        /* one `switch` case: `i32 7, label %L7` */
+    Ty *ty;
+    Val *val;
+    const char *label; /* target block name, no '%' */
+};
+
+struct IrInsn {
+    u8 op;            /* OP_* */
+    u8 pred;          /* Pred: icmp/fcmp predicate; AtOp: atomicrmw operand */
+    u8 is_volatile;   /* load/store/atomicrmw/cmpxchg `volatile` */
+    u8 is_weak;       /* cmpxchg `weak` */
+    u8 is_inbounds;   /* getelementptr `inbounds` */
+    u8 order;         /* Order: atomicrmw/fence; cmpxchg success ordering */
+    u8 order_fail;    /* Order: cmpxchg failure ordering */
+    u8 nres;          /* result SSA names: 0, 1, or 2 (cmpxchg pair) */
+    u8 nops;          /* entries used in ops[] */
+    u8 nargs;         /* entries used in args[]/arg_ty[]/arg_attr[] */
+    u8 nidx;          /* entries used in gep_ty[]/gep_idx[] */
+    u8 nphi;          /* entries used in phi_val[]/phi_blk[] */
+    u32 ncase;        /* entries used in cases[] */
+    u32 line;         /* 1-based line of this instruction in the input .ll */
+    u32 align;        /* load/store/alloca alignment, 0 = not printed */
+    const char *res[IR_MAX_RES]; /* result SSA names, no '%'; res[1] = second */
+    Ty *ty;           /* see the field-semantics note at the top of the file */
+    Ty *ty2;
+    Ty *idx_ty;       /* extractelement/insertelement/insertvalue index type */
+    Val *ops[IR_MAX_OPS];        /* plain operands, see per-op notes below */
+    Ty *arg_ty[IR_MAX_ARG];      /* call: parameter types */
+    Val *args[IR_MAX_ARG];       /* call: arguments */
+    const char *arg_attr[IR_MAX_ARG]; /* call: raw attribute text or 0 */
+    Val *callee;                 /* call: @name or %name */
+    const char *attrs;           /* call: trailing function attributes or 0 */
+    Ty *gep_ty[IR_MAX_GEP];      /* gep: each index's own type */
+    Val *gep_idx[IR_MAX_GEP];    /* gep: each index value */
+    Val *phi_val[IR_MAX_PHI];    /* phi: incoming value */
+    const char *phi_blk[IR_MAX_PHI]; /* phi: predecessor block name, no '%' */
+    Val *ret_val;                /* ret: returned value, 0 for `ret void` */
+    Val *cond;                   /* br: condition, 0 when unconditional */
+    const char *target_true;     /* br: taken label, or the only label */
+    const char *target_false;    /* br: not-taken label, 0 when unconditional */
+    const char *switch_default;  /* switch: default label, no '%' */
+    Case *cases;                 /* switch: ncase entries, arena owned */
+};
+
+struct Param {
+    Ty *ty;
+    const char *name; /* 0 for an unnamed declaration parameter */
+    const char *attrs; /* raw attribute words ("noalias nocapture"), or 0 */
+};
+
+struct TypeDef {
+    const char *name; /* "x64.state" (no '%') */
+    Ty *ty;
+    u32 line;
+};
+
+struct AttrGroup {
+    u32 id;          /* the N in `attributes #N` */
+    const char *text; /* verbatim `{ "stackrealign" }` */
+};
+
+struct Global {
+    const char *name; /* no '@' */
+    u8 linkage;       /* LINK_* */
+    u8 unnamed_addr;
+    u8 is_constant;   /* `constant` instead of `global` */
+    u32 align;        /* 0 = not printed */
+    u32 line;
+    Ty *ty;
+    Val *init;        /* 0 for a declaration with no initializer */
+};
+
+struct Decl {
+    const char *name; /* no '@' */
+    u8 linkage;
+    u8 vararg;
+    u32 line;
+    Ty *ret;
+    Param **params;
+    u32 nparams;
+    u32 cap_params;
+    const char *attrs; /* trailing function attribute words, or 0 */
+};
+
+struct Block {
+    const char *label; /* no '%' */
+    u32 line;
+    IrInsn **insns;
+    u32 ninsns;
+    u32 cap_insns;
+};
+
+struct Function {
+    const char *name; /* no '@' */
+    u8 linkage;
+    u8 vararg;
+    u32 attr_group;   /* #N, or 0xffffffff when absent */
+    u32 line;
+    Ty *ret;
+    Param **params;
+    u32 nparams;
+    u32 cap_params;
+    const char *attrs; /* trailing function attribute words, or 0 */
+    Block **blocks;
+    u32 nblocks;
+    u32 cap_blocks;
+};
+
+struct IrModule {
+    /* arena: every node above is carved out of these chunks */
+    u8 **chunks;
+    u32 nchunks;
+    u32 cap_chunks;
+    u64 used;
+    u64 chunk_size;
+    /* module surface, in input order */
+    TypeDef **typedefs;
+    u32 ntypedefs;
+    u32 cap_typedefs;
+    Global **globals;
+    u32 nglobals;
+    u32 cap_globals;
+    Decl **decls;
+    u32 ndecls;
+    u32 cap_decls;
+    Function **funcs;
+    u32 nfuncs;
+    u32 cap_funcs;
+    AttrGroup **attrs;
+    u32 nattrs;
+    u32 cap_attrs;
+};
+
+/* ---- arena -------------------------------------------------------------- */
+
+static void!error ast_chunk_push(IrModule *m, u64 size)
+{
+    if (m->nchunks == m->cap_chunks) {
+        u32 cap = m->cap_chunks == 0 ? 8 : m->cap_chunks * 2;
+        u8 **nc = realloc(m->chunks, (usize)cap * sizeof(u8 *));
+        if (nc == 0)
+            return err(OOM, "out of memory growing the IR arena chunk table");
+        m->chunks = nc;
+        m->cap_chunks = cap;
+    }
+    u8 *b = malloc((usize)size);
+    if (b == 0)
+        return err(OOM, "out of memory allocating an IR arena chunk");
+    m->chunks[m->nchunks] = b;
+    m->nchunks++;
+    m->used = 0;
+}
+
+/* Zeroed, 8-byte aligned allocation from the module arena. The pointer stays
+ * valid until module_release(); nothing here reallocates a chunk. */
+void *alloc(IrModule *m, u64 n)!error
+{
+    u64 need = (n + 7) & ~(u64)7;
+    if (need == 0)
+        need = 8;
+    if (m->chunk_size == 0)
+        m->chunk_size = (u64)ARENA_BLOCK;
+    if (need > m->chunk_size) {
+        /* A single object larger than a chunk gets a chunk of its own. */
+        try ast_chunk_push(m, need);
+        m->used = need;
+        return m->chunks[m->nchunks - 1];
+    }
+    if (m->nchunks == 0 || m->used + need > m->chunk_size)
+        try ast_chunk_push(m, m->chunk_size);
+    u8 *b = m->chunks[m->nchunks - 1];
+    void *r = b + m->used;
+    m->used += need;
+    memset(r, 0, (usize)need);
+    return r;
+}
+
+/* Arena copy of a NUL-terminated string. */
+const char *dup_str(IrModule *m, const char *s)!error
+{
+    u64 n = strlen(s);
+    char *d = alloc(m, n + 1);
+    if (n != 0)
+        memcpy(d, s, (usize)n);
+    d[n] = 0;
+    return d;
+}
+
+/* Arena copy of n bytes plus a NUL (for VAL_STR, which prints from bytes). */
+u8 *dup_bytes(IrModule *m, const u8 *p, u64 n)!error
+{
+    u8 *d = alloc(m, n + 1);
+    if (n != 0)
+        memcpy(d, p, (usize)n);
+    d[n] = 0;
+    return d;
+}
+
+/* ---- growable node vectors ----------------------------------------------
+ *
+ * Five node kinds are appended in input order and need random access, so each
+ * gets its own typed push function (a macro would hide the `realloc` type
+ * check, and c6 macros are not the C preprocessor).
+ */
+
+/* ---- type helpers ------------------------------------------------------- */
+
+/* Resolve a `%named` type to the struct it names; other kinds are unchanged. */
+Ty *ty_resolve(Ty *t)
+{
+    if (t == 0)
+        return 0;
+    if (t->kind == TY_NAMED)
+        return t->def;
+    return t;
+}
+
+u32 ty_bits(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0)
+        return 0;
+    if (r->kind == TY_INT || r->kind == TY_FP)
+        return r->bits;
+    if (r->kind == TY_PTR)
+        return 64;
+    if (r->kind == TY_VEC)
+        return r->count * ty_bits(r->elem);
+    return 0;
+}
+
+u64 ty_size(Ty *t);
+
+static u64 ast_round_up(u64 v, u32 a)
+{
+    if (a <= 1)
+        return v;
+    return (v + (u64)a - 1) / (u64)a * (u64)a;
+}
+
+/* Natural alignment in bytes, following the x86-64 data layout the lifter
+ * targets: i1/i8 -> 1, i16 -> 2, i32 -> 4, i64/ptr -> 8, i128 -> 16, a vector
+ * is the next power of two of its size capped at 16, arrays and structs use
+ * their element/member maximum. This only feeds gep offsets and alloca sizes,
+ * never the C type names (x64.c99.emit owns those), so it is stated here once.
+ */
+u32 ty_align(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0)
+        return 1;
+    switch (r->kind) {
+    case TY_INT:
+        if (r->bits <= 8)
+            return 1;
+        if (r->bits <= 16)
+            return 2;
+        if (r->bits <= 32)
+            return 4;
+        if (r->bits <= 64)
+            return 8;
+        return 16;
+    case TY_FP:
+        if (r->bits <= 16)
+            return 2;
+        return r->bits == 32 ? 4 : 8;
+    case TY_PTR:
+        return 8;
+    case TY_VEC: {
+        /* Element size only: calling ty_size() here would recurse through
+         * ty_size -> ty_align, and vector lanes are always scalars anyway. */
+        u64 sz = ty_size(r->elem) * (u64)r->count;
+        u32 a = 1;
+        while (a < 16 && (u64)a < sz)
+            a = a * 2;
+        return a;
+    }
+    case TY_ARR:
+        return ty_align(r->elem);
+    case TY_STRUCT: {
+        u32 a = 1;
+        u32 i = 0;
+        while (i < r->nfields) {
+            u32 fa = ty_align(r->fields[i]);
+            if (fa > a)
+                a = fa;
+            i++;
+        }
+        return a;
+    }
+    }
+    return 1;
+}
+
+/* Unpadded size: what LLVM calls the store size, before tail padding. */
+static u64 ast_raw_size(Ty *r)
+{
+    if (r->kind == TY_VOID)
+        return 0;
+    if (r->kind == TY_INT)
+        return (u64)((r->bits + 7) / 8);
+    if (r->kind == TY_FP)
+        return (u64)(r->bits / 8);
+    if (r->kind == TY_PTR)
+        return 8;
+    if (r->kind == TY_VEC)
+        return (u64)r->count * ty_size(r->elem);
+    if (r->kind == TY_ARR)
+        return (u64)r->count * ty_size(r->elem);
+    if (r->kind == TY_STRUCT) {
+        u64 at = 0;
+        u32 i = 0;
+        while (i < r->nfields) {
+            at = ast_round_up(at, ty_align(r->fields[i]));
+            at += ty_size(r->fields[i]);
+            i++;
+        }
+        return at;
+    }
+    return 0;
+}
+
+/* Byte size padded to the type's alignment: what `getelementptr` and `alloca`
+ * need in the C99 backend, where every pointer is a byte pointer. */
+u64 ty_size(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0)
+        return 0;
+    return ast_round_up(ast_raw_size(r), ty_align(r));
+}
+
+/* Struct field offset in bytes; 0 when `field` is out of range. */
+bool ty_field_offset(Ty *t, u32 field, u64 *off)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0 || r->kind != TY_STRUCT || field >= r->nfields)
+        return 0;
+    u64 at = 0;
+    u32 i = 0;
+    while (i < field) {
+        at = ast_round_up(at, ty_align(r->fields[i]));
+        at += ty_size(r->fields[i]);
+        i++;
+    }
+    at = ast_round_up(at, ty_align(r->fields[field]));
+    *off = at;
+    return 1;
+}
+
+u32 ty_count(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r == 0 ? 0 : r->count;
+}
+
+/* ---- constructors ------------------------------------------------------- */
+
+Ty *ty_void(IrModule *m)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_VOID;
+    t->bits = 0;
+    return t;
+}
+
+Ty *ty_int(IrModule *m, u8 bits)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_INT;
+    t->bits = bits;
+    return t;
+}
+
+Ty *ty_fp(IrModule *m, u8 bits)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_FP;
+    t->bits = bits;
+    return t;
+}
+
+Ty *ty_ptr(IrModule *m)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_PTR;
+    t->bits = 64;
+    return t;
+}
+
+Ty *ty_vec(IrModule *m, u32 lanes, Ty *elem)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_VEC;
+    t->count = lanes;
+    t->elem = elem;
+    return t;
+}
+
+Ty *ty_arr(IrModule *m, u32 count, Ty *elem)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_ARR;
+    t->count = count;
+    t->elem = elem;
+    return t;
+}
+
+/* Copies `fields` into the arena, so the caller's array can be a local. */
+Ty *ty_struct(IrModule *m, Ty **fields, u32 n)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_STRUCT;
+    t->nfields = n;
+    if (n != 0) {
+        Ty **copy = alloc(m, (u64)n * sizeof(Ty *));
+        memcpy(copy, fields, (usize)((u64)n * sizeof(Ty *)));
+        t->fields = copy;
+    }
+    return t;
+}
+
+Ty *ty_named(IrModule *m, const char *name, Ty *def)!error
+{
+    Ty *t = alloc(m, sizeof(Ty));
+    t->kind = TY_NAMED;
+    t->name = try dup_str(m, name);
+    t->def = def;
+    return t;
+}
+
+Val *val_ssa(IrModule *m, const char *name)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_SSA;
+    v->name = try dup_str(m, name);
+    return v;
+}
+
+Val *val_global(IrModule *m, const char *name)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_GLOBAL;
+    v->name = try dup_str(m, name);
+    return v;
+}
+
+Val *val_label(IrModule *m, const char *name)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_LABEL;
+    v->name = try dup_str(m, name);
+    return v;
+}
+
+Val *val_int(IrModule *m, u64 n)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_INT;
+    v->ival = n;
+    return v;
+}
+
+/* Signed spelling: the magnitude plus the sign flag, exactly as written. */
+Val *val_int_signed(IrModule *m, u64 magnitude, bool neg)!error
+{
+    Val *v = try val_int(m, magnitude);
+    v->neg = neg ? 1 : 0;
+    return v;
+}
+
+Val *val_zero(IrModule *m)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_ZERO;
+    return v;
+}
+
+Val *val_undef(IrModule *m)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_UNDEF;
+    return v;
+}
+
+Val *val_poison(IrModule *m)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_POISON;
+    return v;
+}
+
+Val *val_null(IrModule *m)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_NULL;
+    return v;
+}
+
+Val *val_str(IrModule *m, const u8 *bytes, u64 n)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = VAL_STR;
+    v->bytes = try dup_bytes(m, bytes, n);
+    v->nbytes = (u32)n;
+    return v;
+}
+
+/* items/item_ty are copied into the arena; both arrays have `n` entries. */
+Val *val_agg(IrModule *m, u8 kind, Val **items, Ty **item_ty, u32 n)!error
+{
+    Val *v = alloc(m, sizeof(Val));
+    v->kind = kind;
+    v->nitems = n;
+    if (n != 0) {
+        Val **vi = alloc(m, (u64)n * sizeof(Val *));
+        Ty **vt = alloc(m, (u64)n * sizeof(Ty *));
+        memcpy(vi, items, (usize)((u64)n * sizeof(Val *)));
+        memcpy(vt, item_ty, (usize)((u64)n * sizeof(Ty *)));
+        v->items = vi;
+        v->item_ty = vt;
+    }
+    return v;
+}
+
+Val *val_vec(IrModule *m, Val **items, Ty **item_ty, u32 n)!error
+{
+    return val_agg(m, VAL_VEC, items, item_ty, n);
+}
+
+Val *val_arr(IrModule *m, Val **items, Ty **item_ty, u32 n)!error
+{
+    return val_agg(m, VAL_ARR, items, item_ty, n);
+}
+
+Val *val_struct(IrModule *m, Val **items, Ty **item_ty, u32 n)!error
+{
+    return val_agg(m, VAL_STRUCT, items, item_ty, n);
+}
+
+IrInsn *insn_new(IrModule *m, u8 op)!error
+{
+    IrInsn *in = alloc(m, sizeof(IrInsn));
+    in->op = op;
+    return in;
+}
+
+/* Attach `n` results from names[0..n-1]; n is 0, 1 or 2. */
+void!error insn_set_results(IrModule *m, IrInsn *in, const char **names, u32 n)!error
+{
+    if (n > IR_MAX_RES)
+        return err(TOO_MANY, "an instruction cannot have more than two results");
+    u32 i = 0;
+    while (i < n) {
+        in->res[i] = try dup_str(m, names[i]);
+        i++;
+    }
+    in->nres = (u8)n;
+}
+
+Param *param_new(IrModule *m, Ty *ty, const char *name, const char *attrs)!error
+{
+    Param *p = alloc(m, sizeof(Param));
+    p->ty = ty;
+    if (name != 0)
+        p->name = try dup_str(m, name);
+    if (attrs != 0)
+        p->attrs = try dup_str(m, attrs);
+    return p;
+}
+
+static void!error ast_push_typedef(IrModule *m, TypeDef *td)
+{
+    if (m->ntypedefs == m->cap_typedefs) {
+        u32 cap = m->cap_typedefs == 0 ? 8 : m->cap_typedefs * 2;
+        TypeDef **np = realloc(m->typedefs, (usize)cap * sizeof(TypeDef *));
+        if (np == 0)
+            return err(OOM, "out of memory growing the type-definition list");
+        m->typedefs = np;
+        m->cap_typedefs = cap;
+    }
+    m->typedefs[m->ntypedefs] = td;
+    m->ntypedefs++;
+}
+
+static void!error ast_push_global(IrModule *m, Global *g)
+{
+    if (m->nglobals == m->cap_globals) {
+        u32 cap = m->cap_globals == 0 ? 8 : m->cap_globals * 2;
+        Global **np = realloc(m->globals, (usize)cap * sizeof(Global *));
+        if (np == 0)
+            return err(OOM, "out of memory growing the global list");
+        m->globals = np;
+        m->cap_globals = cap;
+    }
+    m->globals[m->nglobals] = g;
+    m->nglobals++;
+}
+
+static void!error ast_push_decl(IrModule *m, Decl *d)
+{
+    if (m->ndecls == m->cap_decls) {
+        u32 cap = m->cap_decls == 0 ? 8 : m->cap_decls * 2;
+        Decl **np = realloc(m->decls, (usize)cap * sizeof(Decl *));
+        if (np == 0)
+            return err(OOM, "out of memory growing the declaration list");
+        m->decls = np;
+        m->cap_decls = cap;
+    }
+    m->decls[m->ndecls] = d;
+    m->ndecls++;
+}
+
+static void!error ast_push_func(IrModule *m, Function *f)
+{
+    if (m->nfuncs == m->cap_funcs) {
+        u32 cap = m->cap_funcs == 0 ? 8 : m->cap_funcs * 2;
+        Function **np = realloc(m->funcs, (usize)cap * sizeof(Function *));
+        if (np == 0)
+            return err(OOM, "out of memory growing the function list");
+        m->funcs = np;
+        m->cap_funcs = cap;
+    }
+    m->funcs[m->nfuncs] = f;
+    m->nfuncs++;
+}
+
+static void!error ast_push_attr_group(IrModule *m, AttrGroup *a)
+{
+    if (m->nattrs == m->cap_attrs) {
+        u32 cap = m->cap_attrs == 0 ? 8 : m->cap_attrs * 2;
+        AttrGroup **np = realloc(m->attrs, (usize)cap * sizeof(AttrGroup *));
+        if (np == 0)
+            return err(OOM, "out of memory growing the attribute-group list");
+        m->attrs = np;
+        m->cap_attrs = cap;
+    }
+    m->attrs[m->nattrs] = a;
+    m->nattrs++;
+}
+
+TypeDef *typedef_add(IrModule *m, const char *name, Ty *ty)!error
+{
+    TypeDef *td = alloc(m, sizeof(TypeDef));
+    td->name = try dup_str(m, name);
+    td->ty = ty;
+    try ast_push_typedef(m, td);
+    return td;
+}
+
+Global *global_add(IrModule *m, const char *name, Ty *ty, Val *init)!error
+{
+    Global *g = alloc(m, sizeof(Global));
+    g->name = try dup_str(m, name);
+    g->ty = ty;
+    g->init = init;
+    g->linkage = LINK_EXTERNAL;
+    try ast_push_global(m, g);
+    return g;
+}
+
+Decl *decl_add(IrModule *m, const char *name, Ty *ret)!error
+{
+    Decl *d = alloc(m, sizeof(Decl));
+    d->name = try dup_str(m, name);
+    d->ret = ret;
+    d->linkage = LINK_EXTERNAL;
+    try ast_push_decl(m, d);
+    return d;
+}
+
+/* Append one parameter to a declaration (same typed-vector shape as below). */
+void!error decl_param(Decl *d, Param *p)!error
+{
+    u32 cap = d->cap_params;
+    if (d->nparams == cap) {
+        u32 ncap = cap == 0 ? 4 : cap * 2;
+        Param **np = realloc(d->params, (usize)ncap * sizeof(Param *));
+        if (np == 0)
+            return err(OOM, "out of memory growing a declaration parameter list");
+        d->params = np;
+        d->cap_params = ncap;
+    }
+    d->params[d->nparams] = p;
+    d->nparams++;
+}
+
+Function *func_add(IrModule *m, const char *name, Ty *ret)!error
+{
+    Function *f = alloc(m, sizeof(Function));
+    f->name = try dup_str(m, name);
+    f->ret = ret;
+    f->linkage = LINK_EXTERNAL;
+    f->attr_group = 0xffffffff;
+    try ast_push_func(m, f);
+    return f;
+}
+
+void!error func_param(Function *f, Param *p)!error
+{
+    u32 cap = f->cap_params;
+    if (f->nparams == cap) {
+        u32 ncap = cap == 0 ? 4 : cap * 2;
+        Param **np = realloc(f->params, (usize)ncap * sizeof(Param *));
+        if (np == 0)
+            return err(OOM, "out of memory growing a function parameter list");
+        f->params = np;
+        f->cap_params = ncap;
+    }
+    f->params[f->nparams] = p;
+    f->nparams++;
+}
+
+/* `m` is the module whose arena owns the block; the caller always has it. */
+Block *block_add(Function *f, IrModule *m, const char *label)!error
+{
+    Block *b = alloc(m, sizeof(Block));
+    b->label = try dup_str(m, label);
+    if (f->nblocks == f->cap_blocks) {
+        u32 cap = f->cap_blocks == 0 ? 4 : f->cap_blocks * 2;
+        Block **np = realloc(f->blocks, (usize)cap * sizeof(Block *));
+        if (np == 0)
+            return err(OOM, "out of memory growing the basic-block list");
+        f->blocks = np;
+        f->cap_blocks = cap;
+    }
+    f->blocks[f->nblocks] = b;
+    f->nblocks++;
+    return b;
+}
+
+void!error block_add_insn(Block *b, IrInsn *in)!error
+{
+    if (b->ninsns == b->cap_insns) {
+        u32 cap = b->cap_insns == 0 ? 8 : b->cap_insns * 2;
+        IrInsn **np = realloc(b->insns, (usize)cap * sizeof(IrInsn *));
+        if (np == 0)
+            return err(OOM, "out of memory growing a basic block");
+        b->insns = np;
+        b->cap_insns = cap;
+    }
+    b->insns[b->ninsns] = in;
+    b->ninsns++;
+}
+
+AttrGroup *attr_group_add(IrModule *m, u32 id, const char *text)!error
+{
+    AttrGroup *a = alloc(m, sizeof(AttrGroup));
+    a->id = id;
+    a->text = try dup_str(m, text);
+    try ast_push_attr_group(m, a);
+    return a;
+}
+
+/* ---- resource release --------------------------------------------------- */
+
+static void ast_free_blocks(Function *f)
+{
+    if (f->blocks != 0)
+        free(f->blocks);
+    if (f->params != 0)
+        free(f->params);
+    f->blocks = 0;
+    f->params = 0;
+    f->nblocks = 0;
+    f->nparams = 0;
+    f->cap_blocks = 0;
+}
+
+/* Frees every allocation the module owns: the arena chunks (all nodes and all
+ * node arrays live there) plus the growable top-level and per-function
+ * vectors. Safe on a zero-initialized IrModule and after a partial parse. */
+void release(IrModule *m)
+{
+    u32 i = 0;
+    while (i < m->nchunks) {
+        free(m->chunks[i]);
+        i++;
+    }
+    if (m->chunks != 0)
+        free(m->chunks);
+    m->chunks = 0;
+    m->nchunks = 0;
+    m->cap_chunks = 0;
+    m->used = 0;
+    i = 0;
+    while (i < m->nfuncs) {
+        ast_free_blocks(m->funcs[i]);
+        i++;
+    }
+    i = 0;
+    while (i < m->ndecls) {
+        if (m->decls[i]->params != 0)
+            free(m->decls[i]->params);
+        m->decls[i]->params = 0;
+        m->decls[i]->nparams = 0;
+        i++;
+    }
+    if (m->typedefs != 0)
+        free(m->typedefs);
+    if (m->globals != 0)
+        free(m->globals);
+    if (m->decls != 0)
+        free(m->decls);
+    if (m->funcs != 0)
+        free(m->funcs);
+    if (m->attrs != 0)
+        free(m->attrs);
+    m->typedefs = 0;
+    m->globals = 0;
+    m->decls = 0;
+    m->funcs = 0;
+    m->attrs = 0;
+    m->ntypedefs = 0;
+    m->nglobals = 0;
+    m->ndecls = 0;
+    m->nfuncs = 0;
+    m->nattrs = 0;
+    m->cap_typedefs = 0;
+    m->cap_globals = 0;
+    m->cap_decls = 0;
+    m->cap_funcs = 0;
+    m->cap_attrs = 0;
+}
+/* ---- name tables --------------------------------------------------------
+ *
+ * The parser and the writer both go through these tables, so a spelling can
+ * never drift between "what we accept" and "what we print". op_name() and
+ * friends return 0 for a value outside the subset; the caller turns that into
+ * a hard error with the IR line number.
+ */
+
+struct OpInfo { const char *name; u8 op; u8 cls; };
+struct PredInfo { const char *name; u8 pred; };
+struct AtInfo { const char *name; u8 at; };
+struct OrdInfo { const char *name; u8 ord; };
+struct LinkInfo { const char *name; u8 linkage; };
+
+static const OpInfo OP_INFO[] = {
+    { "add", OP_ADD, CLS_BINOP },
+    { "sub", OP_SUB, CLS_BINOP },
+    { "mul", OP_MUL, CLS_BINOP },
+    { "udiv", OP_UDIV, CLS_BINOP },
+    { "sdiv", OP_SDIV, CLS_BINOP },
+    { "urem", OP_UREM, CLS_BINOP },
+    { "srem", OP_SREM, CLS_BINOP },
+    { "shl", OP_SHL, CLS_BINOP },
+    { "lshr", OP_LSHR, CLS_BINOP },
+    { "ashr", OP_ASHR, CLS_BINOP },
+    { "and", OP_AND, CLS_BINOP },
+    { "or", OP_OR, CLS_BINOP },
+    { "xor", OP_XOR, CLS_BINOP },
+    { "fadd", OP_FADD, CLS_FBINOP },
+    { "fsub", OP_FSUB, CLS_FBINOP },
+    { "fmul", OP_FMUL, CLS_FBINOP },
+    { "fdiv", OP_FDIV, CLS_FBINOP },
+    { "frem", OP_FREM, CLS_FBINOP },
+    { "icmp", OP_ICMP, CLS_ICMP },
+    { "fcmp", OP_FCMP, CLS_FCMP },
+    { "select", OP_SELECT, CLS_SELECT },
+    { "zext", OP_ZEXT, CLS_CAST },
+    { "sext", OP_SEXT, CLS_CAST },
+    { "trunc", OP_TRUNC, CLS_CAST },
+    { "bitcast", OP_BITCAST, CLS_CAST },
+    { "fptrunc", OP_FPTRUNC, CLS_CAST },
+    { "fpext", OP_FPEXT, CLS_CAST },
+    { "fptosi", OP_FPTOSI, CLS_CAST },
+    { "fptoui", OP_FPTOUI, CLS_CAST },
+    { "sitofp", OP_SITOFP, CLS_CAST },
+    { "uitofp", OP_UITOFP, CLS_CAST },
+    { "ptrtoint", OP_PTRTOINT, CLS_CAST },
+    { "inttoptr", OP_INTTOPTR, CLS_CAST },
+    { "load", OP_LOAD, CLS_MEM },
+    { "store", OP_STORE, CLS_MEM },
+    { "alloca", OP_ALLOCA, CLS_MEM },
+    { "getelementptr", OP_GEP, CLS_MEM },
+    { "br", OP_BR, CLS_TERM },
+    { "switch", OP_SWITCH, CLS_TERM },
+    { "ret", OP_RET, CLS_TERM },
+    { "unreachable", OP_UNREACHABLE, CLS_TERM },
+    { "call", OP_CALL, CLS_TERM },
+    { "phi", OP_PHI, CLS_TERM },
+    { "extractelement", OP_EXTRACTELEMENT, CLS_VEC },
+    { "insertelement", OP_INSERTELEMENT, CLS_VEC },
+    { "shufflevector", OP_SHUFFLEVECTOR, CLS_VEC },
+    { "extractvalue", OP_EXTRACTVALUE, CLS_VEC },
+    { "insertvalue", OP_INSERTVALUE, CLS_VEC },
+    { "atomicrmw", OP_ATOMICRMW, CLS_ATOMIC },
+    { "cmpxchg", OP_CMPXCHG, CLS_ATOMIC },
+    { "fence", OP_FENCE, CLS_ATOMIC },
+};
+
+static const PredInfo ICMP_INFO[] = {
+    { "eq", ICMP_EQ }, { "ne", ICMP_NE },
+    { "ugt", ICMP_UGT }, { "uge", ICMP_UGE },
+    { "ult", ICMP_ULT }, { "ule", ICMP_ULE },
+    { "sgt", ICMP_SGT }, { "sge", ICMP_SGE },
+    { "slt", ICMP_SLT }, { "sle", ICMP_SLE },
+};
+
+static const PredInfo FCMP_INFO[] = {
+    { "false", FCMP_FALSE }, { "oeq", FCMP_OEQ }, { "ogt", FCMP_OGT },
+    { "oge", FCMP_OGE }, { "olt", FCMP_OLT }, { "ole", FCMP_OLE },
+    { "one", FCMP_ONE }, { "ord", FCMP_ORD },
+    { "ueq", FCMP_UEQ }, { "ugt", FCMP_UGT }, { "uge", FCMP_UGE },
+    { "ult", FCMP_ULT }, { "ule", FCMP_ULE }, { "une", FCMP_UNE },
+    { "uno", FCMP_UNO }, { "true", FCMP_TRUE },
+};
+
+static const AtInfo AT_INFO[] = {
+    { "xchg", AT_XCHG }, { "add", AT_ADD }, { "sub", AT_SUB },
+    { "and", AT_AND }, { "nand", AT_NAND }, { "or", AT_OR },
+    { "xor", AT_XOR }, { "max", AT_MAX }, { "min", AT_MIN },
+    { "umax", AT_UMAX }, { "umin", AT_UMIN },
+    { "fadd", AT_FADD }, { "fsub", AT_FSUB },
+};
+
+static const OrdInfo ORD_INFO[] = {
+    { "unordered", ORD_UNORDERED }, { "monotonic", ORD_MONOTONIC },
+    { "acquire", ORD_ACQUIRE }, { "release", ORD_RELEASE },
+    { "acq_rel", ORD_ACQ_REL }, { "seq_cst", ORD_SEQ_CST },
+};
+
+static const LinkInfo LINK_INFO[] = {
+    { "external", LINK_EXTERNAL }, { "internal", LINK_INTERNAL },
+    { "private", LINK_PRIVATE },
+    { "available_externally", LINK_AVAILABLE_EXTERNALLY },
+    { "linkonce", LINK_LINKONCE }, { "linkonce_odr", LINK_LINKONCE_ODR },
+    { "weak", LINK_WEAK }, { "weak_odr", LINK_WEAK_ODR },
+    { "appending", LINK_APPENDING }, { "extern_weak", LINK_EXTERN_WEAK },
+    { "common", LINK_COMMON },
+};
+
+u32 op_count(void)
+{
+    return (u32)(sizeof(OP_INFO) / sizeof(OP_INFO[0]));
+}
+
+const char *op_name(u8 op)
+{
+    u32 i = 0;
+    while (i < op_count()) {
+        if (OP_INFO[i].op == op)
+            return OP_INFO[i].name;
+        i++;
+    }
+    return 0;
+}
+
+u8 op_of(const char *name)
+{
+    u32 i = 0;
+    while (i < op_count()) {
+        if (strcmp(OP_INFO[i].name, name) == 0)
+            return OP_INFO[i].op;
+        i++;
+    }
+    return OP_NONE;
+}
+
+u8 op_class(u8 op)
+{
+    u32 i = 0;
+    while (i < op_count()) {
+        if (OP_INFO[i].op == op)
+            return OP_INFO[i].cls;
+        i++;
+    }
+    return CLS_NONE;
+}
+
+const char *pred_name(u8 op, u8 pred)
+{
+    const PredInfo *tab = ICMP_INFO;
+    u32 n = (u32)(sizeof(ICMP_INFO) / sizeof(ICMP_INFO[0]));
+    if (op == OP_FCMP) {
+        tab = FCMP_INFO;
+        n = (u32)(sizeof(FCMP_INFO) / sizeof(FCMP_INFO[0]));
+    }
+    u32 i = 0;
+    while (i < n) {
+        if (tab[i].pred == pred)
+            return tab[i].name;
+        i++;
+    }
+    return 0;
+}
+
+u8 pred_of(u8 op, const char *name)
+{
+    const PredInfo *tab = ICMP_INFO;
+    u32 n = (u32)(sizeof(ICMP_INFO) / sizeof(ICMP_INFO[0]));
+    if (op == OP_FCMP) {
+        tab = FCMP_INFO;
+        n = (u32)(sizeof(FCMP_INFO) / sizeof(FCMP_INFO[0]));
+    }
+    u32 i = 0;
+    while (i < n) {
+        if (strcmp(tab[i].name, name) == 0)
+            return tab[i].pred;
+        i++;
+    }
+    return PRED_NONE;
+}
+
+const char *atop_name(u8 at)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(AT_INFO) / sizeof(AT_INFO[0]))) {
+        if (AT_INFO[i].at == at)
+            return AT_INFO[i].name;
+        i++;
+    }
+    return 0;
+}
+
+u8 atop_of(const char *name)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(AT_INFO) / sizeof(AT_INFO[0]))) {
+        if (strcmp(AT_INFO[i].name, name) == 0)
+            return AT_INFO[i].at;
+        i++;
+    }
+    return 0xff; /* outside the table: the caller reports it */
+}
+
+const char *order_name(u8 ord)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(ORD_INFO) / sizeof(ORD_INFO[0]))) {
+        if (ORD_INFO[i].ord == ord)
+            return ORD_INFO[i].name;
+        i++;
+    }
+    return 0;
+}
+
+u8 order_of(const char *name)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(ORD_INFO) / sizeof(ORD_INFO[0]))) {
+        if (strcmp(ORD_INFO[i].name, name) == 0)
+            return ORD_INFO[i].ord;
+        i++;
+    }
+    return ORD_NONE;
+}
+
+const char *linkage_name(u8 linkage)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(LINK_INFO) / sizeof(LINK_INFO[0]))) {
+        if (LINK_INFO[i].linkage == linkage)
+            return LINK_INFO[i].name;
+        i++;
+    }
+    return 0;
+}
+
+u8 linkage_of(const char *name)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(LINK_INFO) / sizeof(LINK_INFO[0]))) {
+        if (strcmp(LINK_INFO[i].name, name) == 0)
+            return LINK_INFO[i].linkage;
+        i++;
+    }
+    return 0xff;
+}
+
+/* ---- canonical writer --------------------------------------------------- */
+
+static char ast_g_msg[160];
+static char g_cmp[512];
+
+/* Test-support comparison message: "<what> <want>, got <got>". Done by hand
+ * because a variadic printf with two %s arguments is not something this project
+ * relies on elsewhere either. */
+static const char *ast_diag_text(const char *what, const char *want, const char *got)
+{
+    u32 at = 0;
+    u32 i = 0;
+    while (what[i] != 0 && at + 1 < 120) {
+        g_cmp[at] = what[i];
+        at++;
+        i++;
+    }
+    g_cmp[at] = ' ';
+    at++;
+    i = 0;
+    while (want[i] != 0 && at + 1 < 300) {
+        g_cmp[at] = want[i];
+        at++;
+        i++;
+    }
+    const char *sep = ", got ";
+    i = 0;
+    while (sep[i] != 0) {
+        g_cmp[at] = sep[i];
+        at++;
+        i++;
+    }
+    i = 0;
+    while (got[i] != 0 && at + 1 < 511) {
+        g_cmp[at] = got[i];
+        at++;
+        i++;
+    }
+    g_cmp[at] = 0;
+    return g_cmp;
+}
+
+static const char *ast_msg1(const char *what, u32 n)
+{
+    u32 at = 0;
+    while (what[at] != 0 && at + 1 < 100) {
+        ast_g_msg[at] = what[at];
+        at++;
+    }
+    ast_g_msg[at] = ' ';
+    at++;
+    char dig[16] = {0};
+    u32 nd = 0;
+    u32 v = n;
+    if (v == 0) {
+        dig[0] = '0';
+        nd = 1;
+    }
+    while (v != 0) {
+        dig[nd] = (char)('0' + (int)(v % 10));
+        nd++;
+        v = v / 10;
+    }
+    while (nd > 0) {
+        nd--;
+        ast_g_msg[at] = dig[nd];
+        at++;
+    }
+    ast_g_msg[at] = 0;
+    return ast_g_msg;
+}
+
+static void!error ast_put_ch(Buf *out, char c)
+{
+    char s[2] = {0, 0};
+    s[0] = c;
+    try ir.put(out, s);
+    return 0;
+}
+
+static void!error ast_put_dec(Buf *out, u64 v)
+{
+    char tmp[24] = {0};
+    u32 n = 0;
+    if (v == 0) {
+        try ast_put_ch(out, '0');
+        return 0;
+    }
+    while (v != 0) {
+        tmp[n] = (char)('0' + (int)(v % 10));
+        n++;
+        v = v / 10;
+    }
+    while (n > 0) {
+        n--;
+        try ast_put_ch(out, tmp[n]);
+    }
+    return 0;
+}
+
+/* 128-bit unsigned decimal, computed by subtracting powers of ten: the C99
+ * backend must print integer constants up to 2^128-1 and C6 has no __int128. */
+static const u64 POW10_HI[39] = {
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+    0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000005ULL,
+    0x0000000000000036ULL, 0x000000000000021eULL, 0x000000000000152dULL,
+    0x000000000000d3c2ULL, 0x0000000000084595ULL, 0x000000000052b7d2ULL,
+    0x00000000033b2e3cULL, 0x00000000204fce5eULL, 0x00000001431e0faeULL,
+    0x0000000c9f2c9cd0ULL, 0x0000007e37be2022ULL, 0x000004ee2d6d415bULL,
+    0x0000314dc6448d93ULL, 0x0001ed09bead87c0ULL, 0x0013426172c74d82ULL,
+    0x00c097ce7bc90715ULL, 0x0785ee10d5da46d9ULL, 0x4b3b4ca85a86c47aULL,
+};
+
+static const u64 POW10_LO[39] = {
+    0x0000000000000001ULL, 0x000000000000000aULL, 0x0000000000000064ULL,
+    0x00000000000003e8ULL, 0x0000000000002710ULL, 0x00000000000186a0ULL,
+    0x00000000000f4240ULL, 0x0000000000989680ULL, 0x0000000005f5e100ULL,
+    0x000000003b9aca00ULL, 0x00000002540be400ULL, 0x000000174876e800ULL,
+    0x000000e8d4a51000ULL, 0x000009184e72a000ULL, 0x00005af3107a4000ULL,
+    0x00038d7ea4c68000ULL, 0x002386f26fc10000ULL, 0x016345785d8a0000ULL,
+    0x0de0b6b3a7640000ULL, 0x8ac7230489e80000ULL, 0x6bc75e2d63100000ULL,
+    0x35c9adc5dea00000ULL, 0x19e0c9bab2400000ULL, 0x02c7e14af6800000ULL,
+    0x1bcecceda1000000ULL, 0x161401484a000000ULL, 0xdcc80cd2e4000000ULL,
+    0x9fd0803ce8000000ULL, 0x3e25026110000000ULL, 0x6d7217caa0000000ULL,
+    0x4674edea40000000ULL, 0xc0914b2680000000ULL, 0x85acef8100000000ULL,
+    0x38c15b0a00000000ULL, 0x378d8e6400000000ULL, 0x2b878fe800000000ULL,
+    0xb34b9f1000000000ULL, 0x00f436a000000000ULL, 0x098a224000000000ULL,
+};
+
+void!error put_u128(Buf *out, u64 hi, u64 lo)
+{
+    if (hi == 0) {
+        try ast_put_dec(out, lo);
+        return 0;
+    }
+    u64 vh = hi;
+    u64 vl = lo;
+    i32 k = 38;
+    bool started = 0;
+    while (k >= 0) {
+        u64 ph = POW10_HI[k];
+        u64 pl = POW10_LO[k];
+        u32 digit = 0;
+        while (vh > ph || (vh == ph && vl >= pl)) {
+            u64 nl = vl - pl;
+            u64 borrow = nl > vl ? 1 : 0;
+            vh = vh - ph - borrow;
+            vl = nl;
+            digit++;
+        }
+        if (digit != 0 || started || k == 0) {
+            try ast_put_ch(out, (char)('0' + (int)digit));
+            started = 1;
+        }
+        k--;
+    }
+    return 0;
+}
+
+void!error ty_print(Ty *t, Buf *out)
+{
+    if (t == 0)
+        return err(BAD_KIND, "cannot print a null type");
+    switch (t->kind) {
+    case TY_VOID:
+        try ir.put(out, "void");
+        return 0;
+    case TY_INT:
+        try ast_put_ch(out, 'i');
+        try ast_put_dec(out, t->bits);
+        return 0;
+    case TY_FP:
+        if (t->bits == 16)
+            try ir.put(out, "half");
+        else if (t->bits == 32)
+            try ir.put(out, "float");
+        else if (t->bits == 64)
+            try ir.put(out, "double");
+        else
+            return err(BAD_KIND, ast_msg1("unsupported floating type width", t->bits));
+        return 0;
+    case TY_PTR:
+        try ir.put(out, "ptr");
+        return 0;
+    case TY_VEC:
+        try ast_put_ch(out, '<');
+        try ast_put_dec(out, t->count);
+        try ir.put(out, " x ");
+        try ty_print(t->elem, out);
+        try ast_put_ch(out, '>');
+        return 0;
+    case TY_ARR:
+        try ast_put_ch(out, '[');
+        try ast_put_dec(out, t->count);
+        try ir.put(out, " x ");
+        try ty_print(t->elem, out);
+        try ast_put_ch(out, ']');
+        return 0;
+    case TY_STRUCT: {
+        if (t->nfields == 0) {
+            try ir.put(out, "{}");
+            return 0;
+        }
+        try ir.put(out, "{ ");
+        u32 i = 0;
+        while (i < t->nfields) {
+            if (i != 0)
+                try ir.put(out, ", ");
+            try ty_print(t->fields[i], out);
+            i++;
+        }
+        try ir.put(out, " }");
+        return 0;
+    }
+    case TY_NAMED:
+        try ast_put_ch(out, '%');
+        try ir.put(out, t->name);
+        return 0;
+    }
+    return err(BAD_KIND, ast_msg1("cannot print a type of kind", t->kind));
+}
+
+void!error val_print(Val *v, Buf *out)
+{
+    if (v == 0)
+        return err(BAD_KIND, "cannot print a null value");
+    switch (v->kind) {
+    case VAL_SSA:
+    case VAL_LABEL:
+        try ast_put_ch(out, '%');
+        try ir.put(out, v->name);
+        return 0;
+    case VAL_GLOBAL:
+        try ast_put_ch(out, '@');
+        try ir.put(out, v->name);
+        return 0;
+    case VAL_INT:
+        if (v->neg)
+            try ast_put_ch(out, '-');
+        try put_u128(out, v->ival_hi, v->ival);
+        return 0;
+    case VAL_FP:
+        if (v->text == 0)
+            return err(BAD_KIND, "a floating constant without its spelling");
+        try ir.put(out, v->text);
+        return 0;
+    case VAL_ZERO:
+        try ir.put(out, "zeroinitializer");
+        return 0;
+    case VAL_UNDEF:
+        try ir.put(out, "undef");
+        return 0;
+    case VAL_POISON:
+        try ir.put(out, "poison");
+        return 0;
+    case VAL_NULL:
+        try ir.put(out, "null");
+        return 0;
+    case VAL_STR: {
+        const char HEX[17] = "0123456789abcdef";
+        try ir.put(out, "c\"");
+        u32 i = 0;
+        while (i < v->nbytes) {
+            u8 b = v->bytes[i];
+            try ast_put_ch(out, '\\');
+            try ast_put_ch(out, HEX[(b >> 4) & 0xf]);
+            try ast_put_ch(out, HEX[b & 0xf]);
+            i++;
+        }
+        try ast_put_ch(out, '"');
+        return 0;
+    }
+    case VAL_VEC:
+    case VAL_ARR:
+    case VAL_STRUCT: {
+        bool is_vec = v->kind == VAL_VEC;
+        bool is_arr = v->kind == VAL_ARR;
+        if (v->nitems == 0) {
+            if (is_vec)
+                try ir.put(out, "<>");
+            else if (is_arr)
+                try ir.put(out, "[]");
+            else
+                try ir.put(out, "{}");
+            return 0;
+        }
+        if (is_vec)
+            try ir.put(out, "<");
+        else if (is_arr)
+            try ir.put(out, "[");
+        else
+            try ir.put(out, "{ ");
+        u32 i = 0;
+        while (i < v->nitems) {
+            if (i != 0)
+                try ir.put(out, ", ");
+            try ty_print(v->item_ty[i], out);
+            try ir.put(out, " ");
+            try val_print(v->items[i], out);
+            i++;
+        }
+        if (is_vec)
+            try ir.put(out, ">");
+        else if (is_arr)
+            try ir.put(out, "]");
+        else
+            try ir.put(out, " }");
+        return 0;
+    }
+    }
+    return err(BAD_KIND, ast_msg1("cannot print a value of kind", v->kind));
+}
+
+/* ---- instructions ------------------------------------------------------- */
+
+/* `%t1 = ` / `%t1, %t2 = ` / nothing. */
+static void!error ast_put_result(IrInsn *in, Buf *out)
+{
+    if (in->nres >= 1) {
+        try ast_put_ch(out, '%');
+        try ir.put(out, in->res[0]);
+    }
+    if (in->nres == 2) {
+        try ir.put(out, ", %");
+        try ir.put(out, in->res[1]);
+    }
+    if (in->nres != 0)
+        try ir.put(out, " = ");
+    return 0;
+}
+
+static void!error ast_put_head(IrInsn *in, Buf *out, const char *name)
+{
+    try ast_put_result(in, out);
+    try ir.put(out, name);
+    return 0;
+}
+
+static void!error ast_put_two_ops(IrInsn *in, Buf *out)
+{
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    try ir.put(out, ", ");
+    try val_print(in->ops[1], out);
+    return 0;
+}
+
+static void!error ast_print_binop(IrInsn *in, Buf *out)
+{
+    const char *name = op_name(in->op);
+    if (name == 0)
+        return err(BAD_OP, "cannot print an unknown arithmetic opcode");
+    try ast_put_head(in, out, name);
+    try ast_put_two_ops(in, out);
+    return 0;
+}
+
+static void!error ast_print_cmp(IrInsn *in, Buf *out)
+{
+    const char *oname = in->op == OP_ICMP ? "icmp" : "fcmp";
+    const char *pname = pred_name(in->op, in->pred);
+    if (pname == 0)
+        return err(BAD_OP, "cannot print an unknown comparison predicate");
+    try ast_put_head(in, out, oname);
+    try ir.put(out, " ");
+    try ir.put(out, pname);
+    try ast_put_two_ops(in, out);
+    return 0;
+}
+
+static void!error ast_print_cast(IrInsn *in, Buf *out)
+{
+    const char *name = op_name(in->op);
+    if (name == 0)
+        return err(BAD_OP, "cannot print an unknown cast opcode");
+    try ast_put_head(in, out, name);
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    try ir.put(out, " to ");
+    try ty_print(in->ty2, out);
+    return 0;
+}
+
+static void!error ast_print_select(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "select");
+    try ir.put(out, " ");
+    try ty_print(in->ty2, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    try ir.put(out, ", ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[1], out);
+    try ir.put(out, ", ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[2], out);
+    return 0;
+}
+
+static void!error ast_put_align(IrInsn *in, Buf *out)
+{
+    if (in->align != 0) {
+        try ir.put(out, ", align ");
+        try ast_put_dec(out, in->align);
+    }
+    return 0;
+}
+
+static void!error ast_print_load(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "load");
+    if (in->is_volatile)
+        try ir.put(out, " volatile");
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    try ir.put(out, ", ");
+    try ty_print(in->ty2, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    try ast_put_align(in, out);
+    return 0;
+}
+
+static void!error ast_print_store(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "store");
+    if (in->is_volatile)
+        try ir.put(out, " volatile");
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    try ir.put(out, ", ");
+    try ty_print(in->ty2, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[1], out);
+    try ast_put_align(in, out);
+    return 0;
+}
+
+static void!error ast_print_alloca(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "alloca");
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    if (in->align != 0) {
+        try ir.put(out, ", align ");
+        try ast_put_dec(out, in->align);
+    }
+    return 0;
+}
+
+static void!error ast_print_gep(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "getelementptr");
+    if (in->is_inbounds)
+        try ir.put(out, " inbounds");
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    try ir.put(out, ", ");
+    try ty_print(in->ty2, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    u32 i = 0;
+    while (i < in->nidx) {
+        try ir.put(out, ", ");
+        try ty_print(in->gep_ty[i], out);
+        try ir.put(out, " ");
+        try val_print(in->gep_idx[i], out);
+        i++;
+    }
+    return 0;
+}
+
+static void!error ast_print_mem(IrInsn *in, Buf *out)
+{
+    if (in->op == OP_LOAD)
+        return ast_print_load(in, out);
+    if (in->op == OP_STORE)
+        return ast_print_store(in, out);
+    if (in->op == OP_ALLOCA)
+        return ast_print_alloca(in, out);
+    if (in->op == OP_GEP)
+        return ast_print_gep(in, out);
+    return err(BAD_OP, "cannot print an unknown memory opcode");
+}
+
+static void!error ast_print_br(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "br");
+    try ir.put(out, " ");
+    if (in->cond == 0) {
+        try ir.put(out, "label %");
+        try ir.put(out, in->target_true);
+        return 0;
+    }
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->cond, out);
+    try ir.put(out, ", label %");
+    try ir.put(out, in->target_true);
+    try ir.put(out, ", label %");
+    try ir.put(out, in->target_false);
+    return 0;
+}
+
+/* The case list is printed one case per line; the leading two spaces of a
+ * continuation line are part of this text, exactly like llvm-dis prints it. */
+static void!error ast_print_switch(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "switch");
+    try ir.put(out, " ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ops[0], out);
+    try ir.put(out, ", label %");
+    try ir.put(out, in->switch_default);
+    try ir.put(out, " [\n");
+    u32 i = 0;
+    while (i < in->ncase) {
+        try ir.put(out, "    ");
+        try ty_print(in->cases[i].ty, out);
+        try ir.put(out, " ");
+        try val_print(in->cases[i].val, out);
+        try ir.put(out, ", label %");
+        try ir.put(out, in->cases[i].label);
+        try ir.put(out, "\n");
+        i++;
+    }
+    try ir.put(out, "  ]");
+    return 0;
+}
+
+static void!error ast_print_ret(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "ret ");
+    if (in->ret_val == 0) {
+        try ir.put(out, "void");
+        return 0;
+    }
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->ret_val, out);
+    return 0;
+}
+
+static void!error ast_print_call(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "call ");
+    try ty_print(in->ty, out);
+    try ir.put(out, " ");
+    try val_print(in->callee, out);
+    try ir.put(out, "(");
+    u32 i = 0;
+    while (i < in->nargs) {
+        if (i != 0)
+            try ir.put(out, ", ");
+        try ty_print(in->arg_ty[i], out);
+        try ir.put(out, " ");
+        if (in->arg_attr[i] != 0) {
+            try ir.put(out, in->arg_attr[i]);
+            try ir.put(out, " ");
+        }
+        try val_print(in->args[i], out);
+        i++;
+    }
+    try ir.put(out, ")");
+    if (in->attrs != 0) {
+        try ir.put(out, " ");
+        try ir.put(out, in->attrs);
+    }
+    return 0;
+}
+
+static void!error ast_print_phi(IrInsn *in, Buf *out)
+{
+    try ast_put_head(in, out, "phi ");
+    try ty_print(in->ty, out);
+    u32 i = 0;
+    while (i < in->nphi) {
+        if (i != 0)
+            try ir.put(out, ",");
+        try ir.put(out, " [ ");
+        try val_print(in->phi_val[i], out);
+        try ir.put(out, ", %");
+        try ir.put(out, in->phi_blk[i]);
+        try ir.put(out, " ]");
+        i++;
+    }
+    return 0;
+}
+
+static void!error ast_print_term(IrInsn *in, Buf *out)
+{
+    if (in->op == OP_BR)
+        return ast_print_br(in, out);
+    if (in->op == OP_SWITCH)
+        return ast_print_switch(in, out);
+    if (in->op == OP_RET)
+        return ast_print_ret(in, out);
+    if (in->op == OP_CALL)
+        return ast_print_call(in, out);
+    if (in->op == OP_PHI)
+        return ast_print_phi(in, out);
+    if (in->op == OP_UNREACHABLE) {
+        try ast_put_head(in, out, "unreachable");
+        return 0;
+    }
+    return err(BAD_OP, "cannot print an unknown control-flow opcode");
+}
+
+static void!error ast_print_vec(IrInsn *in, Buf *out)
+{
+    if (in->op == OP_EXTRACTELEMENT) {
+        try ast_put_head(in, out, "extractelement ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        try ir.put(out, ", ");
+        try ty_print(in->idx_ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[1], out);
+        return 0;
+    }
+    if (in->op == OP_INSERTELEMENT) {
+        try ast_put_head(in, out, "insertelement ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty2, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[1], out);
+        try ir.put(out, ", ");
+        try ty_print(in->idx_ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[2], out);
+        return 0;
+    }
+    if (in->op == OP_SHUFFLEVECTOR) {
+        try ast_put_head(in, out, "shufflevector ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[1], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty2, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[2], out);
+        return 0;
+    }
+    if (in->op == OP_EXTRACTVALUE) {
+        try ast_put_head(in, out, "extractvalue ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        u32 i = 1;
+        while (i < in->nops) {
+            try ir.put(out, ", ");
+            try val_print(in->ops[i], out);
+            i++;
+        }
+        return 0;
+    }
+    if (in->op == OP_INSERTVALUE) {
+        try ast_put_head(in, out, "insertvalue ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty2, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[1], out);
+        u32 i = 2;
+        while (i < in->nops) {
+            try ir.put(out, ", ");
+            try val_print(in->ops[i], out);
+            i++;
+        }
+        return 0;
+    }
+    return err(BAD_OP, "cannot print an unknown vector or aggregate opcode");
+}
+
+static void!error ast_print_atomic(IrInsn *in, Buf *out)
+{
+    if (in->op == OP_ATOMICRMW) {
+        const char *aname = atop_name(in->pred);
+        const char *oname = order_name(in->order);
+        if (aname == 0 || oname == 0)
+            return err(BAD_OP, "cannot print an unknown atomicrmw shape");
+        try ast_put_head(in, out, "atomicrmw ");
+        try ir.put(out, aname);
+        if (in->is_volatile)
+            try ir.put(out, " volatile");
+        try ir.put(out, " ");
+        try ty_print(in->ty2, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[1], out);
+        try ir.put(out, " ");
+        try ir.put(out, oname);
+        return 0;
+    }
+    if (in->op == OP_CMPXCHG) {
+        const char *sname = order_name(in->order);
+        const char *fname = order_name(in->order_fail);
+        if (sname == 0 || fname == 0)
+            return err(BAD_OP, "cannot print an unknown cmpxchg ordering");
+        try ast_put_head(in, out, "cmpxchg");
+        if (in->is_weak)
+            try ir.put(out, " weak");
+        if (in->is_volatile)
+            try ir.put(out, " volatile");
+        try ir.put(out, " ");
+        try ty_print(in->ty2, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[0], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[1], out);
+        try ir.put(out, ", ");
+        try ty_print(in->ty, out);
+        try ir.put(out, " ");
+        try val_print(in->ops[2], out);
+        try ir.put(out, " ");
+        try ir.put(out, sname);
+        try ir.put(out, " ");
+        try ir.put(out, fname);
+        return 0;
+    }
+    if (in->op == OP_FENCE) {
+        const char *oname = order_name(in->order);
+        if (oname == 0)
+            return err(BAD_OP, "cannot print an unknown fence ordering");
+        try ast_put_head(in, out, "fence ");
+        try ir.put(out, oname);
+        return 0;
+    }
+    return err(BAD_OP, "cannot print an unknown atomic opcode");
+}
+
+/* One instruction, no leading indent and no trailing newline (a `switch` does
+ * carry the newlines that separate its cases; they are already indented). */
+void!error insn_print(IrInsn *in, Buf *out)
+{
+    switch (in->op) {
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_UDIV: case OP_SDIV:
+    case OP_UREM: case OP_SREM: case OP_SHL: case OP_LSHR: case OP_ASHR:
+    case OP_AND: case OP_OR: case OP_XOR:
+    case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FREM:
+        return ast_print_binop(in, out);
+    case OP_ICMP: case OP_FCMP:
+        return ast_print_cmp(in, out);
+    case OP_SELECT:
+        return ast_print_select(in, out);
+    case OP_ZEXT: case OP_SEXT: case OP_TRUNC: case OP_BITCAST:
+    case OP_FPTRUNC: case OP_FPEXT: case OP_FPTOSI: case OP_FPTOUI:
+    case OP_SITOFP: case OP_UITOFP: case OP_PTRTOINT: case OP_INTTOPTR:
+        return ast_print_cast(in, out);
+    case OP_LOAD: case OP_STORE: case OP_ALLOCA: case OP_GEP:
+        return ast_print_mem(in, out);
+    case OP_BR: case OP_SWITCH: case OP_RET: case OP_UNREACHABLE:
+    case OP_CALL: case OP_PHI:
+        return ast_print_term(in, out);
+    case OP_EXTRACTELEMENT: case OP_INSERTELEMENT: case OP_SHUFFLEVECTOR:
+    case OP_EXTRACTVALUE: case OP_INSERTVALUE:
+        return ast_print_vec(in, out);
+    case OP_ATOMICRMW: case OP_CMPXCHG: case OP_FENCE:
+        return ast_print_atomic(in, out);
+    }
+    return err(BAD_OP, ast_msg1("cannot print an instruction with opcode", in->op));
+}
+
+/* ---- declarations, globals, functions ----------------------------------- */
+
+void!error typedef_print(TypeDef *td, Buf *out)
+{
+    try ast_put_ch(out, '%');
+    try ir.put(out, td->name);
+    try ir.put(out, " = type ");
+    try ty_print(td->ty, out);
+    return 0;
+}
+
+void!error global_print(Global *g, Buf *out)
+{
+    const char *lname = linkage_name(g->linkage);
+    if (lname == 0)
+        return err(BAD_KIND, "cannot print an unknown linkage");
+    try ast_put_ch(out, '@');
+    try ir.put(out, g->name);
+    try ir.put(out, " = ");
+    if (g->linkage != LINK_EXTERNAL) {
+        try ir.put(out, lname);
+        try ir.put(out, " ");
+    }
+    if (g->unnamed_addr)
+        try ir.put(out, "unnamed_addr ");
+    try ir.put(out, g->is_constant ? "constant " : "global ");
+    try ty_print(g->ty, out);
+    if (g->init != 0) {
+        try ir.put(out, " ");
+        try val_print(g->init, out);
+    }
+    if (g->align != 0) {
+        try ir.put(out, ", align ");
+        try ast_put_dec(out, g->align);
+    }
+    return 0;
+}
+
+static void!error ast_print_params(Buf *out, Param **ps, u32 n, bool vararg)
+{
+    try ir.put(out, "(");
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            try ir.put(out, ", ");
+        try ty_print(ps[i]->ty, out);
+        if (ps[i]->attrs != 0) {
+            try ir.put(out, " ");
+            try ir.put(out, ps[i]->attrs);
+        }
+        if (ps[i]->name != 0) {
+            try ir.put(out, " %");
+            try ir.put(out, ps[i]->name);
+        }
+        i++;
+    }
+    if (vararg) {
+        if (n != 0)
+            try ir.put(out, ", ");
+        try ir.put(out, "...");
+    }
+    try ir.put(out, ")");
+    return 0;
+}
+
+void!error decl_print(Decl *d, Buf *out)
+{
+    const char *lname = linkage_name(d->linkage);
+    if (lname == 0)
+        return err(BAD_KIND, "cannot print an unknown linkage");
+    try ir.put(out, "declare ");
+    if (d->linkage != LINK_EXTERNAL) {
+        try ir.put(out, lname);
+        try ir.put(out, " ");
+    }
+    try ty_print(d->ret, out);
+    try ir.put(out, " @");
+    try ir.put(out, d->name);
+    try ast_print_params(out, d->params, d->nparams, d->vararg != 0);
+    if (d->attrs != 0) {
+        try ir.put(out, " ");
+        try ir.put(out, d->attrs);
+    }
+    return 0;
+}
+
+/* `define ... {` — the closing brace and the attribute groups belong to the
+ * caller so that the block list sits between them. */
+void!error func_print_head(Function *f, Buf *out)
+{
+    const char *lname = linkage_name(f->linkage);
+    if (lname == 0)
+        return err(BAD_KIND, "cannot print an unknown linkage");
+    try ir.put(out, "define ");
+    if (f->linkage != LINK_EXTERNAL) {
+        try ir.put(out, lname);
+        try ir.put(out, " ");
+    }
+    try ty_print(f->ret, out);
+    try ir.put(out, " @");
+    try ir.put(out, f->name);
+    try ast_print_params(out, f->params, f->nparams, f->vararg != 0);
+    if (f->attrs != 0) {
+        try ir.put(out, " ");
+        try ir.put(out, f->attrs);
+    }
+    if (f->attr_group != 0xffffffff) {
+        try ir.put(out, " #");
+        try ast_put_dec(out, f->attr_group);
+    }
+    try ir.put(out, " {");
+    return 0;
+}
+
+void!error attr_group_print(AttrGroup *a, Buf *out)
+{
+    try ir.put(out, "attributes #");
+    try ast_put_dec(out, a->id);
+    try ir.put(out, " = ");
+    try ir.put(out, a->text);
+    return 0;
+}
+
+void!error block_label_print(Block *b, Buf *out)
+{
+    try ir.put(out, b->label);
+    try ir.put(out, ":");
+    return 0;
+}
+
+/* ---- tests -------------------------------------------------------------- */
+
+/* Test support: render a node and compare it with the expected text. These
+ * run inside `test "..."` blocks below; err() carries the mismatch text so a
+ * failing run names both spellings. */
+static void!error ast_check_ty(Ty *t, const char *want)!error
+{
+    Buf b = {0};
+    try ir.init(&b, 64);
+    defer ir.release(&b);
+    try ty_print(t, &b);
+    if (strcmp(b.p, want) != 0)
+        return err(BAD_KIND, ast_diag_text("type mismatch, wanted", want, b.p));
+    return 0;
+}
+
+static void!error ast_check_val(Val *v, const char *want)!error
+{
+    Buf b = {0};
+    try ir.init(&b, 64);
+    defer ir.release(&b);
+    try val_print(v, &b);
+    if (strcmp(b.p, want) != 0)
+        return err(BAD_KIND, ast_diag_text("value mismatch, wanted", want, b.p));
+    return 0;
+}
+
+static void!error ast_check_insn(IrInsn *in, const char *want)!error
+{
+    Buf b = {0};
+    try ir.init(&b, 64);
+    defer ir.release(&b);
+    try insn_print(in, &b);
+    if (strcmp(b.p, want) != 0)
+        return err(BAD_OP, ast_diag_text("instruction mismatch, wanted", want, b.p));
+    return 0;
+}
+
+test "类型打印覆盖整数/浮点/指针/向量/数组/结构/命名" {
+    IrModule m = {0};
+    defer release(&m);
+    try ast_check_ty(try ty_int(&m, 1), "i1");
+    try ast_check_ty(try ty_int(&m, 128), "i128");
+    try ast_check_ty(try ty_fp(&m, 16), "half");
+    try ast_check_ty(try ty_fp(&m, 32), "float");
+    try ast_check_ty(try ty_fp(&m, 64), "double");
+    try ast_check_ty(try ty_ptr(&m), "ptr");
+    try ast_check_ty(try ty_vec(&m, 2, try ty_fp(&m, 64)), "<2 x double>");
+    try ast_check_ty(try ty_arr(&m, 32, try ty_int(&m, 64)), "[32 x i64]");
+    Ty *member = try ty_int(&m, 64);
+    Ty *st = try ty_struct(&m, &member, 1);
+    try ast_check_ty(st, "{ i64 }");
+    try ast_check_ty(try ty_named(&m, "x64.state", st), "%x64.state");
+    try ast_check_ty(try ty_struct(&m, 0, 0), "{}");
+    return 0;
+}
+
+test "整数常量保留负号与 2^128 范围" {
+    IrModule m = {0};
+    defer release(&m);
+    try ast_check_val(try val_int(&m, 0), "0");
+    try ast_check_val(try val_int_signed(&m, 1, 1), "-1");
+    try ast_check_val(try val_int(&m, 18446744073709551615ULL), "18446744073709551615");
+    Val *big = try val_int(&m, 0);
+    big->ival_hi = 0xffffffffffffffffULL;
+    big->ival = 0xffffffffffffffffULL;
+    try ast_check_val(big, "340282366920938463463374607431768211455");
+    Val *p64 = try val_int(&m, 0);
+    p64->ival_hi = 1;
+    try ast_check_val(p64, "18446744073709551616");
+    try ast_check_val(try val_zero(&m), "zeroinitializer");
+    try ast_check_val(try val_undef(&m), "undef");
+    try ast_check_val(try val_poison(&m), "poison");
+    try ast_check_val(try val_null(&m), "null");
+    try ast_check_val(try val_global(&m, "x64_mem"), "@x64_mem");
+    try ast_check_val(try val_ssa(&m, "t12"), "%t12");
+    try ast_check_val(try val_label(&m, "entry"), "%entry");
+    return 0;
+}
+
+test "浮点常量按原拼写回写（十进制与 0x 十六进制）" {
+    IrModule m = {0};
+    defer release(&m);
+    Val *a = try val_int(&m, 0);
+    a->kind = VAL_FP;
+    a->ty = try ty_fp(&m, 64);
+    a->text = "0.5";
+    try ast_check_val(a, "0.5");
+    Val *b = try val_int(&m, 0);
+    b->kind = VAL_FP;
+    b->ty = try ty_fp(&m, 32);
+    b->text = "-0x3F800000";
+    b->hex = 1;
+    try ast_check_val(b, "-0x3F800000");
+    return 0;
+}
+
+test "字符串与聚合常量打印成 LLVM 形式" {
+    IrModule m = {0};
+    defer release(&m);
+    u8 raw[3] = {0x68, 0x0a, 0x00};
+    try ast_check_val(try val_str(&m, raw, 3), "c\"\\68\\0a\\00\"");
+    Ty *ti = try ty_int(&m, 32);
+    Val *items[3] = {0, 0, 0};
+    Ty *tys[3] = {ti, ti, ti};
+    items[0] = try val_int(&m, 0);
+    items[1] = try val_int(&m, 1);
+    items[2] = try val_int(&m, 2);
+    try ast_check_val(try val_vec(&m, items, tys, 3), "<i32 0, i32 1, i32 2>");
+    Ty *t64 = try ty_int(&m, 64);
+    Val *ai[2] = {0, 0};
+    Ty *at[2] = {t64, t64};
+    ai[0] = try val_int(&m, 7);
+    ai[1] = try val_int_signed(&m, 1, 1);
+    try ast_check_val(try val_arr(&m, ai, at, 2), "[i64 7, i64 -1]");
+    Ty *fields[2] = {t64, 0};
+    fields[1] = try ty_int(&m, 1);
+    Ty *st = try ty_struct(&m, fields, 2);
+    Val *si[2] = {0, 0};
+    Ty *sit[2] = {t64, 0};
+    si[0] = try val_int(&m, 4198400);
+    si[1] = try val_zero(&m);
+    sit[1] = try ty_int(&m, 1);
+    try ast_check_val(try val_struct(&m, si, sit, 2), "{ i64 4198400, i1 zeroinitializer }");
+    /* The struct type itself must still print; `st` is used above. */
+    try ast_check_ty(st, "{ i64, i1 }");
+    return 0;
+}
+
+test "指令打印覆盖算术/比较/转换/访存/控制流" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *i1 = try ty_int(&m, 1);
+    Ty *ptr = try ty_ptr(&m);
+    const char *res1[1] = {"t1"};
+    const char *res2[2] = {"a", "b"};
+    IrInsn *add = try insn_new(&m, OP_ADD);
+    try insn_set_results(&m, add, res1, 1);
+    add->ty = t64;
+    add->nops = 2;
+    add->ops[0] = try val_ssa(&m, "base");
+    add->ops[1] = try val_int(&m, 8);
+    try ast_check_insn(add, "%t1 = add i64 %base, 8");
+    IrInsn *cmp = try insn_new(&m, OP_ICMP);
+    try insn_set_results(&m, cmp, res1, 1);
+    cmp->pred = ICMP_ULT;
+    cmp->ty = t64;
+    cmp->nops = 2;
+    cmp->ops[0] = try val_ssa(&m, "t1");
+    cmp->ops[1] = try val_ssa(&m, "t2");
+    try ast_check_insn(cmp, "%t1 = icmp ult i64 %t1, %t2");
+    IrInsn *sel = try insn_new(&m, OP_SELECT);
+    try insn_set_results(&m, sel, res1, 1);
+    sel->ty = t64;
+    sel->ty2 = i1;
+    sel->nops = 3;
+    sel->ops[0] = try val_ssa(&m, "c");
+    sel->ops[1] = try val_ssa(&m, "a");
+    sel->ops[2] = try val_ssa(&m, "b");
+    try ast_check_insn(sel, "%t1 = select i1 %c, i64 %a, i64 %b");
+    IrInsn *ld = try insn_new(&m, OP_LOAD);
+    try insn_set_results(&m, ld, res1, 1);
+    ld->ty = t64;
+    ld->ty2 = ptr;
+    ld->is_volatile = 1;
+    ld->align = 1;
+    ld->nops = 1;
+    ld->ops[0] = try val_ssa(&m, "p");
+    try ast_check_insn(ld, "%t1 = load volatile i64, ptr %p, align 1");
+    return 0;
+}
+
+test "指令打印覆盖 gep/phi/switch/call/cmpxchg" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *t32 = try ty_int(&m, 32);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *arr = try ty_arr(&m, 32, t64);
+    const char *res1[1] = {"t7"};
+    const char *res2[2] = {"old", "ok"};
+    IrInsn *gep = try insn_new(&m, OP_GEP);
+    try insn_set_results(&m, gep, res1, 1);
+    gep->ty = arr;
+    gep->ty2 = ptr;
+    gep->is_inbounds = 1;
+    gep->nops = 1;
+    gep->ops[0] = try val_global(&m, "x64_win_base");
+    gep->nidx = 2;
+    gep->gep_ty[0] = t64;
+    gep->gep_ty[1] = t64;
+    gep->gep_idx[0] = try val_int(&m, 0);
+    gep->gep_idx[1] = try val_ssa(&m, "i");
+    try ast_check_insn(gep, "%t7 = getelementptr inbounds [32 x i64], ptr @x64_win_base, "
+                       "i64 0, i64 %i");
+    IrInsn *phi = try insn_new(&m, OP_PHI);
+    try insn_set_results(&m, phi, res1, 1);
+    phi->ty = t64;
+    phi->nphi = 2;
+    phi->phi_val[0] = try val_int(&m, 0);
+    phi->phi_blk[0] = "entry";
+    phi->phi_val[1] = try val_ssa(&m, "next");
+    phi->phi_blk[1] = "loop";
+    try ast_check_insn(phi, "%t7 = phi i64 [ 0, %entry ], [ %next, %loop ]");
+    IrInsn *cx = try insn_new(&m, OP_CMPXCHG);
+    try insn_set_results(&m, cx, res2, 2);
+    cx->ty = t64;
+    cx->ty2 = ptr;
+    cx->order = ORD_SEQ_CST;
+    cx->order_fail = ORD_SEQ_CST;
+    cx->nops = 3;
+    cx->ops[0] = try val_ssa(&m, "p");
+    cx->ops[1] = try val_ssa(&m, "c");
+    cx->ops[2] = try val_ssa(&m, "n");
+    try ast_check_insn(cx, "%old, %ok = cmpxchg ptr %p, i64 %c, i64 %n seq_cst seq_cst");
+    IrInsn *fence = try insn_new(&m, OP_FENCE);
+    fence->order = ORD_SEQ_CST;
+    try ast_check_insn(fence, "fence seq_cst");
+    IrInsn *call = try insn_new(&m, OP_CALL);
+    try insn_set_results(&m, call, res1, 1);
+    call->ty = ptr;
+    call->callee = try val_global(&m, "x64_addr");
+    call->nargs = 2;
+    call->arg_ty[0] = t64;
+    call->arg_ty[1] = t64;
+    call->args[0] = try val_ssa(&m, "a");
+    call->args[1] = try val_int(&m, 8);
+    try ast_check_insn(call, "%t7 = call ptr @x64_addr(i64 %a, i64 8)");
+    IrInsn *ind = try insn_new(&m, OP_CALL);
+    ind->ty = try ty_void(&m);
+    ind->callee = try val_ssa(&m, "t18");
+    ind->nargs = 1;
+    ind->arg_ty[0] = ptr;
+    ind->args[0] = try val_ssa(&m, "st");
+    ind->arg_attr[0] = "align 1";
+    try ast_check_insn(ind, "call void %t18(ptr align 1 %st)");
+    IrInsn *sw = try insn_new(&m, OP_SWITCH);
+    sw->ty = t32;
+    sw->nops = 1;
+    sw->ops[0] = try val_ssa(&m, "t3");
+    sw->switch_default = "def";
+    Case *cases = alloc(&m, sizeof(Case) * 2);
+    cases[0].ty = t32;
+    cases[0].val = try val_int(&m, 7);
+    cases[0].label = "L7";
+    cases[1].ty = t32;
+    cases[1].val = try val_int_signed(&m, 1, 1);
+    cases[1].label = "Lm1";
+    sw->cases = cases;
+    sw->ncase = 2;
+    try ast_check_insn(sw, "switch i32 %t3, label %def [\n"
+                       "    i32 7, label %L7\n    i32 -1, label %Lm1\n  ]");
+    return 0;
+}
+
+test "类型尺寸/对齐/字段偏移符合 x86-64 数据布局" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i1 = try ty_int(&m, 1);
+    Ty *i8 = try ty_int(&m, 8);
+    Ty *i64 = try ty_int(&m, 64);
+    Ty *i128 = try ty_int(&m, 128);
+    if (ty_size(i1) != 1 || ty_align(i1) != 1)
+        return err(1, "i1 is one byte");
+    if (ty_size(i8) != 1 || ty_size(i64) != 8 || ty_size(i128) != 16)
+        return err(2, "scalar sizes");
+    if (ty_align(i128) != 16 || ty_align(try ty_ptr(&m)) != 8)
+        return err(3, "i128/ptr alignment");
+    Ty *v4 = try ty_vec(&m, 4, try ty_int(&m, 32));
+    if (ty_size(v4) != 16 || ty_align(v4) != 16)
+        return err(4, "<4 x i32> is 16 bytes, align 16");
+    Ty *arr = try ty_arr(&m, 16, i64);
+    if (ty_size(arr) != 128)
+        return err(5, "[16 x i64] is 128 bytes");
+    Ty *fields[3] = {arr, i1, i64};
+    Ty *st = try ty_struct(&m, fields, 3);
+    u64 off = 0;
+    if (!ty_field_offset(st, 0, &off) || off != 0)
+        return err(6, "field 0 at 0");
+    if (!ty_field_offset(st, 1, &off) || off != 128)
+        return err(7, "field 1 at 128");
+    if (!ty_field_offset(st, 2, &off) || off != 136)
+        return err(8, "field 2 at 136");
+    if (ty_size(st) != 144)
+        return err(9, "struct is 144 bytes");
+    if (ty_field_offset(st, 3, &off))
+        return err(10, "field 3 does not exist");
+    return 0;
+}
+
+test "模块向量保持输入顺序并在释放后清空" {
+    IrModule m = {0};
+    Ty *t64 = try ty_int(&m, 64);
+    try typedef_add(&m, "x64.state", try ty_struct(&m, 0, 0));
+    try global_add(&m, "x64_mem", try ty_arr(&m, 16, try ty_int(&m, 8)),
+                   try val_zero(&m));
+    Decl *d = try decl_add(&m, "__x64_trap", try ty_void(&m));
+    try decl_param(d, try param_new(&m, t64, 0, 0));
+    try decl_param(d, try param_new(&m, t64, 0, 0));
+    Function *f = try func_add(&m, "_start", t64);
+    try func_param(f, try param_new(&m, t64, "rsp", 0));
+    Block *b = try block_add(f, &m, "entry");
+    IrInsn *ret = try insn_new(&m, OP_RET);
+    ret->ty = t64;
+    ret->ret_val = try val_int(&m, 0);
+    try block_add_insn(b, ret);
+    try attr_group_add(&m, 0, "{ \"stackrealign\" }");
+    if (m.ntypedefs != 1 || m.nglobals != 1 || m.ndecls != 1 || m.nfuncs != 1)
+        return err(1, "top-level counts");
+    if (m.nattrs != 1)
+        return err(2, "attribute group count");
+    if (m.funcs[0]->nblocks != 1 || m.funcs[0]->blocks[0]->ninsns != 1)
+        return err(3, "block and instruction counts");
+    if (m.decls[0]->nparams != 2)
+        return err(4, "declaration parameters");
+    release(&m);
+    if (m.nfuncs != 0 || m.chunks != 0 || m.nchunks != 0)
+        return err(5, "release must clear the module");
+    return 0;
+}
