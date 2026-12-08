@@ -10,17 +10,26 @@
 # prove the peak virtual memory is bounded, and records the five --time stages
 # plus the real slice counts and generated-C byte counts.
 #
+# The default size (1200 work functions) lifts to well over the whole-module
+# translator's 32 MiB IR cap, so the script turns on docs/c99-design.md 6.4's
+# streaming pass automatically (`--c99-stream`) and raises the per-TU include
+# budget to the projected code-slice count.  Sizes that fit under the cap run
+# both translators and `diff -r` the two trees, which is the byte-identity
+# contract of 6.4.  The native reference is the oracle at every size and a
+# checksum mismatch is a hard FAIL here, never a skip.
+#
 # The same Markdown report is printed to stdout and written to
 # build/c99-bench/REPORT.md.  Build products stay under build/c99-bench/.
 #
 #   tests/c99/big_guest.sh --sizes 40
 #   tests/c99/big_guest.sh --sizes 100,400,1200 --seed 1
 #   tests/c99/big_guest.sh --functions 1200
+#   tests/c99/big_guest.sh --functions 1200 --c99-stream --c99-max-includes 512
 #
 # Exit codes: 0 all requested sizes reached the differential; 3 the C99
 # backend is not available in this checkout (generation/lift/slice-estimate
-# still ran and are reported honestly); 1 a real tool/build/lift failure;
-# 2 usage.
+# still ran and are reported honestly); 1 a real tool/build/lift failure or a
+# differential mismatch; 2 usage.
 set -eu
 
 cd "$(dirname "$0")/../.." || exit 1
@@ -34,6 +43,10 @@ GEN=$ROOT/tests/c99/bench/gen_big_guest.py
 C99=$ROOT/scripts/c99.sh
 WORK=$ROOT/build/c99-bench
 
+# The whole-module translator refuses IR text above this many bytes
+# (src/x64/c99/parse.c6 IR_FILE_MAX); above it only --c99-stream can run.
+IR_CAP=33554432
+
 # Verbatim from tests/run.sh (FIXTURE_FLAGS, lines 161-162): the native
 # reference must be built exactly like the M1/M2 fixtures.
 FIXTURE_FLAGS="-nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
@@ -45,6 +58,10 @@ JOBS=
 MEM_MB=4096
 DO_MEM=1
 KEEP=0
+# auto: stream exactly when the lifted IR is above IR_CAP. 1/0 force it.
+STREAM=auto
+MAXINCL=
+OPT=auto
 TAB=$(printf '\t')
 ROWS=
 REPORT=
@@ -58,6 +75,8 @@ usage() {
     cat >&2 <<'USAGE'
 usage: tests/c99/big_guest.sh [--sizes N[,N...]] [--functions N] [--seed S]
                               [--jobs N] [--mem-limit MiB] [--no-mem-probe]
+                              [--c99-stream|--no-c99-stream]
+                              [--c99-max-includes N] [--opt auto|O0|O1|O2]
                               [--keep] [--work DIR]
 
   --sizes LIST      comma-separated work-function counts (default 1200);
@@ -67,11 +86,19 @@ usage: tests/c99/big_guest.sh [--sizes N[,N...]] [--functions N] [--seed S]
   --jobs N          parallel cc jobs (default: nproc, else 1)
   --mem-limit MiB   ulimit -v cap for the extra translate run (default 4096)
   --no-mem-probe    skip the extra ulimit -v translate run
+  --c99-stream      pass --c99-stream to scripts/c99.sh (default auto: on
+                    exactly when the lifted IR is above the 32 MiB cap)
+  --no-c99-stream   force the whole-module translator (fails above the cap)
+  --c99-max-includes N
+                    per-TU prototype-header budget passed to scripts/c99.sh
+                    (default when streaming: projected code slices + 8, min 64)
+  --opt LEVEL       optimization level passed to scripts/c99.sh (default auto;
+                    O0 is the practical choice for the largest sizes)
   --keep            keep the per-size trees/objects and the mem-probe tree
   --work DIR        artifact root (default build/c99-bench)
 
 Exit: 0 measured + differential ok; 3 --backend=c99 unavailable (partial
-report still written); 1 real failure; 2 usage.
+report still written); 1 real failure or checksum mismatch; 2 usage.
 USAGE
 }
 
@@ -124,6 +151,24 @@ while [ $# -gt 0 ]; do
         DO_MEM=0
         shift
         ;;
+    --c99-stream)
+        STREAM=1
+        shift
+        ;;
+    --no-c99-stream)
+        STREAM=0
+        shift
+        ;;
+    --c99-max-includes)
+        [ $# -ge 2 ] || { usage; exit 2; }
+        MAXINCL=$2
+        shift 2
+        ;;
+    --opt)
+        [ $# -ge 2 ] || { usage; exit 2; }
+        OPT=$2
+        shift 2
+        ;;
     --keep)
         KEEP=1
         shift
@@ -158,6 +203,15 @@ esac
 if [ -n "$JOBS" ] && [ "$JOBS" -lt 1 ]; then
     die "--jobs must be at least 1"
 fi
+case $MAXINCL in
+'') ;;
+*[!0-9]*) die "--c99-max-includes must be a positive decimal number, got '$MAXINCL'" ;;
+*) [ "$MAXINCL" -ge 1 ] || die "--c99-max-includes must be at least 1" ;;
+esac
+case $OPT in
+auto|O0|O1|O2) ;;
+*) die "--opt must be auto, O0, O1 or O2, got '$OPT'" ;;
+esac
 
 # Normalise and validate the size list, sort ascending, and drop duplicates.
 SIZE_LIST=
@@ -182,6 +236,7 @@ command -v awk >/dev/null 2>&1 || die "missing tool: awk"
 command -v sed >/dev/null 2>&1 || die "missing tool: sed"
 command -v sort >/dev/null 2>&1 || die "missing tool: sort"
 command -v cmp >/dev/null 2>&1 || die "missing tool: cmp"
+command -v diff >/dev/null 2>&1 || die "missing tool: diff"
 [ -x "$X64LANG" ] || die "missing $X64LANG; run ./build.sh first"
 [ -f "$GEN" ] || die "missing generator: $GEN"
 [ -r "$C99" ] || die "missing $C99"
@@ -316,6 +371,28 @@ run_size() {
     note "n=$N: IR $IR_BYTES bytes, $IR_FUNCS functions, $IR_OPS instructions," \
          "$EST_SLICES projected code slices (max function $MAX_FN_OPS ops)"
 
+    # docs/c99-design.md 6.4: above the whole-module 32 MiB cap the streaming
+    # pass is the only translator that can run, and its per-TU include budget
+    # has to cover the slices x64c_main.c calls directly.  Both are decided
+    # here, before the translator is invoked, from the measured IR size.
+    USE_STREAM=0
+    case $STREAM in
+    1) USE_STREAM=1 ;;
+    0) USE_STREAM=0 ;;
+    auto) if [ "$IR_BYTES" -gt "$IR_CAP" ]; then USE_STREAM=1; fi ;;
+    esac
+    INC=
+    if [ "$USE_STREAM" -eq 1 ]; then
+        if [ -n "$MAXINCL" ]; then
+            INC=$MAXINCL
+        else
+            INC=$((EST_SLICES + 8))
+            [ "$INC" -ge 64 ] || INC=64
+        fi
+        note "n=$N: IR is $IR_BYTES bytes; using --c99-stream" \
+             "--c99-max-includes $INC"
+    fi
+
     # scripts/c99.sh --time lifts an ELF to .c99/timed.ll and then hands that
     # .ll to the translator.  The c99 backend currently accepts ELF input only
     # (it rejects .ll with "not an ELF file"), so an ELF-name .ll symlink makes
@@ -325,11 +402,15 @@ run_size() {
     # mismatch, not a change to the measured pipeline.
     ln -sf big.elf "$DIR/big.elf.ll"
 
-    say "n=$N: scripts/c99.sh --time --jobs $JOBS"
+    say "n=$N: scripts/c99.sh --time --jobs $JOBS --opt $OPT"
     C99_RC=0
     set +e
-    "$C99" "$DIR/big.elf.ll" "$DIR/big" --time --jobs "$JOBS" --cc "$CC" \
-        >"$DIR/c99.log" 2>&1
+    set -- "$DIR/big.elf.ll" "$DIR/big" --time --jobs "$JOBS" --cc "$CC" \
+        --opt "$OPT"
+    if [ "$USE_STREAM" -eq 1 ]; then
+        set -- "$@" --c99-stream --c99-max-includes "$INC"
+    fi
+    "$C99" "$@" >"$DIR/c99.log" 2>&1
     C99_RC=$?
     set -e
 
@@ -345,6 +426,7 @@ run_size() {
     RUN=-
     MEM=NA
     STATUS=ok
+    TREE_DIFF=
 
     if [ "$C99_RC" -eq 0 ]; then
         CODE_SLICES=$(tree_slices "$DIR/big.d")
@@ -366,14 +448,51 @@ run_size() {
         "$DIR/big" >"$DIR/product.out" 2>"$DIR/product.err"
         PRODUCT_RC=$?
         set -e
+        # The differential is the point of this benchmark: the native reference
+        # and the C99 product must agree byte for byte and on the exit status.
+        # A mismatch is a hard FAIL (the script exits 1); it is never skipped.
         if [ "$NATIVE_RC" -eq "$PRODUCT_RC" ] && cmp -s "$DIR/native.out" "$DIR/product.out"; then
             RUN="OK (rc=$NATIVE_RC)"
         else
             RUN="MISMATCH (native rc=$NATIVE_RC, c99 rc=$PRODUCT_RC)"
             STATUS=mismatch
+            note "n=$N: DIFFERENTIAL MISMATCH -- the C99 product disagrees with"
+            note "  the native reference. This is a FAIL, not a skip."
+            note "  native : $(head -c 400 "$DIR/native.out" 2>/dev/null || :)"
+            note "  product: $(head -c 400 "$DIR/product.out" 2>/dev/null || :)"
         fi
         printf 'ok n=%s: c99 rc=0, %s code slices, %s data slices, %s C bytes\n' \
             "$N" "$CODE_SLICES" "$DATA_SLICES" "$GEN_C_BYTES" >&2
+
+        # docs/c99-design.md 6.4 promises the streamed and whole-module trees
+        # are byte identical.  When the IR also fits the whole-module cap, run
+        # that translator on the same input and prove it with diff -r.  Above
+        # the cap the whole-module oracle cannot run; the native reference is
+        # then the only oracle (checked above).
+        if [ "$USE_STREAM" -eq 1 ] && [ "$IR_BYTES" -le "$IR_CAP" ]; then
+            say "n=$N: dual-path equivalence (whole-module vs --c99-stream)"
+            set -- "$DIR/big.elf.ll" "$DIR/whole" --jobs "$JOBS" --cc "$CC" \
+                --opt "$OPT" --c99-max-includes "$INC"
+            set +e
+            "$C99" "$@" >"$DIR/whole.log" 2>&1
+            WHOLE_RC=$?
+            set -e
+            if [ "$WHOLE_RC" -eq 0 ] \
+                    && diff -r "$DIR/whole.d" "$DIR/big.d" >"$DIR/whole.diff" 2>&1; then
+                TREE_DIFF=identical
+                note "n=$N: whole-module and streaming trees are byte identical"
+            else
+                TREE_DIFF=DIFFERS
+                STATUS=mismatch
+                note "n=$N: DIFFERENTIAL MISMATCH -- the whole-module and"
+                note "  --c99-stream trees differ (see $DIR/whole.diff)."
+                head -20 "$DIR/whole.diff" >&2 2>/dev/null || :
+            fi
+            RUN="$RUN; whole-tree $TREE_DIFF"
+            if [ "$KEEP" -eq 0 ]; then
+                rm -rf "$DIR/whole" "$DIR/whole.d"
+            fi
+        fi
     else
         if grep -q -e 'does not recognise --backend=c99' \
                 -e 'C99 translator is not implemented' \
@@ -385,6 +504,10 @@ run_size() {
         else
             STATUS=fail
             note "n=$N: scripts/c99.sh failed with exit $C99_RC (see $DIR/c99.log)"
+            if [ "$IR_BYTES" -gt "$IR_CAP" ] && [ "$USE_STREAM" -eq 0 ]; then
+                note "n=$N: the IR is above the 32 MiB whole-module cap;" \
+                     "retry with --c99-stream"
+            fi
         fi
     fi
 
@@ -403,6 +526,10 @@ run_size() {
                 set +e
                 (
                     ulimit -v "$KB" 2>/dev/null || exit 125
+                    if [ "$USE_STREAM" -eq 1 ]; then
+                        exec "$X64LANG" "$DIR/big.elf.ll" --backend=c99 \
+                            --c99-stream --c99-max-includes "$INC" -o "$PROBE/"
+                    fi
                     exec "$X64LANG" "$DIR/big.elf.ll" --backend=c99 -o "$PROBE/"
                 ) >"$DIR/memprobe.log" 2>&1
                 PROBE_RC=$?
@@ -412,6 +539,10 @@ run_size() {
                 set +e
                 (
                     ulimit -v "$KB" 2>/dev/null || exit 125
+                    if [ "$USE_STREAM" -eq 1 ]; then
+                        exec "$X64LANG" "$DIR/big.elf.ll" --backend=c99 \
+                            --c99-stream --c99-max-includes "$INC" -o "$PROBE/"
+                    fi
                     exec "$X64LANG" "$DIR/big.elf.ll" --backend=c99 -o "$PROBE/"
                 ) >"$DIR/memprobe.log" 2>&1 &
                 PROBE_PID=$!
@@ -479,8 +610,8 @@ done
     printf -- '- 生成时间（UTC）：%s\n' "$(date -u '+%Y-%m-%d %H:%M:%S')"
     printf -- '- 主机：%s，jobs=%s，seed=%s\n' "$(uname -sm)" "$JOBS" "$SEED"
     printf -- '- 生成器：`tests/c99/bench/gen_big_guest.py`（固定 seed 逐字节可复现）\n'
-    printf -- '- 流程：gcc `FIXTURE_FLAGS` → `build/x64lang --backend=ir`（独立测 lift）→ `scripts/c99.sh --time --jobs %s` → 运行差分 → `ulimit -v %s MiB` 重跑 translate\n' "$JOBS" "$MEM_MB"
-    printf -- '- 说明：`scripts/c99.sh --time` 的 ELF 路径会先生成 `.c99/timed.ll`，而当前 c99 后端只接受 ELF 输入；本脚本把 `big.elf.ll`（指向 ELF 的软链接）交给它，脚本会跳过自己的 lift，translate/cc/link 仍走官方路径。\n'
+    printf -- '- 流程：gcc `FIXTURE_FLAGS` → `build/x64lang --backend=ir`（独立测 lift）→ `scripts/c99.sh --time --jobs %s --opt %s`（IR 超过 32 MiB 上限时自动加 `--c99-stream`）→ 运行差分 → `ulimit -v %s MiB` 重跑 translate\n' "$JOBS" "$OPT" "$MEM_MB"
+    printf -- '- 说明：`scripts/c99.sh --time` 的 ELF 路径会先生成 `.c99/timed.ll`，而当前 c99 后端只接受 ELF 输入；本脚本把 `big.elf.ll`（指向 ELF 的软链接）交给它，脚本会跳过自己的 lift，translate/cc/link 仍走官方路径。IR 超过 32 MiB 时只有流式两遍翻译能跑，脚本按 `IR_FILE_MAX` 自动开启；`运行差分` 列的 `whole-tree identical` 是流式与整模块两棵树 `diff -r` 的结论。\n'
     printf -- '- 产物根目录：`build/c99-bench/n<函数数>/`\n\n'
     printf '## 实测表\n\n'
     printf '| 函数数 | big.c 字节 | 原生 ELF 字节 | IR MiB | IR 函数 | IR 条数 | 代码分片 | 数据分片 | 生成 C 字节 | lift s | translate s | cc s | link s | total s | 产物字节 | 运行差分 | 内存探针 |\n'
@@ -496,7 +627,7 @@ done
     printf '片）从 IR 函数体统计出的预计片数，不是实测值。`IR 条数` 是缩进指令行的近似计数；\n'
     printf '`big.c 字节` 是生成器输出的合成 guest 源码大小，`生成 C 字节` 是译器产出的 `*.c`\n'
     printf '总字节（不含运行库）。`内存探针` 为 `NA` 表示 translate 没有成功（`--backend=c99`\n'
-    printf '不可用，或输入超过当前 32 MiB IR 上限），不是 SKIP；若 `ulimit -v` 本身不可设置，该列会明确写 `SKIP`。\n\n'
+    printf '不可用，或内存探针未运行），不是 SKIP；若 `ulimit -v` 本身不可设置，该列会明确写 `SKIP`。\n\n'
     printf '## 900 MB 外推\n\n'
     awk -F "$TAB" '
     BEGIN { bestn = 0; rn = 0; sn = 0; ln = 0; tr = -1; cc = -1; lift = -1; real = 0 }
@@ -547,8 +678,7 @@ done
         printf "   保证（本报告的 `ulimit -v` 列是对该保证的直接探针）。\n"
         printf "3. `cc` 的墙钟按总工作量/jobs 估算；片数超过 500 时 `scripts/c99.sh` 走两级链接，\n"
         printf "   链接项按 §6.3 的实测仍是毫秒级。\n"
-        printf "4. 900 MB 级默认优化级应为 `auto`→`-O0`（§6.4）；本表按 `scripts/c99.sh` 默认\n"
-        printf "   `-O2` 测，故 cc 外推是偏保守的上界（§6.2/§6.3 实测 -O0 快 3–5×）。\n"
+        printf "4. 900 MB 级默认优化级应为 `auto`→`-O0`（§6.4）；本表按 `--opt %s` 测。\n", "'"$OPT"'"
         printf "5. 真实 guest 的函数大小分布与本生成器不同：本生成器每函数约 40–80 条 C 语句，\n"
         printf "   提升后普遍超过 1500 IR 条，因此是“大函数”上界；真实 busybox 级 guest 的函数更小，\n"
         printf "   分片会更少、单片 cc 更便宜，但总 IR 与总 C 字节仍按总量线性增长。\n"
@@ -587,4 +717,8 @@ while IFS="$TAB" read -r n bigc elf ir irf irops est code data genc l1 tr cc lin
     *) FINAL=1 ;;
     esac
 done < "$ROWS"
+if [ "$FINAL" -eq 1 ]; then
+    printf 'big_guest.sh: FAIL: at least one size did not reach the differential' >&2
+    printf ' (see the 运行差分 column and the per-size logs)\n' >&2
+fi
 exit "$FINAL"
