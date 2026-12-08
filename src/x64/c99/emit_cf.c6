@@ -738,3 +738,112 @@ test "llvm.ctpop/cttz 走支持层，不再调用 llvm.* 符号" {
     release(&m);
     return 0;
 }
+
+/* A `returns_twice`/`noreturn` callee can leave the caller's C frame behind
+ * (cf_call_guard), so a guest call must carry the post-call guard while a call
+ * with no guest frame behind it -- an intrinsic, a runtime trampoline, the
+ * dispatcher -- must not. `caller` has the lifter's push shape (the expected
+ * return address, then the callee entry in %st.rip); `plain` calls the same
+ * function with nothing pushed. Exactly one guard may appear. */
+
+/* gep %x64.state, ptr %st, i32 0, i32 <field>  (the shape both the prologue and
+ * a guest call's push use). */
+static IrInsn *cf_t_gep(IrModule *m, Ty *state, Ty *ptr, Ty *t32, u64 field,
+                        const char *res)!error
+{
+    IrInsn *g = try insn_new(m, OP_GEP);
+    g->ty = state;
+    g->ty2 = ptr;
+    g->nops = 1;
+    g->ops[0] = try val_ssa(m, "st");
+    g->nidx = 2;
+    g->gep_ty[0] = t32;
+    g->gep_idx[0] = try val_int(m, 0);
+    g->gep_ty[1] = t32;
+    g->gep_idx[1] = try val_int(m, field);
+    try insn_set_results(m, g, &res, 1);
+    return g;
+}
+
+/* store i64 <v>, ptr %<ptr> */
+static IrInsn *cf_t_store(IrModule *m, Ty *t64, Ty *ptr, Val *v, const char *p)!error
+{
+    IrInsn *s = try insn_new(m, OP_STORE);
+    s->ty = t64;
+    s->ty2 = ptr;
+    s->nops = 2;
+    s->ops[0] = v;
+    s->ops[1] = try val_ssa(m, p);
+    return s;
+}
+
+test "调用后的帧守卫只跟随带回返回地址的访客调用" {
+    IrModule m = {0};
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *t32 = try ty_int(&m, 32);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *v = try ty_void(&m);
+    /* { [16 x i64], i64 x11 }: member 1 is %rip and member 11 the frame's
+     * expected return address (src/x64/machine.c6 emit_set_rip / expected_ptr). */
+    Ty *fs[12] = {0};
+    fs[0] = try ty_arr(&m, 16, t64);
+    u32 k = 1;
+    while (k < 12) {
+        fs[k] = t64;
+        k++;
+    }
+    Ty *state = try ty_named(&m, "x64.state", try ty_struct(&m, fs, 12));
+    Function *ca = try func_add(&m, "callee", v);
+    try func_param(ca, try param_new(&m, ptr, "st", 0));
+    Block *b0 = try block_add(ca, &m, "entry");
+    try block_add_insn(b0, try insn_new(&m, OP_RET));
+    Function *cr = try func_add(&m, "caller", v);
+    try func_param(cr, try param_new(&m, ptr, "st", 0));
+    Block *b1 = try block_add(cr, &m, "entry");
+    /* The entry prologue's first gep is the rip slot (cf_rip_slot_gep). */
+    try block_add_insn(b1, try cf_t_gep(&m, state, ptr, t32, 1, "p1"));
+    try block_add_insn(b1, try cf_t_gep(&m, state, ptr, t32, 11, "pe"));
+    try block_add_insn(b1, try cf_t_store(&m, t64, ptr, try val_int(&m, 4198443), "pe"));
+    try block_add_insn(b1, try cf_t_gep(&m, state, ptr, t32, 1, "pr"));
+    try block_add_insn(b1, try cf_t_store(&m, t64, ptr, try val_int(&m, 4198400), "pr"));
+    IrInsn *c1 = try insn_new(&m, OP_CALL);
+    c1->ty = v;
+    c1->callee = try val_global(&m, "callee");
+    c1->nargs = 1;
+    c1->arg_ty[0] = ptr;
+    c1->args[0] = try val_ssa(&m, "st");
+    try block_add_insn(b1, c1);
+    try block_add_insn(b1, try insn_new(&m, OP_RET));
+    /* A bare call: no pushed return address, so no guard. */
+    Function *cp = try func_add(&m, "plain", v);
+    try func_param(cp, try param_new(&m, ptr, "st", 0));
+    Block *b2 = try block_add(cp, &m, "entry");
+    IrInsn *c2 = try insn_new(&m, OP_CALL);
+    c2->ty = v;
+    c2->callee = try val_global(&m, "callee");
+    c2->nargs = 1;
+    c2->arg_ty[0] = ptr;
+    c2->args[0] = try val_ssa(&m, "st");
+    try block_add_insn(b2, c2);
+    try block_add_insn(b2, try insn_new(&m, OP_RET));
+    EmitOpts o = {0};
+    try x64.c99.emit.translate(&m, "/tmp/x64c_cf_t_guard/guard.c", &o);
+    char *t = cf_test_slurp("/tmp/x64c_cf_t_guard/guard.c");
+    if (t == 0)
+        return err(1, "guard output");
+    u32 hits = 0;
+    char *q = t;
+    while ((q = strstr(q, "the callee left this frame behind")) != 0) {
+        hits++;
+        q++;
+    }
+    bool ok = hits == 1
+              && strstr(t, "memcpy(&x64c_pc, pr, 8);") != 0
+              && strstr(t, "if (x64c_pc != 4198443ull) return;") != 0
+              && strstr(t, "callee(st);") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "only a guest call with a pushed return address is guarded");
+    release(&m);
+    return 0;
+}
