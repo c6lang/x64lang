@@ -10,6 +10,8 @@
 #                         [extra cc flags...]
 #   scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm> [extra cc flags...]
 #   scripts/build-wasm.sh --soft-mmu <input.elf> <output> [extra cc flags...]
+#   scripts/build-wasm.sh --soft-mmu-outline <input.elf> <output>
+#                         [extra cc flags...]
 #   scripts/build-wasm.sh --module <input.so> <output.wasm>
 #                         [--table-base <n>] [--global-base <n>]
 #                         [--initial-memory <n>] [--max-memory <n>]
@@ -41,6 +43,14 @@
 # guest loads/stores resolve through a per-process page table. The default
 # build never sees either the flag or the extra source file.
 #
+# --soft-mmu-outline is that build with the per-access inline TLB probe
+# outlined: the lifter calls the runtime's x64_mmu_read/x64_mmu_write helper
+# directly (no probe emitted anywhere, and the inline-TLB extern declarations
+# are dropped too), for a smaller artifact on large guests at the cost of one
+# call per access. It implies --soft-mmu, adds -DX64_MMU_OUTLINE=1 for the
+# runtime, and leaves guest-visible semantics identical. The inline path stays
+# the default.
+#
 # --linux-abi is the opt-in wasm32 variant of docs/x64lang-c6os-contract.md:
 # it only appends -DX64_LINUX_ABI=1 to the wasm32 compile bucket, which turns
 # the ten env.__x64_host_* imports into the single canonical `linux.syscall`
@@ -63,6 +73,9 @@ X64_WASM_OPT=${X64_WASM_OPT:--Oz}
 NATIVE=0
 LINUX_ABI=0
 SOFT_MMU=0
+# --soft-mmu-outline: outline the soft-MMU probe. It implies SOFT_MMU=1 and only
+# changes the emitted access path, never the memory model.
+MMU_OUTLINE=0
 # --module / --rtld / --program-module: the runtime-loader link (imported
 # memory + table). PROG_MODULE is the program half of the same link: the lifter
 # keeps the entry point and the module keeps its own process windows.
@@ -104,6 +117,8 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
        scripts/build-wasm.sh --linux-abi <input.elf> <output.wasm>
                              [extra cc flags...]
        scripts/build-wasm.sh --soft-mmu <input.elf> <output> [extra cc flags...]
+       scripts/build-wasm.sh --soft-mmu-outline <input.elf> <output>
+                             [extra cc flags...]
        scripts/build-wasm.sh --module <input.so> <output.wasm>
                              [--table-base <n>] [--global-base <n>]
                              [--initial-memory <n>] [--max-memory <n>]
@@ -122,6 +137,10 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
   --linux-abi   wasm32-only variant with one import: linux.syscall
                 (replaces the ten env.__x64_host_* services; needs no host)
   --soft-mmu    opt-in software-MMU build (page tables, mprotect, COW)
+  --soft-mmu-outline
+                --soft-mmu with the per-access inline TLB probe outlined into
+                the x64_mmu_read/x64_mmu_write helper call: smaller artifact,
+                one call per access, identical guest-visible semantics
   --module      lift <input.so> as one runtime-loadable module: --module --rtld
                 to the lifter, then a wasm32 link that imports the shared memory
                 and the shared function table (--import-memory --import-table),
@@ -208,6 +227,11 @@ while [ $# -gt 0 ]; do
         ;;
     --soft-mmu)
         SOFT_MMU=1
+        shift
+        ;;
+    --soft-mmu-outline)
+        SOFT_MMU=1
+        MMU_OUTLINE=1
         shift
         ;;
     --module)
@@ -311,10 +335,20 @@ if [ "$LINUX_ABI" -eq 1 ]; then
 fi
 if [ "$SOFT_MMU" -eq 1 ]; then
     add_cc -DX64_SOFT_MMU=1
+    # The runtime keeps one compile-time switch for the outlined access path so
+    # a follow-up can trim the inline fill code; this task only changes the IR
+    # side, and the default build never sees either macro.
+    if [ "$MMU_OUTLINE" -eq 1 ]; then
+        add_cc -DX64_MMU_OUTLINE=1
+    fi
     EXTRA_C="$ROOT/wasm/x64_mmu.c
 "
     LIFT_ARGS="$LIFT_ARGS--soft-mmu
 "
+    if [ "$MMU_OUTLINE" -eq 1 ]; then
+        LIFT_ARGS="$LIFT_ARGS--soft-mmu-outline
+"
+    fi
 fi
 
 # The runtime-loader link is a wasm32 contract: the lifted dispatcher resolves a

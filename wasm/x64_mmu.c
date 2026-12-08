@@ -6,6 +6,13 @@
  * x64lang build does not reference it; without the macro every guest access
  * keeps the window-based @x64_addr path.
  *
+ * -DX64_MMU_OUTLINE (scripts/build-wasm.sh --soft-mmu-outline) records that the
+ * IR side was lifted with the inline TLB probe outlined into
+ * x64_mmu_read()/x64_mmu_write() calls.  Nothing here changes behaviour under
+ * it: the helpers below are the same authority the probe missed into, so the
+ * macro only marks the build for a follow-up that may trim the inline fill
+ * code.  A soft-MMU runtime without it keeps emitting and filling the probe.
+ *
  * Model
  * -----
  *   - 4 KiB pages over a physical arena that grows on demand.

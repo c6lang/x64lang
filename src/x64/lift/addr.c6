@@ -418,13 +418,26 @@ static void!error lf_emit_addr(Prog *p)
          * the loader and dlsym fixups come through here, so the helper stays
          * the authority and this function keeps its exact signature.
          *
+         * --soft-mmu-outline: the probe is not emitted at all, so this body is
+         * the one helper call every access already took on a miss. Same helper,
+         * same fault text, same exit code; the trade is a call per access
+         * instead of the inline tag compare, in exchange for the probe's code
+         * being emitted once rather than at every load/store.
+         *
          * The window table above is plain-mode only: in --soft-mmu the page
          * table decides, and the loader maps a late module with x64_mmu_map. */
         try x64.machine.line(l, "; software MMU: guest VA -> private arena pointer + PTE check.");
         try x64.machine.line(l, "define ptr @x64_addr(i64 %addr, i64 %width) {");
         try x64.machine.line(l, "entry:");
-        u32 mp = try x64.machine.mmu_fast_ptr_dyn(l, "%addr", "%width", 0);
-        try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(mp)}");
+        if (lf_mmu_outline_mode) {
+            u32 p = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {ir.ref_tmp(p)} = call ptr @x64_mmu_read(i64 %addr,");
+            try x64.machine.line(l, " i64 %width)");
+            try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(p)}");
+        } else {
+            u32 mp = try x64.machine.mmu_fast_ptr_dyn(l, "%addr", "%width", 0);
+            try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(mp)}");
+        }
         try x64.machine.line(l, "}");
         return 0;
     }
@@ -656,9 +669,19 @@ static void!error lf_emit_store_addr(Prog *p)
         /* X2d: the store resolves through the page table and performs COW
          * before the lowered store writes through the returned arena pointer.
          * X2w: inline TLB probe first, exactly like @x64_addr; the width is a
-         * run-time argument here, so the probe tests it too. */
-        u32 mp = try x64.machine.mmu_fast_ptr_dyn(l, "%addr", "%width", 1);
-        try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(mp)}");
+         * run-time argument here, so the probe tests it too.
+         * --soft-mmu-outline: the SMC chain above is unchanged -- a write into
+         * lifted bytes must still trap before any page-table work -- and the
+         * resolve is the outlined write helper. */
+        if (lf_mmu_outline_mode) {
+            u32 p = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {ir.ref_tmp(p)} = call ptr @x64_mmu_write(i64 %addr,");
+            try x64.machine.line(l, " i64 %width)");
+            try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(p)}");
+        } else {
+            u32 mp = try x64.machine.mmu_fast_ptr_dyn(l, "%addr", "%width", 1);
+            try x64.machine.line(l, f"  ret ptr {ir.ref_tmp(mp)}");
+        }
         try x64.machine.line(l, "}");
         return 0;
     }
