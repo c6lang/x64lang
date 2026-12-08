@@ -104,10 +104,13 @@ struct Cli {
      * "unlimited": a translation unit that would exceed it is split or, when it
      * cannot be, a hard error rather than a silently slow cc run. */
     u64 c99_max_includes;
-    /* --c99-stream: parse and emit the IR in two passes so peak memory does not
-     * follow the guest (docs/c99-design.md 6.4), and --c99-progress: one
-     * progress line on stderr every 100 functions. Both off by default; the
-     * products are byte identical either way. */
+    /* --c99-stream forces the two-pass translator (docs/c99-design.md 6.4)
+     * even when the IR would fit the whole-module cap; the default is auto:
+     * above IR_FILE_MAX the driver selects the streaming path itself and says
+     * so on stderr, below it the whole-module path stays in place. The setting
+     * only records the explicit flag; run() makes the size decision.
+     * --c99-progress is likewise off by default. Both paths write byte
+     * identical C. */
     bool c99_stream;
     bool c99_progress;
     /* --survey: with --backend=direct, analyse every function of the program and
@@ -171,8 +174,8 @@ static void usage(void)
     printf("                   C99: -o <dir> writes x64c_types.h/x64c_globals.h/\n");
     printf("                   x64c_proto_NNN.h/x64c_data_NNN.c/x64c_code_NNN.c/\n");
     printf("                   x64c_main.c/Makefile, -o <file.c> writes one file).\n");
-    printf("                   X64LANG_BACKEND=<ir|direct|c99> sets the default; there\n");
-    printf("                   is no 'auto' and no silent fallback\n");
+    printf("                   X64LANG_BACKEND=<ir|direct|c99> sets the default; no\n");
+    printf("                   backend is auto-selected and none falls back to another\n");
     printf("  --c99-max-ops <n>  with --backend=c99: split a code slice after n IR\n");
     printf("                   instructions (default 1500); slices never split a\n");
     printf("                   function, so a slice may exceed n by one function\n");
@@ -184,11 +187,15 @@ static void usage(void)
     printf("                   split further; a slice that cannot be split is a hard\n");
     printf("                   error naming the function (data slices are packed by\n");
     printf("                   the same budget, but one initializer cannot be split)\n");
-    printf("  --c99-stream     with --backend=c99: parse and emit the IR in two passes\n");
-    printf("                   so peak memory is the module surface plus one function\n");
-    printf("                   instead of the whole AST; the generated C is byte\n");
-    printf("                   identical to the default path, at the cost of one extra\n");
-    printf("                   parse pass to keep the slice plan the same\n");
+    printf("  --c99-stream     with --backend=c99: force the streaming two-pass\n");
+    printf("                   translator even for a small IR. It is already the\n");
+    printf("                   default when the lifted IR is above the 32 MiB\n");
+    printf("                   whole-module cap: the driver then falls back on its\n");
+    printf("                   own and says so on stderr. Either path writes byte\n");
+    printf("                   identical C; streaming keeps peak memory at the module\n");
+    printf("                   surface plus one function instead of the whole AST,\n");
+    printf("                   at the cost of one extra parse pass to keep the slice\n");
+    printf("                   plan the same\n");
     printf("  --c99-progress   with --backend=c99: print a progress line to stderr every\n");
     printf("                   100 functions (functions done, slices written, bytes)\n");
     printf("  --soft-mmu       on --backend=ir: emit the opt-in software-MMU access\n");
@@ -1901,7 +1908,24 @@ static int run(Cli *c)
         eo.jobs = (u32)c->c99_jobs;
         eo.progress = c->c99_progress;
         EmitStats est = {0};
-        if (c->c99_stream) {
+        /* The whole-module parser refuses IR text above IR_FILE_MAX
+         * (src/x64/c99/parse.c6) and the streaming reader has no such limit,
+         * so the driver picks the path by the IR's size before either runs --
+         * never by running one and retrying after its error. The constant is
+         * x64.c99's own, shared through the import, not a second copy.
+         * --c99-stream still forces the streaming path at any size; no flag
+         * forces the whole-module path, because above the cap it cannot run. */
+        bool stream = c->c99_stream;
+        if (!stream && ir_len > (u64)IR_FILE_MAX) {
+            stream = 1;
+            fprintf(stderr,
+                    "x64lang: IR is %.1f MiB, above the %llu MiB whole-module "
+                    "cap: translating incrementally (same output, streaming "
+                    "path)\n",
+                    (double)ir_len / (1024.0 * 1024.0),
+                    (unsigned long long)(IR_FILE_MAX / (1024 * 1024)));
+        }
+        if (stream) {
             /* The streaming translator reads the IR from a file (docs 6.4), and
              * this driver only ever has the lift's buffer. Spool it next to
              * TMPDIR, drop the buffer so the translate phase does not carry it,

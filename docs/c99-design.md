@@ -64,7 +64,7 @@ scripts/c99.sh <elf> <out> [--cc clang] [--jobs N]
 | `--c99-max-ops N` | 1500 | 一个 code 分片最多几条 IR 指令（§6.2 规则 3） |
 | `--c99-jobs N` | 无 | 写进生成的 `Makefile` 的 `-j` 提示（不改变产物） |
 | `--c99-max-includes N` | 64 | 一个 **code** TU 最多 include 几个 `x64c_proto_*.h`（§6.2 规则 9）；超了就继续切分片，切不动（单个函数跨太多分片）就硬错误并报出函数名 |
-| `--c99-stream` | 关 | 两遍流式翻译（§6.4）：峰值内存 = 模块表面 + 一个函数，产物与整模块路径**逐字节相同** |
+| `--c99-stream` | auto | 两遍流式翻译（§6.4）：峰值内存 = 模块表面 + 一个函数，产物与整模块路径**逐字节相同**。默认 auto：lift 出的 IR 超过 32 MiB（`IR_FILE_MAX`，整模块路径的硬上限）时驱动在翻译前自动选中流式路径，并往 **stderr** 打一行 `x64lang: IR is ... above the 32 MiB whole-module cap: translating incrementally ...`（stdout 不变）；显式传入则任何大小都强制流式。没有"强制整模块"的开关：超过上限时那条路径本来就不能跑 |
 | `--c99-progress` | 关 | 每 100 个函数往 **stderr** 打一行进度（函数数/分片数/已写字节）；stdout 永远为空，进度也绝不进生成文件 |
 
 `-o` 以 `.c` 结尾 → 单文件；否则当目录，产出多文件源码树（见 §6.2）。产物树自带
@@ -394,7 +394,8 @@ app.d/
 | 单文件 C | 1–2 GB 源码，cc 无法编译、无法增量、无法并行 |
 | 整模块 AST 常驻 | `Insn` 一条约几百字节，AST 约 **2–4 GB**，加上 900 MB 原文，16 GB 机器 OOM |
 
-所以 `translate` 必须有**流式模式**（`--c99-stream` 开启；默认关，理由见下）：
+所以 `translate` 必须有**流式模式**（`--c99-stream` 强制开启；默认 auto——IR 超过
+整模块上限时驱动自己选它，理由见下）：
 
 ```text
 第一遍（read_surface）：只读模块表面——typedef、global、declare、每个 define 的签名
@@ -425,23 +426,26 @@ void!error translate_stream(const char *ir_path, const char *out_path,
                             EmitOpts *opt, EmitStats *stats);
 ```
 
-`translate_text()`（整模块 AST）保留给小程序、单元测试和 CLI 的默认路径；
-`translate_stream()` 是 `--c99-stream` 的路径，两者**逐字节相同**（实测见下）。
+`translate_text()`（整模块 AST）保留给小程序、单元测试和默认路径（IR 不超过
+`IR_FILE_MAX`）；`translate_stream()` 是超过上限时自动选中的路径，也是
+`--c99-stream` 强制的路径，两者**逐字节相同**（实测见下）。
 
-**为什么默认关，以及第二次解析从哪来**：分片计划的每一刀都由"每个函数有多少条
+**为什么默认 auto，以及第二次解析从哪来**：分片计划的每一刀都由"每个函数有多少条
 指令"决定，而这个数只有在函数被解析之后才存在；整模块路径一次解析就知道全部，
 流式路径则必须在写第一字节之前把每个函数读一遍数指令。为了保持逐字节相同，流式
 路径做的是**三遍**：表面 `scan_surface` → 数指令 + 校验（`read_function` 后立刻
 `release_function`）→ 发射（再读一遍）。内存仍是"表面 + 一个函数"，代价是解析
-时间翻倍（实测 7.1 s → 9.2 s，内存 722 MiB → 65 MiB）。把它变成默认会让所有小输入
-也付这份时间，所以默认关；大输入显式加 `--c99-stream`。
+时间翻倍（实测 7.1 s → 9.2 s，内存 722 MiB → 65 MiB）。把它对所有输入都变成默认
+会让小输入也付这份时间，所以驱动按 IR 大小选择：小输入走整模块，超过 32 MiB
+（`IR_FILE_MAX`）只有流式能跑，就自动切过去并在 stderr 说明一次；`--c99-stream`
+仍可无条件强制流式（验证两种路径等价性时用）。
 
 **输入侧的边界**：`parse_into()`/`parse_text()`（整文件）有 32 MiB 上限
-（`IR_FILE_MAX`，防敌意输入），流式入口没有——所以 `--c99-stream` 也是目前唯一
-能翻译 >32 MiB IR 的路径（实测 92 MB IR：整模块路径直接报 `the IR text is larger
-than 32 MiB`，流式路径产出 633 个文件 / 196 MiB C）。CLI 只有 lift 后的内存缓冲，
-`--c99-stream` 因此先把 IR 落到 `$TMPDIR/x64lang-c99-ir.<pid>.ll`，翻译过程中反复
-重开，返回前删除。
+（`IR_FILE_MAX`，防敌意输入），流式入口没有——所以 >32 MiB 的 IR 只能走流式路径，
+驱动在翻译前按同一常量 `IR_FILE_MAX` 自动选择，不靠"先失败再重试"（实测 92 MB
+IR：过去整模块路径直接报 `the IR text is larger than 32 MiB`，现在自动改走流式，
+产出 633 个文件 / 196 MiB C）。CLI 只有 lift 后的内存缓冲，走流式路径时驱动因此
+先把 IR 落到 `$TMPDIR/x64lang-c99-ir.<pid>.ll`，翻译过程中反复重开，返回前删除。
 
 **实测（本机，`tests/c99/bench/gen_big_guest.py --functions 60`，18.8 MB IR、
 83 个函数）**：
