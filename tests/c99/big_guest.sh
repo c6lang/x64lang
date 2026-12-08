@@ -316,10 +316,19 @@ run_size() {
     note "n=$N: IR $IR_BYTES bytes, $IR_FUNCS functions, $IR_OPS instructions," \
          "$EST_SLICES projected code slices (max function $MAX_FN_OPS ops)"
 
+    # scripts/c99.sh --time lifts an ELF to .c99/timed.ll and then hands that
+    # .ll to the translator.  The c99 backend currently accepts ELF input only
+    # (it rejects .ll with "not an ELF file"), so an ELF-name .ll symlink makes
+    # the script skip its own lift and lets c99 read the real ELF directly.
+    # lift is measured independently above; translate/cc/link come from the
+    # script's --time line.  This is a workaround for the script/backend
+    # mismatch, not a change to the measured pipeline.
+    ln -sf big.elf "$DIR/big.elf.ll"
+
     say "n=$N: scripts/c99.sh --time --jobs $JOBS"
     C99_RC=0
     set +e
-    "$C99" "$DIR/big.elf" "$DIR/big" --time --jobs "$JOBS" --cc "$CC" \
+    "$C99" "$DIR/big.elf.ll" "$DIR/big" --time --jobs "$JOBS" --cc "$CC" \
         >"$DIR/c99.log" 2>&1
     C99_RC=$?
     set -e
@@ -345,7 +354,8 @@ run_size() {
         set -- $(printf '%s\n' "$TIME_LINE" | sed -n \
             's/^c99: time lift=\([0-9.]*\) translate=\([0-9.]*\) cc=\([0-9.]*\) link=\([0-9.]*\) total=\([0-9.]*\).*/\1 \2 \3 \4 \5/p')
         if [ $# -eq 5 ]; then
-            LIFT2_S=$1
+            # $1 is 0.000 because the symlink path skips scripts/c99.sh's own
+            # lift; keep the independently measured LIFT_S instead.
             TRANSLATE_S=$2
             CC_S=$3
             LINK_S=$4
@@ -393,7 +403,7 @@ run_size() {
                 set +e
                 (
                     ulimit -v "$KB" 2>/dev/null || exit 125
-                    exec "$X64LANG" "$DIR/big.ll" --backend=c99 -o "$PROBE/"
+                    exec "$X64LANG" "$DIR/big.elf.ll" --backend=c99 -o "$PROBE/"
                 ) >"$DIR/memprobe.log" 2>&1
                 PROBE_RC=$?
                 PEAK_KB=0
@@ -402,7 +412,7 @@ run_size() {
                 set +e
                 (
                     ulimit -v "$KB" 2>/dev/null || exit 125
-                    exec "$X64LANG" "$DIR/big.ll" --backend=c99 -o "$PROBE/"
+                    exec "$X64LANG" "$DIR/big.elf.ll" --backend=c99 -o "$PROBE/"
                 ) >"$DIR/memprobe.log" 2>&1 &
                 PROBE_PID=$!
                 PEAK_KB=0
@@ -469,7 +479,8 @@ done
     printf -- '- 生成时间（UTC）：%s\n' "$(date -u '+%Y-%m-%d %H:%M:%S')"
     printf -- '- 主机：%s，jobs=%s，seed=%s\n' "$(uname -sm)" "$JOBS" "$SEED"
     printf -- '- 生成器：`tests/c99/bench/gen_big_guest.py`（固定 seed 逐字节可复现）\n'
-    printf -- '- 流程：gcc `FIXTURE_FLAGS` → `build/x64lang --backend=ir` → `scripts/c99.sh --time --jobs %s` → 运行差分 → `ulimit -v %s MiB` 重跑 translate\n' "$JOBS" "$MEM_MB"
+    printf -- '- 流程：gcc `FIXTURE_FLAGS` → `build/x64lang --backend=ir`（独立测 lift）→ `scripts/c99.sh --time --jobs %s` → 运行差分 → `ulimit -v %s MiB` 重跑 translate\n' "$JOBS" "$MEM_MB"
+    printf -- '- 说明：`scripts/c99.sh --time` 的 ELF 路径会先生成 `.c99/timed.ll`，而当前 c99 后端只接受 ELF 输入；本脚本把 `big.elf.ll`（指向 ELF 的软链接）交给它，脚本会跳过自己的 lift，translate/cc/link 仍走官方路径。\n'
     printf -- '- 产物根目录：`build/c99-bench/n<函数数>/`\n\n'
     printf '## 实测表\n\n'
     printf '| 函数数 | big.c 字节 | 原生 ELF 字节 | IR MiB | IR 函数 | IR 条数 | 代码分片 | 数据分片 | 生成 C 字节 | lift s | translate s | cc s | link s | total s | 产物字节 | 运行差分 | 内存探针 |\n'
@@ -484,18 +495,23 @@ done
     printf '`max_ops_per_file=1500` / `max_funcs_per_file=24`（函数不切开，超预算的函数自成一\n'
     printf '片）从 IR 函数体统计出的预计片数，不是实测值。`IR 条数` 是缩进指令行的近似计数；\n'
     printf '`big.c 字节` 是生成器输出的合成 guest 源码大小，`生成 C 字节` 是译器产出的 `*.c`\n'
-    printf '总字节（不含运行库）。`内存探针` 为 `NA` 表示 translate 段没有运行（`--backend=c99`\n'
-    printf '不可用），不是 SKIP；若 `ulimit -v` 本身不可设置，该列会明确写 `SKIP`。\n\n'
+    printf '总字节（不含运行库）。`内存探针` 为 `NA` 表示 translate 没有成功（`--backend=c99`\n'
+    printf '不可用，或输入超过当前 32 MiB IR 上限），不是 SKIP；若 `ulimit -v` 本身不可设置，该列会明确写 `SKIP`。\n\n'
     printf '## 900 MB 外推\n\n'
     awk -F "$TAB" '
-    BEGIN { bestn = 0 }
+    BEGIN { bestn = 0; rn = 0; sn = 0; ln = 0; tr = -1; cc = -1; lift = -1; real = 0 }
     $4 != "-" && $4 + 0 > 0 && $1 + 0 >= bestn {
-        bestn = $1 + 0; ir = $4 + 0; est = $7 + 0;
-        real = ($8 != "-" && $8 != "") ? $8 + 0 : 0
-        tr = ($12 != "-" && $12 != "") ? $12 + 0 : -1
-        cc = ($13 != "-" && $13 != "") ? $13 + 0 : -1
-        lift = ($11 != "-" && $11 != "") ? $11 + 0 : -1
-        n0 = $1 + 0
+        bestn = $1 + 0; ir = $4 + 0; est = $7 + 0; n0 = $1 + 0
+    }
+    $8 != "-" && $8 + 0 > 0 && $1 + 0 >= rn {
+        rn = $1 + 0; real = $8 + 0
+    }
+    ($12 != "-" && $12 + 0 > 0) && $1 + 0 >= sn {
+        sn = $1 + 0; tr = $12 + 0
+        cc = ($13 != "-" && $13 + 0 > 0) ? $13 + 0 : -1
+    }
+    $11 != "-" && $11 + 0 >= 0 && $1 + 0 >= ln {
+        ln = $1 + 0; lift = $11 + 0
     }
     END {
         if (bestn <= 0 || ir <= 0) {
@@ -505,23 +521,24 @@ done
         b = ir / n0
         target = 900.0 * 1024 * 1024
         n900 = int((target + b - 1) / b)
-        slices = (real > 0) ? real : est
-        s = slices / n0
-        printf "锚点取最大可测档 N0=%d：IR0=%.2f MiB，b = IR0/N0 = %.1f 字节/函数。\n\n", n0, ir / 1048576.0, b
-        printf "- `IR(N) ≈ N × b`；900 MiB（%d 字节）需要 `N_900 = ceil(900 MiB / b) = %d` 个同分布函数。\n", target, n900
+        slices = (rn > 0 && real > 0) ? real : est
+        slice_n = (rn > 0 && real > 0) ? rn : n0
+        s = slices / slice_n
+        printf "锚点：IR 取最大可测档 N0=%d；阶段耗时取最大真实 translate 档 Ns=%d；切片取最大真实分片档 Nr=%d。\n\n", n0, sn, slice_n
+        printf "- `IR(N) ≈ N × b`，b = IR0/N0 = %.1f 字节/函数；900 MiB（%d 字节）需要 `N_900 = ceil(900 MiB / b) = %d` 个同分布函数。\n", b, target, n900
         printf "- `code_slices(N) ≈ N × s`，s = %.3f 片/函数（本生成器每个函数超过 1500 IR 条预算，故约一函数一片；真实小函数会按 24 个/片打包）。900 MiB 时约 %d 片。\n", s, int(n900 * s + 0.5)
-        if (tr >= 0) {
-            printf "- `T_translate(N) ≈ T_translate(N0) × N/N0`；按 N0 实测 %.3f s 线性外推，900 MiB 约 %.1f s（%.1f 分钟）。\n", tr, tr * n900 / n0, tr * n900 / n0 / 60
+        if (sn > 0 && tr >= 0) {
+            printf "- `T_translate(N) ≈ T_translate(Ns) × N/Ns`；Ns=%d 实测 %.3f s，900 MiB 约 %.1f s（%.1f 分钟）。\n", sn, tr, tr * n900 / sn, tr * n900 / sn / 60
         } else {
-            printf "- `T_translate(N) ≈ T_translate(N0) × N/N0`；本 checkout 的 `--backend=c99` 不可用，`T_translate(N0)` 未测，公式待 backend 就绪后代入；IR 大小外推仍然成立。\n"
+            printf "- `T_translate(N) ≈ T_translate(Ns) × N/Ns`；本 checkout 没有成功的 translate 样本，公式待 backend 就绪后代入；IR 大小外推仍然成立。\n"
         }
-        if (cc >= 0) {
-            printf "- `T_cc(N) ≈ T_cc(N0) × N/N0`（`--jobs` 不变、片数线性增长）；按 N0 实测 %.3f s，900 MiB 约 %.1f s（%.1f 分钟）。\n", cc, cc * n900 / n0, cc * n900 / n0 / 60
+        if (sn > 0 && cc >= 0) {
+            printf "- `T_cc(N) ≈ T_cc(Ns) × N/Ns`（`--jobs` 不变、片数线性增长）；Ns=%d 实测 %.3f s，900 MiB 约 %.1f s（%.1f 分钟）。\n", sn, cc, cc * n900 / sn, cc * n900 / sn / 60
         } else {
-            printf "- `T_cc(N) ≈ T_cc(N0) × N/N0`（`--jobs` 不变、片数线性增长）；本 checkout 的 cc 段未运行，`T_cc(N0)` 未测，公式待 backend 就绪后代入。\n"
+            printf "- `T_cc(N) ≈ T_cc(Ns) × N/Ns`（`--jobs` 不变、片数线性增长）；本 checkout 没有成功的 cc 样本，公式待就绪后代入。\n"
         }
-        if (lift >= 0) {
-            printf "- 仅按 IR 文本生成量：`lift` 在 N0 实测 %.3f s，900 MiB 约 %.1f s。\n", lift, lift * n900 / n0
+        if (ln > 0 && lift >= 0) {
+            printf "- `lift(N) ≈ lift(Nl) × N/Nl`；Nl=%d 实测 %.3f s，900 MiB 约 %.1f s。\n", ln, lift, lift * n900 / ln
         }
         printf "\n假设与边界：\n\n"
         printf "1. 合成函数的语句混合（整数 ALU、循环、少量 SSE、互调）按 `(seed, 函数下标)` 固定，\n"

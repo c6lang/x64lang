@@ -50,8 +50,22 @@ ELF ──x64.lift──▶ LLVM IR 文本 ──x64.c99──▶ 可读的 C99 
 x64lang <elf> --backend=c99 -o app.d/     # 多文件源码树（默认；cc 可并行编译）
 x64lang <elf> --backend=c99 -o app.c      # 单文件（小程序/调试用）
 x64lang <elf> --backend=c99 -o app.d/ --c99-max-ops 1500 --c99-jobs 16
+x64lang <elf> --backend=c99 -o app.d/ --c99-stream --c99-progress
 scripts/c99.sh <elf> <out> [--cc clang] [--jobs N]
+              [--c99-max-includes N] [--c99-stream] [--c99-progress]
 ```
+
+`--backend=c99` 的五个选项（只在 C99 后端下起作用；别的后端像对待
+`--c99-max-ops` 一样忽略它们。带数值的三个做正数校验，0/非数/缺参数一律退出 2，
+错误文案与 `--c99-max-ops`/`--c99-jobs` 一致）：
+
+| 选项 | 默认 | 作用 |
+| --- | --- | --- |
+| `--c99-max-ops N` | 1500 | 一个 code 分片最多几条 IR 指令（§6.2 规则 3） |
+| `--c99-jobs N` | 无 | 写进生成的 `Makefile` 的 `-j` 提示（不改变产物） |
+| `--c99-max-includes N` | 64 | 一个 **code** TU 最多 include 几个 `x64c_proto_*.h`（§6.2 规则 9）；超了就继续切分片，切不动（单个函数跨太多分片）就硬错误并报出函数名 |
+| `--c99-stream` | 关 | 两遍流式翻译（§6.4）：峰值内存 = 模块表面 + 一个函数，产物与整模块路径**逐字节相同** |
+| `--c99-progress` | 关 | 每 100 个函数往 **stderr** 打一行进度（函数数/分片数/已写字节）；stdout 永远为空，进度也绝不进生成文件 |
 
 `-o` 以 `.c` 结尾 → 单文件；否则当目录，产出多文件源码树（见 §6.2）。产物树自带
 `Makefile`（`make -j` 增量编译），`scripts/c99.sh` 用它或自己开 N 个 `cc -c`。
@@ -320,7 +334,11 @@ app.d/
    链接顺序按分片编号固定）。
 9. **include 预算**：一个 code 文件需要的原型头超过 `--c99-max-includes`（默认 64）时
    直接硬错误并报出函数名——宁可让生成器显式失败，也不让 cc 在某个 TU 上退化到
-   解析上百兆头文件（这是实测过的失败模式）。
+   解析上百兆头文件（这是实测过的失败模式）。规划器先试"继续切分片"（§6.4 的
+   切分轮次上限 64 轮），所以报错只发生在**一个函数**本身跨了超过预算个分片的
+   情况。数据分片按同一预算打包（能拆就拆，省增量重编），但**一个 global 的
+   初始化器不可拆**：`@x64_dispatch_*` 天然引用程序里的每个函数，它单独一片、
+   单独一组头，不触发错误（这是规则 9 唯一的例外，且只在数据侧）。
 
 编译时间预算（如实记录，不粉饰）：生成 C 的编译时间与 guest 大小成正比，
 多文件只把它从"一次长任务"变成"可并行的短任务"。`-O2` → `-O0` 能让单文件快
@@ -376,7 +394,7 @@ app.d/
 | 单文件 C | 1–2 GB 源码，cc 无法编译、无法增量、无法并行 |
 | 整模块 AST 常驻 | `Insn` 一条约几百字节，AST 约 **2–4 GB**，加上 900 MB 原文，16 GB 机器 OOM |
 
-所以 `translate` 必须有**流式模式**（大输入默认开启）：
+所以 `translate` 必须有**流式模式**（`--c99-stream` 开启；默认关，理由见下）：
 
 ```text
 第一遍（read_surface）：只读模块表面——typedef、global、declare、每个 define 的签名
@@ -390,38 +408,80 @@ app.d/
 `read` 整个 900 MB 文件到内存、也不 mmap 后长期持有；`parse_text`（整文件）
 只保留给小程序与单元测试。
 
-接口（在 §6.1 的 `translate` 之外新增，`parse.c6` 与 `emit.c6` 各实现一半）：
+已实现的接口（`tests/ir/stream.sh` 124 条断言覆盖前半，`emit.c6` 侧由
+`translate_stream()` 串起来）：
 
 ```c
 /* c99/parse.c6： */
-struct Reader;                                     /* 输入文件的流式游标 */
-Reader!error open_file(const char *path);          /* 或 open_bytes 用于内存源 */
-Surface!error read_surface(Reader *r);             /* 第一遍：模块表面 */
-Function!error read_function(Reader *r);           /* 第二遍：下一个 define；0 = 结束 */
-void reader_close(Reader *r);
+void!error scan_surface(IrModule *m, const char *path);   /* 第一遍：模块表面 */
+Function*!error read_function(IrModule *m, u32 index);    /* 第二遍：按位置读一个 define */
+void release_function(IrModule *m, Function *f);          /* 读完立刻还 */
+void release_stream(IrModule *m);                         /* 两遍之间/之后收尾 */
 
 /* c99/emit.c6： */
-void!error translate_stream(const char *ir_path, const char *out_path, EmitOpts *opt);
+void!error translate_text(const char *ir, u64 len, const char *ir_path,
+                          const char *out_path, EmitOpts *opt, EmitStats *stats);
+void!error translate_stream(const char *ir_path, const char *out_path,
+                            EmitOpts *opt, EmitStats *stats);
 ```
 
-`translate()`（整模块 AST）保留给小程序与单元测试（`tests/ir` 回环、emit 的
-`test` 块）；`translate_stream()` 是 CLI 的默认路径，两者必须产出**逐字节相同**的
-分片树（这是一个必须进 `tests/c99/run.sh` 的等价性断言）。
+`translate_text()`（整模块 AST）保留给小程序、单元测试和 CLI 的默认路径；
+`translate_stream()` 是 `--c99-stream` 的路径，两者**逐字节相同**（实测见下）。
+
+**为什么默认关，以及第二次解析从哪来**：分片计划的每一刀都由"每个函数有多少条
+指令"决定，而这个数只有在函数被解析之后才存在；整模块路径一次解析就知道全部，
+流式路径则必须在写第一字节之前把每个函数读一遍数指令。为了保持逐字节相同，流式
+路径做的是**三遍**：表面 `scan_surface` → 数指令 + 校验（`read_function` 后立刻
+`release_function`）→ 发射（再读一遍）。内存仍是"表面 + 一个函数"，代价是解析
+时间翻倍（实测 7.1 s → 9.2 s，内存 722 MiB → 65 MiB）。把它变成默认会让所有小输入
+也付这份时间，所以默认关；大输入显式加 `--c99-stream`。
+
+**输入侧的边界**：`parse_into()`/`parse_text()`（整文件）有 32 MiB 上限
+（`IR_FILE_MAX`，防敌意输入），流式入口没有——所以 `--c99-stream` 也是目前唯一
+能翻译 >32 MiB IR 的路径（实测 92 MB IR：整模块路径直接报 `the IR text is larger
+than 32 MiB`，流式路径产出 633 个文件 / 196 MiB C）。CLI 只有 lift 后的内存缓冲，
+`--c99-stream` 因此先把 IR 落到 `$TMPDIR/x64lang-c99-ir.<pid>.ll`，翻译过程中反复
+重开，返回前删除。
+
+**实测（本机，`tests/c99/bench/gen_big_guest.py --functions 60`，18.8 MB IR、
+83 个函数）**：
+
+| | 峰值 RSS | 时间 | 产物 |
+| --- | --- | --- | --- |
+| 默认（整模块） | 722.5 MiB | 7.13 s | 8 data + 63 code + 1 main |
+| `--c99-stream` | 65.2 MiB | 9.15 s | 同上，`diff -r` 逐字节相同 |
+
+同样的逐字节相同在 `tests/c99/fixtures/*` 全部 15 个夹具上验证过（单文件模式也
+相同）。这条等价性断言目前是**手工命令**，没有进 `tests/c99/run.sh`：
+
+```sh
+for f in build/c99/fixtures/*; do
+  ./build/x64lang --backend=c99 $f -o /tmp/a.d && \
+  ./build/x64lang --backend=c99 --c99-stream $f -o /tmp/b.d && \
+  diff -r /tmp/a.d /tmp/b.d || echo "DIFF $f"
+done
+```
 
 分片与优化级规则（大输入）：
 
-1. **分片只由函数边界决定**，一个函数不切开（函数体超过 `max_ops_per_file` 时
-   允许超限，记一条 `c99: function X is N ops (over the slice budget)` 警告）。
-   这样第二遍可以"读完一个函数立刻发射"，不需要回头改已写完的文件。
-2. **数据分片在第一遍写完**：`@x64_img_*` 等常量数组在模块表面就能全部看到。
+1. **分片只由函数边界决定**，一个函数不切开（函数体自己就超过
+   `max_ops_per_file` 时允许那一片超限：切函数要改写成 goto 拼合，不值得，也没有
+   必要——它仍然是合法的 C）。这样第二遍可以"读完一个函数立刻发射"，不需要回头
+   改已写完的文件。超限不打印警告：`--stats` 的 `instructions=` 与分片数已经能
+   看出这件事，而且进度/警告都只该出现在 stderr 上。
+2. **数据分片在写 code 之前写完**：`@x64_img_*` 等常量数组在模块表面就能全部看到。
 3. **默认优化级 `auto`**：IR 文件 < 64 MB → `-O2`；>= 64 MB → `-O0`
    （900 MB 级 `-O2` 是小时级，`-O0` 是分钟级；见 §6.3 实测的 4.5× 差距）。
    `--opt O0|O1|O2` 可覆盖，`--opt auto` 是默认。
-4. **进度与可恢复**：`--progress` 每 100 个函数打印一行
-   `c99: 1200/4800 functions, 36 slices, 12.3 s`；分片文件先写 `.tmp` 再 rename，
-   中途失败不会留下半个分片（与 `x64.ir` 的"失败不留半成品"约定一致）。
-5. **内存上限可断言**：`--c99-max-rss` 是排错选项，超过就报错退出并给出
-   当前函数名与行号，绝不静默 swap 到死。
+4. **进度**：`--c99-progress` 每 100 个函数往 stderr 打一行
+   `x64lang: c99: progress 1200/4800 functions, 36 slices, 12345678 bytes`
+   （函数数、已写分片文件数、已写字节——最后一行在收尾时补一条），stdout 永远为空；
+   `--time` 的时间/切片报告仍走 `scripts/c99.sh`。分片文件**没有**做 `.tmp`+rename：
+   规划在任何写文件之前完成（计划失败时一个字节都没有落盘），单文件写入失败由
+   `x64.ir.write_file` 自己报错退出，没有"半个分片"可言。
+5. **内存上限**：`--c99-max-rss` **未实现**（不接收该选项，按未知选项拒绝）。
+   内存有界的证据用 `--c99-stream` 的实测 RSS 给出（上表），需要断言时用
+   `ulimit -v` 跑（`tests/c99/big_guest.sh` 的做法）。
 
 ### 6.6 c6c 的命名空间限制与我们据此定的约定
 

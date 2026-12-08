@@ -99,6 +99,17 @@ struct Cli {
      * (1500 instructions per slice, no explicit -j), never "unlimited". */
     u64 c99_max_ops;
     u64 c99_jobs;
+    /* --c99-max-includes: the hard per-TU budget on x64c_proto_*.h headers
+     * (docs/c99-design.md 6.2 rule 9). Zero means the default (64), never
+     * "unlimited": a translation unit that would exceed it is split or, when it
+     * cannot be, a hard error rather than a silently slow cc run. */
+    u64 c99_max_includes;
+    /* --c99-stream: parse and emit the IR in two passes so peak memory does not
+     * follow the guest (docs/c99-design.md 6.4), and --c99-progress: one
+     * progress line on stderr every 100 functions. Both off by default; the
+     * products are byte identical either way. */
+    bool c99_stream;
+    bool c99_progress;
     /* --survey: with --backend=direct, analyse every function of the program and
      * report the block-model buckets without writing an artifact. It exists so
      * the backend's coverage numbers are measured, not quoted. */
@@ -129,6 +140,7 @@ static void usage(void)
     printf("               [--dump-ir] [--stats] [--dump-symbols]\n");
     printf("               [--cache-dir <dir>] [--no-cache] [--argv a,b,c]\n");
     printf("               [--c99-max-ops <n>] [--c99-jobs <n>]\n");
+    printf("               [--c99-max-includes <n>] [--c99-stream] [--c99-progress]\n");
     printf("\n");
     printf("options:\n");
     printf("  -o <path>        write the artifact: the .wasm by default, the LLVM IR\n");
@@ -166,6 +178,19 @@ static void usage(void)
     printf("                   function, so a slice may exceed n by one function\n");
     printf("  --c99-jobs <n>     with --backend=c99: the -j hint recorded for the\n");
     printf("                   generated Makefile (default: no explicit -j)\n");
+    printf("  --c99-max-includes <n>  with --backend=c99: the hard budget on how many\n");
+    printf("                   x64c_proto_*.h headers one code translation unit may\n");
+    printf("                   include (default 64). A slice that would exceed it is\n");
+    printf("                   split further; a slice that cannot be split is a hard\n");
+    printf("                   error naming the function (data slices are packed by\n");
+    printf("                   the same budget, but one initializer cannot be split)\n");
+    printf("  --c99-stream     with --backend=c99: parse and emit the IR in two passes\n");
+    printf("                   so peak memory is the module surface plus one function\n");
+    printf("                   instead of the whole AST; the generated C is byte\n");
+    printf("                   identical to the default path, at the cost of one extra\n");
+    printf("                   parse pass to keep the slice plan the same\n");
+    printf("  --c99-progress   with --backend=c99: print a progress line to stderr every\n");
+    printf("                   100 functions (functions done, slices written, bytes)\n");
     printf("  --soft-mmu       on --backend=ir: emit the opt-in software-MMU access\n");
     printf("                   path (requires a runtime built with -DX64_SOFT_MMU=1);\n");
     printf("                   on --backend=direct: translate every guest address\n");
@@ -572,6 +597,30 @@ static int parse_args(int argc, char **argv, Cli *c)
                 return 2;
             }
             i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--c99-max-includes") == 0) {
+            int rc = need_arg(argc, i, "--c99-max-includes", "a positive header count");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->c99_max_includes) != 0
+                    || c->c99_max_includes == 0) {
+                fprintf(stderr,
+                        "x64lang: --c99-max-includes needs a positive header count, "
+                        "got '%s'\n", argv[i + 1]);
+                return 2;
+            }
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--c99-stream") == 0) {
+            c->c99_stream = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--c99-progress") == 0) {
+            c->c99_progress = 1;
+            i++;
             continue;
         }
         if (strcmp(arg, "--survey") == 0) {
@@ -1390,6 +1439,24 @@ static int write_ir_path(const char *path, const char *p, u64 len)
     return 0;
 }
 
+/* --c99-stream needs the IR on disk (docs/c99-design.md 6.4: the reader is a
+ * bounded, line-oriented cursor over a file). The driver spools the lift's
+ * buffer here and unlinks it when translation returns; the name carries the pid
+ * so two runs cannot collide, and it lands under $TMPDIR so a site can point it
+ * at a filesystem with room for a 900 MB module. */
+static int c99_spool_ir(const char *p, u64 len, char *path, u32 cap)
+{
+    const char *dir = getenv("TMPDIR");
+    if (dir == 0 || dir[0] == 0)
+        dir = "/tmp";
+    int n = snprintf(path, cap, "%s/x64lang-c99-ir.%u.ll", dir, (unsigned)getpid());
+    if (n <= 0 || (usize)n >= (usize)cap) {
+        fprintf(stderr, "x64lang: cannot form a temporary IR path under %s\n", dir);
+        return 1;
+    }
+    return write_ir_path(path, p, len);
+}
+
 /* The direct backend's -o: write the module through a pid-suffixed temporary
  * and rename it into place once every byte is out. A refused build never opens
  * the output at all, and a failed write removes the temporary, so a non-zero
@@ -1830,14 +1897,37 @@ static int run(Cli *c)
     if (c->backend == BACKEND_C99) {
         EmitOpts eo = {0};
         eo.max_ops_per_file = (u32)c->c99_max_ops;
+        eo.max_includes = (u32)c->c99_max_includes;
         eo.jobs = (u32)c->c99_jobs;
+        eo.progress = c->c99_progress;
         EmitStats est = {0};
-        x64.c99.translate_text(ir_text, ir_len, c->input, c->output, &eo,
-                                    &est) catch ex {
-            fprintf(stderr, "x64lang: cannot emit C99: %s\n",
-                    ex.msg == 0 ? "out of memory" : ex.msg);
-            return 1;
-        };
+        if (c->c99_stream) {
+            /* The streaming translator reads the IR from a file (docs 6.4), and
+             * this driver only ever has the lift's buffer. Spool it next to
+             * TMPDIR, drop the buffer so the translate phase does not carry it,
+             * and remove the spool on every exit path: the second pass reopens
+             * it once per function, so it cannot go away earlier. */
+            char spool[4096] = {0};
+            if (c99_spool_ir(ir_text, ir_len, spool, (u32)sizeof(spool)) != 0) {
+                remove(spool);
+                return 1;
+            }
+            x64.ir.release(&buf);
+            x64.c99.translate_stream(spool, c->output, &eo, &est) catch ex {
+                remove(spool);
+                fprintf(stderr, "x64lang: cannot emit C99: %s\n",
+                        ex.msg == 0 ? "out of memory" : ex.msg);
+                return 1;
+            };
+            remove(spool);
+        } else {
+            x64.c99.translate_text(ir_text, ir_len, c->input, c->output, &eo,
+                                        &est) catch ex {
+                fprintf(stderr, "x64lang: cannot emit C99: %s\n",
+                        ex.msg == 0 ? "out of memory" : ex.msg);
+                return 1;
+            };
+        }
         fprintf(stderr,
                 "x64lang: wrote %s (%llu function(s), %llu block(s), "
                 "%llu instruction(s), %llu data + %llu code + %llu main slice(s))\n",
