@@ -93,6 +93,10 @@ struct Cli {
     bool survey;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
+    /* --soft-mmu-outline: outline the soft-MMU probe into the runtime helper
+     * call instead of emitting it inline at every access. It only narrows
+     * --soft-mmu, so the flag is refused without it and outside the IR path. */
+    bool mmu_outline;
     /* --argv: the process argv the direct backend bakes into the initial
      * stack. The IR path takes argv from createRuntime(); a self-contained
      * wasm module has no process to inherit one from, so the driver hands the
@@ -144,6 +148,11 @@ static void usage(void)
     printf("                   through the emitted window table instead of mapping\n");
     printf("                   it 1:1 (D5), so a high stack, brk and mmap work in\n");
     printf("                   one wasm32 memory\n");
+    printf("  --soft-mmu-outline  with --soft-mmu (and --backend=ir): call the\n");
+    printf("                   outlined runtime helper for every guest load/store\n");
+    printf("                   instead of emitting the inline TLB probe at each one;\n");
+    printf("                   same semantics, noticeably smaller wasm for large\n");
+    printf("                   guests, one call per access instead of a tag compare\n");
     printf("  --rtld           emit the runtime-loader dispatch path: publish this\n");
     printf("                   module's dispatch table into the one shared, imported\n");
     printf("                   WebAssembly.Table and resolve a guest target it does not\n");
@@ -534,6 +543,11 @@ static int parse_args(int argc, char **argv, Cli *c)
             i++;
             continue;
         }
+        if (strcmp(arg, "--soft-mmu-outline") == 0) {
+            c->mmu_outline = 1;
+            i++;
+            continue;
+        }
         if (strcmp(arg, "--rtld") == 0) {
             c->rtld = 1;
             i++;
@@ -808,7 +822,7 @@ static bool cache_join(char *out, usize cap, const char *dir, const char *leaf)
 /* Build the lift key and the fixed entry paths. No user input ever becomes a
  * file name: only cc->key (64 lowercase hex digits) does. */
 static bool cache_prepare(struct Cache *cc, const char *dir, Linker *lk,
-                          bool lift_all, bool soft_mmu)
+                          bool lift_all, bool soft_mmu, bool mmu_outline)
 {
     usize dlen = strlen(dir);
     if (dlen == 0 || dlen >= sizeof(cc->dir))
@@ -841,8 +855,8 @@ static bool cache_prepare(struct Cache *cc, const char *dir, Linker *lk,
         i++;
     }
     char opt[CACHE_LINE_MAX] = {0};
-    snprintf(opt, sizeof(opt), "opt=lift_all=%d soft_mmu=%d\n",
-             lift_all ? 1 : 0, soft_mmu ? 1 : 0);
+    snprintf(opt, sizeof(opt), "opt=lift_all=%d soft_mmu=%d mmu_outline=%d\n",
+             lift_all ? 1 : 0, soft_mmu ? 1 : 0, mmu_outline ? 1 : 0);
     if (!cache_add(text, sizeof(text), &at, opt))
         return 0;
 
@@ -1004,8 +1018,10 @@ static bool cache_stats_line(const char *line, u32 row, u64 *out)
 }
 
 /* Validate the whole manifest against this run: key, tool, ABI, lift_all,
- * one input line per module in id order, then the two stats lines. */
+ * soft_mmu, mmu_outline, one input line per module in id order, then the two
+ * stats lines. */
 static bool cache_parse_manifest(struct Cache *cc, bool lift_all, bool soft_mmu,
+                                 bool mmu_outline,
                                  char ir_hex[CACHE_HEX + 1], u64 *ir_size)
 {
     u8 *raw = 0;
@@ -1038,6 +1054,9 @@ static bool cache_parse_manifest(struct Cache *cc, bool lift_all, bool soft_mmu,
     if (!cache_line(&l, &line) || !cache_value(line, "soft_mmu", &value)
             || strcmp(value, soft_mmu ? "1" : "0") != 0)
         return 0;
+    if (!cache_line(&l, &line) || !cache_value(line, "mmu_outline", &value)
+            || strcmp(value, mmu_outline ? "1" : "0") != 0)
+        return 0;
     u32 i = 0;
     while (i < cc->nmod) {
         char want[CACHE_LINE_MAX] = {0};
@@ -1058,7 +1077,8 @@ static bool cache_parse_manifest(struct Cache *cc, bool lift_all, bool soft_mmu,
 
 /* Miss / hit / corrupt. An entry with neither file is a plain miss; any
  * half-entry, unreadable file, wrong size or wrong SHA is corrupt. */
-static int cache_lookup(struct Cache *cc, bool lift_all, bool soft_mmu)
+static int cache_lookup(struct Cache *cc, bool lift_all, bool soft_mmu,
+                        bool mmu_outline)
 {
     struct stat st = {0};
     bool have_ll = lstat(cc->ll_path, &st) == 0;
@@ -1069,7 +1089,8 @@ static int cache_lookup(struct Cache *cc, bool lift_all, bool soft_mmu)
         return CACHE_CORRUPT;
     char ir_hex[CACHE_HEX + 1] = {0};
     u64 ir_size = 0;
-    if (!cache_parse_manifest(cc, lift_all, soft_mmu, ir_hex, &ir_size))
+    if (!cache_parse_manifest(cc, lift_all, soft_mmu, mmu_outline, ir_hex,
+                              &ir_size))
         return CACHE_CORRUPT;
     u8 *ll = 0;
     u64 ll_size = 0;
@@ -1126,7 +1147,8 @@ static bool cache_write_bytes(const char *path, const char *p, u64 n)
 
 static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
                                 u64 ir_size, u64 *stats, bool lift_all,
-                                bool soft_mmu, char *out, usize cap)
+                                bool soft_mmu, bool mmu_outline, char *out,
+                                usize cap)
 {
     usize at = 0;
     if (!cache_add(out, cap, &at, "x64lang-lift-cache 1\n"))
@@ -1149,6 +1171,9 @@ static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
     if (!cache_add(out, cap, &at, line))
         return 0;
     snprintf(line, sizeof(line), "soft_mmu %d\n", soft_mmu ? 1 : 0);
+    if (!cache_add(out, cap, &at, line))
+        return 0;
+    snprintf(line, sizeof(line), "mmu_outline %d\n", mmu_outline ? 1 : 0);
     if (!cache_add(out, cap, &at, line))
         return 0;
     u32 i = 0;
@@ -1176,7 +1201,8 @@ static bool cache_manifest_text(struct Cache *cc, const char *ir_hex,
  * temporary and rename. Any failure removes the temporary and returns false;
  * the caller warns once and keeps the in-memory IR. */
 static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
-                        Stats *st, bool lift_all, bool soft_mmu)
+                        Stats *st, bool lift_all, bool soft_mmu,
+                        bool mmu_outline)
 {
     char ir_hex[CACHE_HEX + 1] = {0};
     u8[:] view = {(u8 *)ir, ir_len};
@@ -1192,7 +1218,7 @@ static bool cache_store(struct Cache *cc, const char *ir, u64 ir_len,
     stats[7] = st->dispatcher;
     char man[CACHE_TEXT_MAX] = {0};
     if (!cache_manifest_text(cc, ir_hex, ir_len, stats, lift_all, soft_mmu,
-                             man, sizeof(man)))
+                             mmu_outline, man, sizeof(man)))
         return 0;
     char ll_tmp[CACHE_PATH_MAX] = {0};
     char man_tmp[CACHE_PATH_MAX] = {0};
@@ -1659,21 +1685,22 @@ static int run(Cli *c)
 
     /* The cache is opt-in and every failure degrades to a normal lift. The
      * key is built after linking, from the modules themselves, so the same
-     * (program, --lib, contents, --lift-all) always addresses one entry. */
+     * (program, --lib, contents, --lift-all, --soft-mmu, --soft-mmu-outline)
+     * always addresses one entry. */
     struct Cache cc = {0};
     defer cache_release(&cc);
     bool cache_on = c->cache_dir != 0 && !c->no_cache && !c->module
                     && !c->program_module;
     int state = CACHE_OFF;
     if (cache_on && !cache_prepare(&cc, c->cache_dir, &lk, c->lift_all,
-                                   c->soft_mmu)) {
+                                   c->soft_mmu, c->mmu_outline)) {
         fprintf(stderr,
                 "x64lang: cache: cannot prepare a cache directory under %s; "
                 "continuing without it\n", c->cache_dir);
         cache_on = 0;
     }
     if (cache_on) {
-        state = cache_lookup(&cc, c->lift_all, c->soft_mmu);
+        state = cache_lookup(&cc, c->lift_all, c->soft_mmu, c->mmu_outline);
         if (state == CACHE_CORRUPT)
             cache_discard(&cc);
     }
@@ -1685,6 +1712,7 @@ static int run(Cli *c)
         ir_len = cc.ll_size;
     } else {
         x64.lift.set_soft_mmu(c->soft_mmu);
+        x64.lift.set_mmu_outline(c->mmu_outline);
         x64.lift.lift_program(&lk, &buf, c->input, c->lift_all, &st) catch ex {
             return fail_input(c->input, "cannot lift", ex.msg);
         };
@@ -1708,7 +1736,8 @@ static int run(Cli *c)
                 c->output, ir_len);
     }
     if (cache_on && state != CACHE_HIT) {
-        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all, c->soft_mmu))
+        if (!cache_store(&cc, ir_text, ir_len, &st, c->lift_all, c->soft_mmu,
+                         c->mmu_outline))
             fprintf(stderr,
                     "x64lang: cache: cannot write an entry under %s; "
                     "continuing without it\n", cc.dir);
@@ -1747,6 +1776,11 @@ static int run(Cli *c)
                     (unsigned long long)st.relocs,
                     (unsigned long long)st.needed);
         }
+        /* --soft-mmu-outline changes the emitted access path, so --stats names
+         * it on its own line. No existing line grows a field, and a default or
+         * inline run never prints this one. */
+        if (c->mmu_outline)
+            fprintf(stderr, "x64lang: stats mmu_outline=1\n");
     }
     return 0;
 }
@@ -1759,6 +1793,20 @@ int main(int argc, char **argv)
         return rc;
     if (c.done)
         return 0;
+    /* --soft-mmu-outline only picks which shape the soft-MMU access path is
+     * emitted in: without --soft-mmu there is no probe to replace, and the
+     * direct backend has no such probe at all. Refuse both by name instead of
+     * accepting a flag that would do nothing. */
+    if (c.mmu_outline && !c.soft_mmu) {
+        fprintf(stderr, "x64lang: --soft-mmu-outline requires --soft-mmu (it "
+                        "replaces that path's inline probe)\n");
+        return 2;
+    }
+    if (c.mmu_outline && c.backend != BACKEND_IR) {
+        fprintf(stderr, "x64lang: --soft-mmu-outline is an IR-backend option; "
+                        "the direct backend has no inline soft-MMU probe\n");
+        return 2;
+    }
     /* A slot window only means something for a module that publishes into the
      * shared table (--module, which implies it, or --rtld). Refusing the
      * combination here keeps the metadata from claiming a window the artifact

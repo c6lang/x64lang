@@ -1311,6 +1311,13 @@ enum MmuFast {
 /* Set by x64.lift's set_soft_mmu(); the emitter helpers have no Prog. */
 static bool mmu_fast_mode;
 
+/* --soft-mmu-outline: keep the soft-MMU route but drop the inline probe, so
+ * every access is the helper call the probe would have made on a miss. It is a
+ * size knob for large guests, not a second memory model: the helper is the same
+ * @x64_mmu_read/@x64_mmu_write, and it only means anything with mmu_fast_mode
+ * (the CLI refuses the flag without --soft-mmu). */
+static bool mmu_outline_mode;
+
 void set_mmu_fast(bool enabled)
 {
     mmu_fast_mode = enabled ? 1 : 0;
@@ -1319,6 +1326,16 @@ void set_mmu_fast(bool enabled)
 bool mmu_fast_enabled(void)
 {
     return mmu_fast_mode;
+}
+
+void set_mmu_outline_mode(bool enabled)
+{
+    mmu_outline_mode = enabled ? 1 : 0;
+}
+
+bool mmu_outline_mode_enabled(void)
+{
+    return mmu_outline_mode;
 }
 
 /* ---- soft-MMU window geometry (X2m) --------------------------------------
@@ -1741,8 +1758,10 @@ u32!error mmu_fast_ptr_dyn(Lifter *l, const char *addr_op,
 u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
 {
     /* X2w: in the software-MMU build the inline TLB probe replaces the whole
-     * @x64_addr call for the widths it can serve. */
-    if (mmu_fast_mode && width <= (u64)MMU_INLINE_MAX)
+     * @x64_addr call for the widths it can serve. --soft-mmu-outline drops the
+     * probe and keeps the call: the call is the same translation for every
+     * width, so it is the only site that has to know the mode. */
+    if (mmu_fast_mode && !mmu_outline_mode && width <= (u64)MMU_INLINE_MAX)
         return mmu_fast_ptr(l, addr, width, 0);
     u32 t = tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)},");

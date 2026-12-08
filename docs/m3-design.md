@@ -1464,7 +1464,7 @@ tool=0.4.0-m3
 abi=3
 main=<kind>:<hex>
 lib=<kind>:<hex>        # 每个模块一行，按模块 id 升序
-opt=lift_all=<0|1> soft_mmu=<0|1>
+opt=lift_all=<0|1> soft_mmu=<0|1> mmu_outline=<0|1>
 ```
 
 - `<kind>` 是 `build-id` 或 `sha256`；`<hex>` 是小写十六进制。
@@ -1472,7 +1472,8 @@ opt=lift_all=<0|1> soft_mmu=<0|1>
   `(主程序, --lib, 文件内容)` 永远同一键。
 - `--lib-path` 不单独进键：它只影响解析到哪个文件，而解析结果
   已经以每个模块的 build-id 进键。
-- 所有改变 IR 的开关都在 `opt=` 行：`--lift-all` 与 `--soft-mmu`。
+- 所有改变 IR 的开关都在 `opt=` 行：`--lift-all`、`--soft-mmu` 与
+  `--soft-mmu-outline`。
 - 输出路径、`--dump-ir`、`--dump-symbols`、`--stats` 不进键
   （它们不改变 IR）。
 - 键 = `sha256(规范字符串)` 的 64 位小写 hex。
@@ -1495,6 +1496,7 @@ ir_sha256 <64 hex>
 ir_size <decimal>
 lift_all <0|1>
 soft_mmu <0|1>
+mmu_outline <0|1>
 input 0 build-id <hex>
 input 1 build-id <hex>
 stats functions=<n> instructions=<n> syscalls=<n> traps=<n>
@@ -1548,7 +1550,7 @@ stats modules=<n> relocs=<n> exports=<n> dispatcher=<n>
 - 工具版本变 → 键变（所有条目自然失效）。
 - ABI 变 → 键变。
 - 任一输入 DSO 变 → 该模块 build-id 变 → 键变。
-- `--lift-all` 或 `--soft-mmu` 翻转 → 键变。
+- `--lift-all`、`--soft-mmu` 或 `--soft-mmu-outline` 翻转 → 键变。
 - 缓存条目 SHA 不匹配 → `corrupt` + 重建。
 - 不做 TTL、不做 LRU 清理（M3）；缓存目录由用户管理。
 - 缓存目录权限 0700；不跟随 `<key>` 里的符号链接（打开时用

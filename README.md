@@ -387,9 +387,13 @@ the old lift -> LLVM IR -> clang pipeline explicitly and its bytes are
 unchanged; `X64LANG_BACKEND=<ir|direct>` sets the default when the flag is
 absent, accepts only those two values, and `auto` is a usage error (exit 2).
 IR-path-only options (`--lib`, `--lift-all`, `--dump-ir`, `--module`,
-`--program-module`, `--rtld`, `--table-base`, `--soft-mmu`, the lift cache) must
-be combined with `--backend=ir`; the direct backend refuses them by name rather
-than ignoring them.
+`--program-module`, `--rtld`, `--table-base`, `--soft-mmu`,
+`--soft-mmu-outline`, the lift cache) must be combined with `--backend=ir`;
+the direct backend refuses them by name rather than ignoring them.
+`--soft-mmu-outline` needs `--soft-mmu`: it replaces that path's per-access
+inline TLB probe with a call to the runtime's `x64_mmu_read`/`x64_mmu_write`
+helper, so guest-visible behaviour is unchanged and the artifact is smaller
+(`docs/wasm.md` §4a, measured sizes there); the inline path stays the default.
 
 The CLI takes exactly one positional input (the main program); DSOs are given
 with repeatable `--lib <path>` or resolved through repeatable
@@ -423,7 +427,7 @@ Node/browser API needs.
   line-oriented `.manifest`. The key is SHA-256 of `x64lang-cache-v1`,
   `tool=0.4.0-m3`, `abi=3`, each module's `build-id:<hex>` (or
   `sha256:<hex>` when the ELF has no build-id), plus the `opt=` line with
-  `lift_all=<0|1> soft_mmu=<0|1>`. A hit prints `cache=hit` (plus
+  `lift_all=<0|1> soft_mmu=<0|1> mmu_outline=<0|1>`. A hit prints `cache=hit` (plus
   `build_id=` on `--stats`) and reuses the IR; a missing entry is
   `cache=miss`; a damaged entry is deleted, re-lifted and reported as
   `cache=corrupt`.

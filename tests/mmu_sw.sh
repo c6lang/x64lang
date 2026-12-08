@@ -39,6 +39,17 @@
 # window is a copy rather than an alias of the module's buffer.  Its fixture
 # modes are 40-43 in tests/fixtures/mmu_sw.c (MMU_CMD_VA builds only).
 #
+# "== outline mode" is the --soft-mmu-outline acceptance: hello-mmu-outline and
+# mmu-all-outline are the same fixtures built with the inline TLB probe
+# outlined into the x64_mmu_read/x64_mmu_write call. It asserts both artifacts
+# validate, both are strictly smaller than their inline twins (mmu-all by at
+# least 20 %), the outline IR carries no inline-TLB declarations, and both twins
+# produce the identical stdout/exit/diagnostic through tests/run_host.mjs --
+# including the cheap fault leg (mmu-all's command page is unmapped in a fresh
+# runtime, so both exit 134 with the same "bad guest address" line).
+# tests/mmu_host.mjs stays pointed at the inline artifacts only: its TLB
+# counters are inline-mode assertions by design.
+#
 #   ./tests/mmu_sw.sh        # exit 0 and "PASS: mmu_sw
 
 set -u
@@ -89,6 +100,7 @@ build_fixture() {
     fi
     local lift=
     case "$name" in
+    *-outline) lift=--soft-mmu-outline ;;
     *-mmu|mmu-all) lift=--soft-mmu ;;
     esac
     if ! ./scripts/build-wasm.sh $lift "$native" "$wasm" \
@@ -253,9 +265,108 @@ else
     fi
 fi
 
+say "outline mode: same guest, smaller artifact"
+# --soft-mmu-outline keeps the soft-MMU memory model and replaces the inline
+# TLB probe with the outlined x64_mmu_read/x64_mmu_write helper call, so the
+# emitted IR and the artifact shrink without any guest-visible change. The
+# twins below use the same fixture source and the same build recipe as their
+# inline siblings; only the suffix mapping in build_fixture differs. The
+# inline artifacts are exactly the ones the sections above already gate
+# (tests/expected/default-artifacts.sha256 hashes the default mode, and
+# tests/mmu_host.mjs is the inline-mode counter gate and is deliberately not
+# pointed at these artifacts).
+"$GCC" $GCC_FLAGS tests/fixtures/hello.c -o "$WORK/hello.native" \
+    >"$WORK/hello.gcc.log" 2>&1 \
+    && ./scripts/build-wasm.sh --soft-mmu-outline "$WORK/hello.native" \
+        "$WORK/hello-mmu-outline.wasm" >"$WORK/hello-mmu-outline.wasm.log" 2>&1 \
+    && ok "built hello-mmu-outline" || bad "hello-mmu-outline build"
+build_fixture mmu-all-outline 0 0x40000000ULL "-DMMU_CMD_VA=0x4000f000ULL" || true
+
+# A WebAssembly.validate pass is the cheapest proof that the outlined IR is
+# still a well-formed module: a dropped declaration or a mistyped call would
+# fail here before any guest code runs.
+validate() {
+    "$NODE" -e 'const fs = require("node:fs");
+process.exit(WebAssembly.validate(fs.readFileSync(process.argv[1])) ? 0 : 1)' "$1"
+}
+for f in hello-mmu-outline mmu-all-outline; do
+    if [ -f "$WORK/$f.wasm" ] && validate "$WORK/$f.wasm"; then
+        ok "$f.wasm validates"
+    else
+        bad "$f.wasm does not validate"
+    fi
+done
+
+# The size claim, in the ok line: hello has 4 accesses (any strict reduction
+# is the probe's emitted cost) and mmu-all has 57 (the probe is most of the
+# artifact difference, so at least 20 % smaller is required).
+h_in=$(wc -c <"$WORK/hello-mmu.wasm")
+h_out=$(wc -c <"$WORK/hello-mmu-outline.wasm")
+if [ "$h_out" -lt "$h_in" ]; then
+    ok "hello-mmu: inline $h_in -> outline $h_out bytes (strictly smaller)"
+else
+    bad "hello-mmu: outline $h_out bytes is not smaller than inline $h_in"
+fi
+a_in=$(wc -c <"$WORK/mmu-all.wasm")
+a_out=$(wc -c <"$WORK/mmu-all-outline.wasm")
+if [ $((a_out * 100)) -le $((a_in * 80)) ]; then
+    ok "mmu-all: inline $a_in -> outline $a_out bytes ($(( (a_in - a_out) * 100 / a_in )) % smaller)"
+else
+    bad "mmu-all: outline $a_out bytes is not >=20 % below inline $a_in"
+fi
+
+# The reduction has to come from the outlined probe: the outline IR must not
+# reference the inline-TLB arrays at all (they are declared only in inline
+# mode), and @x64_addr must be the helper call.
+if ./build/x64lang --backend=ir --soft-mmu --soft-mmu-outline "$WORK/hello.native" \
+        -o "$WORK/hello-outline.ll" >"$WORK/hello-outline.ll.log" 2>&1 \
+        && ! grep -q '@x64_ftlb\|@x64_btlb\|@x64_mmu_plain' "$WORK/hello-outline.ll" \
+        && grep -q 'call ptr @x64_mmu_read(i64 %addr, i64 %width)' "$WORK/hello-outline.ll"; then
+    ok "outline IR drops the inline-TLB declarations and @x64_addr is the helper call"
+else
+    bad "outline IR still carries the inline probe"
+fi
+
+# Run both twins through the same Node host and compare what the guest can see.
+# hello is the success leg (exit 0, byte-identical stdout); mmu-all is the cheap
+# fault leg: a fresh runtime has no page at the fixture's command VA, so both
+# twins must diagnose the same access and exit 134.
+if "$NODE" tests/run_host.mjs "$WORK/hello-mmu.wasm" --expect-exit 0 \
+        --save-out "$WORK/outline-hello-inline.out" \
+        >"$WORK/outline-hello-inline.run" 2>&1 \
+        && "$NODE" tests/run_host.mjs "$WORK/hello-mmu-outline.wasm" --expect-exit 0 \
+            --expect-out "$WORK/outline-hello-inline.out" \
+            --save-out "$WORK/outline-hello-outline.out" \
+            >"$WORK/outline-hello-outline.run" 2>&1 \
+        && cmp -s "$WORK/outline-hello-inline.out" "$WORK/outline-hello-outline.out"; then
+    ok "hello-mmu-outline: exit 0 and stdout identical to the inline twin"
+else
+    tail -5 "$WORK/outline-hello-outline.run" 2>/dev/null
+    bad "hello-mmu-outline: run differs from the inline twin"
+fi
+if "$NODE" tests/run_host.mjs "$WORK/mmu-all.wasm" --expect-exit 134 \
+        --save-out "$WORK/outline-all-inline.out" \
+        --save-err "$WORK/outline-all-inline.err" \
+        >"$WORK/outline-all-inline.run" 2>&1 \
+        && "$NODE" tests/run_host.mjs "$WORK/mmu-all-outline.wasm" --expect-exit 134 \
+            --expect-out "$WORK/outline-all-inline.out" \
+            --save-out "$WORK/outline-all-outline.out" \
+            --save-err "$WORK/outline-all-outline.err" \
+            >"$WORK/outline-all-outline.run" 2>&1 \
+        && cmp -s "$WORK/outline-all-inline.out" "$WORK/outline-all-outline.out" \
+        && cmp -s "$WORK/outline-all-inline.err" "$WORK/outline-all-outline.err" \
+        && grep -Eq 'x64lang: (guest protection fault at|bad guest address) 0x[0-9a-f]{16}' \
+            "$WORK/outline-all-outline.err"; then
+    ok "mmu-all-outline: exit 134 and identical diagnostic ($(head -1 "$WORK/outline-all-outline.err"))"
+else
+    tail -5 "$WORK/outline-all-outline.run" 2>/dev/null
+    bad "mmu-all-outline: fault leg differs from the inline twin"
+fi
+
 say "module sizes"
 for f in hello-mmu mmu-all bench-hot-mmu bench-cold-mmu bench-wide-mmu \
-         bench-wide4096-mmu bench-conflict-mmu bench-mprotect-mmu; do
+         bench-wide4096-mmu bench-conflict-mmu bench-mprotect-mmu \
+         hello-mmu-outline mmu-all-outline; do
     [ -f "$WORK/$f.wasm" ] \
         && printf '   %-20s %6s bytes\n' "$f" "$(wc -c <"$WORK/$f.wasm")"
 done
