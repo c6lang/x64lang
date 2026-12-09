@@ -438,6 +438,12 @@ static void store_u64_le(unsigned char *p, u64 v)
     p[7] = (unsigned char)((v >> 56) & 0xff);
 }
 
+/* Only the optional-net sys_recvfrom() below stores a socklen_t back, and
+ * that whole family is compiled out when X64_LINUX_ABI is set (the native
+ * C99 product: the kernel writes the length itself). Guarding the helper
+ * with the same condition as its sole caller keeps -Wunused-function quiet
+ * in the configurations that compile it out. */
+#if defined(X64_ENABLE_NET) && !defined(X64_LINUX_ABI)
 static void store_u32_le(unsigned char *p, u64 v)
 {
     p[0] = (unsigned char)(v & 0xff);
@@ -445,6 +451,7 @@ static void store_u32_le(unsigned char *p, u64 v)
     p[2] = (unsigned char)((v >> 16) & 0xff);
     p[3] = (unsigned char)((v >> 24) & 0xff);
 }
+#endif /* X64_ENABLE_NET && !X64_LINUX_ABI */
 
 /* ------------------------------------------------------------------------ *
  * Host interface: ten services, no libc.
@@ -1424,8 +1431,6 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
     u64 rsp;
     u64 block;
     u64 words;
-    u64 envp;
-    u64 auxv;
     u64 phdr;
     u64 execfn;
     unsigned char *pb;
@@ -1507,7 +1512,6 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
         proc_store_le(pb + 8 + (u64)i * 8, arg_addr[i]);
     proc_store_le(pb + 8 + (u64)argc * 8, 0);
 
-    envp = rsp + 16 + (u64)argc * 8;
     for (i = 0; i < envc; i++)
         proc_store_le(pb + 16 + (u64)argc * 8 + (u64)i * 8, env_addr[i]);
     proc_store_le(pb + 16 + (u64)argc * 8 + (u64)envc * 8, 0);
@@ -1520,7 +1524,6 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
      * at it. Deterministic on purpose: see X64_AT_RANDOM_SEED above. @x64_addr
      * traps on an out-of-window address, so a bad layout is a diagnosed trap,
      * never a host pointer. */
-    auxv = envp + (u64)envc * 8 + 8;
     av = pb + 16 + (u64)argc * 8 + (u64)envc * 8 + 8;
     rnd = (unsigned char *)x64_addr((i64)(X64_RT_BASE + X64_RT_RANDOM_OFF),
                                     X64_AT_RANDOM_LEN);
@@ -2038,7 +2041,6 @@ X64_ENTRY_API i64 __x64_dlsym(i64 handle, i64 name_guest_addr)
 {
     char name[X64_NAME_MAX];
     u64 h = (u64)handle;
-    u64 addr;
     int count;
     int len;
     int i;
