@@ -25,6 +25,10 @@
 #   - getrandom(318) fills the caller's buffer and two calls differ;
 #   - ioctl(16) on /dev/null with TCGETS is the kernel's -ENOTTY, not -ENOSYS,
 #     which is the difference between a forwarded number and the old table.
+#   - rt_sigaction(13): SIG_IGN install + oldact read-back, query-only,
+#     DFL round-trip, bad-window -EFAULT, bad size/signum -EINVAL, and a real
+#     guest handler refused -ENOSYS (no delivery trampoline exists yet);
+#   - rt_sigprocmask(14): block/read-back/unblock through the guest window.
 #
 # usage: tests/linux_abi_native.sh [--cc <compiler>]
 # It needs only a host C compiler; neither build/x64lang nor node/clang.
@@ -109,6 +113,8 @@ typedef long long i64;
 #define OFF_PATH3  16384
 #define OFF_BUF    24576
 #define OFF_TERM   32768
+#define OFF_SIGA   40960
+#define OFF_SIGB   49152
 
 static unsigned char g_mem[GUEST_SIZE];
 
@@ -204,6 +210,8 @@ static i64 sys(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
 #define NR_WAIT4     61
 #define NR_EXECVE    59
 #define NR_EXIT      60
+#define NR_RT_SIGACTION  13
+#define NR_RT_SIGPROCMASK 14
 #define AT_FDCWD    (-100)
 
 #define TCGETS 0x5401
@@ -211,6 +219,12 @@ static i64 sys(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
 #define ENOTTY 25
 #define ENOENT 2
 #define EBADF  9
+#define EINVAL 22
+#define EFAULT 14
+#define SIGUSR1 10
+#define SIGUSR2 12
+#define SIGTERM 15
+#define SIGKILL 9
 
 static int g_ok;
 static int g_fail;
@@ -400,6 +414,160 @@ int main(int argc, char **argv)
         }
     }
 
+    /* ---- rt_sigaction(13) / rt_sigprocmask(14) ---------------------------
+     * Real kernel state, read back two ways: through the guest window and
+     * through a host-side query (raw syscall in the driver), so a bridge that
+     * only pretends to install cannot pass.  The kernel_sigaction layout is
+     * 32 bytes ({handler, flags, restorer, mask}) and the sigset size
+     * argument is 8 (verified against <asm/signal.h> + kernel probes).
+     * SIGTERM is the uya-agent case; SIGUSR1/USR2 are the scratch signals.
+     * Every install is undone (DFL) at the end so the driver process exits
+     * with the dispositions it started with. */
+    {
+        u64 *act = (u64 *)(g_mem + OFF_SIGA);
+        u64 *old = (u64 *)(g_mem + OFF_SIGB);
+        u64 *qp;
+        i64 r2;
+
+        /* Clean slate: DFL for USR1 with all-zero fields, then IGN carrying
+         * SA_RESTORER + a guest restorer word + a mask including bit 11.
+         * The kernel stores all four fields verbatim even for IGN, so the
+         * read-back must show them (this is what glibc does for SIG_IGN). */
+        act[0] = 0; act[1] = 0; act[2] = 0; act[3] = 0;
+        r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA), 0, 8, 0, 0);
+        check("rt_sigaction(13) DFL install for SIGUSR1 accepted", r == 0,
+              (long long)r, 0);
+        act[0] = 1; act[1] = 0x04000000ULL; /* SIG_IGN + SA_RESTORER */
+        act[2] = (u64)(GUEST_BASE + OFF_SIGA + 0x10); act[3] = (1ULL << 10);
+        old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA),
+                guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && old[0] == 0 && old[3] == 0;
+        check("rt_sigaction(13) SIG_IGN install returns previous DFL in oldact",
+              valid, (long long)r, 0);
+        old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGACTION, SIGUSR1, 0, guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && old[0] == 1 && old[1] == 0x04000000ULL &&
+                old[2] == (u64)(GUEST_BASE + OFF_SIGA + 0x10) &&
+                old[3] == (1ULL << 10);
+        check("rt_sigaction(13) query-only (act==NULL) reads back SIG_IGN verbatim",
+              valid, (long long)r, 0);
+        /* Host-side confirmation: the kernel really holds SIG_IGN now. */
+        qp = (u64 *)(g_mem + OFF_TERM);
+        {
+            extern long syscall(long, ...);
+            long hr = syscall(NR_RT_SIGACTION, SIGUSR1, 0L, (long)qp, 8L);
+            valid = (hr == 0) && qp[0] == 1;
+            check("host rt_sigaction query confirms the kernel holds SIG_IGN",
+                  valid, (long long)hr, 0);
+        }
+        (void)qp;
+        /* SIGTERM: the uya-agent failing case.  IGN install + query. */
+        act[0] = 1; act[1] = 0x04000000ULL;
+        act[2] = (u64)(GUEST_BASE + OFF_SIGA + 0x10); act[3] = 0;
+        r = sys(NR_RT_SIGACTION, SIGTERM, guest_buf(OFF_SIGA), 0, 8, 0, 0);
+        check("rt_sigaction(13) SIG_IGN install for SIGTERM accepted", r == 0,
+              (long long)r, 0);
+        old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGACTION, SIGTERM, 0, guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && old[0] == 1;
+        check("rt_sigaction(13) query-only reads back SIGTERM SIG_IGN", valid,
+              (long long)r, 0);
+        /* DFL round-trip on SIGTERM: previous must be the IGN just installed. */
+        act[0] = 0; act[1] = 0x04000001ULL;
+        act[2] = (u64)(GUEST_BASE + OFF_SIGA + 0x10); act[3] = 0x1234ULL;
+        old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGACTION, SIGTERM, guest_buf(OFF_SIGA),
+                guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && old[0] == 1 &&
+                old[2] == (u64)(GUEST_BASE + OFF_SIGA + 0x10);
+        check("rt_sigaction(13) DFL install reports previous SIG_IGN in oldact",
+              valid, (long long)r, 0);
+        old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGACTION, SIGTERM, 0, guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && old[0] == 0 && old[1] == 0x04000001ULL &&
+                old[3] == 0x1234ULL;
+        check("rt_sigaction(13) DFL read-back carries flags/restorer/mask verbatim",
+              valid, (long long)r, 0);
+        /* A real guest handler must be refused -ENOSYS, never fake-accepted:
+         * the kernel cannot jump to guest-window code (see the runtime
+         * comment), so the bridge installs nothing.  Verify by querying. */
+        act[0] = (u64)(GUEST_BASE + OFF_SIGA); act[1] = 0x04000000ULL;
+        act[2] = (u64)(GUEST_BASE + OFF_SIGA + 0x10); act[3] = 0;
+        r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA), 0, 8, 0, 0);
+        check("rt_sigaction(13) real guest handler is -ENOSYS (no delivery)",
+              r == -ENOSYS, (long long)r, -ENOSYS);
+        old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
+        r2 = sys(NR_RT_SIGACTION, SIGUSR1, 0, guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r2 == 0) && old[0] == 1; /* still the IGN from above */
+        check("rt_sigaction(13) refused handler left SIGUSR1 at SIG_IGN", valid,
+              (long long)r2, 0);
+        /* Validation: bad size/signum is the kernel's -EINVAL; an
+         * out-of-window act/oldact is -EFAULT, not a trap or a crash. */
+        act[0] = 1; act[1] = 0; act[2] = 0; act[3] = 0;
+        r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA), 0, 4, 0, 0);
+        check("rt_sigaction(13) sigset size 4 is -EINVAL", r == -EINVAL,
+              (long long)r, -EINVAL);
+        r = sys(NR_RT_SIGACTION, 999, guest_buf(OFF_SIGA), 0, 8, 0, 0);
+        check("rt_sigaction(13) signum 999 is -EINVAL", r == -EINVAL,
+              (long long)r, -EINVAL);
+        r = sys(NR_RT_SIGACTION, SIGKILL, guest_buf(OFF_SIGA), 0, 8, 0, 0);
+        check("rt_sigaction(13) SIGKILL install is -EINVAL", r == -EINVAL,
+              (long long)r, -EINVAL);
+        r = sys(NR_RT_SIGACTION, SIGUSR1, (i64)0x1, 0, 8, 0, 0);
+        check("rt_sigaction(13) out-of-window act is -EFAULT (no crash)",
+              r == -EFAULT, (long long)r, -EFAULT);
+        r = sys(NR_RT_SIGACTION, SIGUSR1, 0, (i64)0x1, 8, 0, 0);
+        check("rt_sigaction(13) out-of-window oldact is -EFAULT (no crash)",
+              r == -EFAULT, (long long)r, -EFAULT);
+        r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA),
+                (i64)(GUEST_BASE + GUEST_SIZE - 16), 8, 0, 0);
+        check("rt_sigaction(13) straddling oldact is -EFAULT", r == -EFAULT,
+              (long long)r, -EFAULT);
+        r = sys(NR_RT_SIGACTION, SIGUSR1, 0, 0, 8, 0, 0);
+        check("rt_sigaction(13) both-NULL is a legal no-op query", r == 0,
+              (long long)r, 0);
+
+        /* ---- rt_sigprocmask(14): scalar mask, no function pointers ----- */
+        {
+            u64 *setp = (u64 *)(g_mem + OFF_BUF);
+
+            *setp = (1ULL << (SIGUSR2 - 1));
+        old[0] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, guest_buf(OFF_BUF),
+                guest_buf(OFF_SIGB), 8, 0, 0);
+        check("rt_sigprocmask(14) SIG_BLOCK accepted", r == 0, (long long)r, 0);
+        old[0] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGPROCMASK, 0, 0, guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && (old[0] & (1ULL << (SIGUSR2 - 1))) != 0;
+        check("rt_sigprocmask(14) query shows SIGUSR2 blocked", valid,
+              (long long)r, 0);
+        r = sys(NR_RT_SIGPROCMASK, 1 /* SIG_UNBLOCK */, guest_buf(OFF_BUF),
+                0, 8, 0, 0);
+        check("rt_sigprocmask(14) SIG_UNBLOCK accepted", r == 0, (long long)r, 0);
+        old[0] = 0xAAAAAAAAAAAAAAAAULL;
+        r = sys(NR_RT_SIGPROCMASK, 0, 0, guest_buf(OFF_SIGB), 8, 0, 0);
+        valid = (r == 0) && (old[0] & (1ULL << (SIGUSR2 - 1))) == 0;
+        check("rt_sigprocmask(14) query shows SIGUSR2 unblocked", valid,
+              (long long)r, 0);
+        r = sys(NR_RT_SIGPROCMASK, 99, guest_buf(OFF_BUF), 0, 8, 0, 0);
+        check("rt_sigprocmask(14) bad how is -EINVAL", r == -EINVAL,
+              (long long)r, -EINVAL);
+        r = sys(NR_RT_SIGPROCMASK, 0, guest_buf(OFF_BUF), 0, 4, 0, 0);
+        check("rt_sigprocmask(14) sigset size 4 is -EINVAL", r == -EINVAL,
+              (long long)r, -EINVAL);
+        r = sys(NR_RT_SIGPROCMASK, 0, (i64)0x1, 0, 8, 0, 0);
+        check("rt_sigprocmask(14) out-of-window set is -EFAULT", r == -EFAULT,
+              (long long)r, -EFAULT);
+        }
+
+        /* Restore starting dispositions (SIGTERM DFL already; USR1 -> DFL). */
+        act[0] = 0; act[1] = 0; act[2] = 0; act[3] = 0;
+        r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA), 0, 8, 0, 0);
+        check("rt_sigaction(13) SIGUSR1 restored to DFL", r == 0,
+              (long long)r, 0);
+    }
+
     /* ---- an unknown number keeps the documented -ENOSYS ---------------- */
     r = sys(9999, 0, 0, 0, 0, 0, 0);
     check("an unknown syscall number still returns -ENOSYS", r == -ENOSYS,
@@ -442,7 +610,7 @@ else
 fi
 failn=$(grep -c '^FAIL ' "$WORK/run.log" 2>/dev/null || true)
 okn=$(grep -c '^ok ' "$WORK/run.log" 2>/dev/null || true)
-if [ "${failn:-0}" -eq 0 ] && [ "${okn:-0}" -ge 17 ]; then
+if [ "${failn:-0}" -eq 0 ] && [ "${okn:-0}" -ge 36 ]; then
     ok "all $okn assertions passed"
 else
     bad "the driver reported ${okn:-0} ok and ${failn:-0} FAIL assertion(s)"

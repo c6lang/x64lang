@@ -354,6 +354,8 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_FACCESSAT2   439
 #define X64_NR_SETRLIMIT    160
 #define X64_NR_PRLIMIT64    302
+#define X64_NR_RT_SIGACTION  13
+#define X64_NR_RT_SIGPROCMASK 14
 
 /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
 #define X64_ARCH_SET_GS 0x1001
@@ -3374,6 +3376,8 @@ static i64 sys_getsockopt(i64 fd, i64 level, i64 optname, i64 optval,
 #define X64_OPT_MAX      256  /* sockopt values are at most a timeval (16) */
 #define X64_RLIMIT_SIZE  16   /* struct rlimit = two rlim_t */
 #define X64_RUSAGE_SIZE  144  /* struct rusage, <sys/resource.h> on x86-64 */
+#define X64_SIGACTION_SIZE 32 /* kernel_sigaction, x86-64 <asm/signal.h> */
+#define X64_SIGSET_SIZE     8 /* one unsigned long of mask, _NSIG_WORDS==1 */
 #define X64_AT_FDCWD     (-100) /* AT_FDCWD, <fcntl.h> */
 
 /* Length of a NUL-terminated guest path. Each byte goes through x64_addr(),
@@ -3818,6 +3822,149 @@ static i64 sys_prlimit64(i64 pid, i64 resource, i64 newlim, i64 oldlim)
         o = linux_offset(x64_out_ptr(oldlim, X64_RLIMIT_SIZE));
     }
     return __x64_linux_syscall(X64_NR_PRLIMIT64, pid, resource, n, o, 0, 0);
+}
+
+/* ---- rt_sigaction(13) / rt_sigprocmask(14) -------------------------------
+ *
+ * The C99 uya-agent installs its SIGTERM handler through glibc, which issues
+ * rt_sigaction(13).  Without these arms the guest got -ENOSYS, printed
+ * `warning: signal-handler installation failed ...` and lost the
+ * terminal-restore sequence on SIGTERM.  Both numbers are scalar-only
+ * bridges over the one host call, with one deliberate hole: delivery of a
+ * real guest handler is NOT forwarded (see below).
+ *
+ * Layout, verified against the host's <asm/signal.h> and by direct kernel
+ * probes (sizeof and the read-back shape both measured, not guessed):
+ *
+ *   struct kernel_sigaction (x86-64, _NSIG_WORDS == 1), 32 bytes:
+ *     +0  handler (int, siginfo, void) -- SIG_DFL=0, SIG_IGN=1
+ *     +8  flags (SA_RESTORER = 0x04000000)
+ *     +16 restorer (used only when SA_RESTORER is set)
+ *     +24 mask, kernel_sigset_t (two unsigned longs; 8 bytes transferred)
+ *
+ * The 4th syscall argument is the user sigset size: the kernel compares it
+ * against sizeof(kernel_sigset_t) and answers -EINVAL for 4, 0 or 16
+ * (measured).  Signal validation is the kernel's (-EINVAL for 0, 65, 999,
+ * -1, and for SIGKILL/SIGSTOP installs), and a bad act/oldact pointer is the
+ * kernel's -EFAULT -- but those last two are only true below after our own
+ * guest-window gate, because a raw guest address handed to the host would
+ * be a wild host pointer:
+ *
+ *   - act/oldact are gated with x64_probe() (the non-trapping window test
+ *     arch_prctl/net_ptr use) + x64_check_range() before translation, and
+ *     oldact additionally with x64_out_ok(): an out-of-window pointer is
+ *     -EFAULT here, exactly what Linux answers for an unmapped buffer, not
+ *     the x64_addr() trap a real guest load raises.  A NULL act/oldact (or
+ *     set/oldset) stays NULL: Linux permits query-only and both-NULL.
+ *   - The size is re-asserted as 8 for rt_sigaction and as 8 for
+ *     rt_sigprocmask (4th argument), so a guest's arg is never forwarded
+ *     unvalidated; anything else is -EINVAL, the kernel's own answer.
+ *   - rt_sigprocmask's `how` (SIG_BLOCK=0/SIG_UNBLOCK=1/SIG_SETMASK=2) and
+ *     the sigaction signum are forwarded untouched, so the kernel's
+ *     -EINVAL for a bad how/signum and SIGKILL/SIGSTOP installs is the
+ *     kernel's answer, not a local fabrication.  No scalar is altered.
+ *
+ * What forwards exactly: SIG_DFL (0) and SIG_IGN (1) installs with their
+ * flags/restorer/mask carried verbatim (the kernel stores all four fields
+ * even for DFL/IGN -- measured: a DFL install carrying a restorer and mask
+ * reads them back), act==NULL queries, and oldact read-back (the kernel
+ * writes exactly 32 bytes; guest bytes 32.. keep their sentinel).  No
+ * function pointer crosses the bridge in these cases: 0 and 1 are the
+ * kernel's own sentinels, and a stored restorer for IGN/DFL is never jumped
+ * through.
+ *
+ * What does NOT forward, and why it is -ENOSYS rather than a faked success:
+ * a real guest handler (handler not in {SIG_DFL, SIG_IGN}).  (A DFL/IGN
+ * restorer forwards as inert data above: the kernel stores it verbatim and
+ * never jumps through it for those dispositions.)  In the native C99 product a guest handler/restorer is a
+ * guest virtual address inside a lifted window, not a host VA the kernel can
+ * jump to: the generated code dispatches guest addresses through
+ * @x64_dispatch_fn/@x64_dispatch_kind (src/x64/lift/dispatch.c6) via
+ * __x64_call(target, st), which binary-searches the table, stores the target
+ * in %st.rip (+128) and calls fn(st) -- a whole lifted-function ABI with a
+ * per-context %x64.state, not a raw (int, siginfo*, void*) kernel handler
+ * frame.  A faithful trampoline would need, per signal: a stable host
+ * handler registered with the kernel (SA_SIGINFO + a runtime-owned
+ * SA_RESTORER whose rt_sigreturn frame the kernel builds), guest-context
+ * reconstruction on the interrupted guest stack (registers, %x64.state,
+ * FS/GS bases, signal mask, interrupted RIP resp. SA_RESTART restart
+ * semantics), argument translation (siginfo/ucontext guest<->host), chaining
+ * back through the guest restorer (glibc's __ restoration code is itself
+ * lifted guest code), and nested/two-signal re-entry rules.  None of that
+ * exists in this runtime today, and registering the guest address verbatim
+ * would make the kernel jump into guest-window bytes as host code -- the
+ * worst of a wrong-but-accepted rt_sigaction.  So a real guest handler
+ * returns -ENOSYS and installs nothing; the guest libc sees a failed
+ * sigaction and degrades honestly instead of believing a handler exists
+ * that will never run.  Query-only (act==NULL) and DFL/IGN with a NULL
+ * restorer are unaffected and forward.
+ *
+ * The same split applies to the query side: a kernel disposition that is a
+ * real host handler (installed host-side, never by this bridge) reads back
+ * verbatim through oldact -- the guest sees a foreign host address it cannot
+ * call.  That is faithful to the kernel's answer; re-installing it as an
+ * act would hit the -ENOSYS arm above. */
+static i64 sys_rt_sigaction(i64 signum, i64 act, i64 oldact, i64 size)
+{
+    i64 a = 0;
+    i64 o = 0;
+
+    if (size != X64_SIGSET_SIZE)
+        return X64_EINVAL;
+    if (act != 0) {
+        const unsigned char *ap;
+        u64 handler;
+
+        if (x64_probe(act, X64_SIGACTION_SIZE) == 0)
+            return X64_EFAULT;
+        x64_check_range(act, X64_SIGACTION_SIZE);
+        ap = (const unsigned char *)x64_addr(act, X64_SIGACTION_SIZE);
+        handler = load_u64_le(ap);
+        if (handler != 0 && handler != 1)
+            return X64_ENOSYS; /* real guest handler: undeliverable, see above */
+        /* SIG_DFL/SIG_IGN forward with flags/restorer/mask verbatim, exactly
+         * as the kernel stores them (all four fields, measured): a DFL/IGN
+         * restorer is never jumped through, so carrying a guest restorer
+         * word is inert data, not a delivery promise.  glibc installs
+         * SIG_IGN with its __restore_rt restorer and SA_RESTORER set; refusing
+         * that shape would break the exact case this bridge exists for. */
+        a = linux_offset(ap);
+    }
+    if (oldact != 0) {
+        if (x64_probe(oldact, X64_SIGACTION_SIZE) == 0)
+            return X64_EFAULT;
+        x64_check_range(oldact, X64_SIGACTION_SIZE);
+        if (!x64_out_ok((u64)oldact, X64_SIGACTION_SIZE))
+            return X64_EFAULT;
+        o = linux_offset(x64_out_ptr(oldact, X64_SIGACTION_SIZE));
+    }
+    return __x64_linux_syscall(X64_NR_RT_SIGACTION, signum, a, o,
+                               X64_SIGSET_SIZE, 0, 0);
+}
+
+static i64 sys_rt_sigprocmask(i64 how, i64 set, i64 oldset, i64 size)
+{
+    i64 s = 0;
+    i64 o = 0;
+
+    if (size != X64_SIGSET_SIZE)
+        return X64_EINVAL;
+    if (set != 0) {
+        if (x64_probe(set, X64_SIGSET_SIZE) == 0)
+            return X64_EFAULT;
+        x64_check_range(set, X64_SIGSET_SIZE);
+        s = linux_offset(x64_addr(set, X64_SIGSET_SIZE));
+    }
+    if (oldset != 0) {
+        if (x64_probe(oldset, X64_SIGSET_SIZE) == 0)
+            return X64_EFAULT;
+        x64_check_range(oldset, X64_SIGSET_SIZE);
+        if (!x64_out_ok((u64)oldset, X64_SIGSET_SIZE))
+            return X64_EFAULT;
+        o = linux_offset(x64_out_ptr(oldset, X64_SIGSET_SIZE));
+    }
+    return __x64_linux_syscall(X64_NR_RT_SIGPROCMASK, how, s, o,
+                               X64_SIGSET_SIZE, 0, 0);
 }
 
 /* fork(2)/clone(2)/clone3(2)/vfork(2) and wait4(2): the native product *is*
@@ -4677,6 +4824,10 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return sys_setrlimit(a1, a2);
     case X64_NR_PRLIMIT64:
         return sys_prlimit64(a1, a2, a3, a4);
+    case X64_NR_RT_SIGACTION:
+        return sys_rt_sigaction(a1, a2, a3, a4);
+    case X64_NR_RT_SIGPROCMASK:
+        return sys_rt_sigprocmask(a1, a2, a3, a4);
     case X64_NR_UTIMENSAT:
         return sys_utimensat(a1, a2, a3, a4);
     /* X4g: the link/metadata/priority numbers BusyBox applets 89/92/93/94/84/
