@@ -460,6 +460,8 @@ build_fixture x87cmp.c x87cmp
 # design (x87arith.c6's xa_ext_to_int traps on a negative exponent), so it has
 # no record for these cases; x87int.c keeps the in-range ones both paths model.
 build_fixture x87fist.c x87fist
+# x87zero: the zero encodings and the digit loop that depends on them.
+build_fixture x87zero.c x87zero
 # jtabs: an absolute jump table (`.quad case` in .rodata, the non-PIE shape).
 # Every entry is a word the data scan reads as a code pointer, so the case
 # labels were seeded as candidate function entries; a `jmp *` pushes no return
@@ -5708,6 +5710,12 @@ d6_case x87int "$FIXTURES/x87int"
 d6_case x87const "$FIXTURES/x87const"
 d6_case x87cmp "$FIXTURES/x87cmp"
 d6_case x87fist "$FIXTURES/x87fist"
+# x87zero: the four ways an x87 result can be zero (0 * 1e9, x - trunc(x), a
+# plain +0/-0 load, 0 + 0 and 0 / 1e9) plus the fmt_fp digit loop that reads
+# them. Each record asserts the canonical encoding -- exponent field 0, sign
+# kept -- and that fucomi equals +0 and fistp gives 0, which is what the
+# unnormal zero (exponent 29 from 0 * 1e9) broke.
+d6_case x87zero "$FIXTURES/x87zero"
 # The SSE/SSE2 families: integer packed ops and shuffles, packed and scalar FP,
 # the packed conversions, the MXCSR rounding modes, and the sign masks.
 d6_case sse "$FIXTURES/sse"

@@ -5,18 +5,18 @@
  * its subset is a hard error: exit != 0, "<input>: <addr> [<opcode bytes>]
  * <insn> unsupported by the direct backend" on stderr, and no output file
  * (README.md, "Default backend: direct wasm32"). This fixture makes that path
- * reachable in one instruction: d9 f0 is `f2xm1`, which the decoder models
- * (the IR chain lowers it through the x87 differential legs in tests/insns.sh)
- * and the direct lowering refuses by name: 2^x-1 needs an exact 80-bit
- * transcendental this wasm32 model does not carry. The x87 arithmetic, memory,
- * control-word and constant forms *are* lowered now, so the fixture uses the
- * transcendental group, which stays a refusal as the subset grows. The body is
- * naked, so the bytes are exactly the ones written here.
+ * reachable in one instruction: d9 f2 is `fptan`, which the decoder models
+ * and the direct lowering has no row for, so it refuses it by address, opcode
+ * bytes and the class name (`x87`). f2xm1 (d9 f0) used to be this fixture's
+ * instruction, but d3-s4a-f2xm1 lowers it, and the x87 arithmetic, memory,
+ * control-word and constant forms are lowered too; fptan is still in the
+ * transcendental group the direct backend does not carry. The body is naked,
+ * so the bytes are exactly the ones written here.
  */
 __attribute__((naked)) void _start(void)
 {
     __asm__ volatile(
-        ".byte 0xd9, 0xf0\n"            /* f2xm1 */
+        ".byte 0xd9, 0xf2\n"            /* fptan */
         "mov $60, %eax\n"               /* exit(0) */
         "xor %edi, %edi\n"
         "syscall\n");

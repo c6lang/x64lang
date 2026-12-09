@@ -21,6 +21,29 @@ static void lk_copy(char *dst, u32 cap, const char *src)
     dst[i] = 0;
 }
 
+/* Exact-length copy, for the one string in this module that must not be
+ * bounded: a symbol name (see ImportRef.name). Returns NULL only when the
+ * allocation fails; a NULL `src` is the empty string, never NULL, so every
+ * caller can treat the result as a C string. */
+static char *lk_strdup(const char *src)
+{
+    if (src == 0)
+        src = "";
+    u32 n = 0;
+    while (src[n] != 0)
+        n++;
+    char *out = malloc((usize)n + 1);
+    if (out == 0)
+        return 0;
+    u32 i = 0;
+    while (i < n) {
+        out[i] = src[i];
+        i++;
+    }
+    out[n] = 0;
+    return out;
+}
+
 static const char *lk_base(const char *path)
 {
     const char *b = path;
@@ -186,6 +209,16 @@ static void lk_range_msg(Module *m, Reloc *r, u64 v)
              m->name, lk_type_name(r->type), r->offset, v);
 }
 
+/* The public spelling of lk_type_name: the lift driver's relocation refusals
+ * have to name the type (`R_X86_64_COPY`, not 5), and there must be one table
+ * for the two backends rather than a second copy of it in x64.lift. The buffer
+ * for an unknown type is the same static one, so a caller formats the name into
+ * its message on the spot instead of holding the pointer. */
+const char *link_type_name(u32 type)
+{
+    return lk_type_name(type);
+}
+
 /* abs(vaddr) = base + (vaddr - image_base), with the relocation landing in
  * [image_base, image_base + image_size) checked first (5.1: P). */
 static u64!error lk_place(Module *m, u64 offset)
@@ -290,6 +323,28 @@ u32!error link_add_input(Linker *lk, Elf *elf, const char *path, bool preload)
         snprintf(g_msg, sizeof(g_msg), "'%s' is ET_EXEC, not a DSO", path);
         return err(RELOC, g_msg);
     }
+    /* S6i: the closure's relocation-row budget. Every module enters the program
+     * through this function -- the main program, every --lib, every DT_NEEDED
+     * the resolver loads -- so the running sum is exact here, and the check
+     * comes before the row is added, which is the last moment at which nothing
+     * has been lifted. x64.elf already refused this module on its own
+     * (RELOC_MAX, at parse time); this is the half only a program can answer,
+     * because one file cannot see its neighbours. The refusal names the budget
+     * and both counts, and never drops a module to fit. */
+    u64 rows = (u64)elf->nreloc;
+    i = 0;
+    while (i < lk->nmod) {
+        rows += (u64)lk->mods[i].elf->nreloc;
+        i++;
+    }
+    if (rows > (u64)RELOC_TOTAL_MAX) {
+        snprintf(g_msg, sizeof(g_msg),
+                 "the closure's relocation rows exceed RELOC_TOTAL_MAX (%u): "
+                 "'%s' brings %u rows on top of %llu already linked",
+                 (unsigned)RELOC_TOTAL_MAX, path, (unsigned)elf->nreloc,
+                 (unsigned long long)(rows - (u64)elf->nreloc));
+        return err(TOO_MANY, g_msg);
+    }
     if (elf->has_dyn && elf->dyn.soname != 0) {
         char *s = x64.elf.dynstr_at(elf, elf->dyn.soname) catch ex {
             return err(ex.id, ex.msg == 0 ? "cannot read DT_SONAME" : ex.msg);
@@ -324,8 +379,18 @@ u32!error link_add_input(Linker *lk, Elf *elf, const char *path, bool preload)
     m->active = m->is_main;
     m->nneeded = 0;
     m->nneeded_names = 0;
+    /* S6j: the tag is a property of the header, not of the dependency list, so
+     * it is recorded whether or not there is a DT_NEEDED block below. An image
+     * with no .dynamic cannot carry either spelling. */
+    m->symbolic = (elf->has_dyn && elf->dyn.has_symbolic) ? 1 : 0;
     if (elf->has_dyn) {
         u32 k = 0;
+        /* Both bounds are the same constant, and x64.elf refuses a file with
+         * more than NEEDED_MAX DT_NEEDED entries before this module sees it
+         * (S6h), so the second clause is the array's own width and never
+         * truncates: a module's whole dependency list is copied, name by
+         * name. That is what keeps Module.needed_names and x64.elf's ceiling
+         * from being two numbers that can drift apart. */
         while (k < elf->dyn.nneeded && k < (u32)NEEDED_MAX) {
             char *s = x64.elf.dynstr_at(elf, elf->dyn.needed[k]) catch ex {
                 return err(ex.id, ex.msg == 0 ? "cannot read DT_NEEDED" : ex.msg);
@@ -356,8 +421,17 @@ void link_release(Linker *lk)
     }
     lk->nmod = 0;
     lk->nscope = 0;
-    if (lk->imports != 0)
+    if (lk->imports != 0) {
+        /* Every row owns its name (see ImportRef.name); the rows themselves are
+         * one allocation, so free the names first and then the array. */
+        u32 r = 0;
+        while (r < lk->nimports) {
+            free(lk->imports[r].name);
+            lk->imports[r].name = 0;
+            r++;
+        }
         free(lk->imports);
+    }
     lk->imports = 0;
     lk->nimports = 0;
     lk->capimports = 0;
@@ -368,9 +442,11 @@ void link_release(Linker *lk)
 /* ---- --module mode import table ----------------------------------------- */
 
 /* Add one import row, or return the existing row for the same relocation.
- * `name` is the undefined symbol's own spelling, copied: the row outlives no
- * ELF view of its own, so it must not point into .dynstr. Rows are bounded by
- * the relocations the input carries; growth doubles from 16. */
+ * `name` is the undefined symbol's own spelling, copied at its exact length by
+ * lk_strdup: the row must not point into .dynstr, and it must not be truncated
+ * either -- @x64_import_name_<i> is emitted from it verbatim and it is the key
+ * a runtime loader resolves by. Rows are bounded by the relocations the input
+ * carries; growth doubles from 16. */
 static u32!error lk_import_add(Linker *lk, u32 mod, u64 offset, u32 type,
                                const char *name, u32 sym, i64 addend, u8 bind)
 {
@@ -389,10 +465,12 @@ static u32!error lk_import_add(Linker *lk, u32 mod, u64 offset, u32 type,
         lk->imports = grown;
         lk->capimports = cap;
     }
+    char *copy = lk_strdup(name);
+    if (copy == 0)
+        return err(OOM, "out of memory for an import name");
     ImportRef *r = &lk->imports[lk->nimports];
     memset(r, 0, sizeof(ImportRef));
-    if (name != 0)
-        lk_copy(r->name, LINK_NAME_MAX, name);
+    r->name = copy;
     r->mod = mod;
     r->sym = sym;
     r->offset = offset;

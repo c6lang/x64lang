@@ -47,7 +47,11 @@ enum Error {
     SHDR = 8,
     SYMTAB = 9,
     STRTAB = 10,
-    NO_TEXT = 11,
+    /* 11 was NO_TEXT ("ELF has no executable section to lift"). It is gone from
+     * this reader in S6k: a data-only image is a legal module and the refusal
+     * belongs to x64.lift, where the module's role is known (see parse_into).
+     * The number stays reserved, like 20 below, so every later code keeps its
+     * documented value (docs/m2-design.md appendix A). */
     TOO_BIG = 12,
     NO_SEGMENTS = 13,
     TOO_MANY = 14,
@@ -91,12 +95,16 @@ enum ElfConst {
     /* R_X86_64_IRELATIVE: the one relocation a static executable's own
      * startup applies (see parse_static_irelocs below). */
     IRELATIVE = 37,
-    FILE_MAX = 64 * 1024 * 1024,
-    /* One image must fit one module slot (MODULE_SLOT = 16 MiB in x64.link):
-     * the slot is the unit of non-overlap, so 16 MiB is the largest value
-     * that keeps an ET_DYN image from running into the next slot. ET_EXEC
-     * main images are not slot-based but share the same parse bound. */
-    IMAGE_MAX = 16 * 1024 * 1024,
+    FILE_MAX = 256 * 1024 * 1024,
+    /* One image's loadable span. S6b replaced the old 16 MiB bound (which was
+     * exactly one MODULE_SLOT) with a bound that covers real DSOs: node's ELF
+     * is 54 MB by itself. 256 MiB is a quarter of one wasm32 address space, so
+     * a single image can never be the thing that exhausts linear memory; the
+     * *sum* of a closure's images is what the resolver's closure budget and
+     * x64.wasm.module's `does not fit wasm32 memory` check bound. An image
+     * larger than this is a named TOO_BIG at parse time, before a module is
+     * placed. ET_EXEC main images share the bound. */
+    IMAGE_MAX = 256 * 1024 * 1024,
     PHDR_MAX = 32,
     SHDR_MAX = 256,
     /* Documented hard bound on .symtab/.dynsym entries, not an allocation:
@@ -105,7 +113,22 @@ enum ElfConst {
      * a hostile file from asking for unbounded memory. 65536 covers a 7.6 MiB
      * statically linked glibc binary, whose .symtab holds 18,709 entries. */
     SYM_MAX = 65536,
-    NAME_MAX = 512,
+    /* The ceiling on one name read out of .strtab/.dynstr -- and the reason it
+     * is a ceiling at all: str_at()/dynstr_at() are a linear scan to the NUL,
+     * so a 256 MiB string table with no NUL in it, named by up to SYM_MAX
+     * symbol entries, is the one unbounded read in this file. It is *not* a
+     * buffer: both readers hand back a pointer into `raw` (no copy, no
+     * truncation), so nothing is sized from this number and nothing downstream
+     * has to fit in it.
+     *
+     * 512 was too small for real C++. node's .dynstr carries a 691-byte
+     * Itanium mangled name and its .symtab a 520-byte one; the old value
+     * refused the whole 20-module closure at parse time, and the diagnostic
+     * named neither the length nor the limit (see str_at). 4096 keeps the
+     * worst case at SYM_MAX * 4096 = 256 MiB of scanning while covering every
+     * real mangled name with 5.9x headroom over node's longest. A longer one
+     * is still refused -- by name, with its actual length. */
+    NAME_MAX = 4096,
 };
 
 /* GNU build-id notes (docs/m3-design.md 7.2). The parser stays inside
@@ -114,6 +137,52 @@ enum NoteConst {
     NT_GNU_BUILD_ID = 3,
     NOTE_HDR = 12,
     BUILD_ID_MAX = 64,
+};
+
+/* The module's own statement about where its functions begin and end: the
+ * PT_GNU_EH_FRAME unwind index (S6n, docs/x64lang-direct-d3-plan.md 9f.20).
+ *
+ * `.eh_frame` is a list of CFI records, one per function, emitted by the
+ * compiler that emitted the body: `FDE pc_begin..pc_end` says "this PC range is
+ * one call frame, and unwinding it starts at pc_begin". `.eh_frame_hdr` is the
+ * loader's binary-search index over the same records -- a sorted array of
+ * (initial_location, FDE address) pairs -- so one lookup answers "which function
+ * contains this address" without reading the whole section.
+ *
+ * This reader only extracts that extent. It parses the index header, then one
+ * table row and one FDE per query, and it decodes nothing else: the CFA program
+ * inside the FDE is skipped, because the lift wants a boundary, not a stack
+ * walk. Every read is bounded by the image, and every shape this reader does
+ * not claim (a variable-width table row, an encoding outside the DWARF subset
+ * below, a truncated CIE) makes the index unusable rather than wrong: the
+ * caller then has no assertion to use and says so.
+ *
+ * DWARF exception-handling encodings (DW_EH_PE_*), the subset real compilers
+ * emit: absolute/udata/sdata of 2, 4 and 8 bytes, uleb128/sleb128, and the
+ * pcrel/datarel application bases. `omit` and the func/aligned bases are
+ * recognised only to be refused. */
+enum UnwindConst {
+    /* PT_GNU_EH_FRAME (gABI/ELF extension): p_vaddr/p_filesz of .eh_frame_hdr. */
+    PT_GNU_EH_FRAME = 0x6474e550,
+    /* Hard bound on the index's own row count, not an allocation: nothing is
+     * allocated per row, the table is read in place. node's 55 MB image has
+     * 65,253 rows, so 1M is 16x the largest measured table and keeps a hostile
+     * fde_count from making a binary search run for 2^64 iterations. */
+    UW_ENTRIES_MAX = 1048576,
+    DW_EH_PE_absptr = 0x00,
+    DW_EH_PE_uleb128 = 0x01,
+    DW_EH_PE_udata2 = 0x02,
+    DW_EH_PE_udata4 = 0x03,
+    DW_EH_PE_udata8 = 0x04,
+    DW_EH_PE_sleb128 = 0x09,
+    DW_EH_PE_sdata2 = 0x0a,
+    DW_EH_PE_sdata4 = 0x0b,
+    DW_EH_PE_sdata8 = 0x0c,
+    DW_EH_PE_pcrel = 0x10,
+    DW_EH_PE_datarel = 0x30,
+    DW_EH_PE_omit = 0xff,
+    DW_EH_PE_FORMAT = 0x0f,
+    DW_EH_PE_APPLY = 0x70,
 };
 
 /* DT_* tags the dynamic reader understands (docs/m2-design.md 1.4). The tag
@@ -179,11 +248,57 @@ enum DynFlagBit {
 
 /* Bounds from docs/m2-design.md 1.2: they are what keeps a hostile
  * PT_DYNAMIC from turning into unbounded allocation. EXPORT_MAX belongs to
- * x64.link's dlsym table and lives here so the whole M2 budget is one enum. */
+ * x64.link's dlsym table and lives here so the whole M2 budget is one enum.
+ *
+ * NEEDED_MAX is the per-module DT_NEEDED ceiling and it is the same number as
+ * x64.link's MODULE_MAX -- by construction, not by coincidence: every distinct
+ * DT_NEEDED name that resolves adds exactly one row to x64.link's fixed
+ * MODULE_MAX module table, so a module cannot usefully name more dependencies
+ * than the closure has module slots (a longer list can only repeat a name it
+ * already asked for). The number has to live *here* because this reader must
+ * refuse a hostile PT_DYNAMIC before x64.link ever sees it, and x64.elf
+ * imports only x64.types/x64.diag -- x64.link imports x64.elf, never the other
+ * way round. So the two numbers are tied instead of trusted: x64.link carries
+ * `_Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX)` (a drift cannot build)
+ * and src/main.c6's geometry preflight refuses a drift by name, printing both
+ * numbers. 16 was the D3 S2 bound; the alpine:3.22 `node` main program
+ * declares 17 (measured in docs/x64lang-direct-d3-plan.md 9f.13), so the
+ * ceiling is now the module table's own capacity: 64.
+ *
+ * RELOC_MAX is the per-module ceiling on *decoded relocation rows* -- the flat
+ * Reloc table parse_relocs() builds, not the byte size of any one table. It is
+ * a row budget rather than a table-size bound because DT_RELR is packed: one
+ * 8-byte bitmap word can name up to 63 rows, so a 1 MiB .relr.dyn (131,072
+ * words) expands to 8,257,536 rows = 330,301,440 B (315 MiB) of Reloc (40 B
+ * each) if nothing refuses it. That is why the ceiling cannot simply follow the
+ * file size.
+ *
+ * 8192 was the D3 S2 number and the alpine:3.22 `node` main program needs
+ * 59,817 rows -- 2,287 DT_RELA + 1 DT_JMPREL + 57,529 DT_RELR, measured in
+ * docs/x64lang-direct-d3-plan.md 9f.15 -- i.e. 7.3x the ceiling, so the whole
+ * closure stopped at parse time. The largest library in the same closure
+ * (libcrypto.so.3) needs 24,503. The ceiling is now 262144 rows:
+ *
+ *   cost  262144 x sizeof(Reloc) = 10,485,760 B (10 MiB) for a module that
+ *         actually has that many rows, and *zero* for one that does not --
+ *         parse_relocs() allocates exactly `nreloc` rows, so this number is a
+ *         budget and never a fixed array. 262144 is 4.4x the largest real
+ *         module measured and keeps one module's rows at 1/25 of IMAGE_MAX.
+ *         A closure that used the whole budget costs at most 88 B per row
+ *         across the three live arrays at the peak (Reloc 40 + PlanReloc 24 +
+ *         WReloc 24), i.e. 92,274,688 B (88 MiB) -- about what lifting static
+ *         busybox costs today (docs/x64lang-patch-chain.md 3).
+ *
+ * A per-module ceiling cannot bound the *program*, though: MODULE_MAX x
+ * RELOC_MAX would allow 16,777,216 rows = 640 MiB of rows in one lift. So the
+ * closure has its own budget, x64.link's RELOC_TOTAL_MAX (1,048,576 rows =
+ * 40 MiB), checked where every module passes (link_add_input) and tied to this
+ * number by a _Static_assert there. Both refusals name the bound and print the
+ * numbers (reloc_too_many below); neither truncates. */
 enum DynConst {
     DYN_MAX = 512,
-    NEEDED_MAX = 16,
-    RELOC_MAX = 8192,
+    NEEDED_MAX = 64,
+    RELOC_MAX = 262144,
     EXPORT_MAX = 16384,
 };
 
@@ -263,6 +378,10 @@ struct Dynamic {
     bool has_rel;
     bool has_relr;
     bool has_textrel;
+    /* DT_SYMBOLIC (16) or DF_SYMBOLIC in DT_FLAGS: the module searches itself
+     * first for a symbol before the global scope. Recorded, not refused -- the
+     * linker models the order (x64.link's Module.symbolic, S6j) and x64.lift
+     * refuses by name the one lookup the artifact cannot reproduce. */
     bool has_symbolic;
 };
 
@@ -274,6 +393,25 @@ struct Reloc {
     u32 type;
     i64 addend;
     bool plt;
+};
+
+/* S6n: the module's function-extent index, from PT_GNU_EH_FRAME. See
+ * parse_unwind and unwind_extent below, and enum UnwindConst above for why a
+ * compiler's CFI records are an assertion and not a heuristic. */
+struct Unwind {
+    bool has;                       /* a usable index: all fields below valid */
+    u64 hdr;                        /* .eh_frame_hdr vaddr and size */
+    u64 hdr_size;
+    u64 table;                      /* vaddr of row 0 of the sorted table */
+    u64 row_bytes;                  /* fixed row width; 0 means unusable */
+    u64 fde_count;
+    u64 eh_frame;                   /* .eh_frame vaddr, the FDEs' own section */
+    u8 tab_enc;                     /* DW_EH_PE_* encoding of both row fields */
+    /* One-entry memo for the CIE the last query used: every FDE in a module
+     * normally shares one CIE, and re-walking its augmentation string per query
+     * is the only per-query cost that is not already O(log n). */
+    u64 cie;
+    u8 cie_enc;
 };
 
 struct Elf {
@@ -327,6 +465,13 @@ struct Elf {
     u64 tls_filesz;
     u64 tls_memsz;
     u64 tls_align;
+    /* S6n: the module's own function extents, from PT_GNU_EH_FRAME. `has` is
+     * false for every image without a usable index -- a stripped busybox has
+     * .eh_frame but no .eh_frame_hdr, musl's loader has a four-row one -- and
+     * that false is what keeps the lift's pre-S6n bound rule in force for every
+     * image that does not carry the assertion. Nothing is allocated: the table
+     * is read in place out of `raw`, one row and one FDE per query. */
+    Unwind unwind;
 };
 
 /* ---- bounded reads ------------------------------------------------------- */
@@ -388,6 +533,19 @@ bool has_bytes(Elf *e, Section *s)
     return s->off <= e->raw_len && s->size <= e->raw_len - s->off;
 }
 
+/* The over-NAME_MAX refusal, formatted: a caller that trips this has a real
+ * symbol in front of it, and "too long" without the two numbers is not
+ * actionable. Static because err() keeps the pointer it is given. */
+static char g_name_msg[192];
+
+static char *name_too_long(u64 len, u64 off)
+{
+    snprintf(g_name_msg, sizeof(g_name_msg),
+             "name of %llu bytes at 0x%016llx is longer than NAME_MAX (%u)",
+             (unsigned long long)len, (unsigned long long)off, (unsigned)NAME_MAX);
+    return g_name_msg;
+}
+
 /* Resolve an offset inside a string table into a NUL-terminated string that
  * points into the raw image: no copy, and the buffer outlives every view. */
 static char!error *str_at(Elf *e, Section *tab, u64 off)
@@ -398,8 +556,8 @@ static char!error *str_at(Elf *e, Section *tab, u64 off)
     u64 i = off;
     while (i < b.len) {
         if (b[i] == 0) {
-            if (i - off > NAME_MAX)
-                return err(STRTAB, diag.at_addr("string longer than NAME_MAX", off));
+            if (i - off > (u64)NAME_MAX)
+                return err(STRTAB, diag.plain(name_too_long(i - off, off)));
             return (char *)(b.data + off);
         }
         i++;
@@ -544,7 +702,7 @@ char!error *dynstr_at(Elf *e, u64 off)
     while (i < e->dyn.strsz) {
         if (e->raw[base + i] == 0) {
             if (i - off > (u64)NAME_MAX)
-                return err(DYNSTR, diag.at_addr("string longer than NAME_MAX", off));
+                return err(DYNSTR, diag.plain(name_too_long(i - off, off)));
             return (char *)(e->raw + base + off);
         }
         i++;
@@ -727,7 +885,7 @@ static void!error parse_phdrs(Elf *e)
     e->image_base = base;
     e->image_size = end - base;
     if (e->image_size > IMAGE_MAX)
-        return err(TOO_BIG, diag.at_addr("guest image span too large for M2", e->image_size));
+        return err(TOO_BIG, diag.at_addr("guest image span exceeds IMAGE_MAX", e->image_size));
     /* Optional metadata, so this never turns into a parse error. */
     parse_build_id(e);
 }
@@ -866,7 +1024,16 @@ static void!error parse_syms(Elf *e)
         if (name_off != 0 && shndx != 0) {
             Symbol *s = &e->syms[kept];
             s->name = str_at(e, strtab, name_off) catch ex {
-                return err(SYMTAB, diag.at_addr("bad symbol name offset", name_off));
+                /* Keep the reason. The old text said only "bad symbol name
+                 * offset", which hid which of the three things went wrong: the
+                 * offset was past the table, the string was unterminated, or
+                 * the name was over NAME_MAX -- and in the last case it named
+                 * neither the length nor the limit, which is what made node's
+                 * 520-byte mangled name take a whole afternoon to find. The
+                 * inner message carries the offset already. */
+                if (ex.msg == 0)
+                    return err(SYMTAB, diag.at_addr("bad symbol name offset", name_off));
+                return err(SYMTAB, ex.msg);
             };
             s->type = (u8)(info & 0xf);
             s->bind = (u8)(info >> 4);
@@ -904,6 +1071,38 @@ static void!error check_dynstr_ref(Elf *e, u64 off, const char *what)
     char *s = try dynstr_at(e, off);
     if (s == 0)
         return err(DYNSTR, diag.at_addr(what, off));
+}
+
+/* The over-NEEDED_MAX refusal, formatted: the bound is a *number* now (64, the
+ * module table's capacity) and a refusal that does not say it is not
+ * actionable. Static because err() keeps the pointer it is given, exactly like
+ * name_too_long above. */
+static char g_needed_msg[96];
+
+static char *needed_too_many(void)
+{
+    snprintf(g_needed_msg, sizeof(g_needed_msg),
+             "more DT_NEEDED entries than NEEDED_MAX (%u)", (unsigned)NEEDED_MAX);
+    return g_needed_msg;
+}
+
+/* The over-RELOC_MAX refusal, formatted with both numbers: the rows the file
+ * asks for, the address they were found at, and the budget they broke. node's
+ * refusal ("more relocation entries than RELOC_MAX at 0x3486400") said neither
+ * how many rows it wanted nor what the ceiling was, which is what made it
+ * unactionable -- the same reason S6h put the number into NEEDED_MAX's refusal
+ * and S6g into NAME_MAX's. `what` is "relocation rows" or "IRELATIVE rows" so
+ * the four sites stay distinguishable. Static because err() keeps the pointer
+ * it is given, exactly like name_too_long above. */
+static char g_reloc_msg[192];
+
+static char *reloc_too_many(const char *what, u64 rows, u64 at)
+{
+    snprintf(g_reloc_msg, sizeof(g_reloc_msg),
+             "%llu %s at 0x%016llx is more than RELOC_MAX (%u)",
+             (unsigned long long)rows, what, (unsigned long long)at,
+             (unsigned)RELOC_MAX);
+    return g_reloc_msg;
 }
 
 /* Parse PT_DYNAMIC into struct Dynamic and reject everything M2 does not
@@ -946,8 +1145,7 @@ static void!error parse_dynamic(Elf *e)
             switch ((int)tag) {
             case DT_NEEDED:
                 if (e->dyn.nneeded >= (u32)NEEDED_MAX)
-                    return err(NEEDED,
-                               diag.at_addr("more DT_NEEDED entries than NEEDED_MAX", entry));
+                    return err(NEEDED, diag.at_addr(needed_too_many(), entry));
                 e->dyn.needed[e->dyn.nneeded] = val;
                 e->dyn.nneeded++;
                 break;
@@ -1105,9 +1303,16 @@ static void!error parse_dynamic(Elf *e)
     if (e->dyn.has_textrel)
         return err(UNSUPPORTED, diag.plain("DT_TEXTREL is not supported "
                                            "(M2 never writes executable pages)"));
-    if (e->dyn.has_symbolic)
-        return err(UNSUPPORTED, diag.plain("DT_SYMBOLIC is not supported "
-                                           "(it changes the symbol lookup order)"));
+    /* DT_SYMBOLIC / DF_SYMBOLIC is a *lookup-order* rule, not a table shape, so
+     * the reader records it and the linker models it (S6j). A module carrying
+     * it searches itself first for a symbol before the global scope, which
+     * changes which definition a relocation binds to -- a link-time decision
+     * this reader cannot make and must not fake. `has_symbolic` is what
+     * x64.link's Module.symbolic is set from; the refusal that survives is the
+     * one for a lookup the emitted artifact cannot reproduce (a run-time
+     * dlsym(RTLD_DEFAULT) issued from inside the tagged module, whose answer
+     * depends on the *caller*), and it lives in x64.lift next to the symbol
+     * table that would answer it wrongly. */
     if (e->dyn.symtab != 0) {
         if (e->dyn.syment != 24)
             return err(DYN_TAG, diag.at_addr("DT_SYMENT is not 24", e->dyn.syment));
@@ -1154,7 +1359,9 @@ static void!error parse_dynamic(Elf *e)
     u64 njmp = e->dyn.pltrelsz / 24;
     if (nrela + njmp > (u64)RELOC_MAX)
         return err(TOO_MANY,
-                   diag.at_addr("more relocation entries than RELOC_MAX", nrela + njmp));
+                   diag.plain(reloc_too_many("relocation rows", nrela + njmp,
+                                             e->dyn.rela != 0 ? e->dyn.rela
+                                                              : e->dyn.jmprel)));
     if (nrela != 0) {
         vaddr_to_file(e, e->dyn.rela, e->dyn.relasz) catch ex {
             return err(RELOC, diag.at_addr("DT_RELA is not covered by a PT_LOAD", e->dyn.rela));
@@ -1296,12 +1503,16 @@ static void!error read_reloc(Elf *e, u64 at, bool plt, Reloc *out)
 static void!error parse_static_irelocs(Elf *e)
 {
     u64 n = 0;
+    /* The last SHT_RELA section read, so the over-RELOC_MAX refusal can name
+     * where the rows came from: the count is a total across sections. */
+    u64 rela_off = 0;
     u32 si = 0;
     while (si < e->nsec) {
         Section *s = &e->secs[si];
         si++;
         if (s->type != SHT_RELA || s->size == 0 || (s->flags & SHF_ALLOC) == 0)
             continue;
+        rela_off = s->off;
         if (s->entsize != 24)
             return err(RELOC, diag.at_addr("SHT_RELA entry size is not 24", s->off));
         if (s->size % 24 != 0)
@@ -1325,7 +1536,8 @@ static void!error parse_static_irelocs(Elf *e)
     if (n == 0)
         return;
     if (n > (u64)RELOC_MAX)
-        return err(TOO_MANY, diag.at_addr("more IRELATIVE entries than RELOC_MAX", n));
+        return err(TOO_MANY,
+                   diag.plain(reloc_too_many("IRELATIVE rows", n, rela_off)));
     e->relocs = calloc((usize)n, sizeof(Reloc));
     if (e->relocs == 0)
         return err(IO, diag.plain("out of memory for relocation entries"));
@@ -1360,7 +1572,7 @@ static void!error relr_emit(Elf *e, Reloc *out, u32 cap, u32 *got, u64 addr)
 {
     if (*got >= (u32)RELOC_MAX)
         return err(TOO_MANY,
-                   diag.at_addr("more relocation entries than RELOC_MAX", addr));
+                   diag.plain(reloc_too_many("relocation rows", (u64)*got + 1, addr)));
     if (addr < e->image_base || addr - e->image_base >= e->image_size ||
         e->image_size - (addr - e->image_base) < 8)
         return err(RELOC,
@@ -1372,7 +1584,8 @@ static void!error relr_emit(Elf *e, Reloc *out, u32 cap, u32 *got, u64 addr)
     if (out != 0) {
         if (*got >= cap)
             return err(TOO_MANY,
-                       diag.at_addr("more relocation entries than RELOC_MAX", addr));
+                       diag.plain(reloc_too_many("relocation rows",
+                                                 (u64)*got + 1, addr)));
         out[*got].offset = addr;
         out[*got].sym = 0;
         out[*got].type = (u32)RELATIVE;
@@ -1443,7 +1656,10 @@ static void!error parse_relocs(Elf *e)
     if (total == 0)
         return;
     if (total > (u64)RELOC_MAX)
-        return err(TOO_MANY, diag.at_addr("more relocation entries than RELOC_MAX", total));
+        return err(TOO_MANY,
+                   diag.plain(reloc_too_many("relocation rows", total,
+                                             e->dyn.rela != 0 ? e->dyn.rela
+                                                              : e->dyn.relr)));
     e->relocs = calloc((usize)total, sizeof(Reloc));
     if (e->relocs == 0)
         return err(IO, diag.plain("out of memory for relocation entries"));
@@ -1503,6 +1719,389 @@ void release(Elf *e)
     e->build_id_len = 0;
     memset(e->build_id_bytes, 0, sizeof(e->build_id_bytes));
     memset(&e->dyn, 0, sizeof(Dynamic));
+    memset(&e->unwind, 0, sizeof(Unwind));
+}
+
+/* ---- the module's own function extents (PT_GNU_EH_FRAME) ------------------
+ *
+ * S6n. A stripped image has no `.symtab`, so nothing names the local function a
+ * synthesised seed lands on and nothing states its size (docs/x64lang-direct-
+ * d3-plan.md 9f.20). The image does still state where its functions *are*: the
+ * compiler emits one CFI record (an FDE) per function it emitted code for, and
+ * `.eh_frame_hdr` is the sorted (initial_location -> FDE) index the unwinder
+ * itself binary-searches. `FDE pc_begin..pc_end` is therefore an assertion by
+ * the module, not a heuristic: it is the range the unwinder must be able to
+ * step through, i.e. exactly one call frame.
+ *
+ * The readers below extract that one number and nothing else. The CFA program
+ * inside an FDE is skipped, because the lift wants a boundary and not a stack
+ * walk. Every read is bounded by the image; a shape this reader does not claim
+ * -- a variable-width table row, an encoding outside enum UnwindConst, a
+ * truncated CIE, an unknown augmentation character -- leaves `unwind.has` false
+ * and the caller without an assertion, which it then reports by name. Nothing
+ * is guessed and nothing is allocated: the table is read in place. */
+
+/* Bytes one fixed-width DW_EH_PE_* format occupies, or 0 for a variable-width
+ * or unsupported one. The header's table can only be binary-searched when both
+ * of its fields are fixed width, so this is also the "usable index" test. */
+static u8 uw_width(u8 enc)
+{
+    u8 fmt = enc & (u8)DW_EH_PE_FORMAT;
+    if (fmt == (u8)DW_EH_PE_absptr || fmt == (u8)DW_EH_PE_udata8
+        || fmt == (u8)DW_EH_PE_sdata8)
+        return 8;
+    if (fmt == (u8)DW_EH_PE_udata4 || fmt == (u8)DW_EH_PE_sdata4)
+        return 4;
+    if (fmt == (u8)DW_EH_PE_udata2 || fmt == (u8)DW_EH_PE_sdata2)
+        return 2;
+    return 0;
+}
+
+/* One LEB128 value at *p, bounded by `end`; advances *p. At most 10 bytes, so a
+ * malformed record cannot make this loop run to the end of the image. */
+static bool uw_leb(Elf *e, u64 *p, u64 end, u64 *out)
+{
+    u64 i = 0;
+    u64 acc = 0;
+    u64 shift = 0;
+    while (i < 10) {
+        if (*p + i >= end || *p + i >= e->raw_len)
+            return 0;
+        u8 b = e->raw[*p + i];
+        acc |= (u64)(b & 0x7f) << (u8)shift;
+        i++;
+        shift += 7;
+        if ((b & 0x80) == 0) {
+            if ((b & 0x40) != 0 && shift < 64)
+                acc |= (~(u64)0) << (u8)shift;
+            *p = *p + i;
+            *out = acc;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Read one DW_EH_PE_* encoded value at file offset `fo`. `pcrel` is the address
+ * a pcrel value is relative to (the field itself) and `datarel` the section base
+ * a datarel one is relative to. False for an encoding this reader does not
+ * claim, for a value that runs past the image, and for the func/aligned bases,
+ * which no compiler emits in .eh_frame_hdr. */
+static bool uw_read(Elf *e, u64 fo, u8 enc, u64 pcrel, u64 datarel, u64 *out,
+                    u8 *used)
+{
+    u8 fmt = enc & (u8)DW_EH_PE_FORMAT;
+    u8 app = enc & (u8)DW_EH_PE_APPLY;
+    u64 v = 0;
+    u64 n = 0;
+    if (fmt == (u8)DW_EH_PE_omit)
+        return 0;
+    if (fmt == (u8)DW_EH_PE_uleb128 || fmt == (u8)DW_EH_PE_sleb128) {
+        u64 p = fo;
+        u64 end = fo + 10;
+        if (end > e->raw_len)
+            end = e->raw_len;
+        if (!uw_leb(e, &p, end, &v))
+            return 0;
+        n = p - fo;
+    } else {
+        n = (u64)uw_width(enc);
+        if (n == 0)
+            return 0;
+        if (fo > e->raw_len || n > e->raw_len - fo)
+            return 0;
+        u64 k = 0;
+        while (k < n) {
+            v |= (u64)e->raw[fo + k] << (u8)(8 * k);
+            k++;
+        }
+        /* Sign-extend the signed forms; absptr/udata are already the value. */
+        if (fmt == (u8)DW_EH_PE_sdata2 && (v & 0x8000) != 0)
+            v |= 0xffffffffffff0000;
+        else if (fmt == (u8)DW_EH_PE_sdata4 && (v & 0x80000000) != 0)
+            v |= 0xffffffff00000000;
+    }
+    if (app == (u8)DW_EH_PE_pcrel)
+        v = v + pcrel;
+    else if (app == (u8)DW_EH_PE_datarel)
+        v = v + datarel;
+    else if (app != 0)
+        return 0;
+    *out = v;
+    *used = (u8)n;
+    return 1;
+}
+
+/* The FDE-pointer encoding an FDE inherits from its CIE at vaddr `cva`. The
+ * augmentation string decides which fields follow the return-address register,
+ * in the order its characters appear ('L' an LSDA encoding byte, 'P' a
+ * personality encoding byte plus a pointer, 'R' the FDE encoding byte, 'S' a
+ * signal frame with no data), so this walks the string instead of assuming an
+ * offset. A character it does not claim makes the index unusable rather than
+ * mis-read. The answer is memoised per module: every FDE in an image normally
+ * shares one CIE. */
+static bool uw_cie_enc(Elf *e, u64 cva, u8 *enc)
+{
+    Unwind *u = &e->unwind;
+    if (u->cie == cva && cva != 0) {
+        *enc = u->cie_enc;
+        return 1;
+    }
+    u64 fo = vaddr_to_file(e, cva, 8) catch ex { return 0; };
+    u32 len = rd32(e, fo) catch ex { return 0; };
+    if (len < 8 || len == 0xffffffffu)
+        return 0;
+    u32 id = rd32(e, fo + 4) catch ex { return 0; };
+    if (id != 0)
+        return 0;
+    u64 aend = fo + 4 + (u64)len;
+    if (aend > e->raw_len)
+        return 0;
+    u8 ver = rd8(e, fo + 8) catch ex { return 0; };
+    u64 ap = fo + 9;
+    u64 i = 0;
+    while (ap + i < aend && e->raw[ap + i] != 0)
+        i++;
+    if (ap + i >= aend)
+        return 0;
+    u64 p = ap + i + 1;
+    if (ver >= 4)
+        p += 2;                     /* address_size, segment_size */
+    u64 skip = 0;
+    if (!uw_leb(e, &p, aend, &skip))    /* code alignment */
+        return 0;
+    if (!uw_leb(e, &p, aend, &skip))    /* data alignment */
+        return 0;
+    if (ver >= 3) {
+        if (!uw_leb(e, &p, aend, &skip))    /* return-address register */
+            return 0;
+    } else {
+        p += 1;
+    }
+    u8 fenc = (u8)DW_EH_PE_absptr;
+    if (i > 0 && e->raw[ap] == 'z') {
+        u64 alen = 0;
+        if (!uw_leb(e, &p, aend, &alen))
+            return 0;
+        u64 dend = p + alen;
+        if (dend > aend)
+            return 0;
+        u64 k = 1;
+        while (k < i) {
+            u8 c = e->raw[ap + k];
+            k++;
+            if (c == 'L') {
+                p += 1;
+            } else if (c == 'P') {
+                if (p >= dend)
+                    return 0;
+                u8 penc = e->raw[p];
+                u64 pv = 0;
+                u8 pused = 0;
+                p += 1;
+                if (!uw_read(e, p, penc, cva + (p - fo), 0, &pv, &pused))
+                    return 0;
+                p += (u64)pused;
+            } else if (c == 'R') {
+                if (p >= dend)
+                    return 0;
+                fenc = e->raw[p];
+                p += 1;
+            } else if (c == 'S') {
+                /* signal frame: no augmentation data */
+            } else {
+                return 0;
+            }
+        }
+        if (p > dend)
+            return 0;
+    }
+    u->cie = cva;
+    u->cie_enc = fenc;
+    *enc = fenc;
+    return 1;
+}
+
+/* The [pc_begin, pc_end) one FDE at vaddr `fva` asserts. */
+static bool uw_fde_range(Elf *e, u64 fva, u64 *begin, u64 *end)
+{
+    u64 fo = vaddr_to_file(e, fva, 12) catch ex { return 0; };
+    u32 len = rd32(e, fo) catch ex { return 0; };
+    if (len < 8 || len == 0xffffffffu)
+        return 0;
+    u32 cieptr = rd32(e, fo + 4) catch ex { return 0; };
+    if ((u64)cieptr > fva + 4)
+        return 0;
+    u64 cva = fva + 4 - (u64)cieptr;
+    u8 enc = 0;
+    if (!uw_cie_enc(e, cva, &enc))
+        return 0;
+    u64 p = fo + 8;
+    u64 pva = fva + 8;
+    u64 pc = 0;
+    u8 used = 0;
+    if (!uw_read(e, p, enc, pva, e->unwind.eh_frame, &pc, &used))
+        return 0;
+    p += (u64)used;
+    pva += (u64)used;
+    /* pc_range carries the format only: the application base is the encoding's
+     * own business and is not applied to a length. */
+    u64 rng = 0;
+    if (!uw_read(e, p, enc & (u8)DW_EH_PE_FORMAT, pva, 0, &rng, &used))
+        return 0;
+    if (rng == 0)
+        return 0;
+    *begin = pc;
+    *end = pc + rng;
+    return 1;
+}
+
+/* The function extent the module asserts for the function that covers `vaddr`:
+ * the FDE whose initial_location is the greatest one at or below it. False when
+ * the module carries no usable index or when no FDE covers the address, which
+ * is the same statement: this module says nothing about that address. */
+bool unwind_extent(Elf *e, u64 vaddr, u64 *begin, u64 *end)
+{
+    if (e == 0)
+        return 0;
+    Unwind *u = &e->unwind;
+    if (!u->has || u->fde_count == 0 || u->row_bytes == 0)
+        return 0;
+    u64 w = (u64)uw_width(u->tab_enc);
+    if (w == 0)
+        return 0;
+    /* Last row whose initial_location is <= vaddr. The table is sorted by that
+     * field (gABI), so a binary search over fixed-width rows is exact. */
+    u64 lo = 0;
+    u64 hi = u->fde_count;
+    while (lo < hi) {
+        u64 mid = lo + (hi - lo) / 2;
+        u64 rva = u->table + mid * u->row_bytes;
+        u64 rfo = vaddr_to_file(e, rva, u->row_bytes) catch ex { return 0; };
+        u64 loc = 0;
+        u8 used = 0;
+        if (!uw_read(e, rfo, u->tab_enc, rva, u->hdr, &loc, &used))
+            return 0;
+        if (loc <= vaddr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return 0;
+    u64 idx = lo - 1;
+    u64 rva = u->table + idx * u->row_bytes;
+    u64 rfo = vaddr_to_file(e, rva, u->row_bytes) catch ex { return 0; };
+    u64 loc = 0;
+    u64 fde = 0;
+    u8 used = 0;
+    if (!uw_read(e, rfo, u->tab_enc, rva, u->hdr, &loc, &used))
+        return 0;
+    if (!uw_read(e, rfo + w, u->tab_enc, rva + w, u->hdr, &fde, &used))
+        return 0;
+    if (vaddr < loc || fde == 0)
+        return 0;
+    return uw_fde_range(e, fde, begin, end);
+}
+
+/* The largest extent the module's index asserts, or false when it has none.
+ * One linear pass, and the only reason it exists: x64.lift sizes its per-
+ * function decode arrays from the largest body the input states (lf_insn_cap),
+ * and in a stripped module the index *is* that statement -- node's 55 MB image
+ * has one FDE of 139,626 B and a floor of 16 KiB would otherwise cut every
+ * body over that. Reading the table once here keeps that a number the module
+ * asserted rather than a bigger constant. */
+bool unwind_max_extent(Elf *e, u64 *out)
+{
+    if (e == 0)
+        return 0;
+    Unwind *u = &e->unwind;
+    if (!u->has || u->fde_count == 0 || u->row_bytes == 0)
+        return 0;
+    u64 w = (u64)uw_width(u->tab_enc);
+    if (w == 0)
+        return 0;
+    u64 best = 0;
+    u64 i = 0;
+    while (i < u->fde_count) {
+        u64 rva = u->table + i * u->row_bytes;
+        u64 rfo = vaddr_to_file(e, rva, u->row_bytes) catch ex { return 0; };
+        u64 loc = 0;
+        u64 fde = 0;
+        u8 used = 0;
+        if (!uw_read(e, rfo, u->tab_enc, rva, u->hdr, &loc, &used))
+            return 0;
+        if (!uw_read(e, rfo + w, u->tab_enc, rva + w, u->hdr, &fde, &used))
+            return 0;
+        u64 b = 0;
+        u64 en = 0;
+        if (fde != 0 && uw_fde_range(e, fde, &b, &en) && en > b && en - b > best)
+            best = en - b;
+        i++;
+    }
+    if (best == 0)
+        return 0;
+    *out = best;
+    return 1;
+}
+
+/* Parse PT_GNU_EH_FRAME into e->unwind. Never fails the image: a module without
+ * an index (or with one this reader does not claim) simply asserts no function
+ * extents, and the lift falls back to the symbol/section rule and says so. */
+static void parse_unwind(Elf *e)
+{
+    u64 seg = 0;
+    u64 segsz = 0;
+    u32 i = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        i++;
+        if (s->type == (u32)PT_GNU_EH_FRAME && s->filesz >= 8) {
+            seg = s->vaddr;
+            segsz = s->filesz;
+            break;
+        }
+    }
+    if (seg == 0)
+        return;
+    u64 fo = vaddr_to_file(e, seg, segsz) catch ex { return; };
+    u8 ver = rd8(e, fo) catch ex { return; };
+    if (ver != 1)
+        return;
+    u8 pe = rd8(e, fo + 1) catch ex { return; };
+    u8 ce = rd8(e, fo + 2) catch ex { return; };
+    u8 te = rd8(e, fo + 3) catch ex { return; };
+    u64 p = fo + 4;
+    u64 pva = seg + 4;
+    u64 eh = 0;
+    u8 used = 0;
+    if (!uw_read(e, p, pe, pva, seg, &eh, &used))
+        return;
+    p += (u64)used;
+    pva += (u64)used;
+    u64 cnt = 0;
+    if (!uw_read(e, p, ce, pva, seg, &cnt, &used))
+        return;
+    pva += (u64)used;
+    if (cnt == 0 || cnt > (u64)UW_ENTRIES_MAX)
+        return;
+    if (uw_width(te) == 0)
+        return;
+    /* .eh_frame must be readable too: the rows point into it, and a header
+     * whose FDEs are outside the image asserts nothing this reader can use. */
+    if (eh == 0)
+        return;
+    u64 ef = vaddr_to_file(e, eh, 8) catch ex { return; };
+    if (ef >= e->raw_len)
+        return;
+    e->unwind.has = 1;
+    e->unwind.hdr = seg;
+    e->unwind.hdr_size = segsz;
+    e->unwind.table = pva;
+    e->unwind.row_bytes = (u64)uw_width(te) * 2;
+    e->unwind.fde_count = cnt;
+    e->unwind.eh_frame = eh;
+    e->unwind.tab_enc = te;
 }
 
 
@@ -1534,13 +2133,30 @@ static void!error parse_into(Elf *e, u8[:] img)
     try parse_phdrs(e);
     try parse_shdrs(e);
     try parse_syms(e);
-    if (text_section(e) == 0)
-        return err(NO_TEXT, diag.plain("ELF has no executable section to lift"));
-    /* Dynamic parsing only runs when a PT_DYNAMIC segment exists, so static
-     * M1 inputs keep has_dyn == 0 and allocate nothing new. */
+    /* A shared object may carry *no* executable section at all (S6k). The
+     * alpine `node` closure has exactly one: libicudata.so.76 is 9,040 B of
+     * `.rodata` (0x40 B), a zero-length `.eh_frame`, `.dynamic` and a two-entry
+     * .dynsym whose only symbol is the data object `icudt76_dat`. Such a module
+     * contributes data, relocations and symbol definitions to the program and
+     * nothing to run, and the guest links against it like any other DSO.
+     *
+     * This reader therefore cannot refuse it: whether the image is
+     * representable depends on the *role* the linker gives it, and one file
+     * cannot see its role. The refusal lives where the role is known, and both
+     * places name the module they are about:
+     *   - x64.lift's lf_collect_entry: the module holding the process entry
+     *     must run code, because @_start has no body otherwise;
+     *   - x64.lift's lf_decode_function: a seeded function must live in an
+     *     executable section, or there is nothing to decode.
+     * `text_section() == NULL` is the whole statement, and every lift-side
+     * caller already tests it (LiftMod.has_text). */
     try parse_dynamic(e);
     try parse_dynsym(e);
     try parse_relocs(e);
+    /* S6n: last, because it needs nothing the parsers above produce and must
+     * never turn a readable image into an error -- a module with no index (or
+     * one this reader does not claim) simply asserts no function extents. */
+    parse_unwind(e);
 }
 
 void!error load(Elf *e, const char *path)
@@ -1579,7 +2195,12 @@ void!error load(Elf *e, const char *path)
  * through vaddr_to_file(). One knob per malformed shape keeps the builder
  * readable and makes each negative case differ in exactly one field. */
 enum FakeOff {
-    FK_SIZE = 0x6000,
+    /* 0x6000 was enough for every shape until S6i needed a DT_RELR table that
+     * expands past RELOC_MAX: that table is 65,568 B of file (see
+     * FK_RELR_MAX_OFF) and it lives *inside* the one PT_LOAD, so the image has
+     * to be bigger than the table. Nothing below is a fixed offset past
+     * FK_SHDR_OFF, so growing the image moves no other field. */
+    FK_SIZE = 0x17000,
     FK_BASE = 0x1000,
     FK_PH_OFF = 0x40,
     FK_TEXT_OFF = 0x200,
@@ -1599,9 +2220,27 @@ enum FakeOff {
      * parser can address it exactly like .dynstr or .rela.dyn. */
     FK_TLS_OFF = 0x2800,
     FK_SHDR_OFF = 0x5000,
+    /* The over-RELOC_MAX DT_RELR table: above the section headers (7 x 64 B at
+     * 0x5000) so it clobbers nothing, and inside PT_LOAD so every slot it
+     * names is addressable. */
+    FK_RELR_MAX_OFF = 0x6000,
     FK_NSEC = 7,
-    FK_SHSTR_SZ = 53,
+    FK_SHSTR_SZ = 61,
     FK_DYN_ENTRIES = 38,
+    /* The over-bound fixture's DT_NEEDED count: one more than the ceiling, so
+     * the leg that refuses it follows NEEDED_MAX instead of restating it. It
+     * needs FK_NEEDED_OVER_N + 1 PT_DYNAMIC slots (the entries plus DT_NULL),
+     * which is more than FK_DYN_ENTRIES; those bytes land in the image's
+     * unused middle (0x1000..0x1420) and the knob's p_filesz says so. The
+     * refusal fires during the dynamic scan, before anything else reads that
+     * region, so nothing below has to stay well formed. */
+    FK_NEEDED_OVER_N = NEEDED_MAX + 1,
+    /* The over-RELOC_MAX DT_RELR shape: each pair of words is one address word
+     * (1 row, and it re-bases `where` at FK_RELR_SLOT) plus one all-ones bitmap
+     * word (63 rows), i.e. 64 rows out of 16 bytes of file -- 4 rows per byte,
+     * which is the packing ratio that makes a row budget necessary at all.
+     * RELOC_MAX / 64 + 2 pairs is the first pair count past the ceiling. */
+    FK_RELR_MAX_PAIRS = RELOC_MAX / 64 + 2,
     FK_DYNSYM_N = 3,
     FK_RELA_N = 2,
     FK_JMPREL_N = 1,
@@ -1668,6 +2307,10 @@ enum FakeShStr {
     SS_RELA = 23,
     SS_RELAPLT = 33,
     SS_SHSTR = 43,
+    /* S6k: the data-only shape's name for section 1. It is appended after
+     * ".shstrtab" (43 + 10 = 53) and FK_SHSTR_SZ grew by its 8 bytes, so no
+     * existing offset moved. */
+    SS_RODATA = 53,
 };
 
 /* R_X86_64_* values the fixtures use (docs/m2-design.md 5.2). */
@@ -1745,6 +2388,18 @@ enum FakeKnob {
     FK_TLS = 50,
     FK_TLS_NO_MEMSZ = 51,
     FK_TLS_BAD_ALIGN = 52,
+    /* S6i: a DT_RELR table that decodes past RELOC_MAX out of 65,568 bytes of
+     * file. This is node's shape at the fake-image scale: a packed table whose
+     * row count is not its size. It is refused by relr_decode()'s counting
+     * pass, i.e. before anything is allocated, and the refusal has to name the
+     * budget and the row count. */
+    FK_RELR_MAX = 53,
+    /* S6k: a data-only image -- libicudata.so.76's shape at the fake-image
+     * scale. Section 1 keeps its bytes and its address but is named `.rodata`
+     * and loses SHF_EXEC, so the image has *no* executable section at all
+     * (not an empty one): the reader must accept it, keep its symbols and its
+     * relocations, and report text_section() == NULL. */
+    FK_NO_TEXT = 54,
 };
 
 /* The PT_TLS knobs do not add a PT_NOTE, so the note builder must not run for
@@ -1864,6 +2519,22 @@ static void fake_relr(u8 *b, int knob)
         addr = 1;                           /* a bitmap with no address word */
     if (knob == FK_RELR_SLOT_OUT)
         addr = FK_BASE + FK_SIZE;
+    if (knob == FK_RELR_MAX) {
+        /* S6i's over-RELOC_MAX table: one address word, which re-bases `where`
+         * at FK_RELR_SLOT, then one all-ones bitmap word (63 rows), repeated
+         * FK_RELR_MAX_PAIRS times. Every slot the table names is therefore
+         * inside the image, and the whole table is 65,568 B of file -- four
+         * rows per byte, which is why a row budget and not a table-size bound
+         * is the number that has to exist. */
+        u64 k = 0;
+        while (k < (u64)FK_RELR_MAX_PAIRS) {
+            fake64(b, FK_RELR_MAX_OFF + k * 16, addr);
+            fake64(b, FK_RELR_MAX_OFF + k * 16 + 8, ~(u64)0);
+            k++;
+        }
+        fake64(b, FK_RELR_SLOT, 0x1111);
+        return;
+    }
     fake64(b, FK_RELR_OFF, addr);
     fake64(b, FK_RELR_OFF + 8, 0x7);        /* tag bit | slot 0 | slot 1 */
     fake64(b, FK_RELR_SLOT, 0x1111);
@@ -1962,7 +2633,8 @@ static void fake_build(u8 *b, int knob)
     fake_phdr(b, 0, 1, 7, 0, FK_BASE, FK_SIZE);
     if (!fake_is_static(knob))
         fake_phdr(b, 1, 2, 6, FK_DYN_OFF, FK_BASE + FK_DYN_OFF,
-                  FK_DYN_ENTRIES * 16);
+                  (knob == FK_NEEDED_MAX ? (u64)(FK_NEEDED_OVER_N + 1)
+                                         : (u64)FK_DYN_ENTRIES) * 16);
     if (knob >= FK_NOTE_OK && !fake_is_static(knob) && !fake_is_tls(knob))
         fake_phdr(b, 2, PT_NOTE, 4, FK_NOTE_OFF, FK_BASE + FK_NOTE_OFF,
                   fake_note_size(knob));
@@ -2003,10 +2675,16 @@ static void fake_build(u8 *b, int knob)
     fake_str(b, FK_SHSTR_OFF + SS_RELA, ".rela.dyn");
     fake_str(b, FK_SHSTR_OFF + SS_RELAPLT, ".rela.plt");
     fake_str(b, FK_SHSTR_OFF + SS_SHSTR, ".shstrtab");
+    fake_str(b, FK_SHSTR_OFF + SS_RODATA, ".rodata");
     /* section headers: null, .text, .dynsym, .dynstr, .rela.dyn, .rela.plt,
-     * .shstrtab */
-    fake_shdr(b, 1, SS_TEXT, 1, SHF_ALLOC | SHF_EXEC, FK_BASE + FK_TEXT_OFF,
-              FK_TEXT_OFF, 1, 0, 0);
+     * .shstrtab. The S6k knob turns section 1 into the same bytes under a
+     * data name, so the image has no executable section at all. */
+    if (knob == FK_NO_TEXT)
+        fake_shdr(b, 1, SS_RODATA, 1, SHF_ALLOC, FK_BASE + FK_TEXT_OFF,
+                  FK_TEXT_OFF, 1, 0, 0);
+    else
+        fake_shdr(b, 1, SS_TEXT, 1, SHF_ALLOC | SHF_EXEC, FK_BASE + FK_TEXT_OFF,
+                  FK_TEXT_OFF, 1, 0, 0);
     fake_shdr(b, 2, SS_DYNSYM, SHT_DYNSYM, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
               FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
     fake_shdr(b, 3, SS_DYNSTR, SHT_STRTAB, SHF_ALLOC, FK_BASE + FK_DYNSTR_OFF,
@@ -2109,14 +2787,23 @@ static void fake_build(u8 *b, int knob)
         fake_rela(b, FK_RELA_OFF, FK_BASE + FK_SIZE, 0, FR_RELATIVE, 0);
         break;
     case FK_RELOC_MAX:
-        fake_dyn(b, FD_RELASZ, DT_RELASZ, 24 * 8193);
+        /* RELOC_MAX + 1 rows declared by DT_RELASZ alone: the count is refused
+         * before DT_RELA is ever mapped, so the bytes do not have to exist.
+         * The leg follows the ceiling instead of restating 8193 (S6i). */
+        fake_dyn(b, FD_RELASZ, DT_RELASZ, 24 * ((u64)RELOC_MAX + 1));
         break;
     case FK_NEEDED_MAX: {
-        u64 i = FD_SONAME;
-        while (i <= FD_FINI) {
+        /* NEEDED_MAX + 1 DT_NEEDED entries: the parser must refuse the last
+         * one, and the refusal has to name the bound (the message carries the
+         * number). The tags the standard table put at these indices are
+         * overwritten on purpose -- the refusal happens inside the scan, so
+         * nothing after it runs. */
+        u64 i = 0;
+        while (i < (u64)FK_NEEDED_OVER_N) {
             fake_dyn(b, i, DT_NEEDED, DS_NEEDED);
             i++;
         }
+        fake_dyn(b, (u64)FK_NEEDED_OVER_N, DT_NULL, 0);
         break;
     }
     case FK_NEEDED_PAST:
@@ -2153,6 +2840,15 @@ static void fake_build(u8 *b, int knob)
     case FK_RELR_NO_ENT:
         /* A missing DT_RELRENT defaults to 8, like DT_RELAENT defaults to 24. */
         fake_dyn(b, FD_RELRENT, DT_DEBUG, 0);
+        break;
+    case FK_RELR_MAX:
+        /* The over-RELOC_MAX packed table: the tag triple is well formed and
+         * points at FK_RELR_MAX_OFF, so the only thing wrong with this file is
+         * how many rows it asks for -- the refusal has to come from the row
+         * count, in relr_decode()'s counting pass, exactly where node's did. */
+        fake_dyn(b, FD_RELR, DT_RELR, FK_BASE + FK_RELR_MAX_OFF);
+        fake_dyn(b, FD_RELRSZ, DT_RELRSZ, 16 * (u64)FK_RELR_MAX_PAIRS);
+        fake_dyn(b, FD_RELRENT, DT_RELRENT, 8);
         break;
     case FK_TEXTREL:
         fake_dyn(b, FD_DEBUG, DT_TEXTREL, 0);
@@ -2250,6 +2946,66 @@ static int fake_parse_image(Elf *e, int knob)
         return ex.id;
     };
     return 0;
+}
+
+/* The over-bound leg, message included. 0 means "refused, with NEEDED and a
+ * message that names the bound"; -2 wrong id, -3 wrong/absent number, -4
+ * accepted, -1 out of memory. The expected text is formatted from NEEDED_MAX
+ * so this leg follows the bound instead of restating it. */
+static int fake_needed_refusal(void)
+{
+    char want[64] = {0};
+    snprintf(want, sizeof(want), "NEEDED_MAX (%u)", (unsigned)NEEDED_MAX);
+    u8 *raw = calloc(FK_SIZE, 1);
+    if (raw == 0)
+        return -1;
+    fake_build(raw, FK_NEEDED_MAX);
+    Elf e = {0};
+    u8[:] img = {raw, FK_SIZE};
+    x64.elf.parse_into(&e, img) catch ex {
+        if (ex.id != (int)NEEDED)
+            return -2;
+        if (ex.msg == 0 || strstr(ex.msg, want) == 0)
+            return -3;
+        return 0;
+    };
+    return -4;
+}
+
+/* S6i: both over-RELOC_MAX shapes must be refused *by name, with the numbers*.
+ * The RELA leg declares RELOC_MAX + 1 rows in DT_RELASZ without carrying the
+ * bytes; the RELR leg really does decode 262,272 rows out of 65,568 bytes of
+ * table and is stopped in relr_decode()'s counting pass, so nothing is
+ * allocated for it either. Returns 0 when the refusal names RELOC_MAX and its
+ * number and the row count, negative otherwise. */
+static int fake_reloc_refusal_one(int knob)
+{
+    char want[64] = {0};
+    snprintf(want, sizeof(want), "RELOC_MAX (%u)", (unsigned)RELOC_MAX);
+    u8 *raw = calloc(FK_SIZE, 1);
+    if (raw == 0)
+        return -1;
+    fake_build(raw, knob);
+    Elf e = {0};
+    u8[:] img = {raw, FK_SIZE};
+    x64.elf.parse_into(&e, img) catch ex {
+        if (ex.id != (int)TOO_MANY)
+            return -2;
+        if (ex.msg == 0 || strstr(ex.msg, want) == 0)
+            return -3;
+        if (strstr(ex.msg, "relocation rows") == 0)
+            return -4;
+        return 0;
+    };
+    return -5;                          /* parsed: the budget was not enforced */
+}
+
+static int fake_reloc_refusal(void)
+{
+    int got = fake_reloc_refusal_one(FK_RELOC_MAX);
+    if (got != 0)
+        return got;
+    return fake_reloc_refusal_one(FK_RELR_MAX);
 }
 
 /* Build-id length for one synthetic image (0..64), or -1 when the image does
@@ -2568,11 +3324,22 @@ test "has_symtab 区分 .symtab、仅 .dynsym 与完全没有符号表" {
     release(&e);
 
     /* The same bytes typed as SHT_SYMTAB are the unstripped shape: the full
-     * table wins, and it is the one has_symtab reports. */
-    fake_shdr(raw, 2, SS_DYNSYM, SHT_SYMTAB, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+     * table wins, and it is the one has_symtab reports.
+     *
+     * One fixture buffer per parsed image, because parse_into's contract is
+     * that the bytes become Elf-owned and release() frees them: three Elfs
+     * cannot share one malloc'd buffer without one of them freeing a block the
+     * other two still hold. The fixture is a pure function of FK_VALID plus the
+     * shdr edit, so rebuilding it is the same bytes. */
+    u8 *rawf = calloc(FK_SIZE, 1);
+    if (rawf == 0)
+        return err(12, "out of memory for the symbol-table fixtures");
+    fake_build(rawf, FK_VALID);
+    fake_shdr(rawf, 2, SS_DYNSYM, SHT_SYMTAB, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
               FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
     Elf full = {0};
-    x64.elf.parse_into(&full, img) catch ex {
+    u8[:] fimg = {rawf, FK_SIZE};
+    x64.elf.parse_into(&full, fimg) catch ex {
         return err(5, "an image with SHT_SYMTAB must parse");
     };
     if (!full.has_symtab)
@@ -2582,12 +3349,16 @@ test "has_symtab 区分 .symtab、仅 .dynsym 与完全没有符号表" {
     release(&full);
 
     /* Neither table: a static, fully stripped executable. It must parse with
-     * zero symbols instead of failing the file. */
-    fake_build(raw, FK_VALID);
-    fake_shdr(raw, 2, SS_DYNSYM, 1, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
+     * zero symbols instead of failing the file. Its own buffer, same reason. */
+    u8 *rawn = calloc(FK_SIZE, 1);
+    if (rawn == 0)
+        return err(13, "out of memory for the symbol-table fixtures");
+    fake_build(rawn, FK_VALID);
+    fake_shdr(rawn, 2, SS_DYNSYM, 1, SHF_ALLOC, FK_BASE + FK_DYNSYM_OFF,
               FK_DYNSYM_OFF, FK_DYNSYM_N * 24, 3, 24);
     Elf none = {0};
-    x64.elf.parse_into(&none, img) catch ex {
+    u8[:] nimg = {rawn, FK_SIZE};
+    x64.elf.parse_into(&none, nimg) catch ex {
         return err(8, "an image with no symbol table must parse");
     };
     if (none.has_symtab)
@@ -2602,6 +3373,11 @@ test "has_symtab 区分 .symtab、仅 .dynsym 与完全没有符号表" {
 
 test "坏动态元数据逐条给出带地址的错误码" {
     int got = fake_parse_code(FK_BAD_FILESZ);
+    /* S6j: the two DT_SYMBOLIC spellings are the only legs of this test that
+     * parse a *good* image, because the flag is now recorded rather than
+     * refused; fake_parse_image hands back the Elf so has_symbolic can be
+     * checked directly. */
+    Elf sym_e = {0};
     if (got != (int)x64.elf.DYNAMIC)
         return err(1, "p_filesz % 16 must be DYNAMIC");
     got = fake_parse_code(FK_NO_NULL);
@@ -2643,9 +3419,9 @@ test "坏动态元数据逐条给出带地址的错误码" {
     got = fake_parse_code(FK_DYN_MAX);
     if (got != (int)x64.elf.TOO_MANY)
         return err(14, "more than DYN_MAX entries must be TOO_MANY");
-    got = fake_parse_code(FK_NEEDED_MAX);
-    if (got != (int)x64.elf.NEEDED)
-        return err(15, "more than NEEDED_MAX entries must be NEEDED");
+    got = fake_needed_refusal();
+    if (got != 0)
+        return err(15, "NEEDED_MAX + 1 DT_NEEDED entries must be refused by name");
     got = fake_parse_code(FK_NEEDED_PAST);
     if (got != (int)x64.elf.NEEDED)
         return err(16, "a DT_NEEDED offset past .dynstr must be NEEDED");
@@ -2688,12 +3464,22 @@ test "坏动态元数据逐条给出带地址的错误码" {
     got = fake_parse_code(FK_DF_TEXTREL);
     if (got != (int)x64.elf.UNSUPPORTED)
         return err(23, "DF_TEXTREL must be rejected as unsupported");
-    got = fake_parse_code(FK_SYMBOLIC);
-    if (got != (int)x64.elf.UNSUPPORTED)
-        return err(24, "DT_SYMBOLIC must be rejected as unsupported");
-    got = fake_parse_code(FK_DF_SYMBOLIC);
-    if (got != (int)x64.elf.UNSUPPORTED)
-        return err(25, "DF_SYMBOLIC must be rejected as unsupported");
+    /* S6j: DT_SYMBOLIC / DF_SYMBOLIC is a *lookup-order* rule, so the reader
+     * records it instead of refusing. Both spellings must parse cleanly and
+     * set has_symbolic; the refusal that survives is x64.lift's, next to the
+     * symbol table that would answer the caller-scoped lookup wrongly. */
+    got = fake_parse_image(&sym_e, FK_SYMBOLIC);
+    if (got != 0)
+        return err(24, "DT_SYMBOLIC must parse (the linker models the order)");
+    if (!sym_e.dyn.has_symbolic)
+        return err(24, "DT_SYMBOLIC must be recorded in has_symbolic");
+    release(&sym_e);
+    got = fake_parse_image(&sym_e, FK_DF_SYMBOLIC);
+    if (got != 0)
+        return err(25, "DF_SYMBOLIC must parse (the linker models the order)");
+    if (!sym_e.dyn.has_symbolic)
+        return err(25, "DF_SYMBOLIC must be recorded in has_symbolic");
+    release(&sym_e);
     got = fake_parse_code(FK_SYMTAB_SHNDX);
     if (got != (int)x64.elf.UNSUPPORTED)
         return err(26, "DT_SYMTAB_SHNDX must be rejected as unsupported");
@@ -2705,6 +3491,12 @@ test "坏动态元数据逐条给出带地址的错误码" {
     got = fake_parse_code(FK_JMPREL_BAD_RELAENT);
     if (got != (int)x64.elf.DYN_TAG)
         return err(28, "a present DT_RELAENT != 24 must stay DYN_TAG");
+    /* S6i: the row budget refuses by name with the numbers, on both the RELA
+     * count (declared by DT_RELASZ) and the DT_RELR count (decoded from a
+     * packed table), and never truncates to the first RELOC_MAX rows. */
+    got = fake_reloc_refusal();
+    if (got != 0)
+        return err(35, "RELOC_MAX + 1 rows must be refused by name, with the numbers");
     return 0;
 }
 
@@ -2876,4 +3668,157 @@ test "PT_TLS 的非 2 的幂 p_align 取不超过它的最大 2 的幂" {
     if (n.has_tls || n.tls_memsz != 0)
         return err(4, "no PT_TLS means has_tls == 0");
     release(&n);
+}
+
+/* A name longer than the old NAME_MAX = 512 is a real C++ spelling, not a
+ * hostile file: node's .strtab carries a 520-byte Itanium mangled name and its
+ * .dynstr a 691-byte one, and 512 refused the whole 20-module closure with
+ * "bad symbol name offset". The bound is still needed -- str_at() and
+ * dynstr_at() are a linear scan to the NUL, so a string table with no NUL in it
+ * has to be stopped somewhere -- but it has to cover real mangled names, and it
+ * has to say what it refused.
+ *
+ * Both halves are pinned here on dynstr_at(), the public reader. str_at()
+ * shares the same formatter (name_too_long) and the same ceiling, and is covered
+ * end to end by tests/fixtures/longname.c, whose .strtab really carries
+ * 511/520/600/691-byte names that the guest then calls. */
+test "超过旧 NAME_MAX(512) 的符号名逐字节读出，超限则按名字与长度拒绝" {
+    /* .dynstr at vaddr 0x1000 == file 0, so a dynstr offset is a buffer offset
+     * and one PT_LOAD covering it is all dynstr_file() needs. */
+    static u8 ok[521];
+    u32 i = 0;
+    while (i < 520) {
+        ok[i] = (u8)('a' + (i % 26));
+        i++;
+    }
+    ok[520] = 0;
+    static u8 big[5001];
+    i = 0;
+    while (i < 5000) {
+        big[i] = 'q';
+        i++;
+    }
+    big[5000] = 0;
+    Segment segs[2] = {0};
+    segs[0].type = (u32)PT_LOAD;
+    segs[0].vaddr = 0x1000;
+    segs[0].filesz = 521;
+    segs[1].type = (u32)PT_LOAD;
+    segs[1].vaddr = 0x2000;
+    segs[1].filesz = 5001;
+    Elf e = {0};
+    e.raw = ok;
+    e.raw_len = 521;
+    e.segs = segs;
+    e.nseg = 2;
+    e.has_dyn = 1;
+    e.dyn.strtab = 0x1000;
+    e.dyn.strsz = 521;
+    char *got = dynstr_at(&e, 0) catch ex {
+        return err(1, "a 520-byte name must be read, not refused");
+    };
+    if (got != (char *)ok)
+        return err(2, "the name points into the raw image; it is never copied");
+    i = 0;
+    while (i < 520) {
+        if (got[i] != (char)('a' + (i % 26)))
+            return err(3, "every byte of the 520-byte name is the file's");
+        i++;
+    }
+    if (got[520] != 0)
+        return err(4, "the name is NUL-terminated in place");
+    /* A short name still works: the ceiling is a ceiling, not a width. */
+    if (dynstr_at(&e, 0) != got)
+        return err(5, "the same offset resolves to the same pointer");
+
+    /* Over the ceiling: refused, and the refusal carries both numbers -- the
+     * length it found and the limit it applied. "too long" alone is what made
+     * node's refusal unactionable. */
+    Elf b = {0};
+    b.raw = big;
+    b.raw_len = 5001;
+    b.segs = segs;
+    b.nseg = 2;
+    b.has_dyn = 1;
+    b.dyn.strtab = 0x2000;
+    b.dyn.strsz = 5001;
+    dynstr_at(&b, 0) catch ex {
+        if (ex.msg == 0)
+            return err(6, "the refusal must carry a message");
+        if (strstr(ex.msg, "5000") == 0)
+            return err(7, "the refusal names the actual length");
+        if (strstr(ex.msg, "NAME_MAX (4096)") == 0)
+            return err(8, "the refusal names the limit");
+        return 0;
+    };
+    return err(9, "a 5000-byte name must be refused");
+}
+
+test "数据型 DSO：没有可执行节也能解析，符号与重定位照样读出（S6k）" {
+    /* libicudata.so.76 is the shape this pins: 9,040 B of `.rodata`, a
+     * zero-length `.eh_frame`, `.dynamic` and a two-entry .dynsym whose only
+     * symbol is a data object -- and no `.text` at all. The reader cannot
+     * refuse it, because whether such an image is representable depends on the
+     * role the linker gives it (a program's entry must run code; a DSO that
+     * only supplies data need not). So the assertion is the opposite of the old
+     * one: parse must SUCCEED, and text_section() must be the caller's signal. */
+    Elf e = {0};
+    int rc = fake_parse_image(&e, FK_NO_TEXT);
+    if (rc == -1)
+        return err(1, "out of memory for the synthetic image");
+    if (rc != 0)
+        return err(2, "a data-only image must parse: the reader cannot know its role");
+    if (text_section(&e) != 0) {
+        release(&e);
+        return err(3, "an image with no executable section must report no text section");
+    }
+    if (find_section(&e, ".text") != 0) {
+        release(&e);
+        return err(4, "the fixture must carry no .text at all, not an empty one");
+    }
+    /* The data image is real: the section exists, has bytes, and is allocated. */
+    Section *ro = find_section(&e, ".rodata");
+    if (ro == 0 || !has_bytes(&e, ro) || (ro->flags & (u64)SHF_ALLOC) == 0
+        || ro->size == 0) {
+        release(&e);
+        return err(5, "the data-only image must keep a real, allocated .rodata");
+    }
+    if ((ro->flags & (u64)SHF_EXEC) != 0) {
+        release(&e);
+        return err(6, "the fixture's data section must not be executable");
+    }
+    /* The symbol table is real: a definition is still resolvable by name, which
+     * is what the linker's global scope consumes. */
+    Symbol *add = find_symbol(&e, "add");
+    if (add == 0 || add->value == 0) {
+        release(&e);
+        return err(7, "a data-only module still defines its symbols");
+    }
+    /* The relocation rows are real: .rela.dyn (2) + .rela.plt (1), plus the
+     * packed DT_RELR table this builder always writes -- one address word plus a
+     * bitmap word 0x7, whose bit 0 is the tag and whose bits 1 and 2 name two
+     * more slots, i.e. 3 rows. A data-only module's rows are what the guest's
+     * loader still has to apply, so they must not be lost along with the
+     * missing .text. */
+    if (e.nreloc != (u32)(FK_RELA_N + FK_JMPREL_N + 3)) {
+        release(&e);
+        return err(8, "a data-only module still contributes its relocation rows");
+    }
+    if (e.has_dyn == 0 || e.nsym == 0 || e.ndynsym == 0) {
+        release(&e);
+        return err(9, "the dynamic metadata and dynsym must survive the missing .text");
+    }
+    release(&e);
+    /* And the well-formed shape is unchanged: the same builder with an
+     * executable section still reports one. */
+    Elf t = {0};
+    if (fake_parse_image(&t, FK_VALID) != 0) {
+        release(&t);
+        return err(10, "the valid image must still parse");
+    }
+    Section *txt = text_section(&t);
+    release(&t);
+    if (txt == 0)
+        return err(11, "an image with an executable section must still report it");
+    return 0;
 }

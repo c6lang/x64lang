@@ -52,6 +52,30 @@ static void!error sse_expect_gpr(Operand *op)
     return 0;
 }
 
+/* The instruction's *first source* as a 128-bit value.
+ *
+ * A legacy two-operand SSE form reads and writes the destination register, so
+ * its first source is `ins->dst`. The VEX spelling of the same opcode,
+ * `vOP dst, v1, r/m`, keeps `dst` and `src` in exactly those roles but moves
+ * the first source to the register `v1` the prefix encodes -- the decoder
+ * records it as `Insn.vsrc` (x64.decode's `M_SSE` contract). Reading the first
+ * source through this helper is therefore what makes one lowering serve both
+ * encodings, with no copy: a materialised `dst = v1` would be wrong the moment
+ * the r/m source aliases the destination (`vpandn %xmm1,%xmm2,%xmm1` reads the
+ * old xmm1 through r/m and must not lose it to the copy).
+ *
+ * `vsrc` is a register or nothing: vvvv is never a memory operand, and the
+ * forms that have no third operand keep it K_NONE, so the legacy path is
+ * exactly the old `load_xmm(dst.reg)`. */
+static u32!error sse_first(Lifter *l, Insn *ins)
+{
+    if (ins->vsrc.kind == K_REG) {
+        try sse_expect_xmm(&ins->vsrc);
+        return x64.machine.load_xmm(l, ins->vsrc.reg);
+    }
+    return x64.machine.load_xmm(l, ins->dst.reg);
+}
+
 /* i128 constant, used for the zero a full-width shift produces. */
 static u32!error const_i128(Lifter *l, u64 v)
 {
@@ -302,7 +326,7 @@ static void!error sse_shift_imm(Lifter *l, Insn *ins, const char *ty, u8 lanes,
 static void!error sse_lane_bin(Lifter *l, Insn *ins, const char *ty, const char *ir_op,
                                bool aligned)
 {
-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 a = try sse_first(l, ins);
     u32 b = try sse_ld128(l, ins, &ins->src, aligned);
     u32 av = try bits_to(l, a, ty);
     u32 bv = try bits_to(l, b, ty);
@@ -356,7 +380,7 @@ static const char *sse_cmp_pred(u64 imm)
 static void!error sse_lane_cmp(Lifter *l, Insn *ins, const char *ty, const char *mty,
                                const char *pred)
 {
-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 a = try sse_first(l, ins);
     u32 b = try sse_ld128(l, ins, &ins->src, 0);
     u32 av = try bits_to(l, a, ty);
     u32 bv = try bits_to(l, b, ty);
@@ -373,7 +397,7 @@ static void!error sse_lane_cmp(Lifter *l, Insn *ins, const char *ty, const char 
 static void!error sse_lane_minmax(Lifter *l, Insn *ins, const char *ty, const char *mty,
                                   const char *pred, bool take_a)
 {
-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 a = try sse_first(l, ins);
     u32 b = try sse_ld128(l, ins, &ins->src, 0);
     u32 av = try bits_to(l, a, ty);
     u32 bv = try bits_to(l, b, ty);
@@ -1160,7 +1184,7 @@ static void!error sse_pcmpstr(Lifter *l, Insn *ins)
 
 static void!error sse_pshufb(Lifter *l, Insn *ins)
 {
-    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 a = try sse_first(l, ins);
     u32 m = try sse_ld128(l, ins, &ins->src, 0);
     u32 av = try bits_to(l, a, "<16 x i8>");
     u32 mv = try bits_to(l, m, "<16 x i8>");
@@ -1220,6 +1244,20 @@ static const char *const MASK_PUNPCKHQDQ = "<i32 1, i32 3>";
 
 void!error emit_sse(Lifter *l, Insn *ins)
 {
+    /* A VEX-encoded form of one of these instructions differs from the legacy
+     * one in exactly one place: its first source is the register in `vsrc`
+     * instead of the destination (see sse_first above). Every case below reads
+     * `dst` as the destination and `src` as the second source, which is the
+     * right reading for both encodings, so nothing else changes.
+     *
+     * The one guarantee this side must not take on trust is the 128-bit
+     * ceiling: the decoder refuses VEX.L=1 (this model has no ymm state), so a
+     * nonzero bit here is a front-end bug, not a guest program. Saying so is
+     * better than lowering a 256-bit instruction as if it were 128 bits. */
+    if (ins->vex != 0 && ins->vex_l != 0)
+        return err(x64.machine.CFG,
+                   diag.at_insn("internal: VEX.L=1 reached the lifter",
+                                ins->addr, ins->raw));
     switch (ins->sse_op) {
     /* ---- GPR/memory <-> XMM. Every one of these zeroes the bits of the XMM
      * destination that the encoding does not name: movd/movq fill 128 bits
@@ -1230,6 +1268,28 @@ void!error emit_sse(Lifter *l, Insn *ins)
         u32 v = try sse_ld_uint(l, ins, &ins->src);
         u32 z = try zext128(l, v);
         try x64.machine.store_xmm(l, ins->dst.reg, z);
+        return 0;
+    }
+    case SS_PINSRW: {
+        /* pinsrw xmm, r/m16, imm8: word lane (imm8 & 3) of the destination is
+         * replaced and every other bit of the 128 is left alone. That is one
+         * insertelement on the <8 x i16> view of the register, so the lane
+         * order cannot drift. The source is a GPR's low word or two guest
+         * bytes; sse_ld_uint returns either zero-extended to i64, hence the
+         * explicit trunc (hardware reads exactly the 16 bits). */
+        u32 base = try sse_reg128(l, &ins->dst);
+        u32 v = try sse_ld_uint(l, ins, &ins->src);
+        u32 lane = (u32)(ins->aux.imm & 3);
+        u32 v8 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v8)} = bitcast i128 {r_tmp(base)} to <8 x i16>");
+        u32 tr = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(tr)} = trunc i64 {r_tmp(v)} to i16");
+        u32 n8 = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(n8)} = insertelement <8 x i16> {r_tmp(v8)},");
+        try x64.machine.line(l, f" i16 {r_tmp(tr)}, i32 {r_u64(lane)}");
+        u32 t = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(t)} = bitcast <8 x i16> {r_tmp(n8)} to i128");
+        try x64.machine.store_xmm(l, ins->dst.reg, t);
         return 0;
     }
     case SS_MOVD_RM: {
@@ -1408,7 +1468,7 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_PAND:
     case SS_POR:
     case SS_PANDN: {
-        u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+        u32 a = try sse_first(l, ins);
         u32 b = try sse_ld128(l, ins, &ins->src, 0);
         u32 r = 0;
         if (ins->sse_op == (u8)SS_PANDN) {

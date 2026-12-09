@@ -74,7 +74,7 @@ static void!error lf_emit_load_tls(Prog *p)
              * path that reaches the arena the guest actually sees. The source
              * is the module's own window, because a PT_TLS template always sits
              * inside the PT_LOAD @x64_load_image just copied. */
-            u64 dst = (u64)x64.link.TLS_BASE + mm->tls_off;
+            u64 dst = x64.link.link_tls_window(p->lk) + mm->tls_off;
             u64 src = mm->base + mm->tls_init;
             u32 dp = x64.machine.tnew(l);
             try x64.machine.line(l, f"  {ir.ref_tmp(dp)} = call ptr @x64_addr(i64 {ir.ref_u64(dst)}, i64 {ir.ref_u64(mm->tls_filesz)})");
@@ -268,6 +268,236 @@ static void!error lf_emit_copies(Prog *p, Lifter *l)
         try x64.machine.line(l, "i1 false)");
         i++;
     }
+    return 0;
+}
+
+/* ---- the direct backend's load time tables (D3 S3) ------------------------
+ *
+ * The IR chain applies the loader's work in @x64_apply_relocs: one loop over the
+ * @x64_reloc_{addr,value,width} tables lf_collect_rows filled from
+ * lf_reloc_row's answers, then the COPY second pass. The direct backend has no
+ * loader either, so it carries the same two answer sets in Plan
+ * (Plan. reloc_rows / Plan.copies) and stores them into its own image at module
+ * start, before the guest entry. This is where those rows come from -- the same
+ * reloc_value() answers, in the same module-then-file order -- so the `relocs=`
+ * number counts the rows the artifact really carries and the two backends
+ * cannot disagree about a slot's value.
+ *
+ * The one rule the IR side does not need and this side does: a row this
+ * function cannot apply is a named refusal, never a dropped one. lf_collect_rows
+ * drops every kind that is not RK_DATA because the IR chain has another consumer
+ * for it (the prescan turns a code relocation into an instruction fixup, an
+ * IFUNC slot is filled by @x64_apply_ifuncs, a COPY by the second pass); the
+ * direct backend has no consumer for a relocation that writes *instruction
+ * bytes*, and dropping one would leave a GOT slot or a code word holding a
+ * link-time number. So every type falls into exactly one of three buckets here:
+ * a row, a named refusal, or RK_NONE (which writes nothing by construction).
+ */
+static void!error lf_plan_reloc_row(Prog *p, LiftMod *m, Reloc *r,
+                                    PlanReloc *rows, u32 cap, u32 *n)
+{
+    Elf *e = m->elf;
+    u64 at = lf_abs(m, r->offset);
+    Symbol *sym = x64.elf.dynsym_at(e, r->sym);
+    const char *name = (sym == 0 || sym->name == 0) ? "" : sym->name;
+    /* R_X86_64_IRELATIVE: the slot's value is whatever the guest resolver
+     * returns, so it is not a row of this table -- a row is a constant the
+     * linker knows. @x64_apply_ifuncs (the IR chain) and lf_plan_ifuncs' table
+     * (the direct backend) own that store; both run the resolver before the
+     * guest entry, so neither backend leaves a stale .plt trampoline number in
+     * the slot and neither has to guess the value here. */
+    if (r->type == (u32)LF_R_IRELATIVE)
+        return 0;
+    /* The second pass owns a COPY: link_copy_plan answers it, and the pair is a
+     * byte copy between two guest images, not a stored value. */
+    if (r->type == (u32)LF_R_COPY)
+        return 0;
+    /* dlopen/dlsym family: the slot would have to hold the address of a runtime
+     * trampoline, and this backend emits none (the IR chain's are in its runtime
+     * window, not in a lifted body). */
+    u32 rt = 4;
+    if (r->type == (u32)LF_R_GLOB_DAT || r->type == (u32)LF_R_JUMP_SLOT)
+        try lf_runtime_sym(p, m, r, &rt);
+    if (rt < 4) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s at 0x%016llx names '%s', a runtime trampoline the "
+                 "direct backend does not emit", m->mod->name,
+                 x64.link.link_type_name(r->type), at, LF_RT_NAMES[rt]);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    u64 value = 0;
+    u8 width = 0;
+    u8 kind = 0;
+    /* A relocation this cannot answer (an unsupported type, an undefined
+     * symbol, a 32-bit TLS form) already raises a message that names the module,
+     * the type and the offset: it is the same error the IR chain would hit. */
+    try x64.link.reloc_value(p->lk, m->id, r, &value, &width, &kind);
+    if (kind == (u8)x64.link.RK_DATA) {
+        if (width != 4 && width != 8) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: %s at 0x%016llx has width %u", m->mod->name,
+                     x64.link.link_type_name(r->type), at, (unsigned)width);
+            return err(x64.machine.FIXUP, lf_msg);
+        }
+        if (*n >= cap) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: more load-time relocation rows than the plan holds",
+                     m->mod->name);
+            return err(x64.machine.TOO_MANY, lf_msg);
+        }
+        rows[*n].addr = at;
+        rows[*n].value = value;
+        rows[*n].mod = m->id;
+        rows[*n].width = width;
+        *n = *n + 1;
+        return 0;
+    }
+    if (kind == (u8)x64.link.RK_CODE_FIXUP) {
+        /* A code relocation inside an executable segment: the IR chain consumes
+         * it as an instruction fixup while lowering, i.e. what it relocates is
+         * the *instruction*, not a slot. Storing a value into those bytes would
+         * corrupt the body, so this side refuses instead of writing. */
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s at 0x%016llx names '%s' in an executable segment: the "
+                 "direct backend does not rewrite instruction bytes (the IR chain "
+                 "applies it as an instruction fixup)", m->mod->name,
+                 x64.link.link_type_name(r->type), at, name);
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    /* RK_NONE: the GOTPCREL family. Its addend is a displacement inside the
+     * instruction and stays there (reloc_value validated it), and the slot it
+     * points at is the subject of its own GLOB_DAT/JUMP_SLOT row, so there is
+     * nothing to store for this row and nothing is being dropped. */
+    return 0;
+}
+
+static void!error lf_plan_relocs(Prog *p, Plan *out)
+{
+    out->reloc_rows = 0;
+    out->nrelocs = 0;
+    out->relocs = 0;
+    /* The exact bound: every relocation of every module is a candidate row and
+     * the filter below only removes, so one allocation covers the worst case.
+     * That sum is also the number x64.link's RELOC_TOTAL_MAX bounds (S6i): a
+     * closure the linker accepted cannot exceed 1,048,576 rows, so this
+     * allocation is bounded by a written-down number and not by the input. */
+    u32 cap = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        cap += p->mods[mid].elf->nreloc;
+        mid++;
+    }
+    if (cap == 0)
+        return 0;
+    PlanReloc *rows = calloc((usize)cap, sizeof(PlanReloc));
+    if (rows == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the relocation plan"));
+    u32 n = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            try lf_plan_reloc_row(p, m, &m->elf->relocs[ri], rows, cap, &n);
+            ri++;
+        }
+        mid++;
+    }
+    out->reloc_rows = rows;
+    out->nrelocs = n;
+    out->relocs = (u64)n;
+    return 0;
+}
+
+static void!error lf_plan_copies(Prog *p, Plan *out)
+{
+    out->copies = 0;
+    out->ncopies = 0;
+    u32 n = lf_copy_count(p);
+    if (n == 0)
+        return 0;
+    Copy *copies = calloc((usize)n, sizeof(Copy));
+    if (copies == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the COPY plan"));
+    defer free(copies);
+    u32 got = 0;
+    try x64.link.link_copy_plan(p->lk, copies, n, &got);
+    PlanCopy *rows = calloc(got == 0 ? 1 : (usize)got, sizeof(PlanCopy));
+    if (rows == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the COPY plan"));
+    u32 i = 0;
+    while (i < got) {
+        rows[i].dst = copies[i].dst;
+        rows[i].src = copies[i].src;
+        rows[i].size = copies[i].size;
+        rows[i].dst_mod = copies[i].dst_mod;
+        rows[i].src_mod = copies[i].src_mod;
+        i++;
+    }
+    out->copies = rows;
+    out->ncopies = got;
+    return 0;
+}
+
+/* The plan's IFUNC half (D3 S6): one row per R_X86_64_IRELATIVE, in the module
+ * then file order lf_collect_ifuncs preserved, carrying the resolver and the
+ * candidate list the resolver's own body names. The rows are the *run-time* half
+ * of the load-time step: a PlanReloc row stores a value the linker already
+ * computed, and this row says "call this guest function and store what it
+ * returns", which is exactly the loader's action the direct backend has no
+ * loader to perform. Nothing about the value is decided here.
+ *
+ * The candidate list is copied, not borrowed: the plan outlives the Prog that
+ * discovery built, and lift_plan_free releases each row's copy. */
+static void!error lf_plan_ifuncs(Prog *p, Plan *out)
+{
+    out->ifuncs = 0;
+    out->nifunc = 0;
+    if (p->nifunc == 0)
+        return 0;
+    PlanIfunc *rows = calloc((usize)p->nifunc, sizeof(PlanIfunc));
+    if (rows == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the IFUNC plan"));
+    u32 i = 0;
+    while (i < p->nifunc) {
+        rows[i].mod = p->ifuncs[i].mod;
+        rows[i].slot = p->ifuncs[i].slot;
+        rows[i].resolver = p->ifuncs[i].resolver;
+        rows[i].cands = 0;
+        rows[i].ncands = 0;
+        u32 nc = p->ifuncs[i].ncands;
+        if (nc != 0) {
+            u64 *c = calloc((usize)nc, sizeof(u64));
+            if (c == 0)
+                return err(x64.machine.OOM,
+                           diag.plain("out of memory for the IFUNC plan"));
+            u32 k = 0;
+            while (k < nc) {
+                c[k] = p->ifuncs[i].cands[k];
+                k++;
+            }
+            rows[i].cands = c;
+            rows[i].ncands = nc;
+        }
+        i++;
+    }
+    out->ifuncs = rows;
+    out->nifunc = p->nifunc;
+    return 0;
+}
+
+/* The plan's whole load-time half: the first pass's rows, the COPY second pass,
+ * and the IFUNC slots that only the guest resolver can fill -- the order
+ * @x64_apply_relocs followed by @x64_apply_ifuncs applies them in the IR
+ * chain. */
+static void!error lf_plan_load_time(Prog *p, Plan *out)
+{
+    try lf_plan_relocs(p, out);
+    try lf_plan_copies(p, out);
+    try lf_plan_ifuncs(p, out);
     return 0;
 }
 

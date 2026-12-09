@@ -53,13 +53,29 @@ static u64 lk_align_up(u64 v, u64 align)
     return (v + align - 1) & ~(align - 1);
 }
 
+/* The guest base of the static TLS window (S6b): the place link_assign_bases
+ * chose, or the historic TLS_BASE when no bases were assigned (the synthetic
+ * unit tests call link_assign_tls on a zeroed Linker). Every reader of the
+ * window -- the block layout above, link_tls_base/link_tls_offset, the IR
+ * window row and the direct backend's TLS row -- goes through this one
+ * function, so a moved window cannot leave one of them pointing at
+ * 0x20000000. */
+u64 link_tls_window(Linker *lk)
+{
+    if (lk == 0 || lk->tls_window == 0)
+        return (u64)TLS_BASE;
+    return lk->tls_window;
+}
+
 /* Lay out every module's TLS block and the TCB, and publish TP.
  *
  * Called once, after link_assign_bases: the blocks do not depend on the
  * module bases (they all live in the TLS window), so the order between the two
  * is only "bases first" so a TOO_BIG/OVERLAP error names a placed program.
- * A program with no PT_TLS at all leaves tls_any == 0 and every module's
- * tls_size == 0; nothing is emitted for it. */
+ * A program with no PT_TLS at all normally leaves tls_any == 0 and every
+ * module's tls_size == 0, and nothing is emitted for it. The one exception is
+ * the loader model (force_tcb(), src/x64/link.c6): a program a loader started
+ * still gets a TCB, so tls_any becomes 1 while every tls_size stays 0. */
 void!error link_assign_tls(Linker *lk)
 {
     u64 at = 0;
@@ -118,8 +134,19 @@ void!error link_assign_tls(Linker *lk)
         m->tls_id = id;
         lk->tls_any = 1;
     }
-    if (!lk->tls_any)
-        return 0;
+    if (!lk->tls_any) {
+        if (!force_tcb())
+            return 0;
+        /* The loader model (x64.link's set_force_tcb, set by the direct
+         * backend for a program with more than one module) is the half of a
+         * dynamic link an ld.so would have finished, and an ld.so creates a
+         * thread control block even when no module carries a PT_TLS: musl's
+         * __init_ssp writes %fs:0x28 and __init_tp writes %fs:0, and both
+         * slots are in the TCB. No block is placed (every module's tls_size
+         * stays 0), so `at` is still 0 here and TP is the window base -- the
+         * TCB is the TLS_TCB_SIZE bytes at TLS_BASE. */
+        lk->tls_any = 1;
+    }
     /* TP is 16-byte aligned so the TCB (and therefore every %fs:0x?? slot a
      * libc reads) shares the alignment a real thread pointer has. */
     at = lk_align_up(at, 16);
@@ -130,9 +157,10 @@ void!error link_assign_tls(Linker *lk)
         return err(TOO_BIG, g_msg);
     }
     lk->tls_used = at + (u64)TLS_TCB_SIZE;
-    lk->tls_tp = (u64)TLS_BASE + at;
+    lk->tls_tp = link_tls_window(lk) + at;
     return 0;
 }
+
 
 /* The absolute guest address of module `mid`'s TLS block, or 0 when the module
  * has none. */
@@ -140,7 +168,7 @@ u64 link_tls_base(Linker *lk, u32 mid)
 {
     if (mid >= lk->nmod || lk->mods[mid].tls_size == 0)
         return 0;
-    return (u64)TLS_BASE + lk->mods[mid].tls_off;
+    return link_tls_window(lk) + lk->mods[mid].tls_off;
 }
 
 /* S_tls + A - TP for a symbol at block offset `v` of module `def`, as the

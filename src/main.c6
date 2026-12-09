@@ -1616,6 +1616,14 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     if (c->cache_dir != 0 || c->no_cache)
         return cli_error("the lift cache stores LLVM IR, not wasm");
     Plan plan = {0};
+    /* S5a: the loader-model TCB. A program this backend is handed more than one
+     * module for is a program a loader had to start, so the TLS layout has to
+     * carry a TCB even though neither image has a PT_TLS -- musl's __init_ssp
+     * reads %fs:0 and writes %fs:0x28, and both slots are in the TCB. Set here,
+     * before lift_plan, because lift_plan calls link_assign_tls itself; the
+     * lift_program hunks the IR-side tls-tcb patch adds cannot be reused, as
+     * the direct backend never goes through lift_program. */
+    x64.link.set_force_tcb(lk->nmod > 1);
     lift_plan(lk, c->input, 0, &plan) catch ex {
         return fail_input(c->input, "cannot plan the program", ex.msg);
     };
@@ -1639,6 +1647,10 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         fns[i].addr = plan.funcs[i].addr;
         fns[i].size = plan.funcs[i].size;
         fns[i].skip = plan.funcs[i].skip ? 1u : 0u;
+        /* D3 S2: the module a body belongs to. The lifter already filled
+         * PlanFunc.mod (lift/dispatch.c6's concatenation loop), so the backend
+         * reads each body out of its own ELF instead of assuming module 0. */
+        fns[i].mod = plan.funcs[i].mod;
         i++;
     }
     WBlk *blks = 0;
@@ -1655,6 +1667,123 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         }
     }
     defer free(blks);
+    /* D3 S3: the plan's load-time tables cross into x64.wasm.module as plain
+     * arrays too, and all three are handed over as one WLoad because they are
+     * one step: the wrapper applies them, then calls the guest entry. A program
+     * with nothing to apply -- every static build -- passes an all-zero WLoad,
+     * which emits no instruction and keeps the artifact byte-identical. */
+    WLoad load = {0};
+    if (plan.nrelocs != 0) {
+        WReloc *rows = calloc((usize)plan.nrelocs, sizeof(WReloc));
+        if (rows == 0)
+            return cli_error("out of memory for the relocation plan");
+        i = 0;
+        while (i < plan.nrelocs) {
+            rows[i].addr = plan.reloc_rows[i].addr;
+            rows[i].value = plan.reloc_rows[i].value;
+            rows[i].mod = plan.reloc_rows[i].mod;
+            rows[i].width = (u32)plan.reloc_rows[i].width;
+            i++;
+        }
+        load.relocs = rows;
+        load.nrelocs = plan.nrelocs;
+    }
+    defer free(load.relocs);
+    if (plan.ncopies != 0) {
+        WCopy *cs = calloc((usize)plan.ncopies, sizeof(WCopy));
+        if (cs == 0)
+            return cli_error("out of memory for the COPY plan");
+        i = 0;
+        while (i < plan.ncopies) {
+            cs[i].dst = plan.copies[i].dst;
+            cs[i].src = plan.copies[i].src;
+            cs[i].size = plan.copies[i].size;
+            cs[i].dst_mod = plan.copies[i].dst_mod;
+            cs[i].src_mod = plan.copies[i].src_mod;
+            i++;
+        }
+        load.copies = cs;
+        load.ncopies = plan.ncopies;
+    }
+    defer free(load.copies);
+    if (plan.nplts != 0) {
+        WPlt *ps = calloc((usize)plan.nplts, sizeof(WPlt));
+        if (ps == 0)
+            return cli_error("out of memory for the .plt plan");
+        i = 0;
+        while (i < plan.nplts) {
+            ps[i].stub = plan.plts[i].stub;
+            ps[i].target = plan.plts[i].target;
+            ps[i].slot = plan.plts[i].slot;
+            ps[i].mod = plan.plts[i].mod;
+            ps[i].kind = plan.plts[i].kind;
+            i++;
+        }
+        load.plts = ps;
+        load.nplts = plan.nplts;
+    }
+    defer free(load.plts);
+    /* D3 S6: the IFUNC slots cross the same boundary as the relocation rows, in
+     * the same shape -- plain arrays, no lifter type on the other side. The rows
+     * are what the wrapper runs before the entry; `cands` is the flat union of
+     * what the resolvers can return, which the module builder marks reachable so
+     * a `call_indirect` through the resolved slot finds a body. */
+    if (plan.nifunc != 0) {
+        WIfunc *is = calloc((usize)plan.nifunc, sizeof(WIfunc));
+        if (is == 0)
+            return cli_error("out of memory for the IFUNC plan");
+        u32 nc = 0;
+        i = 0;
+        while (i < plan.nifunc) {
+            is[i].slot = plan.ifuncs[i].slot;
+            is[i].resolver = plan.ifuncs[i].resolver;
+            is[i].mod = plan.ifuncs[i].mod;
+            nc += plan.ifuncs[i].ncands;
+            i++;
+        }
+        u64 *cands = 0;
+        if (nc != 0) {
+            cands = calloc((usize)nc, sizeof(u64));
+            if (cands == 0) {
+                free(is);
+                return cli_error("out of memory for the IFUNC plan");
+            }
+            u32 k = 0;
+            i = 0;
+            while (i < plan.nifunc) {
+                u32 j = 0;
+                while (j < plan.ifuncs[i].ncands) {
+                    cands[k] = plan.ifuncs[i].cands[j];
+                    k++;
+                    j++;
+                }
+                i++;
+            }
+        }
+        load.ifuncs = is;
+        load.nifuncs = plan.nifunc;
+        load.cands = cands;
+        load.ncands = nc;
+    }
+    defer free(load.ifuncs);
+    defer free(load.cands);
+    /* The constructors cross in the same shape: a flat row per DT_INIT target
+     * and DT_INIT_ARRAY slot, already in the loader's order. A program the
+     * loader did not start has ninits 0, so the wrapper emits no byte for it. */
+    if (plan.ninits != 0) {
+        WInit *wi = calloc((usize)plan.ninits, sizeof(WInit));
+        if (wi == 0)
+            return cli_error("out of memory for the constructor plan");
+        i = 0;
+        while (i < plan.ninits) {
+            wi[i].addr = plan.inits[i].addr;
+            wi[i].mod = plan.inits[i].mod;
+            i++;
+        }
+        load.inits = wi;
+        load.ninits = plan.ninits;
+    }
+    defer free(load.inits);
     WDirectStats st = {0};
     WBytes wasm = {0};
     /* --soft-mmu: the window table, resolved here because this is the only
@@ -1670,19 +1799,29 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         wm_set_proc(c->program_argv, c->program_argc) catch ex {
             return fail_input(c->input, "cannot set --argv", ex.msg);
         };
+    WImage img = {0};
+    img.e = e;
+    {
+        u32 mi = 0;
+        while (mi < lk->nmod) {
+            img.mod[mi] = lk->mods[mi].elf;
+            img.modbase[mi] = lk->mods[mi].base;
+            mi++;
+        }
+        img.nmod = plan.nmod;
+    }
     if (c->survey) {
         /* Survey: every function, refusals counted instead of fatal, no
          * artifact. The module is built and thrown away, so the numbers come
          * from the real lowering and not from a separate checker. */
-        WImage img = {0};
-        img.e = e;
-        wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks,
+        wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks, &load,
                          plan.entry, soft, 1, &st, &wasm) catch ex {
             return fail_input(c->input, "cannot survey the program", ex.msg);
         };
     } else {
-        wm_build(e, fns, plan.nfunc, blks, plan.nblocks, plan.entry, soft, &st,
-                 &wasm) catch ex {
+        if (plan.nmod <= 1) {
+            wm_build(e, fns, plan.nfunc, blks, plan.nblocks, &load, plan.entry,
+                     soft, &st, &wasm) catch ex {
             /* An instruction the direct backend cannot encode is the expected
              * failure mode of the default path, and it has its own one-line
              * format: "<input>: <addr> [<bytes>] <insn> unsupported by the
@@ -1697,6 +1836,24 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
             }
             return fail_input(c->input, "cannot emit wasm directly", ex.msg);
         };
+        } else {
+            wm_build_program(&img, fns, plan.nfunc, blks, plan.nblocks, &load,
+                             plan.entry, soft, 0, &st, &wasm) catch ex {
+            /* An instruction the direct backend cannot encode is the expected
+             * failure mode of the default path, and it has its own one-line
+             * format: "<input>: <addr> [<bytes>] <insn> unsupported by the
+             * direct backend". The lowering built that text, wm_build carried
+             * it across the backend boundary, and this is the only place it is
+             * printed -- once per run, not once per function. Everything else
+             * keeps the generic diagnostic. */
+            const char *line = wm_unsupported_line();
+            if (line[0] != 0) {
+                fprintf(stderr, "%s: %s\n", c->input, line);
+                return 1;
+            }
+            return fail_input(c->input, "cannot emit wasm directly", ex.msg);
+        };
+        }
         defer wm_free(wasm);
         if (write_direct_path(c->output, wasm.data, wasm.len) != 0)
             return 1;

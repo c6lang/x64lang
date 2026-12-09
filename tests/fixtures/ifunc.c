@@ -15,6 +15,13 @@
  *   the direct `call pick_add@plt` with a tail `jmp pick_add@plt` through a
  *   non-inlined bridge, the shape uya-agent's __memcpy_chk uses.
  *
+ *   IFUNC_MODE=4 makes pick() return the address of a .data object. That is a
+ *   legal IRELATIVE answer (the ABI says the resolver's result is the slot's
+ *   value, whatever it is) and it is *not* code, so the call through the slot
+ *   has no body to reach and must stay the reason-4 trap: the direct backend
+ *   stores the value and dispatches it like any other guest address, it never
+ *   assumes an IFUNC answer is an entry.
+ *
  *   IFUNC_HAVE_AVX adds a third implementation written with VEX bytes and
  *   makes pick() name it for mode 3. The resolver's own code therefore
  *   references a function this decoder cannot lift, which is exactly the
@@ -73,6 +80,12 @@ static void *pick(void)
      * candidate; modes 1 and 2 still print the supported one. */
     if (ifunc_mode == 3)
         return (void *)impl_avx;
+#endif
+#if IFUNC_MODE == 4
+    /* Not a function at all: the slot's value is a .data address. */
+    (void)impl_one;
+    (void)impl_two;
+    return (void *)&ifunc_mode;
 #endif
     if (ifunc_mode == 2)
         return (void *)impl_two;

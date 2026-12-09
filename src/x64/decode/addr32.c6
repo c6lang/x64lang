@@ -163,21 +163,27 @@ test "0x67 的隐式地址形式是带字节的硬错误，字符串指令除外
     if (mins.len != 2 || mins.mnem != (int)x64.decode.M_MOVS || mins.addr32 != 1
         || mins.dst.size != 4 || mins.rep != 0)
         return err(2, "67 a5 is movs%d with addr32 and no rep");
-    /* The moffs moves, ins/outs and loop/jrcxz still cannot be renamed: name
-     * the combination instead of falling through to "unsupported opcode". */
+    /* The moffs moves and ins/outs still cannot be renamed: name the
+     * combination instead of falling through to "unsupported opcode". */
     u8 moffs[6] = {0x67, 0xa1, 0x00, 0x00, 0x00, 0x00};
     u8[:] moffs_view = {moffs, 6};
     if (expect_decode_error(moffs_view, 0x401034, (int)x64.decode.PREFIX,
                             "0x0000000000401034", "67 a1") != 0)
         return err(4, "0x67 a1 (moffs) must fail as PREFIX");
     if (expect_msg(moffs_view, 0x401034, (int)x64.decode.PREFIX,
-                   "0x67 on a moffs/ins/loop form is not supported") != 0)
+                   "0x67 on a moffs/ins form is not supported") != 0)
         return err(5, "the diagnostic must name the 0x67 implicit-address form");
+    /* The counter branches are decoded, so 0x67 renames the counter to ECX
+     * instead of being refused (the same rule jrcxz already follows). */
     u8 loop[3] = {0x67, 0xe2, 0xfe};
     u8[:] loop_view = {loop, 3};
-    if (expect_decode_error(loop_view, 0x401038, (int)x64.decode.PREFIX,
-                            "0x0000000000401038", "67 e2") != 0)
-        return err(6, "0x67 e2 (loop) must fail as PREFIX");
+    Insn loop_ins = {0};
+    decode(loop_view, 0, 0x401038, &loop_ins) catch ex {
+        return err(6, "67 e2 (loop) must decode as a 32-bit-counter loop");
+    };
+    if (loop_ins.len != 3 || loop_ins.mnem != (int)x64.decode.M_LOOP
+        || loop_ins.addr32 != 1 || loop_ins.dst.disp != 0x401039)
+        return err(10, "67 e2 fe is loop over ECX targeting 0x401039");
     u8 ins[2] = {0x67, 0x6c};
     u8[:] ins_view = {ins, 2};
     if (expect_decode_error(ins_view, 0x40103a, (int)x64.decode.PREFIX,

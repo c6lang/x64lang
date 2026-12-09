@@ -164,7 +164,12 @@ enum WConst {
  * the guest's windows instead of being the guest address space.
  */
 enum WSoftC {
-    W_WIN_MAX = 16,
+    /* The capacity of WSoft.rows (the CLI's process rows: at most stack, heap/
+     * brk, mmap, rt and TLS) and of WMem.win (one scratch row + one image row
+     * per module + those process rows). S6b sizes it from the module ceiling:
+     * 64 modules + 5 process rows + 1 scratch = 70, the same formula as
+     * x64.wasm.lower's WX_MAX_ROWS. */
+    W_WIN_MAX = 70,
     W_WIN_SCRATCH_BASE = 0x100,
     W_WIN_SCRATCH_SIZE = 0xF00,
     W_WIN_TABLE_HOST = 0x2000,      /* the table itself: no guest row names it */
@@ -174,9 +179,21 @@ enum WSoftC {
     W_WIN_KIND_RAM = 2,      /* stack, rt, tls: plain backed memory */
     W_WIN_KIND_MMAP = 3,
     W_WIN_KIND_BRK = 4,      /* the heap window sys_brk grows into */
-    /* The largest row count the emitted table can hold (x64.wasm.lower's
-     * WX_MAX_ROWS; the two must agree or wl_emit_xlate refuses). */
-    W_WIN_MAX_ROWS = 16,
+    /* The largest row count the emitted table can hold: one per module
+     * (W_MAX_MODULES, 64) + the CLI's process rows (5) + the scratch row.
+     * x64.wasm.lower's WX_MAX_ROWS is the same 70; wm_layout compares the two
+     * at run time (wl_max_rows) before placing a row, so a drift is a named
+     * refusal, and wl_emit_xlate keeps its own `win_count > WX_MAX_ROWS`
+     * check as the emitter's half of the same agreement. */
+    W_WIN_MAX_ROWS = 70,
+    /* The module table's capacity: one row per ELF of the program, i.e.
+     * x64.link's MODULE_MAX (src/x64/link.c6). This module deliberately
+     * imports no linker type -- it is unit-testable on its own -- so the two
+     * numbers agree by the same formula documented here and in
+     * x64.wasm.lower, and main.c6 refuses a drift by name before it fills
+     * WImage (a program with more modules than this is a named refusal in
+     * wm_layout, never a truncation). */
+    W_MAX_MODULES = 64,
 };
 
 /* The caller's build options: --soft-mmu, --lift-all, and the process windows
@@ -188,21 +205,48 @@ struct WSoft {
     bool on;
     bool lift_all;
     u64 stack_base;
+    /* The thread pointer x64.link published (link_tls_tp), or 0 when the
+     * program has no static TLS layout at all. The CLI copies it from
+     * Linker.tls_tp, so this module still imports no linker type. It is the
+     * *guest* address of the TCB: the emitted wrapper stores it into %fs:0
+     * (musl's td->self) and into the FS-base global, and `tls_host` below is
+     * where it lands in linear memory. */
+    u64 tls_base;
     u32 nrows;
     WWinRow rows[W_WIN_MAX];        /* host filled by wm_layout */
 };
 
 /* One resolved layout: the rows in guest-base order with their host offsets,
- * the image row, and the memory size they need. */
+ * the image rows, and the memory size they need. */
 struct WMem {
     bool soft;
     u32 nwin;
     WWinRow win[W_WIN_MAX];
     u64 bytes;
     u32 pages;
+    /* The host offset of the image row of module `i` (D3 S2). `image_host` is
+     * module 0's, kept because that is the only image a one-module program
+     * has and every existing reader names it. */
     u64 image_host;
+    u64 mod_host[W_MAX_MODULES];
     u64 stack_host;
     u64 stack_top;                  /* guest rsp of the entry frame */
+    /* S5a: the TLS window, found by guest base rather than by position (the
+     * rows are sorted by base, so nothing else tells it apart from the other
+     * kind-2 rows). `tls_base` is WSoft's thread pointer and 0 means this build
+     * publishes no TCB, which is the one-module case; `tls_host` is the linear-
+     * memory offset of the row the wrapper writes %fs:0 and the FS-base global
+     * from, and 0 (never a valid host offset, W_WIN_IMAGE_HOST starts above it)
+     * means "emit neither store". */
+    u64 tls_base;
+    u64 tls_host;
+    /* S5e: the AT_BASE word the initial stack publishes. A dynamically linked
+     * program's auxv names the interpreter's load base, and this link's
+     * interpreter is the first non-main module -- the musl libc that also
+     * carries the loader. 0 keeps the historic "no interpreter" value, which is
+     * what a one-module program must keep: the static artifact's bytes may not
+     * move. */
+    u64 at_base;
     u32 table_host;
 };
 
@@ -210,6 +254,10 @@ struct WFunc {
     u64 addr;
     u64 size;
     u32 skip;
+    /* Which module of the program this function belongs to (PlanFunc.mod):
+     * an index into WImage.mod, i.e. the linker's module id. 0 is the main
+     * program, so a one-module plan sets 0 in every row. */
+    u32 mod;
 };
 
 /* One of the lifter's block-level entries (PlanBlock), as the builder consumes
@@ -222,6 +270,97 @@ struct WBlk {
     u64 addr;
     u64 fn_addr;
     u32 named;
+};
+
+/* ---- the load-time tables (D3 S3) ---------------------------------------
+ *
+ * A dynamic program's image is the linker's *static* image: every GOT slot, every
+ * .data.rel.ro pointer and every COPY placeholder still holds the number a link
+ * with no loader would leave there. The IR chain hands the same problem to
+ * @x64_apply_relocs (a loop over @x64_reloc_* plus the COPY second pass), and the
+ * direct module does the same thing with the same rows: the wrapper that the
+ * module exports as `_start` stores them, in order, *before* it transfers to the
+ * guest entry. That is the whole "at module start, before _start" contract --
+ * the guest never observes an unrealocated slot, and a slot this backend cannot
+ * resolve was refused at plan time (x64.lift's lf_plan_load_time) rather than
+ * reaching the artifact.
+ *
+ * `addr` is a guest address in module `mod`; `value` is the loader's S, also a
+ * guest address. wm_slot_host turns the first into the linear-memory offset the
+ * store writes, and refuses a slot outside its module's image instead of writing
+ * some other window. */
+struct WReloc {
+    u64 addr;
+    u64 value;
+    u32 mod;
+    u32 width;      /* 4 or 8 */
+};
+
+/* One R_X86_64_COPY: `size` bytes from `src` (in module `src_mod`) into `dst`
+ * (in module `dst_mod`), the IR chain's second pass. Both ends are guest
+ * addresses of images that are already in linear memory, so the copy is a run of
+ * load/store pairs, not a host memcpy. */
+struct WCopy {
+    u64 dst;
+    u64 src;
+    u64 size;
+    u32 dst_mod;
+    u32 src_mod;
+};
+
+/* One .plt alias (WPlt) is x64.wasm.lower's: the branch resolver there is the
+ * only code that consumes it, and x64.wasm.blocks asks that resolver, so the
+ * row lives with the resolver instead of here. */
+
+/* One R_X86_64_IRELATIVE slot the wrapper fills (D3 S6), from Plan.ifuncs: the
+ * guest resolver's address, the GOT slot it answers for, and the module that
+ * owns the slot. `slot` is a guest address of `mod`, so wm_slot_host turns it
+ * into the linear-memory offset the wrapper stores at, exactly like a
+ * relocation row's address. */
+struct WIfunc {
+    u64 slot;
+    u64 resolver;
+    u32 mod;
+};
+
+/* One constructor the entrance wrapper calls, from Plan.inits>0: the guest
+ * address and the module that owns it. `mod` is only carried for the message a
+ * build that cannot emit the body reports; the call itself is a direct wasm
+ * `call`, because the address is a lift-time constant. */
+struct WInit {
+    u64 addr;
+    u32 mod;
+};
+
+/* The plan's load-time tables, as one value so the emitter's signature grows by
+ * one parameter instead of six and a future table (a TLS init image, the loader
+ * metadata of D3 S4) is a field here, not another parameter. A null `load` (or
+ * all-zero counts) is a program with nothing to apply, which is every static
+ * build and keeps its artifact byte-identical. */
+struct WLoad {
+    WReloc *relocs;
+    u32 nrelocs;
+    WCopy *copies;
+    u32 ncopies;
+    WPlt *plts;
+    u32 nplts;
+    /* D3 S6: the IFUNC slots the wrapper runs resolvers for, and the flat union
+     * of the entries those resolvers can return (`cands`). The rows are one per
+     * slot; the candidates are a reachability hint, not a slot table -- the value
+     * the resolver returns is still the only thing that decides which candidate
+     * runs, and an address no candidate names keeps the reason-4 trap. */
+    WIfunc *ifuncs;
+    u32 nifuncs;
+    u64 *cands;
+    u32 ncands;
+    /* The constructors, from Plan.inits: one row per DT_INIT target and
+     * DT_INIT_ARRAY slot, already flattened in the loader's order. The wrapper
+     * calls them after the IFUNC slots (a constructor may read a resolved slot)
+     * and before the guest entry, which is what a dynamic loader does. Empty for
+     * a program the loader did not start, so every static artifact keeps its
+     * exact bytes. */
+    WInit *inits;
+    u32 ninits;
 };
 
 struct WDirectStats {
@@ -243,12 +382,32 @@ struct WDirectStats {
     u32 coverage;       /* decoder mnemonics the lowering dispatches on */
     u32 unsupported;    /* instructions refused; a build that returns 0 has none */
     u32 refuse_mnem[WL_MNEM_COUNT];  /* survey only: per-mnemonic refusals */
-    u64 refuse_first;   /* survey only: address of the first refusal */
+    u64 refuse_first;   /* address of the first refusal (survey and emit) */
+    u32 refuse_mod;     /* its module id, so the CLI can name the image */
     char refuse_msg[192];
     /* --soft-mmu: the window table this build emitted, for the stats line. */
     u32 soft_mmu;
     u32 windows;
     u32 mem_pages;
+    /* Per-module coverage (D3 S2): the plan's functions, the ones reachable
+     * from the entry, the ones this build emitted and the ones the lowering
+     * refused, indexed by the linker's module id. The totals above are the sum
+     * of these rows, and --survey prints one line per module so a program with
+     * a DSO says which of the two is the one it cannot lower. */
+    u32 mod_plan[W_MAX_MODULES];
+    u32 mod_reached[W_MAX_MODULES];
+    u32 mod_emitted[W_MAX_MODULES];
+    u32 mod_refused[W_MAX_MODULES];
+    u32 nmod;
+    /* D5 step 0: what the guest images cost the data section, and what the
+     * carve-out saved. `data_bytes` counts the image payload the module
+     * carries (every PT_LOAD byte it still has to write) and
+     * `dropped_code_bytes` the bytes it no longer carries because the module
+     * reproduces them as code; `data_segments` is how many active segments
+     * those bytes are cut into, i.e. the cost side of the carve. */
+    u64 data_bytes;
+    u64 dropped_code_bytes;
+    u32 data_segments;
 };
 
 /* The lowering's unsupported-instruction diagnostic for the instruction that
@@ -258,6 +417,14 @@ struct WDirectStats {
  * module.c6 only keeps a pointer to the line for the CLI to print once. A
  * pointer, not a copy, because c6's `err()` message is bounded at 64 bytes and
  * the refusal line is longer than that. */
+/* One message buffer for the refusals this file raises itself (D3 S6's
+ * resolver-with-no-body is the first): c6's err() message is read after the
+ * function returns, so the storage has to outlive the frame -- the same reason
+ * x64.wasm.lower keeps g_refusal. Sized like the per-function refusal buffer
+ * wm_emit_fn passes around. */
+static char wm_msg[192];
+static char wm_walk_msg[192];
+
 static const char *g_unsupported = 0;
 
 const char *wm_unsupported_line(void)
@@ -269,7 +436,18 @@ struct WFnState {
     u64 addr;
     u64 size;
     u32 skip;
+    /* The module this function's bytes come from (WFunc.mod). wm_bytes reads
+     * them out of that module's ELF, so a two-module program decodes each body
+     * from its own image. */
+    u32 mod;
     bool reach;
+    /* D3 S6: this slot was seeded only because an IFUNC resolver *may* return
+     * this address. It is a hint, not an edge: if the module cannot lift the body
+     * the hint is dropped (the slot then holds a value no body owns, and the call
+     * through it is the reason-4 trap), while a slot reached from real code stays
+     * a hard refusal. Cleared when the hint is dropped so a later real edge is
+     * judged on its own. */
+    bool hint;
     u8 shape;       /* 0 = structured, 1 = dispatcher */
     u32 idx;        /* wasm function index */
     u32 nblocks;
@@ -292,15 +470,91 @@ struct WFnState {
     u32 ninsn;
 };
 
-/* One program's code, as the builder needs it: either an ELF (bytes come from
- * the section that contains the address) or one contiguous blob (the unit
- * tests' hand-written instruction bytes). Keeping both in one struct lets the
- * tests drive the whole pipeline without an ELF file. */
+/* One program's code, as the builder needs it: either a set of ELFs (bytes come
+ * from the executable section that contains the address, in the module the plan
+ * says the function belongs to) or one contiguous blob (the unit tests'
+ * hand-written instruction bytes). Keeping both in one struct lets the tests
+ * drive the whole pipeline without an ELF file.
+ *
+ * D3 S2 made the image per-module. `nmod` is the program's module count
+ * (Plan.nmod, i.e. the linker's Linker.nmod); `mod[i]` is module i's ELF and
+ * `modbase[i]` the guest base link_assign_bases gave it. Module 0 is always the
+ * main program, and for an ET_EXEC -- the only shape the one-module builds
+ * produce -- modbase[0] == e->image_base, so every address shift below is 0 and
+ * a single-module artifact is byte-identical to what it was before the array
+ * existed. `nmod == 0` is the blob shape: it has no ELF and no guest base of its
+ * own, and `blob`/`base` are what its bytes are read from. `e` stays module 0's
+ * ELF because that is what the initial stack and the survey of a one-module
+ * program read. */
 struct WImage {
     Elf *e;
     u8[:] blob;
     u64 base;
+    Elf *mod[W_MAX_MODULES];
+    u64 modbase[W_MAX_MODULES];
+    u32 nmod;
 };
+
+/* The program's module count as this file reads it. `nmod == 0` with an `e` set
+ * is the single-image shape the one-module callers use (wm_build, the survey
+ * before D3 S2): it is one module, module 0, and reads exactly the bytes and the
+ * base it always did. */
+static u32 wm_nmod(WImage *img)
+{
+    if (img->nmod != 0)
+        return img->nmod;
+    return img->e != 0 ? 1u : 0u;
+}
+
+/* Module `mod`'s ELF, or 0: the blob program, or an id the CLI never filled in.
+ * A function whose module has no ELF is a refused build, never a read out of
+ * another module's bytes (see wm_bytes). */
+static Elf *wm_mod_elf(WImage *img, u32 mod)
+{
+    if (img->nmod == 0)
+        return img->e != 0 && mod == 0 ? img->e : 0;
+    if (mod >= img->nmod || mod >= (u32)W_MAX_MODULES)
+        return 0;
+    return img->mod[mod];
+}
+
+/* The guest base module `mod` was placed at. The single-image shape's one
+ * module sits at its ELF's own link-time base, which is what the linker's
+ * link_assign_bases gives an ET_EXEC; the blob shape has `base`, the unit
+ * tests' hand-written code address. */
+static u64 wm_mod_base(WImage *img, u32 mod)
+{
+    if (img->nmod == 0) {
+        Elf *e = wm_mod_elf(img, mod);
+        if (e != 0)
+            return e->image_base;
+        return img->base;
+    }
+    if (mod >= img->nmod)
+        return 0;
+    return img->modbase[mod];
+}
+
+/* Translate a guest address of module `mod` into that module's ELF vaddr. The
+ * plan's addresses are guest addresses: lift/discover.c6 builds them as
+ * `mod->base + (vaddr - elf->image_base)`, so the two spaces differ by exactly
+ * the base shift the linker applied. For an ET_EXEC main module the linker
+ * keeps the link-time base (link_assign_bases), the shift is 0, and this is the
+ * identity every D2 artifact was emitted with. */
+static void!error wm_mod_vaddr(WImage *img, u32 mod, u64 addr, u64 *out)
+{
+    Elf *e = wm_mod_elf(img, mod);
+    if (e == 0)
+        return err(SHAPE, "a function names a module the image does not carry");
+    u64 base = wm_mod_base(img, mod);
+    if (addr < base)
+        return err(RANGE, "a function address is below its module's base");
+    u64 off = addr - base;
+    if (off > ~e->image_base)
+        return err(RANGE, "a function address wraps the module's image");
+    *out = e->image_base + off;
+    return 0;
+}
 
 static u64 wm_stack_top(void)
 {
@@ -331,32 +585,72 @@ static void wm_win_add(WMem *mem, u64 base, u64 size, u64 host, u32 kind)
  * the lookup's "greatest base <= addr" rule needs), each with its compact host
  * offset, plus the memory size they need.
  *
- * The image row is added here (only this module holds the ELF), the scratch row
+ * The image rows are added here (only this module holds the ELFs): one per
+ * module of the program, at the guest base link_assign_bases gave that module,
+ * so a DSO's data image and its bodies are reachable at the addresses the plan
+ * reports for them. The scratch row
  * is always first (host offset 0: the state block at 0x100, the argv strings at
  * 0x200 and the XMM file at 0x800 are linear-memory offsets, not guest bases, so
  * a zero host offset is what makes them land where the lowerings write them; a
  * guest pointer into that block is the linear offset plus the row's base, see
  * wm_initial_stack), and the process windows come from the CLI in WSoft.rows. An
  * overlap is a refused build, never a silently shadowed row. */
-static void!error wm_layout(Elf *e, WSoft *soft, WMem *mem)
+static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
 {
+    /* S6b: the two numbers this file and x64.wasm.lower declare for the same
+     * table are checked here, before a row is placed, so an edit that raises
+     * one and not the other fails loudly instead of emitting a table the
+     * lowering's linear search cannot address. wl_emit_xlate keeps the
+     * matching check on its own side (win_count > WX_MAX_ROWS). */
+    static char geom_msg[192];
+    if ((u32)W_WIN_MAX_ROWS != wl_max_rows()) {
+        snprintf(geom_msg, sizeof(geom_msg),
+                 "window-table geometry disagrees: x64.wasm.module W_WIN_MAX_ROWS=%u, "
+                 "x64.wasm.lower WX_MAX_ROWS=%u",
+                 (unsigned)(u32)W_WIN_MAX_ROWS, (unsigned)wl_max_rows());
+        return err(SHAPE, geom_msg);
+    }
+    if (wm_nmod(img) > (u32)W_MAX_MODULES) {
+        snprintf(geom_msg, sizeof(geom_msg),
+                 "the program has %u modules but the direct backend's module "
+                 "table holds %u (x64.link MODULE_MAX)",
+                 (unsigned)wm_nmod(img), (unsigned)(u32)W_MAX_MODULES);
+        return err(RANGE, geom_msg);
+    }
     mem->soft = soft->on;
     mem->nwin = 0;
     mem->bytes = (u64)W_GUEST_PAGES * 65536ull;
     mem->pages = (u32)W_GUEST_PAGES;
     mem->stack_top = wm_stack_top();
     mem->image_host = 0;
+    u32 k = 0;
+    while (k < (u32)W_MAX_MODULES) {
+        mem->mod_host[k] = 0;
+        k++;
+    }
     mem->stack_host = 0;
+    mem->tls_base = soft->tls_base;
+    mem->tls_host = 0;
+    /* S5e: AT_BASE. Set before the `!soft->on` return so both layouts publish
+     * it, and only when the program really has a second module to name: a
+     * one-module build keeps 0 and its auxv bytes never move. */
+    Elf *interp = wm_nmod(img) > 1 ? wm_mod_elf(img, 1) : 0;
+    mem->at_base = interp != 0 ? wm_mod_base(img, 1) : 0;
     mem->table_host = 0;
     if (!soft->on)
         return 0;
-    if (soft->nrows + 2u > (u32)W_WIN_MAX_ROWS)
+    if (soft->nrows + 1u + wm_nmod(img) > (u32)W_WIN_MAX_ROWS)
         return err(RANGE, "more guest windows than the soft-MMU table can hold");
     wm_win_add(mem, (u64)W_WIN_SCRATCH_BASE, (u64)W_WIN_SCRATCH_SIZE, 0ull,
                (u32)W_WIN_KIND_SCRATCH);
-    if (e != 0)
-        wm_win_add(mem, e->image_base, e->image_size, 0ull,
-                   (u32)W_WIN_KIND_IMAGE);
+    u32 mi = 0;
+    while (mi < wm_nmod(img)) {
+        Elf *e = wm_mod_elf(img, mi);
+        if (e != 0)
+            wm_win_add(mem, wm_mod_base(img, mi), e->image_size, 0ull,
+                       (u32)W_WIN_KIND_IMAGE);
+        mi++;
+    }
     u32 i = 0;
     while (i < soft->nrows) {
         wm_win_add(mem, soft->rows[i].base, soft->rows[i].size, 0ull,
@@ -403,8 +697,31 @@ static void!error wm_layout(Elf *e, WSoft *soft, WMem *mem)
             mem->stack_top = mem->win[i].base + mem->win[i].size
                              - (u64)W_STACK_TOP_BIAS;
         }
-        if (mem->win[i].kind == (u32)W_WIN_KIND_IMAGE)
-            mem->image_host = mem->win[i].host;
+        if (mem->win[i].kind == (u32)W_WIN_KIND_IMAGE) {
+            /* Which module's image row this is: matched by base, not by
+             * position, because the sort above put the rows in guest-base
+             * order and the module ids are not that order in general. */
+            u32 mj = 0;
+            while (mj < wm_nmod(img)) {
+                if (wm_mod_base(img, mj) == mem->win[i].base) {
+                    mem->mod_host[mj] = mem->win[i].host;
+                    if (mj == 0)
+                        mem->image_host = mem->win[i].host;
+                }
+                mj++;
+            }
+        }
+        /* S5a: the TLS row, matched by the thread pointer the CLI passed in
+         * WSoft.tls_base -- the row's base *is* TP for a TCB-only layout (no
+         * module carries a PT_TLS, so no block is placed below it). Not "the
+         * row whose kind is 2": the stack and the reserved runtime window share
+         * that kind. A build with no TCB (tls_base == 0) matches nothing and
+         * the wrapper emits no store, which is the byte-identity guard for
+         * every one-module artifact. */
+        if (soft->tls_base != 0 && mem->win[i].base == soft->tls_base) {
+            mem->tls_host = mem->win[i].host;
+            mem->tls_base = mem->win[i].base;
+        }
         i++;
     }
     mem->table_host = (u32)W_WIN_TABLE_HOST;
@@ -419,32 +736,44 @@ static void!error wm_layout(Elf *e, WSoft *soft, WMem *mem)
     return 0;
 }
 
-/* The executable section that contains `addr`, or 0. Not x64.elf.text_section:
- * a sized entry may live in .init/.fini and a direct module must name the
- * section its bytes are really in. */
-static Section *wm_exec_section_at(Elf *e, u64 addr)
+/* The executable section of module `mod`'s ELF that contains `addr` (a guest
+ * address of that module), or 0. Not x64.elf.text_section: a sized entry may
+ * live in .init/.fini and a direct module must name the section its bytes are
+ * really in. */
+static void!error wm_exec_section_at(WImage *img, u32 mod, u64 addr,
+                                     Section **out, u64 *vaddr)
 {
+    Elf *e = wm_mod_elf(img, mod);
+    if (e == 0)
+        return err(SHAPE, "a function names a module the image does not carry");
+    u64 v = 0;
+    try wm_mod_vaddr(img, mod, addr, &v);
     u32 i = 0;
     while (i < e->nsec) {
         Section *s = &e->secs[i];
         if (s->type == (u32)W_SHT_PROGBITS && (s->flags & (u64)W_SHF_EXEC) != 0
-                && addr >= s->addr && addr < s->addr + s->size
-                && x64.elf.has_bytes(e, s))
-            return s;
+                && v >= s->addr && v < s->addr + s->size
+                && x64.elf.has_bytes(e, s)) {
+            *out = s;
+            *vaddr = v;
+            return 0;
+        }
         i++;
     }
-    return 0;
+    return err(SHAPE, "a function is outside every executable section");
 }
 
-/* The bytes of [addr, addr+size) as a view. */
-static void!error wm_bytes(WImage *img, u64 addr, u64 size, u8[:] *out)
+/* The bytes of [addr, addr+size) as a view, read from the module the function
+ * belongs to. */
+static void!error wm_bytes(WImage *img, u32 mod, u64 addr, u64 size, u8[:] *out)
 {
-    if (img->e != 0) {
-        Section *sec = wm_exec_section_at(img->e, addr);
-        if (sec == 0)
-            return err(SHAPE, "a function is outside every executable section");
-        u8[:] all = x64.elf.bytes_of(img->e, sec);
-        u64 off = addr - sec->addr;
+    Elf *e = wm_mod_elf(img, mod);
+    if (e != 0) {
+        Section *sec = 0;
+        u64 v = 0;
+        try wm_exec_section_at(img, mod, addr, &sec, &v);
+        u8[:] all = x64.elf.bytes_of(e, sec);
+        u64 off = v - sec->addr;
         if (off > all.len || size > all.len - off)
             return err(RANGE, "a function does not fit its executable section");
         out->data = all.data + off;
@@ -488,46 +817,364 @@ static void wm_view(Insn *in, WInsn *out)
     out->rep = in->rep;
     out->sse_op = in->sse_op;
     out->x87_op = in->x87_op;
+    out->vex = in->vex;
     out->raw = in->raw;
     wm_view_op(&in->dst, &out->dst);
     wm_view_op(&in->src, &out->src);
     wm_view_op(&in->aux, &out->aux);
+    wm_view_op(&in->vsrc, &out->vsrc);
+}
+
+/* ---- the per-body scratch set (D5 step 1) ------------------------------- *
+ *
+ * Everything between a function's bytes and its wasm body is a *view* of that
+ * one function: the decode (`Insn[size]`, 152 B per guest byte) and the
+ * lowering's instruction records (`WInsn[ninsn]`, 112 B per instruction). Both
+ * used to be allocated fresh per body -- `calloc` here, `calloc` in wm_views --
+ * and released after it. That is the right shape for a libc, and the wrong one
+ * for this toolchain: c6c's runtime (lib/rt.c6) is a bump allocator over brk
+ * whose free() is a documented no-op, so "allocated and freed per body" is
+ * "allocated and kept forever". The result was O(instructions) of dead memory
+ * (273,986 instructions and 897,342 guest code bytes of static busybox: ~136 MB
+ * of decode per pass, twice, plus ~31 MB of views) and it dominated the
+ * backend's peak RSS.
+ *
+ * The buffers below are that whole working set, they grow to the largest body
+ * the program has, and every following body reuses them. Nothing reads a body's
+ * decode once its bytes are appended to the code section, so one live set is
+ * enough -- the invariant the old `free(f->insn)` expressed, now expressed by
+ * the buffer being shared. */
+struct WScratch {
+    Insn *insn;
+    u64 cap_insn;
+    WInsn *view;
+    u64 cap_view;
+};
+
+static struct WScratch g_scratch;
+
+/* Grow `*buf` to hold at least `need` elements of `esz` bytes, doubling so a
+ * program's largest body costs one allocation amortized and never more than
+ * 2x its own size. The previous contents are dead by contract. */
+static void!error wm_scratch_grow(void **buf, u64 *cap, u64 need, u64 esz,
+                                  const char *what)
+{
+    if (*cap >= need && *buf != 0)
+        return 0;
+    u64 n = *cap == 0 ? 256 : *cap;
+    while (n < need)
+        n *= 2;
+    void *p = realloc(*buf, (usize)(n * esz));
+    if (p == 0)
+        return err(OOM, what);
+    *buf = p;
+    *cap = n;
+    return 0;
+}
+
+/* ---- LOCK-prefix-skipped instruction boundaries -------------------------
+ *
+ * A direct branch may name the byte *after* the LOCK prefix of the instruction
+ * it falls through into. glibc emits exactly that to elide an atomic RMW when
+ * the process has one thread -- this is uya-agent's `_dl_mcount`:
+ *
+ *     8ecbb9  cmp DWORD PTR fs:0x18,0x0             ; __libc_multiple_threads
+ *     8ecbc2  74 01              je 8ecbc5           ; one thread: skip the lock
+ *     8ecbc4  f0 ff 05 55 48 42 00  lock inc DWORD PTR [rip+0x424855]  ; narcs
+ *
+ * Both successors are real: 0x8ecbc4 runs the locked form, 0x8ecbc5 the
+ * unlocked one (the same instruction with its prefix removed, six bytes, ending
+ * where the locked form ends). The linear decode sees one seven-byte
+ * instruction at 0x8ecbc4, so 0x8ecbc5 is not an instruction boundary and
+ * wb_leaders refuses the whole function with "branch target is not an
+ * instruction boundary of this function".
+ *
+ * It *is* a boundary of the machine, and splitting it here is exactly faithful
+ * because LOCK is inert in this backend: it runs one guest CPU, so the
+ * load/modify/store pair already is the whole transaction (see lower.c6's
+ * wl_xadd/wl_cmpxchg comments, which say the same thing about `lock add`,
+ * `lock or` and `lock xchg`). `lock inc [m]` and `inc [m]` lower to the same
+ * bytes, so a one-byte no-op for the prefix followed by the bare body describes
+ * the guest on *both* edges. The IR chain models LOCK as an atomicrmw, which is
+ * why this split lives in the direct backend's own decode (wm_decode) and not
+ * in the lifter's stream: that stream is shared, and this fact is not.
+ *
+ * The rule is deliberately narrow, and each clause is a proof obligation:
+ *
+ *   - the target must be named by a *direct* transfer whose dst the model
+ *     resolves to a guest address (wm_direct_flow) -- those are the only
+ *     targets wb_leaders and wb_edges look up, so they are the only ones that
+ *     have to be boundaries;
+ *   - the target must be strictly inside one decoded instruction, and every
+ *     byte between that instruction's start and the target must be 0xf0. A
+ *     target inside an immediate, a displacement or a ModRM byte has no such
+ *     run and stays the hard error: that is what a *desynchronised* linear
+ *     decode looks like, and the check must keep rejecting it;
+ *   - the bytes from the target must decode on their own to an instruction
+ *     that ends exactly where the spanning instruction ends. That rejects the
+ *     prefixes whose removal changes the operand width or the opcode
+ *     (0x66/0xf3/0xf2/0x64/0x65/0x67) even when the branch skips them, so the
+ *     split can never desynchronise the stream it is inserted into.
+ *
+ * When all three hold the spanning instruction becomes [prefix no-op] + [bare
+ * body]. The stream stays contiguous, sorted and the same total length, so
+ * every consumer sees the bytes it saw before -- now split in two, which is
+ * what makes the target a block leader. */
+
+/* 0xf0 is the only prefix this split may skip. It is the one prefix this
+ * backend gives no semantics to, so removing it cannot change an answer. */
+static bool wm_lock_byte(u8 b)
+{
+    return b == 0xf0;
+}
+
+/* Is this mnemonic a direct transfer whose dst.disp the block model resolves to
+ * a guest address? These are the mnemonics wb_leaders/wb_edges look up with
+ * wb_find_insn (x64.wasm.blocks' wb_cond_flow + wb_jump_flow), and the two
+ * enumerations agree numerically because wm_view copies Insn.mnem unchanged. */
+static bool wm_direct_flow(int mnem)
+{
+    return mnem == (int)M_JMP || mnem == (int)M_XBEGIN
+           || mnem == (int)M_JCC || mnem == (int)M_JRCXZ
+           || mnem == (int)M_LOOP || mnem == (int)M_LOOPE
+           || mnem == (int)M_LOOPNE;
+}
+
+/* The index of the decoded instruction whose [addr, addr+len) strictly contains
+ * `t`, or WBN_NONE. The array is sorted and contiguous, so a binary search for
+ * the first instruction at or after `t` names its predecessor in one step. */
+static u32 wm_span_insn(Insn *ins, u32 n, u64 t)
+{
+    u32 lo = 0;
+    u32 hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (ins[mid].addr < t)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return (u32)WBN_NONE;
+    u32 k = lo - 1;
+    if (t >= ins[k].addr + (u64)ins[k].len)
+        return (u32)WBN_NONE;
+    return k;
+}
+
+/* Split every instruction a direct branch enters through a run of LOCK
+ * prefixes. `base` is the guest address of code[0]; the buffer has room for
+ * `cap` instructions, which the byte bound already guarantees is enough: a
+ * split replaces an instruction of at least two bytes with two, so the total
+ * count can never exceed the body's byte count. */
+static void!error wm_lock_split(u8[:] code, u64 base, Insn *ins, u32 *np, u32 cap)
+{
+    u32 n = *np;
+    u32 i = 0;
+    while (i < n) {
+        Insn *in = &ins[i];
+        if (!wm_direct_flow(in->mnem) || in->dst.kind != (int)K_REL) {
+            i++;
+            continue;
+        }
+        u64 target = (u64)in->dst.disp;
+        u32 k = wm_span_insn(ins, n, target);
+        if (k == (u32)WBN_NONE || k == i) {
+            i++;
+            continue;
+        }
+        u64 host_addr = ins[k].addr;
+        u32 host_len = ins[k].len;
+        u64 run = target - host_addr;
+        u64 hoff = host_addr - base;
+        if (run == 0 || run >= (u64)host_len || hoff + run >= code.len) {
+            i++;
+            continue;
+        }
+        bool inert = 1;
+        u64 z = 0;
+        while (z < run) {
+            if (!wm_lock_byte(code[hoff + z])) {
+                inert = 0;
+                break;
+            }
+            z++;
+        }
+        if (!inert) {
+            i++;
+            continue;
+        }
+        /* The proof that the target is a real instruction start: the bytes from
+         * there decode on their own, and the instruction they form ends exactly
+         * where the spanning instruction ends. Anything else leaves the stream
+         * alone and the block model's refusal stands. */
+        Insn tail = {0};
+        tail.fixup = 0xffffffff;
+        bool good = 1;
+        decode(code, hoff + run, target, &tail) catch ex {
+            good = 0;
+        };
+        if (!good || tail.len == 0 || (u64)tail.len != (u64)host_len - run) {
+            i++;
+            continue;
+        }
+        if (n + 1 > cap)
+            return err(SHAPE, "a function needs more instructions than its byte size");
+        memmove(&ins[k + 2], &ins[k + 1], (usize)(n - k - 1) * sizeof(Insn));
+        Insn nop = {0};
+        nop.fixup = 0xffffffff;
+        nop.addr = host_addr;
+        nop.len = (u32)run;
+        nop.mnem = (int)M_NOP;
+        u8[:] nraw = {code.data + hoff, run};
+        nop.raw = nraw;
+        ins[k] = nop;
+        ins[k + 1] = tail;
+        n++;
+        /* The instruction that used to sit at index i is still there, one slot
+         * later, when the split happened at or before it. */
+        i += k < i ? 2 : 1;
+    }
+    *np = n;
+    return 0;
 }
 
 /* Decode one function's bytes into Insn[]. The instruction count is bounded by
- * the byte count (every instruction is at least one byte). */
+ * the byte count (every instruction is at least one byte). The buffer belongs to
+ * g_scratch: it stays valid until the next wm_decode, which is exactly as long as
+ * the caller may look at f->insn (one body). */
 static void!error wm_decode(WImage *img, WFnState *f, u64 limit_size)
 {
     u64 size = f->size != 0 ? f->size : limit_size;
     if (size == 0)
         return err(SHAPE, "a function of this program has no bytes");
     u8[:] code = {0};
-    try wm_bytes(img, f->addr, size, &code);
-    Insn *insns = calloc((usize)size + 1, sizeof(Insn));
-    if (insns == 0)
-        return err(OOM, "out of memory for the decode buffer");
+    try wm_bytes(img, f->mod, f->addr, size, &code);
+    try wm_scratch_grow((void **)&g_scratch.insn, &g_scratch.cap_insn,
+                        (u64)size + 1ull, (u64)sizeof(Insn),
+                        "out of memory for the decode buffer");
+    Insn *insns = g_scratch.insn;
     u32 n = 0;
     u64 pos = 0;
     while (pos < code.len) {
         Insn *ins = &insns[n];
+        /* calloc's zero state, reproduced per instruction: decode() fills the
+         * fields its opcode has and leaves the rest alone, so the reserved
+         * fields of a reused slot must be K_NONE again, not the previous body's
+         * operand. */
+        memset(ins, 0, sizeof(*ins));
         ins->fixup = 0xffffffff;
         decode(code, pos, f->addr + pos, ins) catch ex {
-            free(insns);
             return err(SHAPE, ex.msg == 0 ? "decode failed" : ex.msg);
         };
-        if (ins->len == 0 || (u64)ins->len > code.len - pos) {
-            free(insns);
+        if (ins->len == 0 || (u64)ins->len > code.len - pos)
             return err(SHAPE, "instruction crosses the end of the function");
-        }
         n++;
         pos += (u64)ins->len;
     }
-    if (n == 0) {
-        free(insns);
+    if (n == 0)
         return err(SHAPE, "a function of this program has no instructions");
-    }
+    /* A branch that enters an instruction through its LOCK prefix names a real
+     * instruction start; split it so the block model can see the boundary. */
+    try wm_lock_split(code, f->addr, insns, &n, (u32)size + 1u);
     f->insn = insns;
     f->ninsn = n;
+    return 0;
+}
+
+static int wm_try_decode(WImage *img, WFnState *f, char *msg, usize nmsg)
+{
+    wm_decode(img, f, 0) catch ex {
+        if (msg != 0 && ex.msg != 0)
+            snprintf(msg, nmsg, "%s", ex.msg);
+        return (int)ex.id;
+    };
+    return 0;
+}
+
+/* Does the image contain an fpatan or an f2xm1 anywhere in a function that will
+ * get a body?
+ * The transcendental helpers' indices are fixed before the first body is
+ * emitted (a call site cannot be retracted once it is encoded), and a module
+ * that lowers none of them has to emit exactly the bytes it did before that
+ * group existed -- the static artifact's sha256 is a byte-for-byte control --
+ * so the question has to be answered up front.
+ *
+ * The scan is over the raw bytes and looks for the `d9 f0`, `d9 f1`, `d9 f3`,
+ * `d9 f9` and `d9 fc` opcode pairs (f2xm1, fyl2x, fpatan, fyl2xp1, frndint).
+ * None of the five mnemonics has another encoding (a redundant
+ * prefix leaves the pair in place), and a
+ * false positive -- a data byte that happens to be the pair -- only declares one
+ * more function and gives it an `unreachable` body: it can cost bytes, never a
+ * wrong answer. A function without a readable extent is skipped: wm_decode
+ * refuses it, so it never gets a body and can never contain a call. */
+static bool wm_scan_trans_fn(WImage *img, WFnState *f)
+{
+    u8[:] code = {0};
+    wm_bytes(img, f->mod, f->addr, f->size, &code) catch ex {
+        return 0;
+    };
+    /* The cheap filter first: `d9 f0` is f2xm1, `d9 f1` fyl2x, `d9 f3` is
+     * fpatan, `d9 f5` is fprem1, `d9 f8` is fprem, `d9 f9` fyl2xp1, `d9 fa` is
+     * fsqrt, `d9 fc` is frndint and `d9 fd` is fscale, and no other instruction
+     * is any of those pairs. */
+    bool maybe = 0;
+    u64 k = 0;
+    while (k + 1 < (u64)code.len) {
+        if (code.data[k] == 0xd9
+                && (code.data[k + 1] == 0xf0 || code.data[k + 1] == 0xf1
+                    || code.data[k + 1] == 0xf3 || code.data[k + 1] == 0xf5
+                    || code.data[k + 1] == 0xf8 || code.data[k + 1] == 0xf9
+                    || code.data[k + 1] == 0xfa || code.data[k + 1] == 0xfc
+                    || code.data[k + 1] == 0xfd)) {
+            maybe = 1;
+            break;
+        }
+        k++;
+    }
+    if (!maybe)
+        return 0;
+    /* The pair can also be data inside the function, so confirm it with the
+     * decoder: only a real instruction of this group with member 0, 1, 3, 5,
+     * 8, 9, 10, 12 or 13 counts (f2xm1, fyl2x, fpatan, fprem1, fprem, fyl2xp1,
+     * fsqrt, frndint, fscale). A function the decoder refuses has no body, so
+     * it cannot contain a call either. */
+    char msg[192] = {0};
+    if (wm_try_decode(img, f, msg, sizeof(msg)) != 0)
+        return 0;
+    bool found = 0;
+    u32 i = 0;
+    while (i < f->ninsn) {
+        Insn *in = &f->insn[i];
+        i++;
+        if ((u32)in->x87_op == (u32)WX87_TRANS_REG) {
+            u32 member = (u32)in->aux.imm & 0x0fu;
+            if (member == 0 || member == 1 || member == 3 || member == 5
+                    || member == 8 || member == 9 || member == 10
+                    || member == 12 || member == 13)
+                found = 1;
+        }
+    }
+    /* The decode lives in g_scratch and belongs to the pool, not to this body:
+     * releasing storage here would free a buffer every later body reallocs and
+     * rewrites (see wm_scratch_grow). Clearing the pointer is all the ownership
+     * this scan has -- same invariant as wm_mark_reachable and wm_emit_bodies. */
+    f->insn = 0;
+    f->ninsn = 0;
+    return found;
+}
+
+static bool wm_scan_trans(WImage *img, WFnState *fns, u32 n)
+{
+    u32 i = 0;
+    while (i < n) {
+        WFnState *f = &fns[i];
+        i++;
+        if (f->idx == 0 || f->skip || f->size < 2)
+            continue;
+        if (wm_scan_trans_fn(img, f))
+            return 1;
+    }
     return 0;
 }
 
@@ -664,7 +1311,13 @@ static const struct WSysPtr WM_SYS_PTR[] = {
 
 /* Translate the buffer arguments of one syscall with the window lookup. Each
  * row is its own `nr == K` block, so a number with two pointers (rename) gets
- * two statements and the table stays one flat list. */
+ * two statements and the table stays one flat list.
+ *
+ * A row with a runtime length (read/write, getrandom) passes the guest's own
+ * count as the width, and that count may be zero -- `write(fd, buf, 0)` is
+ * legal for any `buf`. Nothing special happens here: __w_xlate answers width 0
+ * without a lookup (S6m, wl_emit_xlate), so the zero-length case is one rule in
+ * the one place that states it instead of a second copy per row. */
 static void!error wm_syscall_xlate(WModule *m, u32 xlate)
 {
     u32 k = 0;
@@ -1113,20 +1766,879 @@ static void!error wm_body_flags_helper(WModule *m, u32 fn)
     return w_end_body(m);
 }
 
+/* ---- the load-time tables (D3 S3) --------------------------------------- */
+
+/* The linear-memory offset a load-time row writes: the same guest-address ->
+ * image-row mapping wm_data_image used for the same module's PT_LOAD bytes, so a
+ * relocation lands inside the image the host was handed and nowhere else. The
+ * range is checked here because a relocation's r_offset is an input: a row
+ * outside its module's image is a refused build (naming the module), never a
+ * store into another window.
+ *
+ * `size` is the write width, and the interval [addr, addr+size) has to be inside
+ * the module's image. In the 1:1 shape the linear offset *is* the ELF vaddr (that
+ * is what wm_data_image stores at); in the soft-MMU shape it is the module's
+ * image row host offset plus the same displacement. */
+static void!error wm_slot_host(WImage *img, WMem *mem, u32 mod, u64 guest,
+                               u64 size, u64 *out)
+{
+    Elf *e = wm_mod_elf(img, mod);
+    if (e == 0)
+        return err(SHAPE, "a load-time row names a module the image does not carry");
+    u64 base = wm_mod_base(img, mod);
+    if (guest < base || guest - base > e->image_size
+            || size > e->image_size - (guest - base))
+        return err(RANGE, "a load-time row names an address outside its module's image");
+    u64 off = guest - base;
+    u64 host = 0;
+    if (mem->soft) {
+        host = mem->mod_host[mod] + off;
+    } else {
+        u64 v = 0;
+        try wm_mod_vaddr(img, mod, guest, &v);
+        host = v;
+    }
+    if (host + size < host || host + size > mem->bytes)
+        return err(RANGE, "a load-time row does not fit the module's memory");
+    *out = host;
+    return 0;
+}
+
+/* Apply the plan's load-time tables to the module's own image, in the order the
+ * IR chain's @x64_apply_relocs applies them: the first-pass rows, one store
+ * each, then the COPY second pass.
+ *
+ * Every value here is a compile-time constant of this module -- the guest
+ * addresses came from the linker, the host offsets from the layout -- so the
+ * whole step is a fixed run of `const; const; store` pairs. Nothing is read back
+ * and no loop is emitted: a 1,540-row program adds ~20 KB of wrapper body, and a
+ * program with no rows adds no byte at all, which is what keeps every static
+ * artifact identical. */
+static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *load)
+{
+    u32 i = 0;
+    while (load != 0 && i < load->nrelocs) {
+        WReloc *r = &load->relocs[i];
+        i++;
+        /* lf_plan_relocs only produces widths 4 and 8; anything else would have
+         * been refused at plan time, so the `4` below is unreachable in
+         * practice and is the narrower write when it is not. */
+        u64 w = r->width == 8 ? 8ull : 4ull;
+        u64 host = 0;
+        try wm_slot_host(img, mem, r->mod, r->addr, w, &host);
+        /* The store's address operand is an i32 in wasm32 (it is the linear
+         * memory offset), and the value is what the row says: an i64 for an
+         * 8-byte row, an i32 for a 4-byte one -- the same split the IR chain's
+         * @x64_apply_relocs emits with its body8/body4 labels. */
+        try w_op_i32_const(m, (i32)host);
+        if (w == 8) {
+            try w_op_i64_const(m, (i64)r->value);
+            try w_op_store(m, (u32)WOP_I64_STORE, 0, 0);
+        } else {
+            try w_op_i32_const(m, (i32)r->value);
+            try w_op_store(m, (u32)WOP_I32_STORE, 0, 0);
+        }
+    }
+    /* The COPY second pass. Both ends are inside images that are already in
+     * linear memory, so this is a run of load/store pairs rather than a host
+     * memcpy: eight bytes at a time, then a byte tail (a COPY has no alignment
+     * guarantee). */
+    i = 0;
+    while (load != 0 && i < load->ncopies) {
+        WCopy *c = &load->copies[i];
+        i++;
+        u64 dh = 0;
+        u64 sh = 0;
+        try wm_slot_host(img, mem, c->dst_mod, c->dst, c->size, &dh);
+        try wm_slot_host(img, mem, c->src_mod, c->src, c->size, &sh);
+        u64 at = 0;
+        while (at + 8 <= c->size) {
+            /* i64.store pops [dst: i32, value: i64], so the destination goes on
+             * first and the load's result lands on top of it. */
+            try w_op_i32_const(m, (i32)(dh + at));
+            try w_op_i32_const(m, (i32)(sh + at));
+            try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
+            try w_op_store(m, (u32)WOP_I64_STORE, 0, 0);
+            at += 8;
+        }
+        while (at < c->size) {
+            try w_op_i32_const(m, (i32)(dh + at));
+            try w_op_i32_const(m, (i32)(sh + at));
+            try w_op_load(m, (u32)WOP_I64_LOAD8_U, 0, 0);
+            try w_op_store(m, (u32)WOP_I64_STORE8, 0, 0);
+            at++;
+        }
+    }
+    return 0;
+}
+
+/* ---- the loader-domain seed (D3 S5c) ------------------------------------
+ *
+ * A dynamic loader writes a handful of words into the images it loads that no
+ * relocation describes, because they are the loader's *own* bookkeeping: its
+ * bootstrap computes them, its libc reads them. The direct backend replaces
+ * that bootstrap with a static model -- load the image, apply the plan's rows,
+ * publish the TCB -- so a word of that kind is left at the zero the image
+ * carries, and the first guest read of it hands address 0 to the soft MMU.
+ *
+ * The first one on the startup path is musl's pending-initialiser list head.
+ * When the module is musl's libc/loader, `__libc_start_main`'s entry shim
+ * (libc+0x4142b, the target of `_start`'s `lea __cstart(%rip),%rax; jmp *%rax`)
+ * calls libc+0x6acac before `main`, and that function contains the whole shape
+ * this seed is derived from:
+ *
+ *     mov rdi, LIST(%rip)       # 48 8b 3d d32 -- the head, zero in the image
+ *     call WALK                 # e8 rel32      -- libc+0x37c20
+ *     ...
+ *     mov rdi, LIST(%rip)
+ *     lea rax, ARRAY(%rip)      # 48 8d 05 d32 -- &builtin_dsos
+ *     cmp rdi, rax              # 48 39 c7      -- "did the walk replace it?"
+ *     je  keep
+ *     call free                 # only for a head the loader allocated
+ *
+ * and, in the loader's own bootstrap (`__dls3`), the publish that fills it:
+ * `mov LIST(%rip), %rax` (48 89 05) with the array address in %rax. A real
+ * ld.so has done that by the time the program's first instruction runs, with
+ * every entry already marked initialised because it ran each dso's DT_INIT and
+ * DT_INIT_ARRAY itself. The direct path runs no initialiser today (that is
+ * S5e's and D3's open item, not this slice's), so the faithful thing this model
+ * can publish is exactly ARRAY: the walk then finds an empty list and returns,
+ * and the `cmp` above keeps the head instead of freeing it. Leaving the head at
+ * 0 is what faults; publishing anything else would make the guest free a word
+ * the loader never allocated.
+ *
+ * Both numbers are read out of the image at emission time. Nothing below is a
+ * hardcoded offset: the module's own code names the slot (the load that hands
+ * the head to the walk, plus the store that publishes it) and the value (the
+ * lea the same code compares the head against before deciding to free it). The
+ * consequences are deliberate:
+ *
+ *   - A different musl build that keeps the shape is seeded correctly even when
+ *     its layout moved; one that does not match yields no candidate at all.
+ *   - The gate is fail-closed and by name. The module has to be ET_DYN, carry a
+ *     DT_SONAME containing "musl", and hold both words in the zero-filled tail
+ *     of one of its own writable PT_LOADs (a word no file byte describes and
+ *     only a loader ever writes). Another libc, a static image or a DSO with no
+ *     soname gets no seed instead of a corrupt one: the pointer stays 0 and the
+ *     guest's own diagnostic path reports it, i.e. the pre-S5c behaviour.
+ *   - Exactly one slot has to survive the scan. Two candidates mean the shape
+ *     is not the one this model knows, and nothing is written.
+ *
+ * Emission is one store -- `i32.const host; i64.const base+ARRAY; i64.store` --
+ * in the exported `_start` wrapper, after the plan's rows and before the guest
+ * entry. It is not a row of Plan.reloc_rows on purpose: that table is the
+ * linker's (the IR chain applies the same rows), and this word is not one of
+ * them. A program with one module emits no byte here, which is what keeps every
+ * static artifact identical. */
+
+/* ELF gABI program-header flags, kept numeric the way src/x64/elf.c6 keeps
+ * PT_LOAD: only the two bits this scan tests are named. */
+#define W_SEED_PF_X 1
+#define W_SEED_PF_W 2
+/* How far on either side of the walk invocation the loader's own `lea ARRAY;
+ * cmp` may sit. musl 1.2's is 29 bytes after it; the window exists because the
+ * compare is a different statement of the same function, not an adjacency. */
+#define W_SEED_WINDOW ((u64)64)
+/* More walk-shaped loads than this means the scan is looking at something other
+ * than the loader model, so the seed is refused rather than guessed. */
+#define W_SEED_MAX ((u32)8)
+
+/* One little-endian 32-bit field of the image, read straight from the file
+ * bytes: this scan walks instructions, not parsed ELF fields, so it cannot use
+ * x64.elf's private readers. */
+static u32 wm_seed_u32(u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+/* The RIP-relative target of a 7-byte `48 xx 05 disp32` instruction that starts
+ * at `at`: `at + 7 + sext(disp32)`, the sum wm_rip_addr computes for the
+ * lowerer and x64.elf uses for its own disp32 fixups. */
+static u64 wm_seed_riprel(u64 at, u8 *p)
+{
+    i32 d = (i32)wm_seed_u32(p + 3);
+    return at + 7 + (u64)(i64)d;
+}
+
+/* True when [addr, addr+size) sits in the zero-filled tail of a writable,
+ * non-executable PT_LOAD of `e`: past that segment's file bytes but inside its
+ * memory image. That is where a loader-only word lives -- an image byte cannot
+ * describe it, and no relocation row names it either. */
+static bool wm_seed_in_bss(Elf *e, u64 addr, u64 size)
+{
+    u32 i = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        i++;
+        if (s->type != (u32)x64.elf.PT_LOAD
+                || (s->flags & (u32)W_SEED_PF_W) == 0
+                || (s->flags & (u32)W_SEED_PF_X) != 0)
+            continue;
+        if (addr < s->vaddr || size > s->memsz)
+            continue;
+        u64 off = addr - s->vaddr;
+        if (off > s->memsz - size)
+            continue;
+        if (off >= s->filesz)
+            return 1;
+    }
+    return 0;
+}
+
+/* The executable PT_LOADs' file bytes are what every scan below walks; `raw_ok`
+ * keeps a malformed p_offset/p_filesz out of the read (the ELF parser already
+ * refuses one, so this is the belt to that braces: a seed is never worth a read
+ * past the file). */
+static bool wm_seed_raw_ok(Elf *e, Segment *s)
+{
+    if (s->off > e->raw_len)
+        return 0;
+    return s->filesz <= e->raw_len - s->off;
+}
+
+/* True when some instruction of the module stores into `slot`:
+ * `mov disp32(%rip), %rax` (48 89 05) -- the loader's publish of its own list
+ * head, the shape __dls3 ends with. Without it the load the walk makes is just
+ * some global read, and the seed would be compensating for the wrong thing. */
+static bool wm_seed_published(Elf *e, u64 slot)
+{
+    u32 i = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        i++;
+        if (s->type != (u32)x64.elf.PT_LOAD
+                || (s->flags & (u32)W_SEED_PF_X) == 0)
+            continue;
+        if (!wm_seed_raw_ok(e, s))
+            continue;
+        u64 k = 0;
+        while (k + 7 <= s->filesz) {
+            u8 *p = e->raw + s->off + k;
+            if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x05
+                    && wm_seed_riprel(s->vaddr + k, p) == slot)
+                return 1;
+            k++;
+        }
+    }
+    return 0;
+}
+
+/* The walk invocations of the module: `mov disp32(%rip), %rdi; call rel32`
+ * (48 8b 3d d32 e8), the load that hands the loader's list head to the routine
+ * that walks it. Up to `cap` candidates are recorded and the count returned;
+ * the caller requires exactly one to survive the rest of the scan. */
+static u32 wm_seed_walks(Elf *e, u64 *at, u64 *slot, u32 cap)
+{
+    u32 n = 0;
+    u32 i = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        i++;
+        if (s->type != (u32)x64.elf.PT_LOAD
+                || (s->flags & (u32)W_SEED_PF_X) == 0)
+            continue;
+        if (!wm_seed_raw_ok(e, s))
+            continue;
+        u64 k = 0;
+        while (k + 8 <= s->filesz) {
+            u8 *p = e->raw + s->off + k;
+            if (p[0] == 0x48 && p[1] == 0x8b && p[2] == 0x3d && p[7] == 0xe8) {
+                u64 here = s->vaddr + k;
+                u64 head = wm_seed_riprel(here, p);
+                if (wm_seed_in_bss(e, head, 8)) {
+                    if (n < cap) {
+                        at[n] = here;
+                        slot[n] = head;
+                    }
+                    n++;
+                }
+            }
+            k++;
+        }
+    }
+    return n;
+}
+
+/* The address the loader's own code compares the published head against before
+ * it frees it: `lea disp32(%rip), %rax; cmp %rdi, %rax` (48 8d 05 d32 48 39 c7)
+ * within W_SEED_WINDOW of `at`, naming a zero-tail word below the slot. Exactly
+ * one such lea has to exist; that is ARRAY, i.e. the value a real ld.so leaves
+ * in the head. */
+static bool wm_seed_array(Elf *e, u64 at, u64 slot, u64 *array)
+{
+    u32 i = 0;
+    u32 hits = 0;
+    while (i < e->nseg) {
+        Segment *s = &e->segs[i];
+        i++;
+        if (s->type != (u32)x64.elf.PT_LOAD
+                || (s->flags & (u32)W_SEED_PF_X) == 0)
+            continue;
+        if (!wm_seed_raw_ok(e, s))
+            continue;
+        if (at < s->vaddr || at - s->vaddr >= s->filesz)
+            continue;
+        u64 here = at - s->vaddr;
+        u64 lo = here > W_SEED_WINDOW ? here - W_SEED_WINDOW : 0;
+        u64 hi = lo + 2 * W_SEED_WINDOW;
+        if (hi > s->filesz)
+            hi = s->filesz;
+        u64 k = lo;
+        while (k + 11 <= hi) {
+            u8 *p = e->raw + s->off + k;
+            if (p[0] == 0x48 && p[1] == 0x8d && p[2] == 0x05 && p[7] == 0x48
+                    && p[8] == 0x39 && p[9] == 0xc7) {
+                u64 cand = wm_seed_riprel(s->vaddr + k, p);
+                if (cand < slot && wm_seed_in_bss(e, cand, 8)) {
+                    *array = cand;
+                    hits++;
+                }
+            }
+            k++;
+        }
+    }
+    return hits == 1;
+}
+
+/* True when the module calls itself musl: DT_SONAME is the one name an image
+ * carries about itself, and every musl libc and loader has "musl" in it while
+ * no other libc does (libc.musl-x86_64.so.1, ld-musl-aarch64.so.1, ...). An
+ * image with no DT_SONAME is not one of them: busybox, the program, has none. */
+static bool wm_seed_is_musl(Elf *e)
+{
+    if (e == 0 || !e->has_dyn || e->dyn.soname == 0)
+        return 0;
+    char *s = x64.elf.dynstr_at(e, e->dyn.soname) catch ex {
+        return 0;
+    };
+    if (s == 0)
+        return 0;
+    /* The length first: dynstr_at bounds the string by .dynstr, but reading
+     * four bytes at a time from the last characters of it would touch bytes the
+     * string does not own. */
+    u32 len = 0;
+    while (s[len] != 0)
+        len++;
+    u32 i = 0;
+    while (i + 4 <= len) {
+        if (s[i] == 'm' && s[i + 1] == 'u' && s[i + 2] == 's' && s[i + 3] == 'l')
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* The (slot, value) pair of one module's loader-domain seed, or false when this
+ * module has none. `slot` and `value` are module-relative (ELF vaddrs): the
+ * caller adds the module's guest base, which is the linker's, not this file's. */
+static bool wm_seed_dso(Elf *e, u64 *slot, u64 *value)
+{
+    if (e == 0 || e->type != (u16)x64.elf.ET_DYN)
+        return 0;
+    if (!wm_seed_is_musl(e))
+        return 0;
+    u64 at[W_SEED_MAX] = {0};
+    u64 heads[W_SEED_MAX] = {0};
+    u32 n = wm_seed_walks(e, at, heads, W_SEED_MAX);
+    if (n == 0 || n > W_SEED_MAX)
+        return 0;
+    u32 i = 0;
+    u32 hits = 0;
+    u64 want_slot = 0;
+    u64 want_value = 0;
+    while (i < n) {
+        u64 arr = 0;
+        if (wm_seed_published(e, heads[i]) && wm_seed_array(e, at[i], heads[i], &arr)) {
+            want_slot = heads[i];
+            want_value = arr;
+            hits++;
+        }
+        i++;
+    }
+    if (hits != 1)
+        return 0;
+    *slot = want_slot;
+    *value = want_value;
+    return 1;
+}
+
+/* Publish every module's loader-domain seed. `img`/`mem` carry the guest base
+ * and the linear offset the store addresses; both numbers come from the image
+ * and the layout, so this is the same `const; const; store` shape
+ * wm_body_load_time emits for a plan row. Only a multi-module program has a
+ * loader, and the caller gates on that, so a static artifact emits no byte
+ * here. */
+static void!error wm_body_loader_seed(WModule *m, WImage *img, WMem *mem)
+{
+    u32 mod = 0;
+    while (mod < wm_nmod(img)) {
+        Elf *e = wm_mod_elf(img, mod);
+        u64 slot = 0;
+        u64 value = 0;
+        if (wm_seed_dso(e, &slot, &value)) {
+            u64 base = wm_mod_base(img, mod);
+            u64 host = 0;
+            try wm_slot_host(img, mem, mod, base + slot, 8, &host);
+            try w_op_i32_const(m, (i32)host);
+            try w_op_i64_const(m, (i64)(base + value));
+            try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+        }
+        mod++;
+    }
+    return 0;
+}
+
+/* ---- S5e: the rest of the musl TCB -------------------------------------- *
+ *
+ * S5a published `td->self` (TCB+0x0) and the FS base, which is everything
+ * `%fs:0x0` and `%fs:0x28` need. A real loader writes more than that before it
+ * calls the program: musl's __init_tp fills in the whole block, and the lifter
+ * substitutes the loader that would have called it, so every other field stays
+ * zero unless this emitter writes it.
+ *
+ * The offsets are read out of the image's own __init_tp rather than taken from
+ * a layout header. Measured stores (probe libc, `objdump -d`):
+ *
+ *   libc+0x4136c  48 8d 05 45 15 06 00  lea <libc+0xa28b8>,%rax   &global_locale
+ *   libc+0x41378  48 89 83 a8 00 00 00  mov %rax,0xa8(%rbx)       TCB+0xa8
+ *   libc+0x41394  0f 11 4b 10           movups %xmm1,0x10(%rbx)    prev/next
+ *   libc+0x41354  c7 43 38 02 00 00 00  movl $0x2,0x38(%rbx)      detach_state
+ *   libc+0x41369  89 43 30              mov %eax,0x30(%rbx)        tid
+ *
+ * The 0xa8 store is 7 bytes, not 4: 0xa8 is negative as a disp8, so the
+ * assembler takes the disp32 form. It is the only place in either module that
+ * writes TCB+0xa8, which is what the byte search below keys on.
+ *
+ * What gets published is only what this image *reads*. The census is every
+ * `%fs:0x0` load in libc (89 of them, 75 with a TCB dereference inside the next
+ * 13 instructions) followed to its first dereference, and both lists below are
+ * from that census:
+ *
+ *   0xa8 locale   23 readers, the largest group. libc+0x16f34
+ *                 `mov %fs:0x0,%rdx` -> libc+0x16f3d `mov 0xa8(%rdx),%rdx`
+ *                 (mbsrtowcs; the string/ctype users follow the same shape).
+ *                 The value written is the one __init_tp would have written:
+ *                 the address of musl's `global_locale` object,
+ *                 libc+0xa28b8 -- a .bss address inside the mapped libc, so it
+ *                 is readable the moment the module is.
+ *   0x18 next     2 readers: libc+0x2f7cb `mov %fs:0x0,%rcx` ->
+ *                 libc+0x2f7d9 `mov 0x18(%rcx),%r13` (fork's thread-list walk)
+ *                 and libc+0x43652 `mov 0x18(%r14),%rdx` (membarrier). It is
+ *                 written as self, the value __init_tp stores from the same
+ *                 `movups %xmm1,0x10(%rbx)`.
+ *
+ * Fields with no reader are deliberately NOT written -- a value the image never
+ * looks at is a claim, not a fix, and the bytes are not free:
+ *
+ *   0x10 prev     zero sites in the census: the only mention of 0x10 is
+ *                 __init_tp's own `movups` store above.
+ *   0x20 sysinfo  one site and it is a *store*: libc+0x39288
+ *                 `mov %rax,0x20(%rdx)` -- __init_tp copying the `__sysinfo`
+ *                 global at libc+0xa4d90, which is zero (`.bss`, no relocation
+ *                 covers it, and this runtime has no vDSO to point at). A
+ *                 reader would get the same zero.
+ *   0x30 tid      20 reads, all 32-bit scalars that are never dereferenced
+ *                 (libc+0x34424 `movslq 0x30(%rax),%rcx`, libc+0x253ac
+ *                 `mov 0x30(%rax),%eax`, `cmp 0x30(%rdx),%eax`, ...), so a zero
+ *                 cannot fault. A real tid costs a `set_tid_address` syscall in
+ *                 this wrapper and changes every dynamic artifact's syscall
+ *                 stream: a separate decision, not a field to guess at.
+ *   0x38 detach   zero sites.
+ *   0x88 robust   zero read sites. The only mention is __init_tp's self-chain
+ *                 (`lea 0x88(%rbx)` + `mov %rax,0x88(%rbx)`), and the kernel
+ *                 would only walk it after a set_robust_list(273) that neither
+ *                 image issues.
+ *   0x08 dtv      three readers (libc+0x25086 dlopen, libc+0x414a0
+ *                 __libc_start_main, libc+0x65376 __tls_get_addr), but a dtv
+ *                 points at a table of TLS block addresses and this link builds
+ *                 no PT_TLS -- neither ELF has one -- so there is nothing
+ *                 correct to point at yet.
+ */
+struct WMuslTcb {
+    bool locale;        /* TCB+0xa8 has a target address: `locale_vaddr` */
+    u64 locale_vaddr;
+};
+
+/* Is `addr` inside a section that is not executable -- the shape of a data
+ * object the loader can name? */
+static bool wm_tcb_target_is_data(Elf *e, u64 addr)
+{
+    u32 si = 0;
+    while (si < e->nsec) {
+        Section *s = &e->secs[si];
+        si++;
+        if (s->size == 0 || addr < s->addr || addr - s->addr >= s->size)
+            continue;
+        return (s->flags & (u64)W_SHF_EXEC) == 0;
+    }
+    return 0;
+}
+
+/* Find musl's locale store in one module's executable bytes. A build without it
+ * gets no store at all, the same "hit or skip, never guess" rule S5c's seed
+ * uses. */
+static bool wm_musl_tcb_sites(Elf *e, WMuslTcb *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (e == 0 || !wm_seed_is_musl(e))
+        return 0;
+    u32 si = 0;
+    while (si < e->nsec) {
+        Section *s = &e->secs[si];
+        si++;
+        if (s->type != (u32)W_SHT_PROGBITS || (s->flags & (u64)W_SHF_EXEC) == 0
+                || !x64.elf.has_bytes(e, s))
+            continue;
+        u8[:] code = x64.elf.bytes_of(e, s);
+        u64 i = 0;
+        u64 n = (u64)code.len;
+        while (i + 7 <= n) {
+            /* `lea <target>(%rip),%rax` with `mov %rax,0xa8(%rbx)` a few
+             * bytes later -- __init_tp's pair (the probe libc has
+             * `movdqa (%rsp),%xmm1` between them, so "later" is a short scan,
+             * not a fixed offset). The pair, not the store alone, is the key:
+             * the store bytes also occur elsewhere and a backward search for
+             * any nearby `lea` picks up an unrelated one. */
+            u64 store_at = 0;
+            if (code[i] == 0x48u && code[i + 1] == 0x8du && code[i + 2] == 0x05u) {
+                u64 j = i + 7;
+                while (j < n && j - i < 32) {
+                    if (j + 7 <= n && code[j] == 0x48u && code[j + 1] == 0x89u
+                            && code[j + 2] == 0x83u && code[j + 3] == 0xa8u
+                            && code[j + 4] == 0x00u && code[j + 5] == 0x00u
+                            && code[j + 6] == 0x00u) {
+                        store_at = j;
+                        break;
+                    }
+                    j++;
+                }
+            }
+            if (store_at != 0) {
+                u32 raw = (u32)code[i + 3] | ((u32)code[i + 4] << 8)
+                          | ((u32)code[i + 5] << 16)
+                          | ((u32)code[i + 6] << 24);
+                u64 target = s->addr + i + 7ull + (u64)(i64)(i32)raw;
+                /* The lea must name a *data* address: musl's global_locale
+                 * lives in .bss, so an executable or out-of-image target is a
+                 * coincidence, not the locale store. */
+                if (wm_tcb_target_is_data(e, target)) {
+                    out->locale = 1;
+                    out->locale_vaddr = target;
+                    break;
+                }
+            }
+            i++;
+        }
+        if (out->locale)
+            break;
+    }
+    return out->locale;
+}
+
+/* Store one constant into the TCB at `off`. In --soft-mmu the TLS row is a
+ * kind-2 window mapped 1:1, so the host offset is the linear-memory address the
+ * store takes. */
+static void!error wm_tcb_store64(WModule *m, WMem *mem, u64 off, u64 value)
+{
+    try w_op_i32_const(m, (i32)(mem->tls_host + off));
+    try w_op_i64_const(m, (i64)value);
+    return w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+}
+
+/* Publish what the image's own __init_tp would have written. The first module
+ * whose bytes carry the shapes wins: the TCB is one process-wide resource and
+ * its writer is the loader, not the program. The caller gates this on a TCB row
+ * and on a multi-module program, so a static artifact emits no byte here. */
+static void!error wm_body_tcb_fields(WModule *m, WImage *img, WMem *mem)
+{
+    u32 mod = 0;
+    while (mod < wm_nmod(img)) {
+        Elf *e = wm_mod_elf(img, mod);
+        WMuslTcb tcb = {0};
+        if (!wm_musl_tcb_sites(e, &tcb)) {
+            mod++;
+            continue;
+        }
+        u64 base = wm_mod_base(img, mod);
+        /* td->next = td: musl's own invariant for a single-threaded process. */
+        try wm_tcb_store64(m, mem, 0x18ull, mem->tls_base);
+        if (tcb.locale)
+            try wm_tcb_store64(m, mem, 0xa8ull, base + tcb.locale_vaddr);
+        return 0;
+    }
+    return 0;
+}
+
+/* ---- the IFUNC slots (D3 S6) -------------------------------------------
+ *
+ * An R_X86_64_IRELATIVE relocation does not name a value: its addend is a guest
+ * function (the resolver) and the slot holds whatever that function returns. A
+ * real loader runs every resolver once, before the program's entry, and stores
+ * the answer; the IR chain does the same in @x64_apply_ifuncs. This is the direct
+ * backend's turn: one guest call per slot, its %rax stored into the slot, in the
+ * wrapper, after the relocation rows (a resolver may read relocated data) and
+ * before `call entry` (nothing may read a stale slot).
+ *
+ * Nothing is guessed at lift time. The resolver is called as ordinary guest code
+ * -- the same wasm body -- with the state the process entry would get on a host
+ * frame (`WG_EXPECT` 0, so its prologue skips the caller-frame check and it
+ * returns with a plain `ret`), and with rsp at the initial stack top so its own
+ * pushes and its frame have somewhere to live. Its register state is a scoped
+ * scratch state of its own: the block is zeroed once, rsp is re-established
+ * before every call (its `ret` pops one word, which is what a return does), and
+ * the DF/pending globals are cleared first, so one resolver's leftovers cannot
+ * start the next one at an interior block or with a direction flag set.
+ *
+ * The two things the wrapper needs from the row: the resolver's function index
+ * (it must be a body this build emitted -- if the plan skipped it, that is a
+ * named refusal, never a guessed address) and the host offset of the slot (the
+ * same wm_slot_host a relocation row uses). Both are constants of this module.
+ *
+ * Order and size: a program with no IRELATIVE relocation emits no byte here, so
+ * every static artifact without IFUNCs keeps its exact bytes (the pinned D5
+ * static busybox does). */
+
+/* The state the resolver runs on: the GPR spill block the lowering already owns
+ * (WL_GPR_BASE is GPR k at state_base + k*8, WK_RSP is 4), zeroed, with rsp at
+ * the initial stack top. */
+static void!error wm_ifunc_push_state(WModule *m, WLower *l)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
+        try w_op_i64_const(m, 0);
+        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+        k++;
+    }
+    /* The packed flag word after the 16 GPRs: all architectural flags clear,
+     * which is what a call into a fresh frame starts from. */
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
+    try w_op_i64_const(m, 0);
+    try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+    /* rsp: the resolver may push and may build a frame, and its `ret` adds the
+     * eight bytes back, so every call starts from this same value. */
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
+    try w_op_i64_const(m, (i64)l->stack_top);
+    return w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+}
+
+static void!error wm_body_ifuncs(WModule *m, WImage *img, WMem *mem, WLoad *load,
+                                 WLower *l, WFnState *stt, u32 nfn)
+{
+    if (load == 0 || load->nifuncs == 0)
+        return 0;
+    try wm_ifunc_push_state(m, l);
+    u32 i = 0;
+    while (i < load->nifuncs) {
+        WIfunc *r = &load->ifuncs[i];
+        i++;
+        u32 slot = wm_fn_slot(stt, nfn, r->resolver);
+        if (slot == (u32)WBN_NONE || stt[slot].idx == 0) {
+            snprintf(wm_msg, sizeof(wm_msg),
+                     "the IFUNC resolver at 0x%016llx has no body in this build, "
+                     "so the GOT slot 0x%016llx it answers for cannot be filled",
+                     (unsigned long long)r->resolver,
+                     (unsigned long long)r->slot);
+            return err(SHAPE, wm_msg);
+        }
+        /* A host frame: the resolver's prologue then skips the [rsp] ==
+         * WG_EXPECT check, exactly like the process entry frame, and its `ret`
+         * returns from its wasm body. The pending address and the direction flag
+         * are cleared for the reason above. */
+        try w_op_i64_const(m, 0);
+        try w_op_global_set(m, (u32)WG_EXPECT);
+        try w_op_i64_const(m, 0);
+        try w_op_global_set(m, (u32)WG_PENDING);
+        try w_op_i64_const(m, 0);
+        try w_op_global_set(m, (u32)WG_DF);
+        /* rsp again: the previous resolver's `ret` consumed one word. */
+        try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
+        try w_op_i64_const(m, (i64)l->stack_top);
+        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+        try w_op_call(m, stt[slot].idx);
+        /* The slot's store: the resolver's SysV return value is %rax, which is
+         * the first word of the spilled state block. wm_slot_host maps the guest
+         * slot into this module's image, so the store lands where the guest's
+         * own `call *slot(%rip)` reads it. */
+        u64 host = 0;
+        try wm_slot_host(img, mem, r->mod, r->slot, 8ull, &host);
+        try w_op_i32_const(m, (i32)host);
+        try w_op_i32_const(m, (i32)(u32)l->state_base);
+        try w_op_load(m, (u32)WOP_I64_LOAD, 3, 0);
+        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+    }
+    /* Leave the shared globals in their entry state: the guest entry's prologue
+     * establishes its own registers, but it inherits these three. */
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_EXPECT);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_PENDING);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_DF);
+    return 0;
+}
+
+/* ---- the constructors (Plan.inits) ---------------------------------------
+ *
+ * The loader's last act before the entry: every DT_INIT target and every
+ * DT_INIT_ARRAY slot of every module, dependencies first. The IR chain runs the
+ * same list from @_start through @x64_init_program/@x64_init_module, and it has
+ * to, because the guest's own startup cannot: musl's libc_start_init reads the
+ * array bounds from the loader's record of the program headers (a struct dso the
+ * dynamic linker wrote in its own .data), and the lift enters at the program's
+ * e_entry, so that record is zero and the guest's loop calls nothing. Before
+ * this pass the direct backend therefore ran no constructor at all: apk-tools'
+ * 18 applet registrations live in DT_INIT_ARRAY, which is why every `apk info`
+ * said "'info' is not an apk command" while `apk --version` (a static option
+ * table) worked.
+ *
+ * A constructor is ordinary guest code with no arguments and no interesting
+ * return value, so each call gets the scoped scratch state a resolver gets: GPRs
+ * and the packed flag word clear, rsp at the initial stack top, WG_EXPECT 0 so
+ * its prologue skips the caller-frame check and its `ret` returns from its wasm
+ * body, and WG_PENDING/WG_DF cleared so one constructor cannot start the next at
+ * an interior block or with a direction flag set.
+ *
+ * A row whose body this build did not emit is a named refusal, never a guessed
+ * index: wm_mark_inits makes every row reachable, so this fires only for an
+ * address the plan skipped. */
+static void!error wm_init_push_state(WModule *m, WLower *l)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
+        try w_op_i64_const(m, 0);
+        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+        k++;
+    }
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
+    try w_op_i64_const(m, 0);
+    return w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+}
+
+/* One constructor call on that scratch state. rsp is re-established every time
+ * because the callee's `ret` pops one word. */
+static void!error wm_init_call(WModule *m, WLower *l, u32 idx)
+{
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
+    try w_op_i64_const(m, (i64)l->stack_top);
+    try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_EXPECT);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_PENDING);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_DF);
+    return w_op_call(m, idx);
+}
+
+static void!error wm_body_inits(WModule *m, WImage *img, WMem *mem, WLoad *load,
+                                WLower *l, WFnState *stt, u32 nfn)
+{
+    if (load == 0 || load->ninits == 0)
+        return 0;
+    try wm_init_push_state(m, l);
+    u32 i = 0;
+    while (i < load->ninits) {
+        WInit *r = &load->inits[i];
+        i++;
+        u32 slot = wm_fn_slot(stt, nfn, r->addr);
+        if (slot == (u32)WBN_NONE || stt[slot].idx == 0) {
+            snprintf(wm_msg, sizeof(wm_msg),
+                     "the constructor at 0x%016llx (module %u) has no body in "
+                     "this build, so it cannot run before the entry",
+                     (unsigned long long)r->addr, (unsigned)r->mod);
+            return err(SHAPE, wm_msg);
+        }
+        try wm_init_call(m, l, stt[slot].idx);
+    }
+    /* Leave the shared globals in their entry state: the guest entry's prologue
+     * establishes its own registers, but it inherits these three. */
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_EXPECT);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_PENDING);
+    try w_op_i64_const(m, 0);
+    return w_op_global_set(m, (u32)WG_DF);
+}
+
 /* The start-section wrapper. A wasm start function is ()->(), and it must
  * *call* the guest entry rather than be it: keeping them separate leaves the
  * exported `_start` with its own prologue, so a host that calls it explicitly
  * gets the same entry state, and the start path is a single `call`. */
-/* The entry wrapper: call the guest entry, and if it returns, take the IR
- * chain's reason-1 trap at the address past its last instruction. The entry is
- * exported as `_start` rather than installed as the start section: a wasm start
- * function runs inside `new WebAssembly.Instance`, before the host can reach
- * `instance.exports.memory`, and the guest's own stores (the call-boundary state
- * spill alone) make writing out of the initial data image wrong. */
-static void!error wm_body_wrapper(WModule *m, WLower *l, u32 fn, u32 entry_fn,
-                                  u64 entry_end)
+/* The entry wrapper: apply the loader's work, call the guest entry, and if it
+ * returns, take the IR chain's reason-1 trap at the address past its last
+ * instruction. The entry is exported as `_start` rather than installed as the
+ * start section: a wasm start function runs inside `new
+ * WebAssembly.Instance`, before the host can reach `instance.exports.memory`,
+ * and the guest's own stores (the call-boundary state spill alone) make writing
+ * out of the initial data image wrong.
+ *
+ * D3 S3: the load-time rows go here, before the `call`, which is what "apply the
+ * relocations at module start, before _start" means in this shape -- `_start` is
+ * this wrapper, and the guest entry only runs once its GOT and its COPY
+ * placeholders hold what a dynamic loader would have written. */
+static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *load,
+                                  WLower *l, u32 fn, u32 entry_fn, u64 entry_end,
+                                  WFnState *stt, u32 nfn)
 {
     try w_begin_body(m, fn, 0, 0);
+    /* S5a: the TCB, before anything else this body does. A loader that starts a
+     * dynamically linked program has already written two cells by the time the
+     * first guest instruction runs, and musl reads both of them in __init_ssp
+     * (libc's very first %fs access, libc+0x41523): `%fs:0` is the TCB self
+     * pointer (`td->self`) and `%fs:0x28` the stack canary it stores through it.
+     * Nobody on this side wrote either, so the FS base was 0 and the first
+     * access resolved guest address 0.
+     *
+     * Only two instructions are needed, because TP is a link-time constant
+     * (link_assign_tls publishes it, the CLI copies it into WSoft.tls_base) and
+     * the whole TCB is zero here: a real ld.so's TCB-only startup state. The
+     * rest of the fields (0x20/0x30/0x38/0x88/0xa8) are S5e's.
+     *
+     * They go before wm_body_load_time and not after: the TCB must hold the
+     * self pointer before a relocation row or a COPY can point at it, and the
+     * order matches the IR chain's (x64_tls_setup runs before @x64_apply_relocs).
+     * A build with no TCB (mem->tls_host == 0, i.e. every one-module program)
+     * emits no byte here. */
+    if (mem->tls_host != 0) {
+        /* [TP] = TP, `td->self = td`. i64.store takes [addr: i32, value: i64],
+         * and align=3 is the natural alignment of an 8-byte store; TP is
+         * 16-byte aligned by link_assign_tls, so it holds. */
+        try w_op_i32_const(m, (i32)mem->tls_host);
+        try w_op_i64_const(m, (i64)mem->tls_base);
+        try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
+        /* %fs = TP: the FS-base global the segment-override lowering adds to
+         * every %fs:0x?? displacement (wl_addr), which is also what
+         * arch_prctl(ARCH_SET_FS) writes if the guest asks again. */
+        try w_op_i64_const(m, (i64)mem->tls_base);
+        try w_op_global_set(m, (u32)WG_FS_BASE);
+        /* S5e: the rest of the TCB, in the same place and for the same reason --
+         * a field reader needs the self pointer above in place first, and a
+         * one-module program publishes no TCB row at all. */
+        if (wm_nmod(img) > 1) {
+            try wm_body_tcb_fields(m, img, mem);
+        }
+    }
+    try wm_body_load_time(m, img, mem, load);
+    /* S5c: the loader-domain seed. It runs after the plan's rows (they are the
+     * linker's, this word is the loader's) and before the guest entry, which is
+     * what "the loader had already written it" means for the first guest
+     * instruction. Only a multi-module program has a loader to model; the
+     * emitter itself still refuses per module, so a DSO named anything but musl
+     * adds no byte. */
+    if (wm_nmod(img) > 1) {
+        try wm_body_loader_seed(m, img, mem);
+    }
+    /* D3 S6: the IFUNC slots. Same contract as the rows above -- the loader's
+     * work, before the guest's first instruction -- and the same order the IR
+     * chain uses: @x64_apply_relocs, then @x64_apply_ifuncs, then the entry. */
+    try wm_body_ifuncs(m, img, mem, load, l, stt, nfn);
+    /* And the loader's last step before the entry: the constructors. Same place
+     * the IR chain calls @x64_init_program, and for the same reason -- a
+     * dynamically linked program's arrays are unreachable for the guest, whose
+     * startup reads the loader's record of them instead of the image's. */
+    try wm_body_inits(m, img, mem, load, l, stt, nfn);
     try w_op_call(m, entry_fn);
     if (l->reentry != 0) {
         /* The process entry is the root of the wasm frame chain, so a resume
@@ -1282,8 +2794,11 @@ static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft, Elf *e)
     words[n++] = phnum;
     words[n++] = 6;                 /* AT_PAGESZ */
     words[n++] = 4096;
-    words[n++] = 7;                 /* AT_BASE: no interpreter */
-    words[n++] = 0;
+    words[n++] = 7;                 /* AT_BASE */
+    /* S5e: the interpreter's load base. WMem.at_base is set from the first
+     * non-main module and stays 0 for a one-module program, whose auxv bytes
+     * therefore do not move. */
+    words[n++] = mem->at_base;
     words[n++] = 9;                 /* AT_ENTRY */
     words[n++] = entry;
     words[n++] = 17;                /* AT_CLKTCK */
@@ -1318,15 +2833,241 @@ static void!error wm_initial_stack(WModule *m, WMem *mem, WSoft *soft, Elf *e)
     return w_data(m, rnd_off, rbytes);
 }
 
-/* Add one active data segment per PT_LOAD, at the segment's own vaddr. The
+/* ---- which guest bytes the module already reproduces as code ------------- *
+ *
+ * D5 step 0 (docs/x64lang-direct-d3-plan.md §2.2, item 0). The data image used
+ * to be every PT_LOAD's whole p_filesz, so the guest's entire executable segment
+ * -- the instructions this module *also* emits as wasm code -- shipped a second
+ * time as raw file bytes: the static busybox module carried 1,135,242 B of data
+ * for a 1,145,088 B ELF. The bitmap below is the set of guest bytes the module
+ * provably reproduces as code, so the image emitter can leave them out: wasm
+ * linear memory starts zeroed, and a byte no instruction needs is a byte the
+ * artifact does not have to carry.
+ *
+ * The set is deliberately narrow, because over-marking is the only way this can
+ * break a guest. A byte is marked only when both hold:
+ *
+ *   1. a decoded instruction of a body this module emitted covers it, and
+ *   2. that instruction belongs to a block the function's own CFG reaches from
+ *      its entry.
+ *
+ * Condition 2 is what keeps the data that lives *inside* `.text`. A switch table
+ * follows the indirect jump that reads it, so its bytes decode as instructions
+ * the entry cannot reach -- the jump's successors are unknown at compile time --
+ * and they stay in the image, where the guest's `movslq table(,%rax,4)` finds
+ * them. Alignment fill, an unreachable tail, `.rodata`, `.eh_frame`, `.data` and
+ * `.bss` never match either, because no reachable instruction covers them.
+ * Everything doubtful is kept.
+ *
+ * The executable segment is not guest-readable state in this backend: an
+ * instruction's *effect* is what the emitted body executes, and the only
+ * run-time readers of those bytes are the tables carved out above. That is the
+ * same contract the IR chain ships (its data section is 650,209 B and carries no
+ * `.text` either), and the parity corpus over all 405 applets is what pins it.
+ */
+enum WCoverC {
+    /* A covered gap smaller than this is cheaper to re-emit than to cut: one more
+     * active data segment costs 1 flags byte + `i32.const <offset>` (2..6) + 1
+     * end byte + the length's uleb128 (1..3), i.e. ~9-11 bytes of header. Below
+     * that break-even the carve would grow the file, so the run absorbs the hole. */
+    W_DATA_MIN_GAP = 12,
+    /* Largest image whose coverage is worth a bitmap: x64.elf's IMAGE_MAX already
+     * bounds image_size, and a module past this bound simply keeps every byte
+     * (a null bitmap keeps everything, it never drops anything). */
+    W_COVER_MAX = 0x2000000ull,
+};
+
+struct WCover {
+    u64 base;       /* guest address of the byte `bits` describes */
+    u64 len;        /* bytes the bitmap spans: the module's image extent */
+    u8 *bits;       /* one bit per byte: 1 = reproduced as code */
+};
+
+/* Mark [addr, addr+len) as reproduced; clipped to the module's image, so a
+ * function that runs past it can never set a bit outside the bitmap. */
+static void wc_mark(WCover *c, u64 addr, u64 len)
+{
+    if (c->bits == 0 || len == 0 || addr < c->base)
+        return;
+    u64 off = addr - c->base;
+    if (off >= c->len)
+        return;
+    if (len > c->len - off)
+        len = c->len - off;
+    u64 i = 0;
+    while (i < len) {
+        u64 b = off + i;
+        c->bits[b >> 3] = (u8)(c->bits[b >> 3] | (u8)(1u << (b & 7ull)));
+        i++;
+    }
+}
+
+static bool wc_has(WCover *c, u64 addr)
+{
+    if (c->bits == 0 || addr < c->base)
+        return 0;
+    u64 off = addr - c->base;
+    if (off >= c->len)
+        return 0;
+    return (c->bits[off >> 3] & (u8)(1u << (off & 7ull))) != 0;
+}
+
+/* The program's bitmaps: one per module, over one shared allocation so the whole
+ * set has one lifetime. A module the set does not cover keeps a null bitmap,
+ * i.e. every one of its bytes is kept. */
+struct WCoverSet {
+    WCover mod[W_MAX_MODULES];
+    u8 *mem;
+};
+
+/* Hand every module an empty bitmap over its own image extent. */
+static void!error wm_cover_setup(WImage *img, WCoverSet *set)
+{
+    u32 nmod = wm_nmod(img);
+    if (nmod > (u32)W_MAX_MODULES)
+        nmod = (u32)W_MAX_MODULES;
+    u64 need = 0;
+    u32 i = 0;
+    while (i < nmod) {
+        Elf *e = wm_mod_elf(img, i);
+        if (e != 0 && e->image_size != 0 && e->image_size <= (u64)W_COVER_MAX)
+            need += (e->image_size + 7ull) / 8ull;
+        i++;
+    }
+    if (need == 0)
+        return 0;
+    set->mem = calloc((usize)need, 1);
+    if (set->mem == 0)
+        return err(OOM, "out of memory for the code-coverage bitmap");
+    u64 off = 0;
+    i = 0;
+    while (i < nmod) {
+        Elf *e = wm_mod_elf(img, i);
+        if (e != 0 && e->image_size != 0 && e->image_size <= (u64)W_COVER_MAX) {
+            set->mod[i].base = wm_mod_base(img, i);
+            set->mod[i].len = e->image_size;
+            set->mod[i].bits = set->mem + off;
+            off += (e->image_size + 7ull) / 8ull;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Mark the instructions of every block this function's own CFG reaches from its
+ * entry. The walk uses the same successor edges the emitter walks (x64.wasm.
+ * blocks' wb_rpo builds them), so "reachable" means the same thing in both
+ * places; a block whose only entry is a run-time indirect transfer is not
+ * marked, and its bytes stay in the image. Called only after the body is
+ * committed, so a refused or retried body marks nothing. */
+static void!error wm_cover_body(WCover *cov, WBlocks *wb, WInsn *ins)
+{
+    if (cov == 0 || cov->bits == 0 || wb->n == 0)
+        return 0;
+    bool *seen = calloc((usize)wb->n, sizeof(bool));
+    if (seen == 0)
+        return err(OOM, "out of memory for the code-coverage walk");
+    defer free(seen);
+    u32 *stk = calloc((usize)wb->n, sizeof(u32));
+    if (stk == 0)
+        return err(OOM, "out of memory for the code-coverage walk");
+    defer free(stk);
+    u32 sp = 0;
+    seen[0] = 1;
+    stk[sp] = 0;
+    sp++;
+    while (sp > 0) {
+        sp--;
+        u32 b = stk[sp];
+        WBlock *blk = &wb->b[b];
+        u32 i = blk->start;
+        while (i < blk->end) {
+            wc_mark(cov, ins[i].addr, (u64)ins[i].len);
+            i++;
+        }
+        u32 k = 0;
+        while (k < (u32)blk->nsucc) {
+            u32 v = blk->succ[k];
+            if (v < wb->n && !seen[v]) {
+                seen[v] = 1;
+                stk[sp] = v;
+                sp++;
+            }
+            k++;
+        }
+    }
+    return 0;
+}
+
+/* Emit `bytes` at linear offset `at`, leaving out the bytes `cov` proves this
+ * module reproduces as code. `guest0` is the guest address of bytes[0].
+ *
+ * The output is the complement of the covered set, cut into active segments: a
+ * covered run separates two segments only when it is at least W_DATA_MIN_GAP
+ * bytes long, because below that the extra segment header costs more than the
+ * bytes it saves. Bytes absorbed that way are re-emitted unchanged, which is
+ * harmless -- the module's own code never fetches an instruction's bytes -- and
+ * every byte that is not emitted keeps the value a linear-memory byte starts
+ * with, zero. */
+static void!error wm_data_carve(WModule *m, u64 at, u8[:] bytes, WCover *cov,
+                                u64 guest0, WDirectStats *st)
+{
+    u64 n = bytes.len;
+    u64 a = 0;
+    while (a < n) {
+        while (a < n && wc_has(cov, guest0 + a)) {
+            st->dropped_code_bytes++;
+            a++;
+        }
+        if (a >= n)
+            break;
+        u64 b = a;
+        while (b < n) {
+            if (!wc_has(cov, guest0 + b)) {
+                b++;
+                continue;
+            }
+            /* A covered hole: leave it out of this run unless the next kept byte
+             * is close enough that a second segment header would cost more. */
+            u64 h = b;
+            while (h < n && wc_has(cov, guest0 + h))
+                h++;
+            if (h >= n)
+                break;
+            if (h - b >= (u64)W_DATA_MIN_GAP)
+                break;
+            b = h;
+        }
+        u8[:] run = {bytes.data + a, b - a};
+        try w_data(m, at + a, run);
+        st->data_bytes += b - a;
+        st->data_segments++;
+        a = b;
+    }
+    return 0;
+}
+
+/* Add one active data segment per run of PT_LOAD bytes that this module does not
+ * reproduce as code, for module `mod`, at the segment's own vaddr. The
  * zero-filled tail (p_memsz > p_filesz) needs no bytes: linear memory starts
  * zeroed, and a data segment only writes what the file actually carries.
  *
- * In --soft-mmu the image is one window like any other, so the bytes go to the
- * row's host offset plus the segment's displacement inside the image. */
-static void!error wm_data_image(WModule *m, Elf *e, WMem *mem)
+ * In --soft-mmu each module's image is one window like any other, so the bytes
+ * go to *that module's* row host offset (mem->mod_host) plus the segment's
+ * displacement inside its own image. The 1:1 shape has exactly one module: a
+ * second one is placed at MODULE_BASE (0x10000000), outside the 453 pages the
+ * 1:1 shape backs, and wm_program_into refuses it before this runs. */
+static void!error wm_data_image(WModule *m, WImage *img, u32 mod, WMem *mem,
+                                WCover *cov, WDirectStats *st)
 {
+    Elf *e = wm_mod_elf(img, mod);
+    if (e == 0)
+        return err(SHAPE, "a module has no ELF to place a data image from");
     u64 limit = mem->bytes;
+    /* The guest address of a segment's first byte is the module's base plus the
+     * segment's displacement inside its own image; the coverage bitmap is keyed
+     * by guest address, because that is the space the plan's functions live in. */
+    u64 base = wm_mod_base(img, mod);
     u32 i = 0;
     while (i < e->nseg) {
         Segment *s = &e->segs[i];
@@ -1336,14 +3077,15 @@ static void!error wm_data_image(WModule *m, Elf *e, WMem *mem)
                 if (s->vaddr < e->image_base
                         || s->vaddr - e->image_base > mem->bytes)
                     return err(RANGE, "a PT_LOAD segment is outside the image window");
-                at = mem->image_host + (s->vaddr - e->image_base);
+                at = mem->mod_host[mod] + (s->vaddr - e->image_base);
             } else if (s->vaddr < (u64)W_LOW_LIMIT) {
                 return err(RANGE, "a PT_LOAD segment overlaps the backend's low-memory state");
             }
             if (at >= limit || s->filesz > limit - at)
                 return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
             u8[:] bytes = {e->raw + s->off, s->filesz};
-            try w_data(m, at, bytes);
+            u64 guest0 = base + (s->vaddr - e->image_base);
+            try wm_data_carve(m, at, bytes, cov, guest0, st);
         }
         i++;
     }
@@ -1363,13 +3105,17 @@ static void!error wm_window_table(WModule *m, WMem *mem)
 
 /* ---- one function ------------------------------------------------------ */
 
-/* A per-function view buffer, so the lowering and the block model see WInsn and
- * nothing of x64.decode. Allocated once per function and freed with it. */
+/* The per-function view buffer, so the lowering and the block model see WInsn
+ * and nothing of x64.decode. It lives in g_scratch with the decode it views (so
+ * it costs the program one buffer of the largest body's instruction count, not
+ * one per function). */
 static void!error wm_views(WFnState *f, WInsn **out)
 {
-    WInsn *v = calloc((usize)f->ninsn + 1, sizeof(WInsn));
-    if (v == 0)
-        return err(OOM, "out of memory for the instruction views");
+    WInsn *v = g_scratch.view;
+    try wm_scratch_grow((void **)&v, &g_scratch.cap_view, (u64)f->ninsn + 1ull,
+                        (u64)sizeof(WInsn),
+                        "out of memory for the instruction views");
+    g_scratch.view = v;
     u32 i = 0;
     while (i < f->ninsn) {
         wm_view(&f->insn[i], &v[i]);
@@ -1422,16 +3168,6 @@ static int wm_try_body(WModule *m, WLower *l, WInsn *views, WBlocks *wb, u64 beg
     return 0;
 }
 
-static int wm_try_decode(WImage *img, WFnState *f, char *msg, usize nmsg)
-{
-    wm_decode(img, f, 0) catch ex {
-        if (msg != 0 && ex.msg != 0)
-            snprintf(msg, nmsg, "%s", ex.msg);
-        return (int)ex.id;
-    };
-    return 0;
-}
-
 /* Classify and emit one function's body.
  *
  * The shape is the block model's verdict, but the emitter is the authority: a
@@ -1455,11 +3191,13 @@ static int wm_try_decode(WImage *img, WFnState *f, char *msg, usize nmsg)
  * honest reason-4 trap, and the lifter's own answer (a continuation in _start)
  * does not occur in any image this backend is verified against. */
 static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
-                             WDirectStats *st)
+                             WCover *cov, WDirectStats *st)
 {
     WInsn *views = 0;
     try wm_views(f, &views);
-    defer free(views);
+    /* No release: the views live in g_scratch and the next body overwrites
+     * them. `free` on them would corrupt the next body under a libc whose free
+     * actually works. */
     WBlocks wb = {0};
     /* The candidate list is the lifter's `named` leaders for this function; the
      * block model answers, per candidate, which block id (if any) it gave that
@@ -1549,13 +3287,17 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
         st->nfn_structured++;
     st->blocks += wb.n;
     st->nblocks_model += wb.n;
-    return w_end_body(m);
+    try w_end_body(m);
+    /* The body is committed and the block model is still live: every instruction
+     * of a block this function's CFG can enter is now reproduced as code, so the
+     * data image does not have to carry those bytes a second time (D5 step 0). */
+    return wm_cover_body(cov, &wb, views);
 }
 
 static int wm_try_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
-                          WDirectStats *st, char *msg, usize nmsg)
+                          WCover *cov, WDirectStats *st, char *msg, usize nmsg)
 {
-    wm_emit_fn(m, l, f, is_entry, st) catch ex {
+    wm_emit_fn(m, l, f, is_entry, cov, st) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
@@ -1566,22 +3308,72 @@ static int wm_try_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
 /* ---- the program ------------------------------------------------------- */
 
 /* Mark every function reachable from the entry through a direct call or a tail
- * jump. A call whose target is not a function the plan knows stays unmarked: the
- * lowering reports it by name when it reaches it. */
-/* The function entry an operand *names*, or WBN_NONE. A function whose address
- * is only taken -- `lea f(%rip), %rax`, `mov $f, %rax`, a pointer stored in a
- * table -- is never the destination of a direct branch, so the direct-call walk
- * below cannot see it, and an indirect call through that pointer would find no
- * lifted body and trap. Both spellings are matched here (an immediate operand,
- * and a RIP-relative memory operand whose decoder-resolved displacement is the
- * absolute address) so the walk can mark the function as reachable. */
+ * jump, and through an address the code materialises and then transfers to. A
+ * call whose target is not a function the plan knows stays unmarked: the
+ * lowering reports it by name when it reaches it.
+ *
+ * The address-materialisation half (D3 S5b) exists because one shape has no
+ * direct edge at all: a PIE's `_start` cannot encode its callee as a rel32, so a
+ * CRT names the body it enters by taking its address and jumping through the
+ * register --
+ *
+ *     lea  __cstart(%rip),%rax
+ *     ...
+ *     jmp  *%rax                    (musl __libc_start_main -> __cstart)
+ *
+ * Discovery already plans such an entry (libc's `__cstart` sits in the plan at
+ * 0x1104142b with a 50-byte body); without this walk the body is never emitted
+ * and the guest traps reason 4 the moment it lands. The rule is deliberately
+ * *not* "any instruction that mentions a code address": it is a control-flow
+ * edge only when the materialised register is the one an indirect `jmp`/`call`
+ * in the same function transfers through. A LEA whose value is a *function
+ * pointer* -- passed to a helper, stored in a sigaction or a table -- is not an
+ * edge from here: discovery records that shape as an optional candidate
+ * (discover.c6::lf_seed_code_ref sets `cand`) and the plan's `skip` rule, not
+ * this walk, decides it. Following values here would add bodies the plan left
+ * optional: it is a real discovery, but it is not this slice, and it moves the
+ * D5 carved artifact (measured: +14 function bodies, +76,471 B, and a different
+ * sha for the static busybox). See docs/x64lang-s5-tcb-argv-plan.md 4.2b.
+ */
+/* The address a RIP-relative operand names, or false when `o` is not one.
+ *
+ * The decoder leaves a RIP-relative operand's `disp` as the signed 32-bit
+ * displacement the encoding carries (decode.c6::read_rm: `disp = sext(imm32,
+ * 32)`), i.e. an *increment* from the end of the instruction, never an absolute
+ * address. The architectural value is `in->addr + in->len + disp`, the same sum
+ * lower.c6::wl_addr forms when it emits the access and the one the lifter's own
+ * address-taking pass uses (discover.c6::lf_startup_addr). Reading `disp` as an
+ * address is why a `lea f(%rip),%rax` never named `f`: a negative displacement
+ * sign-extends to a 0xffffffff... u64 and can never equal a plan entry.
+ *
+ * The operand must have no base and no index register: with either, the
+ * effective address is a run-time value and the displacement is only one field
+ * of it. */
+static bool wm_rip_addr(Insn *in, Operand *o, u64 *out)
+{
+    if (o->kind != (int)K_MEM || !o->rip || o->reg != (u8)REG_NONE
+            || o->index != (u8)REG_NONE)
+        return 0;
+    *out = in->addr + (u64)in->len + (u64)o->disp;
+    return 1;
+}
+
+/* The function entry an immediate operand *names*, or WBN_NONE. A function
+ * whose address is only materialised -- `mov $f, %rax`, `movq $f, cell(%rip)`,
+ * `push $f` -- is never the destination of a direct branch, so the direct-call
+ * walk below cannot see it, and an indirect call through that value would find
+ * no lifted body and trap. The decoder already resolves an immediate to its
+ * architectural value (`ins->src.imm` is sign-extended to the operand width by
+ * decode.c6), so the operand needs no address arithmetic here.
+ *
+ * The match is a *candidate* only: wm_fn_slot requires the exact start of a
+ * planned function and the `skip` rule rejects one the plan already excluded,
+ * so an immediate that merely coincides with something never becomes a body. */
 static u32 wm_operand_fn(WFnState *fns, u32 n, Operand *o)
 {
     u32 slot = (u32)WBN_NONE;
     if (o->kind == (int)K_IMM)
         slot = wm_fn_slot(fns, n, o->imm);
-    else if (o->kind == (int)K_MEM && o->rip && o->reg == (u8)REG_NONE)
-        slot = wm_fn_slot(fns, n, (u64)o->disp);
     /* A slot the plan marked `skip` is not a function start: it has no body to
      * lift, so it must never become reachable. */
     if (slot != (u32)WBN_NONE && fns[slot].skip)
@@ -1589,14 +3381,212 @@ static u32 wm_operand_fn(WFnState *fns, u32 n, Operand *o)
     return slot;
 }
 
+/* The address a RIP-relative LEA materialises into a 64-bit GPR, or false.
+ * `lea f(%rip),%rax` is how a PIE spells "take the address of f": the target
+ * has no immediate anywhere in the encoding, so no operand scan can name it.
+ * Shapes: `8d /r` with mod=00, rm=101 (plus any REX), a 64-bit destination and
+ * no address-size override. A 32-bit destination truncates the address and is
+ * not a 64-bit pointer, so it is not followed. */
+static bool wm_lea_addr(Insn *in, u64 *out)
+{
+    if (in->mnem != (int)M_LEA || in->addr32)
+        return 0;
+    if (in->dst.kind != (int)K_REG || in->dst.file != 0
+            || in->dst.size != 8)
+        return 0;
+    return wm_rip_addr(in, &in->src, out);
+}
+
+/* The GPR an indirect `jmp *r` / `call *r` transfers through, or false. This is
+ * the one use of a materialised address that is a control-flow edge of *this*
+ * function: the value *is* the next pc, so the walk has to know where it goes
+ * (`__libc_start_main`'s `lea __cstart(%rip),%rax; ...; jmp *%rax` is the shape
+ * a CRT uses to enter a body it never names with a direct branch). A value
+ * handed to somebody else in a register or a stack slot -- a callback passed to
+ * a helper, a sigaction handler -- is not an edge from here: see the note on
+ * wm_mark_reachable below. */
+static bool wm_indirect_reg(Insn *in, u8 *reg)
+{
+    /* The decoder keeps the indirect forms apart from the relative ones: `ff
+     * /4` and `ff /2` are M_JMP_IND/M_CALL_IND (decode.c6's operand
+     * conventions), while M_JMP/M_CALL are the rel32 forms handled above. */
+    if (in->mnem != (int)M_JMP_IND && in->mnem != (int)M_CALL_IND)
+        return 0;
+    if (in->dst.kind != (int)K_REG || in->dst.file != 0
+            || in->dst.size != 8)
+        return 0;
+    *reg = in->dst.reg;
+    return 1;
+}
+
+/* ---------------------------------------------------------------------
+ * S5f: a planned entry named only by a *value*.
+ *
+ * S5b/S5c/S5d name an entry from an immediate, from a RIP-relative LEA that an
+ * indirect transfer in the same function consumes, or from a relocation row.
+ * A value handed across an image boundary has none of those records: busybox's
+ * `_start` materialises `main` with `lea 0x600(%rip),%rdi` and jumps to
+ * __libc_start_main@plt, libc copies `%rdi` into `%r12` twice and finally runs
+ * `call *%r12` -- the address is never an immediate (it is a displacement), is
+ * never the operand of a transfer in the function that LEA'd it, and no
+ * relocation names it. Discovery planned `main` (the LEA's target is in
+ * .text), but no body was emitted, so the first cross-image call traps
+ * reason 4. Three forms cover the ways such a value can still be *observed*
+ * while it is being handed over; all three are matched against the plan's own
+ * entry list and nothing else:
+ *
+ *   (b) still live in an ABI argument register at a transfer -- the value is
+ *       an argument of the callee (`_start`'s `%rdi` at the PLT jump);
+ *   (c) written to memory or pushed -- the value is being handed to whoever
+ *       reads that slot (a callback table, a spilled argument);
+ *   (d) copied to another register -- not a hand-off by itself, but it is how
+ *       the value survives a shuffle (`mov %rdi,%r12`), so the copy propagates
+ *       the tracked value and the transfer that finally consumes it is seen.
+ *
+ * The three guards are the same ones S5b relies on, plus one of their own:
+ * wm_fn_slot requires the *exact start* of a planned function, the plan's
+ * `skip` rule rejects an entry it already excluded, and the whole widening is
+ * off for a one-module program (wm_value_entry), so the D5 static artifact
+ * cannot move. A value that is a data address, a mid-instruction address or an
+ * entry another window owns matches nothing and is dropped.
+ *
+ * Forms (a) (a relocation row's value) is deliberately absent: the emitter
+ * already shifts every pointer-sized word of every PT_LOAD by the module base
+ * (wm_mark_data_ptrs), and that already names every entry such a row names
+ * (measured: 835 rows name a planned entry, 0 of them are new).
+ * See docs/x64lang-s5-tcb-argv-plan.md 4.2c. */
+
+/* The SysV argument registers in transfer order: rdi, rsi, rdx, rcx, r8, r9.
+ * A value still in one of these at a transfer is an argument of the callee,
+ * which is how a CRT hands `main` to __libc_start_main and how a program hands
+ * a callback to a helper. Any other register holds a local: following those
+ * would turn every array base and every string base in a function into a
+ * name, which is a fan-out nobody asked for. */
+#define WM_ARG_REGS 6
+static const u8 WM_ARG_REG[WM_ARG_REGS] = {7, 6, 2, 1, 8, 9};
+
+/* The function entry a value *names*, or WBN_NONE.
+ *
+ * Off for a one-module program on purpose: a static binary has no cross-image
+ * hand-off, and the D5 static artifact (42,203,967 B) is a pinned value -- the
+ * widening would move it (24 more entries on the static busybox), so it stays
+ * a decision for a slice that also re-pins the artifact. Measured and stated
+ * in 4.2c, not an accident.
+ *
+ * `wide` is that exception and only that exception (D3 S6). A *relocation*
+ * names a value the guest will call -- an IRELATIVE resolver's result, or the
+ * resolver itself -- and that is not a cross-image hand-off, so the module gate
+ * above does not apply: a one-module static image (uya-agent) has IFUNC slots and
+ * its resolver's answer must be callable. It is the same rule as form (a)/(b),
+ * widened by exactly one caller, so a static build *without* IFUNCs keeps every
+ * entry it had. */
+static u32 wm_value_entry(WImage *img, WFnState *fns, u32 n, u64 addr, bool wide)
+{
+    if (addr == 0)
+        return (u32)WBN_NONE;
+    if (wm_nmod(img) <= 1 && !wide)
+        return (u32)WBN_NONE;
+    u32 slot = wm_fn_slot(fns, n, addr);
+    /* A slot the plan marked `skip` is not a function start: it has no body to
+     * lift, so it must never become reachable. */
+    if (slot != (u32)WBN_NONE && fns[slot].skip)
+        return (u32)WBN_NONE;
+    return slot;
+}
+
+/* Mark a slot reachable once. Every name goes through here: the stack is
+ * sized n + 1 and a slot is pushed at most once, because `reach` is set before
+ * the push. */
+static void wm_reach_slot(WFnState *fns, u32 slot, u32 *stack, u32 *sp)
+{
+    if (slot == (u32)WBN_NONE || fns[slot].reach)
+        return;
+    fns[slot].reach = 1;
+    stack[(*sp)++] = slot;
+}
+
+/* Form (b): at a transfer out of this function, every argument register that
+ * still holds a materialised address names a function. */
+static void wm_value_args(WImage *img, WFnState *fns, u32 n, u64 *mat,
+                          u32 *stack, u32 *sp)
+{
+    u32 i = 0;
+    while (i < (u32)WM_ARG_REGS) {
+        u8 r = WM_ARG_REG[i];
+        i++;
+        if (mat[r] != 0)
+            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[r], 0), stack, sp);
+    }
+}
+
+/* Form (c): the value is written somewhere -- `mov %rax,cell(%rip)`/`(%rsp)`
+ * stores it, `push %rax` puts it on the stack. The consumer is not visible
+ * from here (that is the point of handing it over), so the store itself is the
+ * record. A store of something that is not a materialised address, or of a
+ * narrower width (which cannot hold one), is not a record. */
+static void wm_value_stored(WImage *img, WFnState *fns, u32 n, Insn *in,
+                            u64 *mat, u32 *stack, u32 *sp)
+{
+    if (in->mnem == (int)M_PUSH || in->mnem == (int)M_PUSH_RM) {
+        /* `push r64`: the decoder puts the pushed register in dst. */
+        if (in->dst.kind == (int)K_REG && in->dst.file == 0
+                && in->dst.size == 8 && in->dst.reg < 16
+                && mat[in->dst.reg] != 0)
+            wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->dst.reg], 0),
+                          stack, sp);
+        return;
+    }
+    if (in->dst.kind != (int)K_MEM || in->dst.size != 8)
+        return;
+    if (in->src.kind != (int)K_REG || in->src.file != 0
+            || in->src.size != 8 || in->src.reg >= 16)
+        return;
+    if (mat[in->src.reg] != 0)
+        wm_reach_slot(fns, wm_value_entry(img, fns, n, mat[in->src.reg], 0),
+                      stack, sp);
+}
+
+/* Form (d): a plain 64-bit register-to-register copy moves the tracked value.
+ * `mov %rdi,%r12` is the shape a CRT uses to park the entry point across a
+ * call; the copy is not a hand-off (nothing is named here), it only has to
+ * keep the value alive so the transfer that consumes it is seen. */
+static bool wm_reg_copy(Insn *in, u8 *dst, u8 *src)
+{
+    if (in->mnem != (int)M_MOV)
+        return 0;
+    if (in->dst.kind != (int)K_REG || in->dst.file != 0 || in->dst.size != 8
+            || in->dst.reg >= 16)
+        return 0;
+    if (in->src.kind != (int)K_REG || in->src.file != 0 || in->src.size != 8
+            || in->src.reg >= 16)
+        return 0;
+    *dst = in->dst.reg;
+    *src = in->src.reg;
+    return 1;
+}
+
 /* Mark every function whose address occurs as a pointer-sized word in a
  * loadable segment: a static binary's function-pointer tables (`{f, g}`,
  * op-structs, ifunc resolvers) live in .data/.rodata as absolute addresses and
  * are the only record that those functions exist. A word that merely happens to
  * equal a function entry only lifts a function the guest really has, so a false
- * positive costs code size, never correctness. */
-static void!error wm_mark_data_ptrs(Elf *e, WFnState *fns, u32 n, u32 *stack, u32 *sp)
+ * positive costs code size, never correctness.
+ *
+ * D3 S2 scans module `mod`'s segments and shifts each word from that module's
+ * ELF vaddr space into the plan's guest-address space by the same base shift the
+ * loader applies to an R_X86_64_RELATIVE slot (modbase - image_base). For the
+ * main module of an ET_EXEC the shift is 0, so a one-module program marks
+ * exactly the words it always did. A DSO word that a *non*-RELATIVE relocation
+ * owns (a symbol address, a JUMP_SLOT slot) is not meaningful before S3 lands
+ * those rows, and is simply a word that matches no function. */
+static void!error wm_mark_data_ptrs(WImage *img, u32 mod, WFnState *fns, u32 n,
+                                    u32 *stack, u32 *sp)
 {
+    Elf *e = wm_mod_elf(img, mod);
+    if (e == 0)
+        return 0;
+    u64 shift = wm_mod_base(img, mod) > e->image_base
+                ? wm_mod_base(img, mod) - e->image_base : 0ull;
     u32 s = 0;
     while (s < e->nseg) {
         Segment *seg = &e->segs[s];
@@ -1608,7 +3598,7 @@ static void!error wm_mark_data_ptrs(Elf *e, WFnState *fns, u32 n, u32 *stack, u3
         while (off + 8 <= (u64)bytes.len) {
             u64 v = 0;
             memcpy(&v, bytes.data + off, 8);
-            u32 slot = wm_fn_slot(fns, n, v);
+            u32 slot = wm_fn_slot(fns, n, v + shift);
             if (slot != (u32)WBN_NONE && fns[slot].skip)
                 slot = (u32)WBN_NONE;
             if (slot != (u32)WBN_NONE && !fns[slot].reach) {
@@ -1621,7 +3611,59 @@ static void!error wm_mark_data_ptrs(Elf *e, WFnState *fns, u32 n, u32 *stack, u3
     return 0;
 }
 
-static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry_slot)
+/* D3 S6: every function the IFUNC path names is a legal control-flow target.
+ * A resolver *is* called (by the wrapper, before the entry) and every candidate
+ * its body names can be what a `call *slot` reaches, so both have to own a body:
+ * the funcref table only maps a guest value onto the bodies this build emitted.
+ * They arrive as values, not as branches -- the resolver from the relocation's
+ * addend, a candidate from an address the resolver materialises -- which is why
+ * they go through wm_value_entry (with `wide`, since a static image has them) and
+ * not through a second naming mechanism. An address that names no planned entry
+ * (a data label, a mid-function address) is dropped exactly as it would be
+ * anywhere else, and the runtime trap stays the honest answer if the resolver
+ * returns it. */
+static void wm_mark_ifuncs(WImage *img, WFnState *fns, u32 n, WLoad *load,
+                           u32 *stack, u32 *sp)
+{
+    if (load == 0)
+        return;
+    u32 i = 0;
+    while (i < load->nifuncs) {
+        wm_reach_slot(fns, wm_value_entry(img, fns, n, load->ifuncs[i].resolver, 1),
+                      stack, sp);
+        i++;
+    }
+    i = 0;
+    while (i < load->ncands) {
+        u32 slot = wm_value_entry(img, fns, n, load->cands[i], 1);
+        wm_reach_slot(fns, slot, stack, sp);
+        if (slot != (u32)WBN_NONE && fns[slot].reach)
+            fns[slot].hint = 1;
+        i++;
+    }
+    return;
+}
+
+/* The constructor rows, for the same reason and in the same shape: the wrapper
+ * calls them, so each one has to own an emitted body even though no branch in
+ * the image names it. They come from the plan (DT_INIT/DT_INIT_ARRAY), not from
+ * a pointer word, which is why wm_mark_data_ptrs cannot be what marks them. */
+static void wm_mark_inits(WImage *img, WFnState *fns, u32 n, WLoad *load,
+                          u32 *stack, u32 *sp)
+{
+    if (load == 0)
+        return;
+    u32 i = 0;
+    while (i < load->ninits) {
+        wm_reach_slot(fns, wm_value_entry(img, fns, n, load->inits[i].addr, 1),
+                      stack, sp);
+        i++;
+    }
+    return;
+}
+
+static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry_slot,
+                                    WLoad *load)
 {
     u32 *stack = calloc((usize)n + 1, sizeof(u32));
     if (stack == 0)
@@ -1630,20 +3672,76 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
     u32 sp = 0;
     fns[entry_slot].reach = 1;
     stack[sp++] = entry_slot;
-    if (img->e != 0 && !img->blob.data)
-        try wm_mark_data_ptrs(img->e, fns, n, stack, &sp);
+    /* Every module's pointer words, because a DSO's own tables name its own
+     * functions. Module 0 is the program's main image. */
+    u32 mi = 0;
+    while (img->blob.data == 0 && mi < wm_nmod(img)) {
+        try wm_mark_data_ptrs(img, mi, fns, n, stack, &sp);
+        mi++;
+    }
+    /* The IFUNC names come from the plan, not from the image's bytes: the
+     * resolver's address is a relocation addend and a candidate is a value in the
+     * resolver's code, and neither is a word wm_mark_data_ptrs would find. */
+    wm_mark_ifuncs(img, fns, n, load, stack, &sp);
+    wm_mark_inits(img, fns, n, load, stack, &sp);
     while (sp > 0) {
         u32 slot = stack[--sp];
         WFnState *f = &fns[slot];
-        char msg[192] = {0};
-        int drc = wm_try_decode(img, f, msg, sizeof(msg));
-        if (drc != 0)
-            return err((u32)drc, msg[0] == 0 ? "decode failed" : msg);
+        /* A --lift-all CPU-feature skip is not part of the module and must not
+         * be walked: the plan already decided (x64.lift's lf_record_skip) that
+         * its first non-decoding instruction is an encoding the front end does
+         * not implement (VEX/EVEX/AVX/XSAVE), so decoding it here would re-hit
+         * exactly the error the IR chain recorded as a `; skipped` row -- and
+         * this walk turned that decided-and-reported skip into a hard failure.
+         * The emission loop below has always honoured the same flag
+         * (`want = stt[i].skip == 0` under --lift-all); a call into a skipped
+         * function is lowered as FX_SKIP, the dispatcher's reason-4 trap, which
+         * is the answer a function pointer to a non-lifted implementation
+         * already gets. Reachable mode is unaffected: it never marks a skip
+         * except on an IFUNC candidate, which the `hint` branch below drops. */
+        if (f->skip) {
+            f->reach = 0;
+            continue;
+        }
+        /* Static, not a frame local: the raise unwinds this frame and the error
+         * value keeps the pointer, so a stack buffer reaches the reporter empty
+         * (found while lifting uya-agent's AVX2 candidate, D3 S6). */
+        wm_walk_msg[0] = 0;
+        int drc = wm_try_decode(img, f, wm_walk_msg, sizeof(wm_walk_msg));
+        if (drc != 0) {
+            /* An IFUNC candidate the module cannot lift is not an edge: the
+             * resolver that would have returned it is CPUID-gated code and this
+             * module's model CPU never selects it (an AVX2 strlen variant on a
+             * model without AVX2), so the body is dropped and the hint with it.
+             * Every other failure stays hard. */
+            if (f->hint) {
+                f->hint = 0;
+                f->reach = 0;
+                continue;
+            }
+            return err((u32)drc,
+                       wm_walk_msg[0] == 0 ? "decode failed" : wm_walk_msg);
+        }
+        /* What each GPR holds, when this function materialised its value with
+         * a RIP-relative LEA. A register the function overwrites any other way
+         * is cleared, so a stale address can never become an edge. */
+        u64 mat[16] = {0};
         u32 i = 0;
         while (i < f->ninsn) {
             Insn *in = &f->insn[i];
             i++;
             u32 target = (u32)WBN_NONE;
+            u8 reg = 0;
+            u8 addr8 = 0;
+            u64 addr = 0;
+            /* Form (b): the transfer is leaving, so every argument register
+             * that still holds a materialised address is an argument of the
+             * callee -- the only record there is of `main` on the way to
+             * __libc_start_main. Conditional branches are not transfers of an
+             * argument list and are not scanned. */
+            if (in->mnem == (int)M_CALL || in->mnem == (int)M_JMP
+                    || in->mnem == (int)M_CALL_IND || in->mnem == (int)M_JMP_IND)
+                wm_value_args(img, fns, n, mat, stack, &sp);
             if ((in->mnem == (int)M_CALL || in->mnem == (int)M_JMP
                     || in->mnem == (int)M_JCC) && in->dst.kind == (int)K_REL) {
                 /* A relative conditional branch that leaves its function is a
@@ -1651,7 +3749,34 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
                  * entry of its own, so this edge has to pull it into the module
                  * exactly like a `jmp`/`call` target. */
                 target = wm_fn_slot(fns, n, (u64)in->dst.disp);
+            } else if (wm_lea_addr(in, &addr)) {
+                /* A materialised address, not yet an edge: remember it until an
+                 * indirect transfer through the same register (or the end of
+                 * the function) decides whether it is one. */
+                mat[in->dst.reg] = addr;
+            } else if (wm_indirect_reg(in, &reg)) {
+                /* `jmp *%rax` after `lea f(%rip),%rax`: the materialised value
+                 * is this function's next pc, so `f` is as reachable as a
+                 * direct branch target. An indirect call is the same edge (the
+                 * callee runs); the walk marks the callee and lets the body
+                 * lower normally. */
+                if (mat[reg] != 0)
+                    target = wm_fn_slot(fns, n, mat[reg]);
+                mat[reg] = 0;
+            } else if (wm_reg_copy(in, &reg, &addr8)) {
+                /* Form (d): the copy carries the value, and overwrites what the
+                 * destination held (a zero source clears it, which is exactly
+                 * what a copy does). */
+                mat[reg] = mat[addr8];
             } else {
+                /* Form (c): a store or a push hands the value to memory. */
+                wm_value_stored(img, fns, n, in, mat, stack, &sp);
+                /* An immediate materialisation is already an absolute address
+                 * (wm_operand_fn). A write to a GPR invalidates what that
+                 * register held. */
+                if (in->dst.kind == (int)K_REG && in->dst.file == 0
+                        && in->dst.reg < 16)
+                    mat[in->dst.reg] = 0;
                 target = wm_operand_fn(fns, n, &in->dst);
                 if (target == (u32)WBN_NONE)
                     target = wm_operand_fn(fns, n, &in->src);
@@ -1663,7 +3788,9 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
             fns[target].reach = 1;
             stack[sp++] = target;
         }
-        free(f->insn);
+        /* The decode stays in g_scratch and the next function's wm_decode
+         * overwrites it; the pointer is cleared so nothing can read it as this
+         * function's. */
         f->insn = 0;
         f->ninsn = 0;
     }
@@ -1676,8 +3803,8 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
  * `unreachable` body instead of failing the build. The caller of a survey
  * throws the module away, so an incomplete body there is harmless. */
 int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
-                          WBlk *blks, u32 nblks, u64 entry, WSoft soft, bool survey,
-                          WDirectStats *st)
+                          WBlk *blks, u32 nblks, WLoad *load, u64 entry,
+                          WSoft soft, bool survey, WDirectStats *st)
 {
     if (nfn == 0)
         return err(SHAPE, "the program has no functions to emit");
@@ -1696,10 +3823,22 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         stt[i].addr = fns[i].addr;
         stt[i].size = fns[i].size;
         stt[i].skip = fns[i].skip;
+        stt[i].mod = fns[i].mod;
         i++;
     }
     st->nfn_total = nfn;
     st->nblocks_lift = nblks;
+    /* Per-module coverage (the survey's own numbers, and the answer to "which
+     * module can this build not lower"). Every function counts against the
+     * module the plan says it belongs to, so the rows add up to the totals. */
+    st->nmod = wm_nmod(img);
+    i = 0;
+    while (i < nfn) {
+        u32 m2 = stt[i].mod;
+        if (m2 < (u32)W_MAX_MODULES)
+            st->mod_plan[m2]++;
+        i++;
+    }
     /* Interior re-entry points: the lifter's block records that a run-time
      * transfer can name (`named`), grouped by the function that owns them. They
      * are the only leaders a body cannot reach through its own branches, so they
@@ -1758,14 +3897,28 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     u32 entry_slot = wm_fn_slot(stt, nfn, entry);
     if (entry_slot == (u32)WBN_NONE)
         return err(SHAPE, "the ELF entry point is not a function start");
-    wm_mark_reachable(img, stt, nfn, entry_slot) catch ex {
+    wm_mark_reachable(img, stt, nfn, entry_slot, load) catch ex {
         return err(ex.id, ex.msg);
     };
     /* The layout: the window table's rows, their host offsets and the memory
      * size. In the default (1:1) shape this resolves to exactly the old
      * numbers, W_GUEST_PAGES pages and the guest address as the offset. */
+    /* D3 S2: the image is per-module, so the module count is checked here --
+     * the one place that knows both the plan and the table sizes -- and the 1:1
+     * shape keeps its single-module contract by name instead of emitting a
+     * module whose second image has nowhere to go. In the 1:1 shape a guest
+     * address *is* a linear-memory offset and the memory is W_GUEST_PAGES pages
+     * (29,687,808 B); link_assign_bases places every further module at
+     * MODULE_BASE + id*MODULE_SLOT (0x10000000 and up, src/x64/link.c6:65), so
+     * nothing of it can be addressed. --soft-mmu compacts the rows and is the
+     * shape a multi-module program is emitted in. */
+    u32 nm = wm_nmod(img);
+    if (nm > (u32)W_MAX_MODULES)
+        return err(RANGE, "the program has more modules than the image table holds");
+    if (!soft.on && nm > 1u)
+        return err(RANGE, "a multi-module program needs --soft-mmu (module 1 is placed at MODULE_BASE 0x10000000, outside the 1:1 shape's 453 pages)");
     WMem mem = {0};
-    wm_layout(img->e, &soft, &mem) catch ex {
+    wm_layout(img, &soft, &mem) catch ex {
         return err(ex.id, ex.msg);
     };
     /* Index assignment: the three imports and two helpers occupy 0..4, then
@@ -1793,8 +3946,13 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     u32 nreach = 0;
     i = 0;
     while (i < nfn) {
-        if (stt[i].reach)
+        if (stt[i].reach) {
             nreach++;
+            if (stt[i].mod < (u32)W_MAX_MODULES)
+                st->mod_reached[stt[i].mod]++;
+        }
+        if (stt[i].idx != 0 && stt[i].mod < (u32)W_MAX_MODULES)
+            st->mod_emitted[stt[i].mod]++;
         i++;
     }
     st->nfn_reachable = nreach;
@@ -1880,6 +4038,9 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     try w_export(m, "_start", WK_FUNC, wrapper);
     try w_name_func(m, wrapper, "_start");
+    /* One question, asked once, before any body is emitted: does the image
+     * contain f2xm1 or fpatan? See wm_scan_trans. */
+    bool has_trans = wm_scan_trans(img, stt, nfn);
     /* The x87 model's helpers (src/x64/wasm/lower.c6's wl_x87_helpers). Their
      * indices are wrapper+1..wrapper+XF_COUNT and are fixed here, before the
      * first body is emitted, because a call site cannot be retracted once it is
@@ -1915,7 +4076,26 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
      * same contract (a slot or the `nfn` sentinel), and the one difference is
      * that a hit publishes the address in WG_PENDING for the owning body's
      * prologue to consume. */
-    u32 slot_fn = wrapper + 1 + (u32)XF_COUNT;
+    /* D3 S4a: the transcendental group's helpers (src/x64/wasm/lower.c6's
+     * wl_xt_helpers). They are declared only when the image actually contains
+     * f2xm1, because a module that lowers none of them must emit exactly the
+     * bytes it did before this group existed. When they are declared their
+     * indices land between the x87 helpers and __w_slot; everything after is
+     * computed from the variable below, so no index that already existed moves
+     * for a program that uses them, and no index moves at all for one that
+     * does not. */
+    u32 ntrans = has_trans ? (u32)XT_NHELP : 0u;
+    u32 trans_fn = wrapper + 1 + (u32)XF_COUNT;
+    if (ntrans != 0) {
+        u8 a2[2] = {WT_I64, WT_I64};
+        u32 ty = try w_type(m, a2, 2, WT_I64);
+        u32 k = 0;
+        while (k < ntrans) {
+            try w_func(m, ty);
+            k++;
+        }
+    }
+    u32 slot_fn = trans_fn + ntrans;
     {
         u8 slot_arg[1] = {WT_I64};
         u32 slot_ty = try w_type(m, slot_arg, 1, WT_I32);
@@ -1938,6 +4118,12 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.xlate_helper = (u32)W_FN_XLATE;
     l.win_table = (u64)mem.table_host;
     l.win_count = mem.nwin;
+    /* S6m: the answer __w_xlate gives a zero-width access. Row 0 is the scratch
+     * row -- wm_layout refuses a table whose lowest guest row is anything else
+     * -- so this is a constant of the layout, not a lookup: it is both a valid
+     * guest address and a valid linear-memory offset (host 0), which is what
+     * makes a zero-length buffer acceptable to either host shape. */
+    l.win_low = mem.nwin != 0 ? mem.win[0].base : 0ull;
     WFnEntry *tab = calloc((usize)nemit + 1, sizeof(WFnEntry));
     if (tab == 0)
         return err(OOM, "out of memory for the call table");
@@ -1955,8 +4141,47 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     l.fns = tab;
     l.nfn = nt;
+    /* The rows the plan left out (PlanFunc.skip), for the one question only the
+     * emitter asks: is a branch target inside a body this module does not
+     * contain? Sorted by address, because the plan's function table already is,
+     * and empty for a program with no skips -- the common case, which keeps the
+     * lookup and the diagnostic identical to before. */
+    u32 nskip = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].skip)
+            nskip++;
+        i++;
+    }
+    WSkip *sk = 0;
+    defer free(sk);
+    if (nskip != 0) {
+        sk = calloc((usize)nskip, sizeof(WSkip));
+        if (sk == 0)
+            return err(OOM, "out of memory for the skipped-function table");
+        u32 ns = 0;
+        i = 0;
+        while (i < nfn) {
+            if (stt[i].skip) {
+                sk[ns].addr = stt[i].addr;
+                sk[ns].size = stt[i].size;
+                ns++;
+            }
+            i++;
+        }
+        l.skips = sk;
+        l.nskips = ns;
+    }
+    /* D3 S3: the plan's .plt aliases. A program with DSOs resolves a branch into
+     * a PLT stub through this table (x64.wasm.lower's wl_branch_slot); a static
+     * program carries none and every branch keeps the resolution it had. */
+    if (load != 0) {
+        l.plt = load->plts;
+        l.nplt = load->nplts;
+    }
     l.void_ty = void_ty;
     l.x87_fn = wrapper + 1;
+    l.trans_fn = trans_fn;
     l.slot_helper = slot_fn;
     l.resume_helper = resume_fn;
     /* The module's interior re-entry table (__w_resume's answers). Sized from the
@@ -1981,6 +4206,16 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
                                (u32)W_FN_XLATE);
     try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
+    /* D5 step 0: the bitmaps the bodies fill as they are emitted and the data
+     * image consults below. One allocation for the whole program; a program the
+     * set does not cover (the unit tests' code blob) keeps every byte, which is
+     * exactly the image the backend emitted before the carve-out existed. */
+    WCoverSet cover = {0};
+    try wm_cover_setup(img, &cover);
+    defer free(cover.mem);
+    st->data_bytes = 0;
+    st->dropped_code_bytes = 0;
+    st->data_segments = 0;
     /* Bodies go out in declaration order: __w_xlate is declared at index 5,
      * after the two helpers and before the guest functions. */
     if (soft.on)
@@ -2003,6 +4238,8 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
                 return err((u32)drc, dmsg[0] == 0 ? "decode failed" : dmsg);
             }
             st->nfn_refused++;
+            if (f->mod < (u32)W_MAX_MODULES)
+                st->mod_refused[f->mod]++;
             if (st->refuse_first == 0)
                 st->refuse_first = f->addr;
             snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s",
@@ -2022,10 +4259,14 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         }
         bool bad = 0;
         char emsg[192] = {0};
-        int erc = wm_try_emit_fn(m, &l, f, is_entry, st, emsg, sizeof(emsg));
+        /* A body only ever marks coverage in the bitmap of its own module. */
+        WCover *cov = f->mod < (u32)W_MAX_MODULES ? &cover.mod[f->mod] : 0;
+        int erc = wm_try_emit_fn(m, &l, f, is_entry, cov, st, emsg, sizeof(emsg));
         if (erc != 0) {
             bad = 1;
             st->nfn_refused++;
+            if (f->mod < (u32)W_MAX_MODULES)
+                st->mod_refused[f->mod]++;
             if (st->refuse_first == 0)
                 st->refuse_first = f->addr;
             if (emsg[0] != 0)
@@ -2039,6 +4280,16 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
                 st->unsupported++;
                 g_unsupported = refused;
             }
+            /* The address and the module are recorded for the same reason the
+             * survey records them: a refusal that says only "the lowering
+             * refused a function" cannot be acted on, and a multi-module build
+             * has to say *which* image it stopped in (the CLI prints it). */
+            if (st->refuse_first == 0) {
+                st->refuse_first = f->addr;
+                st->refuse_mod = f->mod;
+            }
+            if (emsg[0] != 0)
+                snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s", emsg);
             if (!survey)
                 return err((u32)erc, emsg[0] == 0 ? "the lowering refused a function" : emsg);
         }
@@ -2060,13 +4311,15 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
             try w_op_unreachable(m);
             try w_end_body(m);
         }
-        free(f->insn);
+        /* Same as in wm_mark_reachable: the buffer is shared, so the body
+         * releases no storage -- it clears the pointer. */
         f->insn = 0;
         f->ninsn = 0;
         i++;
     }
-    try wm_body_wrapper(m, &l, wrapper, stt[entry_slot].idx,
-                        stt[entry_slot].addr + (u64)stt[entry_slot].size);
+    try wm_body_wrapper(m, img, &mem, load, &l, wrapper, stt[entry_slot].idx,
+                        stt[entry_slot].addr + (u64)stt[entry_slot].size,
+                        stt, nfn);
     if (l.uses_x87) {
         try wl_x87_helpers(m, &l);
     } else {
@@ -2077,6 +4330,24 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
             try w_op_unreachable(m);
             try w_end_body(m);
             k++;
+        }
+    }
+    /* The transcendental helpers' bodies, in their declaration order: the real
+     * body when the lowering used one, and an `unreachable` body when the scan
+     * declared it but nothing lowered it (a false positive), so the function and
+     * code sections always agree. */
+    if (ntrans != 0) {
+        if (l.uses_trans) {
+            try wl_xt_helpers(m, &l);
+        } else {
+            u32 k = 0;
+            while (k < ntrans) {
+                WLocal none[1] = {0};
+                try w_begin_body(m, trans_fn + k, none, 0);
+                try w_op_unreachable(m);
+                try w_end_body(m);
+                k++;
+            }
         }
     }
     try wl_emit_slot_helper(m, &l);
@@ -2095,9 +4366,20 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     }
     if (soft.on)
         try wm_window_table(m, &mem);
-    if (img->e != 0)
-        try wm_data_image(m, img->e, &mem);
-    try wm_initial_stack(m, &mem, &soft, img->e);
+    /* One data segment per PT_LOAD of every module, each at its own row's host
+     * offset: that is the direct backend's equivalent of the IR chain's
+     * @x64_mod_<i> image blocks. Module 0 goes out first, so a one-module
+     * program's segment list is exactly the list it always had. */
+    u32 dm = 0;
+    while (dm < wm_nmod(img)) {
+        WCover *dc = dm < (u32)W_MAX_MODULES ? &cover.mod[dm] : 0;
+        try wm_data_image(m, img, dm, &mem, dc, st);
+        dm++;
+    }
+    /* The initial stack belongs to the process, i.e. to the main program: its
+     * AT_PHDR/AT_PHNUM/AT_ENTRY name module 0's program header table and entry,
+     * which is what the kernel hands the interpreter on the real system too. */
+    try wm_initial_stack(m, &mem, &soft, wm_mod_elf(img, 0));
     st->insns = l.insns;
     st->syscalls = l.syscalls;
     st->funcs = nemit + 4 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
@@ -2110,13 +4392,14 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
 /* The program plus its artifact: build into a fresh module, finish it, and hand
  * the caller a buffer it owns. */
 int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks,
-                           u64 entry, WSoft soft, bool survey, WDirectStats *st,
-                           WBytes *out)
+                           WLoad *load, u64 entry, WSoft soft, bool survey,
+                           WDirectStats *st, WBytes *out)
 {
     WModule m = {0};
     w_module_new(&m);
     defer w_module_free(&m);
-    try wm_program_into(&m, img, fns, nfn, blks, nblks, entry, soft, survey, st);
+    try wm_program_into(&m, img, fns, nfn, blks, nblks, load, entry, soft, survey,
+                        st);
     if (survey)
         return 0;
     WBytes wasm = {0};
@@ -2126,25 +4409,37 @@ int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, WBlk *blks, u32 nbl
         return err(SHAPE, "the emitted module failed its own validation");
     };
     st->bytes = wasm.len;
-    u8 *copy = malloc((usize)wasm.len);
-    if (copy == 0)
-        return err(OOM, "out of memory copying the module");
-    memcpy(copy, wasm.data, (usize)wasm.len);
-    out->data = copy;
-    out->len = wasm.len;
+    /* Hand the finished buffer over instead of copying it (D5 step 1). The
+     * module is done with its bytes -- validated above, nothing reads m->out
+     * after this point -- and a copy would be a second full artifact in a
+     * runtime whose free() is a no-op: 42 MB of the 662 MB peak was exactly
+     * this memcpy. w_take_out empties the module's vector, so w_module_free
+     * (the deferred cleanup) releases nothing it no longer owns. */
+    WBytes take = w_take_out(&m);
+    if (take.data == 0 || take.len != wasm.len)
+        return err(STATE, "the finished module's bytes went missing");
+    out->data = take.data;
+    out->len = take.len;
     return 0;
 }
 
-/* The ELF -> wasm entry point the CLI uses: one ET_EXEC image whose function
- * table the lifter already produced. */
-int!error wm_build(Elf *e, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks, u64 entry,
-                   WSoft soft, WDirectStats *st, WBytes *out)
+/* The ELF -> wasm entry point the CLI uses for a one-image program: one ET_EXEC
+ * image whose function table the lifter already produced. A program with DSOs
+ * goes through wm_build_program with the per-module table filled in, because
+ * this wrapper deliberately describes exactly one image. */
+int!error wm_build(Elf *e, WFunc *fns, u32 nfn, WBlk *blks, u32 nblks,
+                   WLoad *load, u64 entry, WSoft soft, WDirectStats *st,
+                   WBytes *out)
 {
     if (e->type != (u16)x64.elf.ET_EXEC)
         return err(SHAPE, "the direct backend lowers ET_EXEC images only");
     WImage img = {0};
     img.e = e;
-    return wm_build_program(&img, fns, nfn, blks, nblks, entry, soft, 0, st, out);
+    img.mod[0] = e;
+    img.modbase[0] = e->image_base;
+    img.nmod = 1;
+    return wm_build_program(&img, fns, nfn, blks, nblks, load, entry, soft, 0, st,
+                            out);
 }
 
 void wm_free(WBytes wasm)
@@ -2158,9 +4453,11 @@ void wm_free(WBytes wasm)
 
 /* Build a one-function program from a raw byte blob and report the error id (0
  * on success), so a test can assert on a refusal without a `catch` body that has
- * to end in `return`. */
-static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
-                      char *msg, usize nmsg, WDirectStats *st)
+ * to end in `return`. `out` is left zeroed on failure and owned by the caller on
+ * success (wm_free), which is what lets a test compare two emitted modules byte
+ * for byte. */
+static int wm_t_build_keep(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
+                           char *msg, usize nmsg, WDirectStats *st, WBytes *out)
 {
     WImage img = {0};
     img.blob = code;
@@ -2168,15 +4465,79 @@ static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
     WFunc f = {0};
     f.addr = addr;
     f.size = code.len;
-    WBytes out = {0};
     WSoft soft = {0};
-    wm_build_program(&img, &f, 1, 0, lifter_blocks, entry, soft, 0, st, &out) catch ex {
+    wm_build_program(&img, &f, 1, 0, lifter_blocks, 0, entry, soft, 0, st, out) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
     };
-    wm_free(out);
     return 0;
+}
+
+/* The same builder for a test that only needs the success/failure answer. */
+static int wm_t_build(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
+                      char *msg, usize nmsg, WDirectStats *st)
+{
+    WBytes out = {0};
+    int rc = wm_t_build_keep(code, addr, entry, lifter_blocks, msg, nmsg, st, &out);
+    wm_free(out);
+    return rc;
+}
+
+/* Read one LEB128 at *p and advance it. */
+static u64 wm_t_uleb(u8[:] b, u64 *p)
+{
+    u64 v = 0;
+    u32 sh = 0;
+    while (*p < b.len && sh < 64) {
+        u8 x = b.data[*p];
+        *p = *p + 1;
+        v |= (u64)(x & 0x7f) << sh;
+        sh += 7;
+        if ((x & 0x80) == 0)
+            break;
+    }
+    return v;
+}
+
+/* The `want`-th function body of a finished module, size prefix stripped: the
+ * code section (id 10) is a body count and then one length-prefixed body per
+ * function. Test-only, and only for the two pins below that need to compare an
+ * instruction stream instead of a whole module (a module's section and body size
+ * fields move with any length change, so a module diff cannot say *which* byte a
+ * lowering added). Returns 0 and fills `out`, or non-zero when there is no such
+ * body. */
+static int wm_t_body(u8[:] wasm, u32 want, u8[:] *out)
+{
+    u64 i = 0;
+    while (i < wasm.len) {
+        u8 id = wasm.data[i];
+        i++;
+        u64 size = wm_t_uleb(wasm, &i);
+        if (i + size > wasm.len)
+            return 1;
+        if (id != 10) {
+            i += size;
+            continue;
+        }
+        u64 p = i;
+        u64 count = wm_t_uleb(wasm, &p);
+        u64 k = 0;
+        while (k < count && p < i + size) {
+            u64 blen = wm_t_uleb(wasm, &p);
+            if (k == want) {
+                if (p + blen > wasm.len)
+                    return 2;
+                out->data = wasm.data + p;
+                out->len = blen;
+                return 0;
+            }
+            p += blen;
+            k++;
+        }
+        return 3;
+    }
+    return 4;
 }
 
 /* The same blob builder with a --soft-mmu window set, so a test can assert the
@@ -2191,7 +4552,7 @@ static int wm_t_build_soft(u8[:] code, u64 addr, u64 entry, u32 lifter_blocks,
     f.addr = addr;
     f.size = code.len;
     WBytes out = {0};
-    wm_build_program(&img, &f, 1, 0, lifter_blocks, entry, *soft, 0, st, &out) catch ex {
+    wm_build_program(&img, &f, 1, 0, lifter_blocks, 0, entry, *soft, 0, st, &out) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
@@ -2223,36 +4584,141 @@ test "整程序发射：合成的 syscall 函数成为一个完整模块" {
 }
 
 test "整程序发射：子集外指令是按地址、字节和名字报的编译错误" {
-    /* d9 f0 is x87 `f2xm1`, which the decoder models and the direct backend
-     * does not lower: the transcendental group needs a wasm32 transcendental
-     * this model does not carry, so it stays a named refusal. (The arithmetic
-     * and memory forms this fixture used before -- d8 c1 fadd, d9 e8 fld1 --
-     * are lowered now, so the fixture moved to a form that is not.) The
-     * refusal has to name all three, never skip them, and be the line
-     * wm_unsupported_line() hands the CLI. */
-    u8 code[2] = {0xd9, 0xf0};
-    u8[:] view = {code, 2};
+    /* 0f 01 f9 is `rdtscp`: the decoder names it and refuses it, because it
+     * writes ECX with TSC_AUX, the MSR this model does not define and does not
+     * advertise (docs/semantics.md 2.14).
+     *
+     * The long-lived rule for this test, written when the fixture moved off
+     * fxsave and kept here: a slice that makes *this* form liftable MUST move
+     * the fixture to another refusal and say so in the plan, never weaken or
+     * delete this test. The fixture was 0f ae /0 (fxsave) through S6c, 0f 31
+     * (rdtsc) through S6d/S6e's start, and is 0f 01 f9 now that S6e lowered
+     * rdtsc (docs/x64lang-direct-d3-plan.md 9f.11).
+     *
+     * 9f.11 also records what changed in *kind*, which is why the last pin
+     * flipped. S6e closed the last instruction the decoder modelled but the
+     * lowering did not, so there is no longer a decoded instruction that
+     * reaches wl_insn without a row: every remaining refusal is either the
+     * decoder's own named form refusal (this one) or the block model's. The
+     * three things a refusal must carry are unchanged -- address, bytes, name --
+     * and the reason is now pinned too; wm_unsupported_line(), the buffer the
+     * CLI reads a lowering refusal's full line back from (c6's err() message is
+     * bounded at 64 bytes), must therefore stay empty. It is kept because it is
+     * still the contract the next lowering refusal will need. */
+    u8 code[3] = {0x0f, 0x01, 0xf9};
+    u8[:] view = {code, 3};
     WDirectStats st = {0};
     char msg[192] = {0};
     int rc = wm_t_build(view, 0x401000, 0x401000, 0, msg, sizeof(msg), &st);
     if (rc == 0)
-        return err(1, "an unlowered instruction was accepted");
+        return err(1, "an out-of-subset instruction was accepted");
     if (strstr(msg, "0x0000000000401000") == 0)
         return err(2, "the refusal does not carry the instruction's address");
-    if (strstr(msg, "[d9 f0]") == 0)
+    if (strstr(msg, "[0f 01 f9]") == 0)
         return err(3, "the refusal does not carry the opcode bytes");
-    if (strstr(msg, "x87 unsupported") == 0)
-        return err(4, "the refusal is not the direct backend's diagnostic");
-    /* The CLI reads the full line back from the lowering's own buffer: c6's
-     * err() message is bounded at 64 bytes, and a refusal whose encoding plus
-     * mnemonic is longer (the CLI prefixes the input path too) would be cut. */
-    const char *line = wm_unsupported_line();
-    if (strcmp(line,
-               "0x0000000000401000 [d9 f0] x87 unsupported by the direct backend")
-            != 0)
-        return err(5, "the CLI line is not the lowering's diagnostic");
-    if (st.unsupported != 1)
-        return err(6, "the refusal was not counted as one unsupported instruction");
+    if (strstr(msg, "rdtscp") == 0)
+        return err(4, "the refusal does not name the instruction");
+    if (strstr(msg, "TSC_AUX") == 0)
+        return err(5, "the refusal does not say which state it cannot model");
+    /* A decoder refusal is not an unsupported *lowering*: nothing was planned,
+     * nothing was counted, and the overflow buffer was not touched. */
+    if (st.unsupported != 0 || st.nfn_refused != 0)
+        return err(6, "a decoder refusal was counted as a lowering refusal");
+    if (wm_unsupported_line()[0] != 0)
+        return err(7, "the lowering's refusal buffer was set by a decoder refusal");
+}
+
+test "0f ae /5,/6,/7 三条 fence 各发一条显式 nop，而不是什么都不发" {
+    /* lfence/mfence/sfence reach the lowering operand-free, and the direct
+     * backend emits one explicit wasm nop per fence (wl_fence) instead of the
+     * WD_NOP "nothing to emit" row. Three byte-level pins make that visible:
+     *
+     *   - the three fence modules are byte-identical to each other, so the three
+     *     encodings really share one body and none of them is special-cased;
+     *   - each is exactly one byte longer than the same program built from a
+     *     three-byte no-op (0f 1f 00, nopl (%rax), which lowers to nothing at
+     *     all) -- so the fence emits exactly one byte;
+     *   - in the function bodies themselves the fence's is that reference body
+     *     with one byte inserted, and the byte is the encoder's nop opcode.
+     *
+     * The reference is deliberately the same length as a fence: the body's
+     * off-the-end trap materialises the guest address after its last
+     * instruction, so a 0x90 reference (1 byte) would also change that address
+     * and the diff would no longer be one byte. Comparing the *bodies* and not
+     * the modules is what makes the pin exact -- a module also carries the
+     * section and body size fields the extra byte lengthens.
+     *
+     * `c3` closes every body with a `ret`, so the fence is not the block's last
+     * instruction and this test pins the body, not the block exit. A fence at a
+     * block edge is the ordinary fall-through (blocks.c6's wb_edges default
+     * arm): it is not a block exit, so it can never mark a leader or change a
+     * successor, which is what keeps the reason-4/dispatcher bookkeeping of a
+     * fence-carrying function identical to the same function without it. */
+    u8 lf[4] = {0x0f, 0xae, 0xe8, 0xc3};   /* lfence;      ret */
+    u8 mf[4] = {0x0f, 0xae, 0xf0, 0xc3};   /* mfence;      ret */
+    u8 sf[4] = {0x0f, 0xae, 0xf8, 0xc3};   /* sfence;      ret */
+    u8 np[4] = {0x0f, 0x1f, 0x00, 0xc3};   /* nopl (%rax); ret */
+    u8[:] lv = {lf, 4};
+    u8[:] mv = {mf, 4};
+    u8[:] sv = {sf, 4};
+    u8[:] nv = {np, 4};
+    WBytes lo = {0};
+    WBytes mo = {0};
+    WBytes so = {0};
+    WBytes no = {0};
+    WDirectStats st = {0};
+    char msg[192] = {0};
+    if (wm_t_build_keep(lv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &lo) != 0)
+        return err(1, msg[0] == 0 ? "lfence did not build" : msg);
+    defer wm_free(lo);
+    if (st.unsupported != 0 || st.insns != 2)
+        return err(2, "lfence is one claimed instruction plus the ret");
+    if (wm_t_build_keep(mv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &mo) != 0)
+        return err(3, msg[0] == 0 ? "mfence did not build" : msg);
+    defer wm_free(mo);
+    if (wm_t_build_keep(sv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &so) != 0)
+        return err(4, msg[0] == 0 ? "sfence did not build" : msg);
+    defer wm_free(so);
+    if (wm_t_build_keep(nv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &no) != 0)
+        return err(5, msg[0] == 0 ? "the nopl body did not build" : msg);
+    defer wm_free(no);
+    if (lo.len != mo.len || lo.len != so.len)
+        return err(6, "the three fences emitted bodies of different lengths");
+    if (memcmp(lo.data, mo.data, lo.len) != 0 || memcmp(lo.data, so.data, lo.len) != 0)
+        return err(7, "the three fences did not emit the same body");
+    if (lo.len != no.len + 1)
+        return err(8, "a fence did not emit exactly one byte more than the no-op");
+    u32 changed = 0;
+    u32 n = 0;
+    u8[:] lb = {0};
+    u8[:] nb = {0};
+    while (wm_t_body(lo, n, &lb) == 0) {
+        if (wm_t_body(no, n, &nb) != 0)
+            return err(9, "the two modules do not have the same function count");
+        if (lb.len == nb.len && memcmp(lb.data, nb.data, lb.len) == 0) {
+            n++;
+            continue;
+        }
+        /* The one body that differs: the fence's, exactly one nop longer. */
+        if (lb.len != nb.len + 1)
+            return err(10, "the fence body is not one byte longer than the no-op body");
+        u32 k = 0;
+        bool found = 0;
+        while (k <= nb.len) {
+            if (lb.data[k] == (u8)WOP_NOP
+                    && memcmp(lb.data + k + 1, nb.data + k, nb.len - k) == 0) {
+                found = 1;
+                break;
+            }
+            k++;
+        }
+        if (!found)
+            return err(11, "the extra body byte is not a wasm nop at the fence's position");
+        changed++;
+        n++;
+    }
+    if (changed != 1)
+        return err(12, "the fence did not add exactly one nop to exactly one body");
 }
 
 test "覆盖表来自下发的分派表：sse 在覆盖内，不是全部助记符" {
@@ -2297,7 +4763,8 @@ test "软 MMU 窗口表：guest 基址排序、紧凑宿主偏移、栈行定位
     soft.rows[2].size = 0x1000000ull;
     soft.rows[2].kind = (u32)W_WIN_KIND_MMAP;
     WMem mem = {0};
-    wm_layout(0, &soft, &mem) catch ex {
+    WImage img = {0};   /* no ELF: the layout of the process windows alone */
+    wm_layout(&img, &soft, &mem) catch ex {
         return err(1, ex.msg);
     };
     if (mem.nwin != 4)
@@ -2349,7 +4816,8 @@ test "软 MMU 窗口表：重叠的窗口拒绝发射" {
     soft.rows[1].size = 0x2000ull;
     soft.rows[1].kind = (u32)W_WIN_KIND_RAM;
     WMem mem = {0};
-    wm_layout(0, &soft, &mem) catch ex {
+    WImage img = {0};   /* no ELF: the layout of the process windows alone */
+    wm_layout(&img, &soft, &mem) catch ex {
         if (ex.id != (u32)RANGE)
             return err(1, "overlapping windows did not fail with RANGE");
         return 0;
@@ -2394,4 +4862,118 @@ test "软 MMU 模块：一个窗口查找函数、一张表和一件可运行的
         return err(8, "the soft module is not the 1:1 module plus __w_xlate");
     if (soft.insns != flat.insns)
         return err(9, "the window lookup changed the lowered instruction count");
+}
+
+test "跳进 LOCK 前缀之后的字节是真正的指令边界（glibc 单线程 lock 省略）" {
+    /* uya-agent 的 _dl_mcount 里那一段，逐字节：
+     *
+     *     64 83 3c 25 18 00 00 00 00   cmp DWORD PTR fs:0x18,0x0
+     *     74 01                        je  +1
+     *     f0 ff 05 00 00 00 00         lock inc DWORD PTR [rip+0]
+     *     c3                           ret
+     *
+     * `je` 的目标是 0x40_100c，也就是 `lock inc` 的第二个字节：两条后继都是真的
+     * （锁住的那条和无锁的那条），线性解码只在 0x40_100b 上看到一条 7 字节指令，
+     * 所以 0x40_100c 不是指令边界，块模型整函数拒绝。wm_lock_split 把它拆成
+     * [f0]=nop 和 [ff 05 …]=inc，边界因此存在。
+     *
+     * 参照体是同一个程序、只把 `74 01` 换成 `74 00`（目标正好落在 `lock inc` 的
+     * 第一个字节上，本来就是边界，所以不拆）：两条流水线的差必须正好是一条指令
+     * 和一个块。`st.insns` 不数控制流（jcc 归块模型），所以参照体是 cmp+inc+ret=3、
+     * 拆分体是 cmp+nop+inc+ret=4；块数 2 对 3。 */
+    u8 split[19] = {0x64, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x00, 0x00, 0x00,
+                    0x74, 0x01,
+                    0xf0, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00,
+                    0xc3};
+    u8 ref[19] = {0x64, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x00, 0x00, 0x00,
+                  0x74, 0x00,
+                  0xf0, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00,
+                  0xc3};
+    u8[:] sv = {split, 19};
+    u8[:] rv = {ref, 19};
+    WDirectStats ss = {0};
+    WDirectStats rs = {0};
+    char msg[192] = {0};
+    int rc = wm_t_build(sv, 0x401000, 0x401000, 1, msg, sizeof(msg), &ss);
+    if (rc != 0)
+        return err(1, msg[0] == 0 ? "the lock-elision shape was refused" : msg);
+    rc = wm_t_build(rv, 0x401000, 0x401000, 1, msg, sizeof(msg), &rs);
+    if (rc != 0)
+        return err(2, msg[0] == 0 ? "the boundary-aligned reference was refused" : msg);
+    if (ss.blocks != rs.blocks + 1)
+        return err(3, "the split did not make the skipped byte a block start");
+    if (ss.insns != rs.insns + 1)
+        return err(4, "the split did not turn the lock form into prefix+body");
+}
+
+test "同一形状换成 0x66 前缀仍然拒绝：那不是指令边界" {
+    /* 只把 0xf0 换成 0x66（`66 90` = xchg ax,ax）：跳过 0x66 会改变操作数宽度，
+     * 本后端给 0x66 真语义，所以它不能拆。规则必须继续拒绝它——这正是"新规则
+     * 没有退化成'任何目标都接受'"的钉子。 */
+    u8 code[14] = {0x64, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x00, 0x00, 0x00,
+                   0x74, 0x01,
+                   0x66, 0x90,
+                   0xc3};
+    u8[:] view = {code, 14};
+    WDirectStats st = {0};
+    char msg[192] = {0};
+    int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &st);
+    if (rc == 0)
+        return err(1, "a 0x66-prefixed target was accepted as a boundary");
+    if (strstr(msg, "branch target is not an instruction boundary") == 0)
+        return err(2, "the refusal is not the block model's boundary check");
+}
+
+test "跳进 disp32 中间仍然拒绝：那才是解同步的线性解码" {
+    /* `eb 03` 跳到 0x40_1005，落在 `48 8b 05 11 22 33 44` 的位移里：跳过的三个
+     * 字节是 opcode 和 ModRM，不是前缀。这个形状与上面那个唯一的区别就是"被跳过
+     * 的字节是不是惰性前缀"，所以它必须继续按同一条错误拒绝。 */
+    u8 code[10] = {0xeb, 0x03, 0x48, 0x8b, 0x05, 0x11, 0x22, 0x33, 0x44, 0xc3};
+    u8[:] view = {code, 10};
+    WDirectStats st = {0};
+    char msg[192] = {0};
+    int rc = wm_t_build(view, 0x401000, 0x401000, 1, msg, sizeof(msg), &st);
+    if (rc == 0)
+        return err(1, "a target inside a disp32 was accepted as a boundary");
+    if (strstr(msg, "branch target is not an instruction boundary") == 0)
+        return err(2, "the refusal is not the block model's boundary check");
+}
+
+test "LOCK 在本后端是惰性的：lock inc 与 inc 发射同一份 body" {
+    /* 拆分之所以精确，是因为这一条：本后端跑一个客户 CPU，load/modify/store
+     * 本身就是整个事务（lower.c6 对 lock add/lock or/lock xchg 说的是同一句），
+     * 所以 `lock inc [m]` 与 `inc [m]` 必须逐字节发射同一份函数体。钉子拿两个
+     * 只差一个 0xf0 的程序比 body（不是比模块：模块还带着数据段和长度字段）。
+     * 两处细节让这个钉子只测一件事：操作数用绝对 disp32 形式，两个程序的访问地址
+     * 才是同一个 0x40_1000（rip 相对形式会让"下一条指令"随 0xf0 移动）；无锁那条
+     * 补一个 0x90 让两条程序一样长，因为函数体在末尾物化"最后一条指令之后"的客户
+     * 地址（`ret` 因此必须落在同一个 0x40_1008 上），而 0x90 自己一个字节都不发。 */
+    u8 lk[9] = {0xf0, 0xff, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0xc3};
+    u8 ul[9] = {0xff, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0x90, 0xc3};
+    u8[:] lv = {lk, 9};
+    u8[:] uv = {ul, 9};
+    WBytes lo = {0};
+    WBytes uo = {0};
+    WDirectStats st = {0};
+    char msg[192] = {0};
+    if (wm_t_build_keep(lv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &lo) != 0)
+        return err(1, msg[0] == 0 ? "lock inc did not build" : msg);
+    defer wm_free(lo);
+    if (st.unsupported != 0 || st.insns != 2)
+        return err(2, "lock inc is not one claimed instruction plus the ret");
+    if (wm_t_build_keep(uv, 0x401000, 0x401000, 1, msg, sizeof(msg), &st, &uo) != 0)
+        return err(3, msg[0] == 0 ? "inc did not build" : msg);
+    defer wm_free(uo);
+    u32 n = 0;
+    u8[:] lb = {0};
+    u8[:] ub = {0};
+    while (wm_t_body(lo, n, &lb) == 0) {
+        if (wm_t_body(uo, n, &ub) != 0)
+            return err(4, "the two modules do not have the same function count");
+        if (lb.len != ub.len || memcmp(lb.data, ub.data, lb.len) != 0)
+            return err(5, "lock inc and inc did not emit the same body");
+        n++;
+    }
+    if (n == 0)
+        return err(6, "the modules have no function body");
 }

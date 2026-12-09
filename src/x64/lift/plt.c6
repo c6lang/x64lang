@@ -236,6 +236,165 @@ static void!error lf_plt_lookup(Prog *p, LiftMod *m, u64 target, PltHit *out)
     return 0;
 }
 
+/* ---- the plan's .plt aliases (D3 S3) -------------------------------------
+ *
+ * A JUMP_SLOT stub is `jmp *slot(%rip)`: it carries no symbol of its own and
+ * has no body, so a direct branch to `__libc_start_main@plt` names an address
+ * that is in no lift plan. The IR chain never needs the address again -- its
+ * fixup pre-scan turns the branch into a call to the slot's definition -- but a
+ * backend that *encodes* the branch does, so the plan carries one row per stub:
+ * the address, what the slot resolves to, and the module that owns the
+ * definition. lf_plt_lookup is the one place that rule exists, so the row is its
+ * answer and not a second derivation.
+ *
+ * The walk is relocation-first, not section-first: JUMP_SLOT, GLOB_DAT and
+ * IRELATIVE slots are the only ones a stub can own, and each stub is matched by
+ * the `ff 25` displacement that names the slot (lf_plt_collect_slot's rule, run
+ * here for the plan instead of the dispatcher -- it stores the raw slot, this
+ * stores the resolved target). A plain section walk would also find .plt[0], the
+ * lazy-binding resolver stub, whose GOT slot the dynamic loader fills and which
+ * therefore has no relocation: matching by slot skips it by construction, and a
+ * GLOB_DAT row (a data slot) simply matches no stub.
+ */
+static void!error lf_plan_plt_add(Prog *p, LiftMod *m, u64 stub, PltHit *hit,
+                                  PlanPlt *rows, u32 cap, u32 *n)
+{
+    if (*n >= cap) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: more .plt aliases than the plan holds", m->mod->name);
+        return err(x64.machine.TOO_MANY, lf_msg);
+    }
+    PlanPlt *row = &rows[*n];
+    row->stub = stub;
+    row->target = 0;
+    row->slot = 0;
+    row->mod = 0;
+    row->kind = 0;
+    row->name[0] = 0;
+    *n = *n + 1;
+    if (hit->ifunc) {
+        /* The stub's GOT slot holds whatever the guest resolver returns, so the
+         * branch can only stay indirect through `slot`; naming the slot lets the
+         * backend refuse by name instead of branching to an address that is
+         * still the loader's trampoline number. */
+        row->kind = 1;
+        row->slot = hit->slot;
+        return 0;
+    }
+    if (hit->rt != 0) {
+        row->kind = 2;
+        x64.machine.sanitize(row->name, hit->rt, MAX_NAME);
+        return 0;
+    }
+    if (hit->has_import) {
+        row->kind = 4;
+        x64.machine.sanitize(row->name, hit->name, MAX_NAME);
+        return 0;
+    }
+    if (hit->addr == 0 && hit->name[0] == 0) {
+        /* An unresolved weak function: the linker resolved the slot to 0 and the
+         * branch is a jump to null, i.e. the reason-4 trap at this address. */
+        row->kind = 3;
+        return 0;
+    }
+    row->kind = 0;
+    row->target = hit->addr;
+    row->mod = hit->mod;
+    x64.machine.sanitize(row->name, hit->name, MAX_NAME);
+    return 0;
+}
+
+/* Every stub in module `m` whose `ff 25` names `r`'s slot. Bounded by the
+ * section, the same 16-byte shape lf_plt_lookup reads one stub from. */
+static void!error lf_plan_plt_stubs(Prog *p, LiftMod *m, Reloc *r,
+                                    PlanPlt *rows, u32 cap, u32 *n)
+{
+    Elf *e = m->elf;
+    u32 si = 0;
+    while (si < e->nsec) {
+        Section *s = &e->secs[si];
+        si++;
+        if (s->name == 0 || strncmp(s->name, ".plt", 4) != 0 || s->size < 6)
+            continue;
+        if (!x64.elf.has_bytes(e, s))
+            continue;
+        u8[:] b = x64.elf.bytes_of(e, s);
+        u64 at = 0;
+        while (at + 6 <= b.len) {
+            if (b[at] == 0xff && b[at + 1] == 0x25) {
+                u32 raw = (u32)b[at + 2]
+                          | ((u32)b[at + 3] << 8)
+                          | ((u32)b[at + 4] << 16)
+                          | ((u32)b[at + 5] << 24);
+                i64 disp = (i64)(i32)raw;
+                u64 vaddr = s->addr + at;
+                u64 got = vaddr + 6 + (u64)disp;
+                if (got == r->offset) {
+                    /* A CET `.plt.sec` entry starts with endbr64 before the
+                     * jmp, so the stub (the address a branch names) is four
+                     * bytes earlier -- the same rule lf_plt_collect_slot uses. */
+                    u64 stub = vaddr;
+                    if (at >= 4 && b[at - 4] == 0xf3 && b[at - 3] == 0x0f
+                        && b[at - 2] == 0x1e && b[at - 1] == 0xfa)
+                        stub = vaddr - 4;
+                    PltHit hit = {0};
+                    try lf_plt_lookup(p, m, lf_abs(m, stub), &hit);
+                    if (hit.hit)
+                        try lf_plan_plt_add(p, m, lf_abs(m, stub), &hit, rows,
+                                            cap, n);
+                }
+                at += 6;
+                continue;
+            }
+            at++;
+        }
+    }
+    return 0;
+}
+
+static void!error lf_plan_plts(Prog *p, Plan *out)
+{
+    out->plts = 0;
+    out->nplts = 0;
+    u32 cap = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        Elf *e = p->mods[mid].elf;
+        u32 ri = 0;
+        while (ri < e->nreloc) {
+            u32 t = e->relocs[ri].type;
+            if (t == (u32)LF_R_JUMP_SLOT || t == (u32)LF_R_GLOB_DAT
+                || t == (u32)LF_R_IRELATIVE)
+                cap++;
+            ri++;
+        }
+        mid++;
+    }
+    if (cap == 0)
+        return 0;
+    PlanPlt *rows = calloc((usize)cap, sizeof(PlanPlt));
+    if (rows == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the .plt plan"));
+    u32 n = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 ri = 0;
+        while (ri < m->elf->nreloc) {
+            Reloc *r = &m->elf->relocs[ri];
+            ri++;
+            if (r->type != (u32)LF_R_JUMP_SLOT && r->type != (u32)LF_R_GLOB_DAT
+                && r->type != (u32)LF_R_IRELATIVE)
+                continue;
+            try lf_plan_plt_stubs(p, m, r, rows, cap, &n);
+        }
+        mid++;
+    }
+    out->plts = rows;
+    out->nplts = n;
+    return 0;
+}
+
 static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
 {
     u64 target = (u64)ins->dst.disp;
@@ -377,7 +536,9 @@ static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
          * only successor is its fallback target and x64.lower emits an
          * unconditional branch, so a target outside the function stays a
          * hard error instead of a half-supported second shape. */
-        else if (ins->mnem == M_JCC || ins->mnem == M_JRCXZ)
+        else if (ins->mnem == M_JCC || ins->mnem == M_JRCXZ
+                 || ins->mnem == M_LOOP || ins->mnem == M_LOOPE
+                 || ins->mnem == M_LOOPNE)
             try lf_follow_cond_branch(p, m, ins, cand);
         else {
             /* A function pointer has no branch to follow: materialising the

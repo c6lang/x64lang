@@ -354,6 +354,20 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_FCHMODAT     268
 #define X64_NR_DUP3         292
 #define X64_NR_PIPE2        293
+/* epoll(7). The three numbers rtloop's event loop is built on; the native
+ * reference of uya-agent issues these and nothing else from the family
+ * (eventfd, timerfd, memfd, sched_getaffinity and prctl are all 0 in the
+ * strace), so the epoll surface a lifted agent needs is exactly this triple. */
+#define X64_NR_EPOLL_WAIT   232
+#define X64_NR_EPOLL_CTL    233
+#define X64_NR_EPOLL_CREATE1 291
+/* struct epoll_event is __attribute__((packed)): u32 events + u64 data, 12
+ * bytes, which is what the kernel copies in and out. */
+#define X64_EPOLL_EVENT_SIZE 12
+/* <sys/epoll.h> operation codes for epoll_ctl. */
+#define X64_EPOLL_CTL_ADD   1
+#define X64_EPOLL_CTL_DEL   2
+#define X64_EPOLL_CTL_MOD   3
 #define X64_NR_RENAMEAT2    316
 #define X64_NR_STATX        332
 #define X64_NR_FACCESSAT2   439
@@ -1197,6 +1211,8 @@ static const char *trap_reason_text(i64 reason)
         return "misaligned guest call stack";
     case 8:
         return "guest return address mismatch";
+    case 9:
+        return "host refused a service";
     default:
         return "unknown reason";
     }
@@ -3714,6 +3730,50 @@ static i64 sys_poll(i64 fds, i64 nfds, i64 timeout)
                                timeout, 0, 0, 0);
 }
 
+/* epoll_ctl(2): the 12-byte event is an *input* for ADD/MOD and is ignored by
+ * DEL, exactly as the kernel treats it, so only the two writing-in opcodes
+ * validate the buffer. The pointer crosses as a linear-memory offset the same
+ * way poll's array does, which is what makes this row work in both pointer
+ * backends (window and soft-MMU: x64_addr/x64_perm_allows branch on the same
+ * macro the rest of the file does). */
+static i64 sys_epoll_ctl(i64 epfd, i64 op, i64 fd, i64 event)
+{
+    if (op == X64_EPOLL_CTL_ADD || op == X64_EPOLL_CTL_MOD) {
+        if (event == 0)
+            return X64_EFAULT;
+        x64_check_range(event, X64_EPOLL_EVENT_SIZE);
+        if (!x64_perm_allows((u64)event, X64_EPOLL_EVENT_SIZE, 0))
+            return X64_EFAULT;
+        return __x64_linux_syscall(X64_NR_EPOLL_CTL, epfd, op, fd,
+                                   linux_offset(x64_addr(event,
+                                                         X64_EPOLL_EVENT_SIZE)),
+                                   0, 0);
+    }
+    /* DEL (and an out-of-range op, which the host answers with -EINVAL): the
+     * kernel never reads the event, so passing the raw argument would hand the
+     * host a guest address it must not see. Zero it. */
+    return __x64_linux_syscall(X64_NR_EPOLL_CTL, epfd, op, fd, 0, 0, 0);
+}
+
+/* epoll_wait(2): the array is an *out* buffer of maxevents packed events. A
+ * non-positive count is -EINVAL before any range is computed, so the product
+ * below can never be nonsense. The bound is the pollfd one: the bridge scratch
+ * is the same buffer, and no agent asks for more than a handful. */
+static i64 sys_epoll_wait(i64 epfd, i64 events, i64 maxevents, i64 timeout)
+{
+    i64 bytes;
+
+    if (maxevents <= 0 || maxevents > X64_POLL_MAX)
+        return X64_EINVAL;
+    bytes = maxevents * X64_EPOLL_EVENT_SIZE;
+    x64_check_range(events, bytes);
+    if (!x64_out_ok((u64)events, (u64)bytes))
+        return X64_EFAULT;
+    return __x64_linux_syscall(X64_NR_EPOLL_WAIT, epfd,
+                               linux_offset(x64_out_ptr(events, bytes)),
+                               maxevents, timeout, 0, 0);
+}
+
 /* ppoll(2): BusyBox's read_key()/safe_poll() use ppoll, not poll, so the
  * interactive top key path needs it.  The timespec is an input, the pollfd
  * array is an in/out structure (translated like poll); sigmask is ignored
@@ -4900,6 +4960,15 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return __x64_linux_syscall(X64_NR_PIPE2,
                                    linux_offset(x64_out_ptr(a1, 8)), a2,
                                    0, 0, 0, 0);
+    /* epoll(7): create1 is a pure flag pass-through (the host answers a bad
+     * flag with -EINVAL); ctl and wait validate and translate their guest
+     * buffers first -- see sys_epoll_ctl/sys_epoll_wait. */
+    case X64_NR_EPOLL_CREATE1:
+        return __x64_linux_syscall(X64_NR_EPOLL_CREATE1, a1, 0, 0, 0, 0, 0);
+    case X64_NR_EPOLL_CTL:
+        return sys_epoll_ctl(a1, a2, a3, a4);
+    case X64_NR_EPOLL_WAIT:
+        return sys_epoll_wait(a1, a2, a3, a4);
     case X64_NR_NANOSLEEP:
         return sys_nanosleep(a1, a2);
     case X64_NR_FCNTL:

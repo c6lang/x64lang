@@ -35,20 +35,58 @@ enum Const {
      * asking for unbounded memory. 65536 covers a static glibc binary with
      * ~10k function symbols. */
     MAX_FUNCS = 65536,
-    /* Documented upper bound on the decoded instructions of one function.
-     * Like MAX_FUNCS it is a hard limit, not the allocation size: x64.lift
-     * sizes the three decode arrays (Insn/leaders/Fixup) from the largest
-     * STT_FUNC st_size in the program. Decoding is linear over
-     * [addr, addr+size) and every x86-64 instruction is at least one byte, so
-     * the size bounds the instruction count; a 34 KiB function (the largest
-     * in a 7.6 MiB static binary) decodes without a fixed 4096-instruction
-     * wall. */
-    MAX_INSNS = 65536,
+    /* Hard bound on the decoded instructions of one function, in bytes (every
+     * x86-64 instruction is at least one byte, so a body's byte size bounds
+     * its instruction count). Like MAX_FUNCS it is a ceiling, not an
+     * allocation size: x64.lift sizes the three decode arrays
+     * (Insn/leaders/Fixup) from the largest STT_FUNC st_size in the program
+     * (lf_insn_cap), so a program whose biggest function is 2,000 bytes
+     * allocates 2,000 slots and pays nothing for this number. What the ceiling
+     * costs is only paid by a program that really carries a body that large.
+     *
+     * S6l raised it from 65536 because a real closure needs more: alpine
+     * `node`'s largest symbol is
+     * `_ZN2v88internal8compiler13CodeGenerator23AssembleArchInstructionE`
+     * at 0xad69d0, st_size 0x2216a = 139,626 B, and two more of its functions
+     * (87,098 B and 71,040 B) are over 65536 too. 262144 is the smallest power
+     * of two above 139,626 (2^17 = 131,072 still refuses it), i.e. 1.88x
+     * headroom over the largest body measured in any real input: node 139,626,
+     * uya-agent 33,883, alpine busybox 16,384 (synthesised, LF_SYNTH_MAX_BYTES).
+     *
+     * The bound stays a real bound, and the memory it implies is named: one
+     * function at the whole ceiling asks for MAX_INSNS * INSN_SLOT_BYTES bytes
+     * of transient decode arrays, and the _Static_assert below refuses to
+     * build a tree where that exceeds DECODE_ARRAYS_MAX. Raising this number
+     * alone therefore fails the build instead of quietly asking for more
+     * memory, and a body over the ceiling is a named TOO_MANY that prints the
+     * module, the symbol, the address, the size and this number. */
+    MAX_INSNS = 262144,
+    /* What one decoded instruction costs across the three per-function arrays
+     * x64.lift allocates for it: Insn (the decode result), leaders (one bool)
+     * and Fixup (the relocation-driven patch row, addressed by instruction
+     * index). 316 = 200 + 4 + 112 in this tree; the _Static_assert below pins
+     * the sum to the three sizeof()s, so this constant can never describe a
+     * layout the compiler does not use. The middle term is 4 and not 1 because
+     * c6c's `bool` is an int: leaders is calloc(insn_cap, sizeof(bool)) like
+     * the other two arrays, so it really does cost four bytes a slot. That is
+     * the sort of thing a hand-written number gets wrong, which is why the
+     * assert is a sizeof() sum and not a comment. */
+    INSN_SLOT_BYTES = 316,
+    /* The transient decode-array budget one function may ask for. This is the
+     * number that makes MAX_INSNS a memory bound and not just a count: a lift
+     * holds Insn + leaders + Fixup for exactly one function at a time, so this
+     * is the largest allocation the front end makes before it has produced a
+     * byte of wasm. 80 MiB covers the ceiling above (80,740,352 B) and is far
+     * below the artifact a closure of that size emits. */
+    DECODE_ARRAYS_MAX = 80 * 1024 * 1024,
     MAX_NAME = 96,
     /* The IR embeds each module's PT_LOAD bytes verbatim, so the per-module
-     * blob bound is the same as IMAGE_MAX (x64.elf): one image's loadable
-     * file extents are a subset of its 16 MiB module-slot span. */
-    MAX_BLOB = 16 * 1024 * 1024,
+     * blob bound follows IMAGE_MAX (x64.elf): one image's loadable file
+     * extents are a subset of its image span, and S6b raised that span from
+     * 16 MiB to 256 MiB. Kept equal to IMAGE_MAX so the two paths describe the
+     * same module; a program over it is a named TOO_BIG, never a truncated
+     * blob. */
+    MAX_BLOB = 256 * 1024 * 1024,
     /* Guest address windows appended by M1-2. Existing values never move:
      * tests/run.sh pins the error-code segment, and these limits are part of
      * the emitted layout constants. c6c enums are 32-bit, so the stack base
@@ -163,6 +201,26 @@ struct Func {
     u8 cand;
 };
 
+/* S6l: the per-function instruction ceiling and the memory it implies are one
+ * decision stated twice, the same way x64.link ties RELOC_TOTAL_MAX to
+ * RELOC_MAX and NEEDED_MAX to MODULE_MAX. INSN_SLOT_BYTES is what one slot of
+ * the three decode arrays costs, so it must be the sum of the three sizeof()s
+ * -- a field added to Insn or Fixup moves the real cost and this constant
+ * refuses to keep describing the old one. It sits here, after Fixup and Insn
+ * are complete, because sizeof() of an incomplete type is not a number. */
+_Static_assert((u64)INSN_SLOT_BYTES
+                   == (u64)sizeof(Insn) + (u64)sizeof(bool) + (u64)sizeof(Fixup),
+               "x64.machine's INSN_SLOT_BYTES must be "
+               "sizeof(Insn) + sizeof(bool) + sizeof(Fixup)");
+
+/* And the ceiling times that cost must fit the named budget: raising MAX_INSNS
+ * without raising DECODE_ARRAYS_MAX fails the build, not a lift. src/main.c6
+ * repeats this pair at run time with both numbers, the same way
+ * W_MAX_MODULES/MODULE_MAX and RELOC_TOTAL_MAX/RELOC_MAX are repeated. */
+_Static_assert((u64)MAX_INSNS * (u64)INSN_SLOT_BYTES <= (u64)DECODE_ARRAYS_MAX,
+               "MAX_INSNS * INSN_SLOT_BYTES must fit x64.machine's "
+               "DECODE_ARRAYS_MAX");
+
 /* Per-function emission state. SSA names are numbered per function, which
  * keeps the output stable across runs (same input -> same bytes). */
 struct Frame {
@@ -221,7 +279,12 @@ struct Lifter {
     /* Capacity of insns/leaders/fixups for the program being lifted: the
      * largest STT_FUNC st_size (x64.lift's lf_insn_cap), hard-bounded by
      * MAX_INSNS. One function is decoded at a time, so this is the only size
-     * the arrays need. */
+     * the arrays need -- insn_cap * INSN_SLOT_BYTES bytes, and never
+     * MAX_INSNS * INSN_SLOT_BYTES unless the program really carries a body
+     * that large. Every consumer (lf_decode_function's `ninsn >= insn_cap`
+     * guard, the fixup pre-scan's `nfixup = insn_cap`, the speculative-body
+     * byte clamp) reads this field and never MAX_INSNS directly, so the cap
+     * and the arrays cannot describe different sizes. */
     u32 insn_cap;
     u64 fn_addr;
     u64 fn_end;

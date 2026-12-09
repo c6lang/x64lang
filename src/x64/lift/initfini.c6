@@ -260,11 +260,47 @@ static void!error lf_resolve_init(Prog *p, LiftMod *m)
  * where the dispatcher traps with reason 4 exactly like any other function
  * pointer target (docs/semantics.md 12.3). */
 
+/* Record one candidate on the row that owns the resolver (D3 S6). The list is
+ * per resolver and de-duplicated: a body may name the same entry on more than
+ * one path, and the direct backend only needs the address once (its reachability
+ * walk marks a slot once anyway). Order is the body's own, so the same input
+ * always produces the same table. */
+static void!error lf_ifunc_cand_add(Ifunc *row, u64 addr)
+{
+    if (row == 0)
+        return 0;
+    u32 i = 0;
+    while (i < row->ncands) {
+        if (row->cands[i] == addr)
+            return 0;
+        i++;
+    }
+    if (row->ncands == row->capcands) {
+        u32 cap = row->capcands == 0 ? 4 : row->capcands * 2;
+        u64 *v = calloc((usize)cap, sizeof(u64));
+        if (v == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the IFUNC candidate table"));
+        i = 0;
+        while (i < row->ncands) {
+            v[i] = row->cands[i];
+            i++;
+        }
+        if (row->cands != 0)
+            free(row->cands);
+        row->cands = v;
+        row->capcands = cap;
+    }
+    row->cands[row->ncands] = addr;
+    row->ncands++;
+    return 0;
+}
+
 /* Seed one implementation a resolver can return. A direct address reference is
  * only a candidate when it names a sized STT_FUNC entry exactly: anything else
  * (a data label, a mid-symbol address, an address outside every image) is not
  * something this pass can prove is a return value. */
-static void!error lf_ifunc_candidate(Prog *p, u64 addr)
+static void!error lf_ifunc_candidate(Prog *p, Ifunc *row, u64 addr)
 {
     LiftMod *tm = lf_module_of(p, addr);
     if (tm == 0)
@@ -281,10 +317,12 @@ static void!error lf_ifunc_candidate(Prog *p, u64 addr)
             lf_synth_seed(p, tm->id, addr, 1) catch ex {
                 return 0;
             };
+            try lf_ifunc_cand_add(row, addr);
         }
         return 0;
     }
     try lf_seed_at(p, tm->id, addr, "IFUNC candidate", x64.machine.FIXUP, 0, 1);
+    try lf_ifunc_cand_add(row, addr);
     return 0;
 }
 
@@ -297,7 +335,7 @@ static void!error lf_ifunc_candidate(Prog *p, u64 addr)
  * The body is the lifted function's own size, not the symbol's: for a stripped
  * module that is the size lf_synth_bounds decoded from the resolver's entry,
  * so the same walk runs on both shapes without a second size rule. */
-static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver)
+static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver, Ifunc *row)
 {
     Func *rf = lf_func_in(p, m->id, resolver);
     if (rf == 0 || rf->size == 0)
@@ -335,12 +373,31 @@ static void!error lf_ifunc_candidates(Prog *p, LiftMod *m, u64 resolver)
             found = 1;
         }
         if (found)
-            try lf_ifunc_candidate(p, target);
+            try lf_ifunc_candidate(p, row, target);
         if (ins.len == 0)
             return 0;
         pos += (u64)ins.len;
     }
     return 0;
+}
+
+/* Release the IFUNC table and every row's candidate list (D3 S6). The rows are
+ * one allocation and the candidate lists are one each, so this is the only place
+ * that knows both. */
+static void lf_free_ifuncs(Prog *p)
+{
+    if (p->ifuncs == 0)
+        return;
+    u32 i = 0;
+    while (i < p->nifunc) {
+        free(p->ifuncs[i].cands);
+        p->ifuncs[i].cands = 0;
+        p->ifuncs[i].ncands = 0;
+        i++;
+    }
+    free(p->ifuncs);
+    p->ifuncs = 0;
+    p->nifunc = 0;
 }
 
 static void!error lf_collect_ifuncs(Prog *p)
@@ -359,7 +416,11 @@ static void!error lf_collect_ifuncs(Prog *p)
     }
     if (total == 0)
         return 0;
-    /* Bounded by the reader: at most RELOC_MAX entries per module. */
+    /* Bounded by the reader: at most RELOC_MAX rows per module (S6i: 262144),
+     * and at most x64.link's RELOC_TOTAL_MAX rows across the whole closure
+     * (1048576), because link_add_input refuses a program whose modules sum
+     * past it before this pass runs. So this table is bounded by a number that
+     * is written down, not by whatever the files happen to say. */
     p->ifuncs = calloc((usize)total, sizeof(Ifunc));
     if (p->ifuncs == 0)
         return err(x64.machine.OOM, diag.plain("out of memory for the IFUNC table"));
@@ -411,14 +472,21 @@ static void!error lf_collect_ifuncs(Prog *p)
             }
             try lf_seed_at(p, m->id, resolver, "IFUNC resolver", x64.machine.FIXUP,
                            0, 0);
-            try lf_ifunc_candidates(p, m, resolver);
+            /* The row exists before the candidate walk so the walk can record
+             * what it seeds on it (D3 S6): the IR chain only needs the seeds to
+             * exist, the direct backend needs to name them in its reachability
+             * walk, and both read the same list here. */
+            p->ifuncs[p->nifunc].mod = m->id;
+            p->ifuncs[p->nifunc].slot = slot;
+            p->ifuncs[p->nifunc].resolver = resolver;
+            p->ifuncs[p->nifunc].cands = 0;
+            p->ifuncs[p->nifunc].ncands = 0;
+            p->ifuncs[p->nifunc].capcands = 0;
+            try lf_ifunc_candidates(p, m, resolver, &p->ifuncs[p->nifunc]);
             /* A function pointer may name this slot's PLT stub instead of the
              * IFUNC symbol; record those stubs as dispatcher aliases so the
              * pointer keeps its guest address and still follows the slot. */
             try lf_plt_collect_slot(p, m, slot);
-            p->ifuncs[p->nifunc].mod = m->id;
-            p->ifuncs[p->nifunc].slot = slot;
-            p->ifuncs[p->nifunc].resolver = resolver;
             p->nifunc++;
         }
         mid++;
@@ -426,3 +494,76 @@ static void!error lf_collect_ifuncs(Prog *p)
     return 0;
 }
 
+
+/* ---- the loader's constructor pass (direct backend) ----------------------
+ *
+ * A dynamically linked program's constructors are not run by anything the lift
+ * enters. The guest's own startup (musl's libc_start_init) does not read the
+ * image's DT_INIT_ARRAY: it reads the loader's *record* of it, the struct dso
+ * the dynamic linker filled in its own .data from the program headers at
+ * AT_PHDR. The lift starts at the program's e_entry, so that record is zero and
+ * the guest's loop runs no entry at all -- measured on apk-tools: `apk info`
+ * says "'info' is not an apk command" because its 18 applet registrations live
+ * in DT_INIT_ARRAY and never ran, while `apk --version` works because its
+ * option table is static data.
+ *
+ * The IR chain does not leave this to the guest either: @_start calls
+ * @x64_init_program before the entry, which walks @x64_init_module in
+ * link_init_order. These rows are that same pass, flattened, for the direct
+ * backend's entrance wrapper.
+ *
+ * A static image gets no rows on purpose: the linker's __init_array_start/__end
+ * are real addresses inside it, so its own startup runs the arrays itself, and
+ * a second pass here would call every constructor twice.
+ */
+static void!error lf_plan_inits(Prog *p, Plan *out)
+{
+    out->inits = 0;
+    out->ninits = 0;
+    /* No DT_NEEDED means no loader started this program: it is a static or
+     * static-PIE image and runs its own arrays. */
+    if (p->nmod == 0 || p->lk == 0 || p->lk->mods[0].nneeded == 0)
+        return 0;
+    u32 order[MODULE_MAX] = {0};
+    u32 n = 0;
+    try x64.link.link_init_order(p->lk, order, (u32)MODULE_MAX, &n);
+    u32 total = 0;
+    u32 i = 0;
+    while (i < n) {
+        LiftMod *m = &p->mods[order[i]];
+        if (m->init_target != 0)
+            total++;
+        total += m->ninit;
+        i++;
+    }
+    if (total == 0)
+        return 0;
+    PlanInit *rows = calloc((usize)total, sizeof(PlanInit));
+    if (rows == 0) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "out of memory for %u constructor rows", (unsigned)total);
+        return err(x64.machine.OOM, lf_msg);
+    }
+    u32 k = 0;
+    i = 0;
+    while (i < n) {
+        u32 mid = order[i];
+        LiftMod *m = &p->mods[mid];
+        if (m->init_target != 0) {
+            rows[k].addr = m->init_target;
+            rows[k].mod = mid;
+            k++;
+        }
+        u32 j = 0;
+        while (j < m->ninit) {
+            rows[k].addr = m->init_array[j];
+            rows[k].mod = mid;
+            k++;
+            j++;
+        }
+        i++;
+    }
+    out->inits = rows;
+    out->ninits = k;
+    return 0;
+}

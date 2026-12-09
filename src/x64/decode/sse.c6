@@ -486,6 +486,15 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         op_imm(&out->aux, try cur_byte(c), 1);
         out->sse_op = px == SP_66 ? SS_SHUFPD : SS_SHUFPS;
         return 1;
+    case 0xc4:
+        /* 66 0f c4: pinsrw xmm, r/m16, imm8 (264). */
+        if (px != SP_66)
+            return 0;
+        try read_rm(c, rex, 2, &out->src, &reg);
+        op_xmm(&out->dst, reg);
+        op_imm(&out->aux, try cur_byte(c), 1);
+        out->sse_op = SS_PINSRW;
+        return 1;
     case 0x71:
     case 0x72: {
         /* The word and dword shift-by-immediate groups: 66 0f 71 /2,/4,/6 ib
@@ -1199,6 +1208,9 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     out->sse_op = 0;
     out->x87_op = 0;
     out->vreg = (u8)VEX_NO_VREG;
+    out->vex = 0;
+    out->vex_l = 0;
+    op_clear(&out->vsrc);
     out->vlen = 0;
     out->kmask = 0;
     out->kzero = 0;
@@ -1333,10 +1345,9 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
      * more: 0x67 selects ECX instead of RCX, and both forms are decoded and
      * lowered exactly (docs/semantics.md 2.3). The string instructions are not
      * in the list either: 0x67 selects ECX/ESI/EDI for them. */
-    if (addr32 && ((op >= 0x6c && op <= 0x6f) || (op >= 0xa0 && op <= 0xa3)
-                   || (op >= 0xe0 && op <= 0xe2)))
-        return err(PREFIX, diag.at_insn("0x67 on a moffs/ins/loop form is not supported",
-                                        vaddr, consumed(&c)));
+    if (addr32 && ((op >= 0x6c && op <= 0x6f) || (op >= 0xa0 && op <= 0xa3)))
+        return err(PREFIX, diag.at_insn("0x67 on a moffs/ins form is not "
+                                       "supported", vaddr, consumed(&c)));
 
     /* String instructions: the RSI/RDI/RCX operands are architectural, so the
      * decoder only records the element width, the rep prefix and the segment
@@ -1706,6 +1717,18 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
                 out->mnem = M_XEND;
             } else if (modrm == 0xd6) {
                 out->mnem = M_XTEST;
+            } else if (modrm == 0xf9) {
+                /* rdtscp (0f 01 f9): named, not aliased. It is a third read of
+                 * the timestamp counter and it also writes ECX with TSC_AUX --
+                 * the IA32_TSC_AUX MSR the kernel sets to the CPU (and node)
+                 * id. This model defines no TSC_AUX register and does not
+                 * advertise RDTSCP, so a guest that ignores the contract gets
+                 * this refusal instead of a silently-zero AUX or an alias onto
+                 * the 0f 31 semantics, which would hide a real difference. */
+                return err(OPCODE, diag.at_insn(
+                    "rdtscp (0f 01 f9) is not in this subset: "
+                    "it writes ECX with TSC_AUX, which this "
+                    "model does not define", vaddr, consumed(&c)));
             } else {
                 return err(OPCODE, diag.at_insn("unsupported 0f 01 group-7 form",
                                                 vaddr, consumed(&c)));
@@ -1880,8 +1903,25 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
              * by the c6/c7 arm's non-zero-/digit error and classified
              * "XSAVE" by the survey. */
             try cur_byte(&c);
-            return err(OPCODE, diag.at_insn("unsupported 0f ae form", vaddr,
-                                            consumed(&c)));
+            if (amod == 3)
+                return err(OPCODE, diag.at_insn(
+                    "0f ae /0../4 with ModRM.mod = 3 is #UD: "
+                    "fxsave/fxrstor/ldmxcsr/stmxcsr/xsave take a "
+                    "memory operand only", vaddr, consumed(&c)));
+            if (adigit == 4)
+                return err(OPCODE, diag.at_insn("xsave (0f ae /4) is not in "
+                                                "this subset", vaddr,
+                                                consumed(&c)));
+            if (adigit == 5)
+                return err(OPCODE, diag.at_insn("xrstor (0f ae /5) is not in "
+                                                "this subset", vaddr,
+                                                consumed(&c)));
+            if (adigit == 6)
+                return err(OPCODE, diag.at_insn("xsaveopt (0f ae /6) is not in "
+                                                "this subset", vaddr,
+                                                consumed(&c)));
+            return err(OPCODE, diag.at_insn("clflush (0f ae /7) is not in this "
+                                            "subset", vaddr, consumed(&c)));
         }
         if (op2 == 0xaf) {
             /* imul r, r/m: the two-operand form; AUX stays K_NONE. */
@@ -2451,6 +2491,18 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
          * branch target itself is never truncated. loop/loope/loopne
          * (e0..e2) stay outside this subset and keep their hard errors. */
         out->mnem = M_JRCXZ;
+        op_rel(&out->dst, try cur_imm(&c, 1), 8);
+        goto finish;
+    }
+    if (op >= 0xe0 && op <= 0xe2) {
+        /* LOOPNE/LOOPE/LOOP rel8. The counter is architectural and selected by
+         * the *address-size* prefix, exactly like JRCXZ above: bare e2 counts
+         * RCX, 0x67 counts ECX (whose 32-bit write clears the high half), and
+         * 0x66/REX change neither (docs/semantics.md 2.3/2.5). The decoder
+         * names the three forms and hands the lifter the absolute target under
+         * the same next-instruction-relative rule; the decrement and the
+         * ZF test are the lifter's job, so no flag-operand field is set. */
+        out->mnem = op == 0xe0 ? M_LOOPNE : (op == 0xe1 ? M_LOOPE : M_LOOP);
         op_rel(&out->dst, try cur_imm(&c, 1), 8);
         goto finish;
     }

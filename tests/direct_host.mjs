@@ -217,6 +217,11 @@ function trapReasonText(reason) {
     case 6: return 'misaligned SSE memory operand';
     case 7: return 'misaligned guest call stack';
     case 8: return 'guest return address mismatch';
+    /* 9 is the direct backend's own addition (docs/semantics.md 2.14): the host
+     * refused a service the guest cannot proceed without -- the negative errno
+     * of the clock_gettime(228) call an rdtsc lowers to. A guest that gets this
+     * has no honest timestamp to read, so it stops instead of inventing one. */
+    case 9: return 'host refused a service';
     default: return 'unknown reason';
     }
 }
@@ -414,6 +419,44 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
                 TCGETS 0x5401) falls back to its non-tty behaviour instead of
                 stopping, and nothing is invented on the guest's behalf. */
         return -25n;
+    case 228: { /* clock_gettime(clk, ts) -- the model's clock.
+                   *
+                   * This is the one host service an *instruction* needs: the
+                   * direct backend lowers `rdtsc` to a call of this number
+                   * through the module's only ABI import (docs/semantics.md
+                   * 2.14), so a host that does not answer it turns every rdtsc
+                   * into the reason-9 trap instead of a value. The module has
+                   * already translated the pointer to a linear-memory offset
+                   * (WM_SYS_PTR row {228, 2, 0}), exactly like uname's buffer,
+                   * so this reads the raw offset with read() and never maps it
+                   * through the window rows again.
+                   *
+                   * CLOCK_MONOTONIC (1) is `process.hrtime.bigint()`, which is
+                   * monotonic by definition and has an arbitrary epoch -- the
+                   * same shape the runtime's clock_gettime has. CLOCK_REALTIME
+                   * (0) is Date.now(), in the same 8+8 nanosecond layout the
+                   * kernel writes: 64-bit seconds at +0, 64-bit nanoseconds at
+                   * +8. Every other clock id is -EINVAL, never a made-up time. */
+        const clk = Number(a1);
+        const at = Number(a2);
+        let sec = 0n;
+        let nsec = 0n;
+        if (clk === 1) {
+            const now = process.hrtime.bigint();
+            sec = now / 1000000000n;
+            nsec = now % 1000000000n;
+        } else if (clk === 0) {
+            const ms = BigInt(Date.now());
+            sec = ms / 1000n;
+            nsec = (ms % 1000n) * 1000000n;
+        } else {
+            return -22n;
+        }
+        const ts = read(at, 16);
+        ts.writeBigInt64LE(sec, 0);
+        ts.writeBigInt64LE(nsec, 8);
+        return 0n;
+    }
     case 60: /* exit */
     case 231: /* exit_group */
         throw new X64Exit(Number(a1));
@@ -498,6 +541,17 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
     case 302: /* prlimit64: the rlimit table is not modelled, so report the
                  unlimited defaults without writing them. */
         return 0n;
+    case 160: /* setrlimit: the same table as prlimit64, so the same answer.
+                  A guest that lowers its own RLIMIT_CORE at start-up treats a
+                  refusal as fatal, and "the limit is unlimited and the write
+                  was accepted" is the honest model answer for a host that has
+                  no rlimit table to write. */
+        return 0n;
+    case 267: /* readlinkat: this host serves no filesystem, so every path is
+                  absent. -ENOENT is the model's answer for a path the firmware
+                  does not serve, and a caller looking for its own
+                  /proc/self/exe takes the fallback for it instead of dying. */
+        return -2n;
     case 334: /* rseq: -ENOSYS is the kernel's answer on a machine without the
                   registration, and musl's start-up takes the fallback for it
                   (a registered rseq area is not needed to run single-threaded). */

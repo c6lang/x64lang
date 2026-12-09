@@ -61,9 +61,58 @@ enum Error {
 enum LinkConst {
     LINK_NAME_MAX = 96,
     LINK_PATH_MAX = 512,
-    MODULE_MAX = 16,
+    /* The module table's capacity: one row per ELF in the program (the main
+     * program plus every --lib/DT_NEEDED DSO). It is the one number the rest
+     * of the geometry follows: x64.wasm.lower's WX_MAX_ROWS and
+     * x64.wasm.module's W_MAX_MODULES/W_WIN_MAX_ROWS are sized from the same
+     * formula (see the comment on WX_MAX_ROWS), and wl_max_rows() is the
+     * run-time gate that refuses a drift instead of truncating. 16 was the
+     * D3 S2 size; a real dynamic program (a nodejs closure) is larger, so the
+     * ceiling is 64 -- a bound, not "unlimited", because the module table is
+     * a fixed array in a freestanding binary and every row is one soft-MMU
+     * window.
+     *
+     * It is also x64.elf's NEEDED_MAX (S6h): the per-module DT_NEEDED ceiling
+     * is the module table's capacity, because a DT_NEEDED name that resolves
+     * adds exactly one row to this table, so a longer list could only repeat a
+     * name it already asked for. That number lives in x64.elf (the reader has
+     * to refuse a hostile PT_DYNAMIC before this module sees it, and x64.elf
+     * cannot import x64.link), so the agreement is enforced rather than
+     * assumed: the _Static_assert below refuses a drift at build time and
+     * src/main.c6's geometry preflight refuses one by name, with both
+     * numbers. */
+    MODULE_MAX = 64,
     MODULE_BASE = 268435456,        /* 0x10000000, slot 0 */
+    /* The *minimum* stride between two ET_DYN module bases. A module whose
+     * image span is larger than this gets a larger stride (link_assign_bases
+     * rounds the image up to a page and advances the cursor by that), so the
+     * 16 MiB value is no longer a per-module size cap -- only the spacing a
+     * small module leaves for the next one. It stays 16 MiB so every existing
+     * program keeps the bases it had. */
     MODULE_SLOT = 16777216,         /* 0x01000000, 16 MiB */
+    /* The closure's relocation-row budget (S6i): the sum of every module's
+     * Elf.nreloc, checked in link_add_input before a module is added, so the
+     * refusal comes before anything is lifted.
+     *
+     * This is a separate number from x64.elf's per-module RELOC_MAX because
+     * that one bounds one file and this one bounds the program: MODULE_MAX x
+     * RELOC_MAX would allow 16,777,216 rows = 640 MiB of Reloc rows (40 B
+     * each) in a single lift, which is a third of the resolver's 2 GiB
+     * closure budget spent on *bookkeeping* alone. 1,048,576 rows is 40 MiB of
+     * Reloc rows, and at most 88 B per row across the three live arrays at the
+     * peak (Reloc 40 + PlanReloc 24 + WReloc 24) plus a measured 14 B of
+     * wrapper body per row (22,128 B for 1,000 rows minus the image's own 8 B
+     * of .data and 128 B of DT_RELR words), so 92,274,688 B (88 MiB) + 14.7 MB
+     * for a closure that uses the whole budget -- the order of what lifting
+     * static busybox costs today (docs/x64lang-patch-chain.md 3, 98.7 MiB peak
+     * RSS).
+     *
+     * The ratio to the per-module ceiling is the design and it is asserted
+     * below, not assumed: four single-module ceilings. The measured need is
+     * 111,613 rows over the 20 modules of the alpine:3.22 `node` closure
+     * (4.26 MiB, docs/x64lang-direct-d3-plan.md 9f.15), i.e. 9.4x under the
+     * budget, and the largest single module in it is 59,817 rows. */
+    RELOC_TOTAL_MAX = 1048576,
     LIB_PATH_MAX = 32,
     PAGE_SIZE = 4096,
     PF_X = 1,
@@ -78,14 +127,22 @@ enum LinkConst {
     STACK_SIZE = 8388608,
     /* The static TLS window: one guest window holding every module's TLS
      * block plus the thread control block (TLS variant II, docs/m2-design.md
-     * 12). It starts exactly where the last module slot ends and is the only
-     * window above the modules, which is what makes every block offset from
-     * the thread pointer negative -- the x86-64 psABI's `%fs:-N` form.
+     * 12). It is the only window above the modules, which is what makes every
+     * block offset from the thread pointer negative -- the x86-64 psABI's
+     * `%fs:-N` form.
      *
-     * TP sits at TLS_BASE + (aligned sum of the blocks); the blocks themselves
-     * fill [TLS_BASE, TP) in module-id order and the TCB is [TP, TP + 256).
-     * 1 MiB is the whole budget: a program whose blocks or TCB do not fit is a
-     * hard TOO_BIG error instead of a silently overlapping layout. */
+     * TP sits at tls_window + (aligned sum of the blocks); the blocks
+     * themselves fill [tls_window, TP) in module-id order and the TCB is
+     * [TP, TP + 256).
+     *
+     * TLS_BASE is the *preferred* place: link_assign_bases keeps the window
+     * here whenever the module images end at or below it (every program with
+     * <= 16 slots of small modules, i.e. every artifact built before S6b), so
+     * those artifacts keep their bytes. A larger closure would run into it, so
+     * the linker publishes the effective base in Linker.tls_window and moves
+     * the window above the last module instead (see link_tls_window). 1 MiB is
+     * the whole budget: a program whose blocks or TCB do not fit is a hard
+     * TOO_BIG error instead of a silently overlapping layout. */
     TLS_BASE = 536870912,           /* 0x20000000, MODULE_BASE + 16 slots */
     TLS_SIZE = 1048576,             /* 1 MiB of blocks + TCB */
     TLS_TCB_SIZE = 256,
@@ -106,6 +163,30 @@ enum LinkConst {
     STV_HIDDEN = 2,
     STV_PROTECTED = 3,
 };
+
+/* S6h: x64.elf's per-module DT_NEEDED ceiling and this module's module table
+ * are the same number -- one resolved DT_NEEDED name is one module row -- and
+ * a drift between them would be a silent truncation (a module could name more
+ * dependencies than the table can hold, or Module.needed_names would be wider
+ * than the closure). x64.elf cannot import x64.link, so the agreement is
+ * checked here, where both numbers are visible: it fails the build, not a
+ * lift. src/main.c6 repeats it at run time as a named refusal with both
+ * numbers, the same way W_MAX_MODULES/MODULE_MAX is checked. */
+_Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX,
+               "x64.elf's NEEDED_MAX must equal x64.link's MODULE_MAX");
+
+/* S6i: the closure's relocation-row budget is four times x64.elf's per-module
+ * ceiling. The two numbers answer two different questions -- "may this file
+ * have this many rows?" (x64.elf, at parse time, before this module exists)
+ * and "may this program have this many rows?" (here, at add time) -- so they
+ * are not the same number, but the ratio between them is the design: four
+ * modules at the per-module ceiling is the smallest closure that can reach the
+ * budget. x64.elf cannot import x64.link, so the agreement is checked here,
+ * where both numbers are visible: a drift fails the build, not a lift.
+ * src/main.c6 repeats it at run time with both numbers, the same way the
+ * W_MAX_MODULES/MODULE_MAX and NEEDED_MAX/MODULE_MAX pairs are checked. */
+_Static_assert((u32)RELOC_TOTAL_MAX == 4u * (u32)RELOC_MAX,
+               "x64.link's RELOC_TOTAL_MAX must be four times x64.elf's RELOC_MAX");
 
 /* x86-64 relocation types this linker knows by name (System V ABI, ELF64).
  * Types outside the M2 support matrix are still named so the error is useful. */
@@ -190,9 +271,18 @@ struct SymbolView {
  * same index). Rows are kept in discovery order and de-duplicated by
  * (module, offset, type), because one relocation is resolved several times (the
  * fixup pre-scan, the row count, the row collection, the PLT lookup) and every
- * pass has to see the same index. */
+ * pass has to see the same index.
+ *
+ * `name` is the row's *own* copy, allocated at exactly strlen + 1 bytes and
+ * freed by link_release(). It used to be `char name[LINK_NAME_MAX]` filled by
+ * lk_copy(), which truncates at 95 bytes -- and this is the one string in the
+ * linker that ends up verbatim in the emitted module (@x64_import_name_<i> for
+ * the IR chain, and the loader's own resolution key), so truncating it silently
+ * renames the import. A 520-byte Itanium mangled name (node's .symtab has one)
+ * must survive byte-exactly; a pointer makes the bound disappear instead of
+ * moving it, and the row gets *smaller* (128 -> 40 bytes on x86-64). */
 struct ImportRef {
-    char name[LINK_NAME_MAX];
+    char *name;                     /* owned, strlen + 1 bytes */
     u32 mod;                        /* referencing module id */
     u32 sym;                        /* its .dynsym index */
     u64 offset;                     /* relocation r_offset (guest vaddr) */
@@ -234,16 +324,33 @@ struct Module {
     u64 tls_init;
     u64 tls_filesz;
     u32 tls_id;
+    /* DT_SYMBOLIC / DF_SYMBOLIC (S6j): this module searches *itself* first for
+     * a symbol before the global scope, so its own default-visibility
+     * definition wins for references made from inside it even when an earlier
+     * module in the scope order defines the same name. That is the same "self
+     * first" rule the preloaded-not-in-scope path already applies
+     * (lk_own_global), reached by a different trigger: the tag *says* so,
+     * where the module's absence from the scope said so before. Set once from
+     * the parsed Elf in link_add_input; x64.elf records the tag instead of
+     * refusing it. */
+    bool symbolic;
 };
 
-/* A resolved COPY relocation: copy `size` bytes from src_mod:src to dst_mod:dst. */
+/* A resolved COPY relocation: copy `size` bytes from src_mod:src to dst_mod:dst.
+ *
+ * `name` is the relocation's symbol spelling, and it is a *borrow*: it points
+ * at the Symbol's own name, i.e. into the Elf the Linker owns, exactly like
+ * ExportSym.name does. A COPY plan row never outlives its Linker, and the
+ * alternative -- a char[LINK_NAME_MAX] filled by lk_copy() -- truncated a
+ * >95-byte mangled name silently in the one field whose whole job is to say
+ * which symbol the copy is for. */
 struct Copy {
     u32 dst_mod;
     u64 dst;
     u32 src_mod;
     u64 src;
     u64 size;
-    char name[LINK_NAME_MAX];
+    const char *name;
 };
 
 /* The link result. `lib_paths` are caller-owned strings; modules loaded from
@@ -275,6 +382,13 @@ struct Linker {
     bool tls_any;
     u64 tls_used;
     u64 tls_tp;
+    /* The guest base of the static TLS window. link_assign_bases sets it:
+     * TLS_BASE when the module images end at or below it (the historic place,
+     * and the one a one-module or two-module program keeps), otherwise the
+     * first page above the last module. 0 means "not assigned yet" (a caller
+     * that never assigned bases: link_assign_tls then falls back to TLS_BASE,
+     * which is what the unit tests and every existing program expect). */
+    u64 tls_window;
 };
 
 /* --module is a process-wide mode, like x64.lift's --soft-mmu: the CLI sets it
@@ -323,6 +437,36 @@ bool program_module(void)
 bool module_like(void)
 {
     return (lk_module_mode || lk_program_module) ? 1 : 0;
+}
+
+/* The loader-model thread control block. A real ld.so creates a TCB even when
+ * *no* module in the program carries a PT_TLS, because musl's __init_ssp writes
+ * the stack canary to %fs:0x28 and __init_tp writes the self pointer to %fs:0 --
+ * both live in the TCB, not in a module's TLS block. link_assign_tls therefore
+ * publishes a TCB-only layout for such a program when force_tcb() is on (see
+ * src/x64/link/tls.c6); without it the first %fs:0 access of a dynamic
+ * program's libc resolves to guest address 0 and traps.
+ *
+ * Who turns it on: src/main.c6::run_direct with `nmod > 1`, i.e. exactly the
+ * programs a loader had to start. The direct backend shares lift_plan with the
+ * IR path but does not go through lift_program, so the two dispatch.c6 hunks
+ * the IR-side tls-tcb patch adds have no counterpart here. A one-module program
+ * never sets it, so a TLS-free static artifact emits no TLS row and keeps its
+ * bytes byte-identical.
+ *
+ * Process-wide and off by default, for the same reason module_mode() and
+ * program_module() are: the CLI decides it once, before any layout is built,
+ * and links/tls.c6 reads it from inside link_assign_tls. */
+static bool lk_force_tcb;
+
+void set_force_tcb(bool enabled)
+{
+    lk_force_tcb = enabled ? 1 : 0;
+}
+
+bool force_tcb(void)
+{
+    return lk_force_tcb;
 }
 
 /* --rtld is the dispatch half of the B route (docs/x64lang-runtime-loader.md

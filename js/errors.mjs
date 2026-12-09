@@ -31,6 +31,10 @@ const REASON_TEXT = {
     3: 'undefined instruction',
     4: 'unknown control-flow target',
     5: 'privileged instruction',
+    6: 'misaligned SSE memory operand',
+    7: 'misaligned guest call stack',
+    8: 'guest return address mismatch',
+    9: 'host refused a service',
 };
 
 function toNumber(value) {

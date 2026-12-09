@@ -42,8 +42,9 @@ enum LiftConst {
      * a seed that never reaches a terminator (a noreturn call at the end of a
      * body, say) can run into the next function or into data, and how long one
      * speculative decode may be. 8 KiB / 2048 instructions are far above the
-     * largest real function in a musl/busybox image and far below MAX_INSNS, so
-     * a runaway walk is an error instead of an allocation. */
+     * largest real function in a musl/busybox image and far below MAX_INSNS
+     * (the asserts below pin that), so a runaway walk is an error instead of
+     * an allocation. */
     LF_SEED_CAP_BYTES = 8192,
     LF_SEED_CAP_INSNS = 2048,
     /* The decode arrays are sized from the largest symbol body, and a stripped
@@ -74,6 +75,11 @@ enum LiftConst {
     LF_RT_TRAMP_OFF = 4096,         /* 0x1000, appendix B */
     LF_RT_TRAMP_STRIDE = 16,
     LF_INITFN_MAX = 128,
+    /* One data tail per truncated function. A module has at most MAX_FUNCS
+     * functions, but a whole-image lift of OpenSSL truncates a few dozen; 4096
+     * is far above every measurement and still a hard bound, so a pathological
+     * input fails with a named error instead of growing without limit. */
+    LF_MAX_TAILS = 4096,
     LF_KIND_FUNC = 1,               /* @x64_sym_kind values */
     LF_KIND_OBJECT = 2,
     /* ELF64 constants x64.elf/x64.link do not export. */
@@ -100,10 +106,60 @@ enum LiftConst {
     LF_R_PC64 = 24,
 };
 
+/* S6l: the floors this module puts under the derived decode-array size must
+ * stay under x64.machine's ceiling. lf_insn_cap derives `insn_cap` from the
+ * largest symbol body, but applies LF_SYNTH_MAX_BYTES as a floor for a module
+ * with no .symtab -- so a ceiling lowered under that floor would refuse every
+ * stripped image, and every stripped image is what most of the corpus is
+ * (busybox, musl, uya-agent). A drift is a build failure here, not a wall
+ * discovered on a real binary. lf_seed_code_ref clamps a speculative body to
+ * min(LF_SEED_CAP_BYTES, insn_cap) for the same reason. */
+_Static_assert((u32)LF_SYNTH_MAX_BYTES <= (u32)MAX_INSNS,
+               "x64.lift's LF_SYNTH_MAX_BYTES must stay under x64.machine's "
+               "MAX_INSNS, or every stripped module is refused");
+_Static_assert((u32)LF_SEED_CAP_BYTES <= (u32)MAX_INSNS,
+               "x64.lift's LF_SEED_CAP_BYTES must stay under x64.machine's "
+               "MAX_INSNS");
+
 /* dlopen family: canonical ABI order in the table below. The trampoline
  * ordinal is the position in name order (dlclose, dlerror, dlopen, dlsym),
  * so the guest addresses do not depend on reference order. */
 static const char *const LF_RT_NAMES[4] = {"dlopen", "dlsym", "dlclose", "dlerror"};
+
+/* One [start, end) range of a module's executable bytes that a lifted function
+ * proved is *not* code (docs: "the data after a body's last reachable
+ * terminator"). OpenSSL's hand-written assembly keeps string literals and hop
+ * tables inside .text and inside a function's own st_size: RC4_options declares
+ * 0xd0 bytes, ends its reachable code with `repz ret` at +0x29, and its
+ * "rc4(8x,char)" / "RC4 for x86_64,..." tables begin at +0x50. Walking all of
+ * st_size decodes a string as code and dies on the first byte of it that is not
+ * an encoding.
+ *
+ * lf_decode_function cuts such a body at its last reachable instruction and
+ * records the rest here. The range is then two things at once, and both are
+ * needed:
+ *
+ *   - *data*: the module's data carve already emits every byte no lifted
+ *     instruction covers, so a guest that loads the string still finds it at
+ *     the same guest address (the fixture tests/fixtures/extent.c proves it);
+ *   - *not code*: no discovery pass may seed a function or a block entry
+ *     inside it. A branch that really lands there means the truncation was
+ *     wrong, and refusing loudly is the only honest answer -- silently lifting
+ *     a string as code is what this whole range exists to prevent.
+ *
+ * A range is per module and addressed in the module's *relative* space (the
+ * same space Func.addr uses), so a lift with DSOs keeps each module's extents in
+ * its own row. */
+struct LfDataTail {
+    u64 start;
+    u64 stop;      /* exclusive end; `end` is not a member name c6c accepts */
+    /* The function that proved the range is data. A hard edge into the range
+     * must name its author -- "which function said these bytes are data?" is
+     * the reader's first question -- and the name is copied here rather than
+     * reached through a Func pointer: lf_add_func_named reallocs m->funcs while
+     * other bodies are still being decoded, so that pointer goes stale. */
+    char owner[MAX_NAME];
+};
 
 struct LiftMod {
     Module *mod;                    /* x64.link view (base/id/name/elf) */
@@ -121,6 +177,12 @@ struct LiftMod {
     u32 ninit;
     u64 fini_array[LF_INITFN_MAX];
     u32 nfini;
+    /* The data tails of this module, see struct LfDataTail. Grown on demand:
+     * an image adds one per truncated function, which is a handful even for
+     * OpenSSL, so the array starts empty and the cost is the truncations. */
+    LfDataTail *tails;
+    u32 ntail;
+    u32 captail;
 };
 
 struct DispCase {
@@ -132,18 +194,27 @@ struct DispCase {
     char name[MAX_NAME];            /* IR callee name */
 };
 
-/* One recorded basic-block leader. The dispatcher may be asked for any
- * instruction boundary of a lifted function (a jump table or a computed
- * function pointer names a block that is not a symbol entry), so the fixup
- * pre-scan records every leader while it already has the function decoded.
- * Nested mid-function fragments repeat their containing symbol's blocks, so
- * lf_build_dispatch keeps one case per address and prefers the entry/outermost
- * function. Keeping this row compact matters: a large image has one per block,
- * while only the merged DispCase carries an IR name. */
-struct BlockCase {
-    u64 addr;
-    u64 fn_addr;                    /* start of the lifted function that owns it */
-    u32 mod;
+/* One recorded basic-block leader -- and, unchanged, one row of the block table
+ * lift_plan() hands back. The dispatcher may be asked for any instruction
+ * boundary of a lifted function (a jump table or a computed function pointer
+ * names a block that is not a symbol entry), so the fixup pre-scan records every
+ * leader while it already has the function decoded. Nested mid-function
+ * fragments repeat their containing symbol's blocks, so lf_build_dispatch keeps
+ * one case per address and prefers the entry/outermost function.
+ *
+ * The plan's block table is *this* array, not a copy of it: the three fields a
+ * backend reads are the three the record already carries, so lift_plan() sorts
+ * the records in place (lf_count_dispatch) and transfers ownership instead of
+ * allocating a second 24-byte-per-row table beside it. `mod` is the dispatcher
+ * merge's own bookkeeping (lf_func_in needs the module that owns `fn_addr`) and
+ * is not part of the published shape: a plan consumer reads addr/fn_addr/named.
+ *
+ * Keeping this row compact matters: a large image has one per block, while only
+ * the merged DispCase carries an IR name. */
+struct PlanBlock {
+    u64 addr;                       /* a block leader address */
+    u64 fn_addr;                    /* the function that owns it */
+    u32 mod;                        /* module that owns fn_addr (merge bookkeeping) */
     /* This leader is named by a *run-time* transfer, not only by a direct
      * branch inside its own function: a setjmp call's return site (longjmp
      * restores %rip and jumps there), or an address the image materialises as
@@ -196,6 +267,16 @@ struct Ifunc {
     u32 mod;
     u64 slot;                       /* guest address of the GOT slot */
     u64 resolver;                   /* guest address of the resolver */
+    /* D3 S6: the entries this resolver's body names as return values
+     * (lf_ifunc_candidates' linear decode). The IR chain seeds them so the
+     * implementations land in its dispatcher; a backend that turns a guest value
+     * into a wasm `call_indirect` slot needs their *bodies*, so the plan carries
+     * them and the module builder marks each one reachable. Nothing here is a
+     * guess about which candidate wins: the resolver still decides that at run
+     * time, and an address it computes some other way stays the reason-4 trap. */
+    u64 *cands;                     /* ncands guest addresses */
+    u32 ncands;
+    u32 capcands;
 };
 
 /* One .plt stub that jumps through an IRELATIVE GOT slot. A guest may
@@ -239,10 +320,7 @@ struct SkipFunc {
     u64 addr;                       /* function start (st_value + load bias) */
     u64 where;                      /* address of the first unsupported bytes */
     char name[MAX_NAME];
-    /* The encoding class the row reports, formatted at record time: the plain
-     * classes are static names and the VEX/EVEX ones name the refused
-     * instruction and the missing feature (see SkipGap.feature). */
-    char feature[96];
+    const char *feature;            /* static string naming the encoding */
     u8 bytes[8];                    /* first unsupported bytes, see nbytes */
     u8 nbytes;
 };
@@ -261,7 +339,8 @@ struct Prog {
     u32 nifunc;
     bool lift_all;                  /* the CPU-feature skip is a --lift-all rule */
     DispCase *disp;
-    BlockCase *blocks;              /* raw leader records, merged by lf_build_dispatch */
+    PlanBlock *blocks;              /* leader records; lf_count_dispatch sorts them and
+                                     * lift_plan hands the array to the plan */
     u32 nblocks;
     u32 capblocks;
     ExportSym *exports;
@@ -295,15 +374,92 @@ struct PlanFunc {
     bool skip;      /* a CPU-feature skip: no body in the IR chain either */
 };
 
-struct PlanBlock {
-    u64 addr;       /* a block leader address */
-    u64 fn_addr;    /* the function that owns it */
-    /* Named by a run-time transfer (a longjmp continuation, a data word, a
-     * rel32 table entry) rather than only by a direct branch: the one flag a
-     * backend that enters a function at its single wasm entry needs, because
-     * these are the addresses it must be able to resume *inside* a body.
-     * BlockCase.named is where the lifter decides it. */
-    bool named;
+/* The block table's row is `struct PlanBlock`, defined above with the leader
+ * records: lift_plan() hands that array over instead of copying it. */
+
+/* One data relocation the direct backend applies at module start, in exactly
+ * the shape the IR chain's @x64_reloc_{addr,value,width} tables carry it
+ * (lf_reloc_row in lift/relocs.c6, which is also where the row comes from):
+ * the guest address of the slot, the value the dynamic loader would store
+ * there, the module that owns the slot, and the write width. A backend that
+ * has no loader has to do the loader's work itself, so the plan hands it the
+ * loader's own answers instead of a second derivation of them.
+ *
+ * `addr` is a guest address of module `mod`, `value` a guest address of
+ * whatever module defines the symbol (the relocation's S, already biased by
+ * link_assign_bases) -- the same two numbers lf_emit_apply_relocs stores, so
+ * the direct image and the IR image cannot disagree about a slot. */
+struct PlanReloc {
+    u64 addr;
+    u64 value;
+    u32 mod;
+    u8 width;           /* 4 or 8; lf_reloc_row refuses anything else */
+};
+
+/* One R_X86_64_COPY, the IR chain's second pass (m2-design.md 5.5):
+ * `dst` is the referencing module's placeholder and `src` the definition the
+ * bytes come from. Both are guest addresses; `dst_mod`/`src_mod` say whose
+ * addresses they are, because a COPY crosses modules by definition. */
+struct PlanCopy {
+    u64 dst;
+    u64 src;
+    u64 size;
+    u32 dst_mod;
+    u32 src_mod;
+};
+
+/* One .plt stub and what its GOT slot names, resolved by the lifter's own rule
+ * (lf_plt_lookup) instead of by the backend. A branch to `stub` is a branch to
+ * `target` when kind is 0: that is the whole JUMP_SLOT case (the stub is
+ * `jmp *slot(%rip)`), and it is what lifts `jmp __libc_start_main@plt` out of
+ * "no body at this address".
+ *
+ *   kind 0  a definition: `target` is its guest address, `mod` its module.
+ *   kind 1  an IFUNC slot (R_X86_64_IRELATIVE): the stub jumps through a value
+ *           only the guest resolver produces, so the branch must stay indirect
+ *           through `slot` -- the IR chain does that with a dispatcher thunk.
+ *   kind 2  a dlopen-family runtime trampoline (`name`), which this backend
+ *           does not have.
+ *   kind 3  an unresolved weak symbol: address 0, i.e. the reason-4 trap.
+ *   kind 4  --module mode's import table: no definition in this link.
+ *
+ * `name` is the symbol the stub's slot names, for the refusal text; it is
+ * empty when the slot has none. */
+struct PlanPlt {
+    u64 stub;
+    u64 target;
+    u64 slot;
+    u32 mod;
+    u32 kind;
+    char name[MAX_NAME];
+};
+
+/* One R_X86_64_IRELATIVE slot the direct backend fills at module start (D3 S6).
+ * The IR chain's @x64_apply_ifuncs is the same step: run `resolver` as guest
+ * code, store its %rax in `slot`, and do it after the relocation rows and before
+ * the guest entry so nothing can read a stale slot. `cands` is the set of
+ * entries the resolver's body names as return values, which is what a backend
+ * with a funcref table has to have bodies for: the value the resolver returns is
+ * a run-time guest address, and the only thing that can turn it into a call is
+ * the table, which names lifted bodies and nothing else. */
+struct PlanIfunc {
+    u32 mod;            /* the module that owns `slot` */
+    u64 slot;           /* guest address of the GOT slot */
+    u64 resolver;       /* guest address of the resolver */
+    u64 *cands;         /* ncands entries the resolver can return */
+    u32 ncands;
+};
+
+/* One constructor the loader runs before the guest entry: a DT_INIT target or a
+ * DT_INIT_ARRAY slot, resolved to a guest address and paired with the module
+ * that owns it. The rows are flattened in the loader's own order
+ * (link_init_order: dependencies first, DT_INIT before the array -- the order
+ * the IR chain's @x64_init_program walks through @x64_init_module) because that
+ * is the whole question the direct backend asks: call these, in this order,
+ * before the entry. */
+struct PlanInit {
+    u64 addr;           /* guest address of the constructor */
+    u32 mod;            /* the module whose image owns it */
 };
 
 struct Plan {
@@ -315,11 +471,52 @@ struct Plan {
     u32 nmod;
     u32 skips;
     u64 dispatcher;     /* rows the IR chain's dispatcher would hold */
+    /* The load-time tables: `relocs` rows (PlanReloc) across every module, the
+     * COPY second pass (`copies`), and the .plt aliases (`plts`). `relocs` is
+     * the same number lf_count_rows gives the IR chain's `relocs=` line, and it
+     * is also the exact length of `reloc_rows`: one number for the plan and the
+     * artifact, so a stats line cannot describe a table the module does not
+     * carry. Without these rows a dynamic program's GOT is the linker's static
+     * image and every call through it traps. */
+    PlanReloc *reloc_rows;
+    u32 nrelocs;
+    PlanCopy *copies;
+    u32 ncopies;
+    PlanPlt *plts;
+    u32 nplts;
+    u64 relocs;         /* == nrelocs, the stats line's field */
+    /* D3 S6: the R_X86_64_IRELATIVE slots, one row per relocation (module then
+     * file order). They are *not* rows of `reloc_rows`: a row stores a value the
+     * linker knows, and this slot's value only exists after the guest resolver
+     * runs. The direct backend runs the resolver at module start and stores its
+     * %rax, which is the loader's own action -- so a row here is a run-time step,
+     * not a constant. `cands` is the resolver's own candidate list
+     * (Ifunc.cands): the entries its body names, whose bodies a `call_indirect`
+     * through the slot can select. */
+    PlanIfunc *ifuncs;
+    u32 nifunc;
+    /* The constructors, in load order: the loader's last piece of work before
+     * it transfers to the program's entry. Empty for a program no loader
+     * started (a static image runs its own .init_array through the
+     * __init_array_start/__end the linker gave it), non-empty for a dynamically
+     * linked one, whose guest-side libc_start_init cannot find the array: the
+     * bounds live in the loader's own data, written by a _dlstart the lift never
+     * enters. See lf_plan_inits in src/x64/lift/initfini.c6. */
+    PlanInit *inits;
+    u32 ninits;
 };
 
 /* Diagnostics for errors that are not about one instruction; 512 bytes is the
  * repo convention (x64.link uses the same size). */
 static char lf_msg[512];
+
+/* S6n: the second slot. A synthesised-body refusal has to carry both the
+ * decoder's own line (seed, section, bound, opcode bytes) and the anchor note
+ * that says what the module was missing, so the note is formatted into this
+ * buffer and appended to a copy of lf_msg. It is separate from lf_msg because
+ * err() keeps the pointer it is given and lf_msg is where the first half
+ * lives. */
+static char lf_msg2[768];
 
 /* --soft-mmu (X2d): emit the software-MMU access path instead of the four
  * window bounds checks.  The flag is process-wide because the emitter helpers
@@ -382,6 +579,27 @@ static void lf_plt_alias_name(char *out, usize cap, u64 stub);
 /* Defined in src/x64/lift/plt.c6; the address-taken pass in discover.c6 must
  * refuse a materialised PLT stub (it is not a liftable STT_FUNC entry). */
 static Section *lf_plt_section(LiftMod *m, u64 vaddr);
+/* Defined in src/x64/lift/plt.c6 and called by lift_plan (dispatch.c6): the
+ * per-stub alias table the direct backend carries in Plan.plts, resolved by the
+ * same lf_plt_lookup the IR chain's fixup pre-scan uses. */
+static void!error lf_plan_plts(Prog *p, Plan *out);
+/* Defined in src/x64/lift/export.c6 and called by lift_plan (dispatch.c6): the
+ * dispatcher merge of lf_build_dispatch without its case rows -- the plan needs
+ * the count, and sorting the leader array in place is the only side effect it
+ * relies on. */
+static void!error lf_count_dispatch(Prog *p);
+/* Defined in src/x64/lift/relocs.c6 and called by lift_plan: the load-time
+ * tables (PlanReloc rows and the COPY second pass) the direct backend applies at
+ * module start, plus the named refusal for a relocation it cannot apply. */
+static void!error lf_plan_load_time(Prog *p, Plan *out);
+/* Defined in src/x64/lift/initfini.c6 and called by lift_plan: the constructor
+ * rows the direct backend's entry wrapper runs, flattened in link_init_order
+ * from the same per-module DT_INIT/DT_INIT_ARRAY the IR chain's
+ * @x64_init_program walks. */
+static void!error lf_plan_inits(Prog *p, Plan *out);
+/* Defined in src/x64/lift/initfini.c6: the IFUNC table's rows own one candidate
+ * list each, and the release sites in dispatch.c6 must not leak them (D3 S6). */
+static void lf_free_ifuncs(Prog *p);
 /* Defined with the init/fini hooks below; @x64_apply_ifuncs is emitted before
  * them and needs the same scratch-state prologue. */
 static void!error lf_emit_state_init(Lifter *l);

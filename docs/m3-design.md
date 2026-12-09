@@ -73,8 +73,10 @@ JS；缓存只认 ELF build-id + 提升选项 + 工具版本。**M3 没有运行
 - TLS（`%fs`、`R_X86_64_TLS*`、`TLSDESC`）、线程、信号、`fork`/`exec`、
   `clone`、`/proc`、`io_uring`、socket、文件打开/`stat`。
 - 真实 libc userland；M3 的“程序”仍是自包含二进制 + `--lib` 闭集。
-- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_REL`、`DT_TEXTREL`、
-  `DT_SYMBOLIC`；这些仍是硬错误。（`DT_RELR` 的 packed bitmap 自 M2 起解码成
+- `STT_GNU_IFUNC` 符号查找、版本化符号选择、`DT_REL`、`DT_TEXTREL`；
+  这些仍是硬错误。（`DT_SYMBOLIC`/`DF_SYMBOLIC` 自 M2 的 S6j 起改为建模：
+  链接期自优先由 `x64.link` 实现，运行期调用者相关的那一半在 IR 链按名字拒绝。
+  `DT_RELR` 的 packed bitmap 自 M2 起解码成
   `R_X86_64_RELATIVE` 行，畸形的表仍是硬错误；`R_X86_64_IRELATIVE` 槽也已支持，
   入口前运行客户机 resolver 填槽，见 `docs/semantics.md` §12.7。）
 - 完整内核保真：`mmap` 仅匿名私有，`munmap` 仅整段，地址不复用；
@@ -1464,7 +1466,7 @@ tool=0.4.0-m3
 abi=3
 main=<kind>:<hex>
 lib=<kind>:<hex>        # 每个模块一行，按模块 id 升序
-opt=lift_all=<0|1> soft_mmu=<0|1> mmu_outline=<0|1>
+opt=lift_all=<0|1> soft_mmu=<0|1>
 ```
 
 - `<kind>` 是 `build-id` 或 `sha256`；`<hex>` 是小写十六进制。
@@ -1472,8 +1474,7 @@ opt=lift_all=<0|1> soft_mmu=<0|1> mmu_outline=<0|1>
   `(主程序, --lib, 文件内容)` 永远同一键。
 - `--lib-path` 不单独进键：它只影响解析到哪个文件，而解析结果
   已经以每个模块的 build-id 进键。
-- 所有改变 IR 的开关都在 `opt=` 行：`--lift-all`、`--soft-mmu` 与
-  `--soft-mmu-outline`。
+- 所有改变 IR 的开关都在 `opt=` 行：`--lift-all` 与 `--soft-mmu`。
 - 输出路径、`--dump-ir`、`--dump-symbols`、`--stats` 不进键
   （它们不改变 IR）。
 - 键 = `sha256(规范字符串)` 的 64 位小写 hex。
@@ -1496,7 +1497,6 @@ ir_sha256 <64 hex>
 ir_size <decimal>
 lift_all <0|1>
 soft_mmu <0|1>
-mmu_outline <0|1>
 input 0 build-id <hex>
 input 1 build-id <hex>
 stats functions=<n> instructions=<n> syscalls=<n> traps=<n>
@@ -1550,7 +1550,7 @@ stats modules=<n> relocs=<n> exports=<n> dispatcher=<n>
 - 工具版本变 → 键变（所有条目自然失效）。
 - ABI 变 → 键变。
 - 任一输入 DSO 变 → 该模块 build-id 变 → 键变。
-- `--lift-all`、`--soft-mmu` 或 `--soft-mmu-outline` 翻转 → 键变。
+- `--lift-all` 或 `--soft-mmu` 翻转 → 键变。
 - 缓存条目 SHA 不匹配 → `corrupt` + 重建。
 - 不做 TTL、不做 LRU 清理（M3）；缓存目录由用户管理。
 - 缓存目录权限 0700；不跟随 `<key>` 里的符号链接（打开时用

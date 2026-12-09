@@ -193,6 +193,42 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
 {
     Lifter *l = p->l;
     Elf *e = mod->elf;
+    /* S6j: DT_SYMBOLIC's *runtime* half -- the one thing a table of this shape
+     * cannot reproduce.
+     *
+     * This function publishes the flat @x64_sym_* table, and the runtime's
+     * __x64_dlsym answers RTLD_DEFAULT out of it in (name, module) order: the
+     * global-scope winner, with no notion of who called. A module carrying
+     * DT_SYMBOLIC / DF_SYMBOLIC must answer dlsym(RTLD_DEFAULT, name) with its
+     * *own* definition when the caller is inside it, because glibc resolves the
+     * default handle against the caller's scope. Measured on a tagged DSO whose
+     * GLOB_DAT survived linking: a dlsym from inside it returned its own foo
+     * while the same call from main returned the global one. Where those two
+     * answers are different definitions, no caller-blind table can express the
+     * rule, so refuse by name instead of answering the wrong one.
+     *
+     * The link-time half -- which definition a relocation binds to -- is
+     * modelled in x64.link (Module.symbolic) and is already applied by the time
+     * this runs; the direct backend publishes no symbol table at all and never
+     * calls this function, so it accepts the tag outright and the rule it can
+     * honour is the one it emits. */
+    if (p->lk != 0) {
+        u32 sym_mod = 0;
+        const char *sym_name = 0;
+        bool clash = 0;
+        clash = x64.link.link_symbolic_conflict(p->lk, &sym_mod, &sym_name) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot check DT_SYMBOLIC" : ex.msg);
+        };
+        if (clash) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: DT_SYMBOLIC makes dlsym(RTLD_DEFAULT, \"%s\") answer "
+                     "with this module's own definition, but the @x64_sym_* "
+                     "table is caller-blind and answers with the global-scope "
+                     "winner; that lookup is not reproducible",
+                     p->mods[sym_mod].mod->name, sym_name);
+            return err(x64.elf.UNSUPPORTED, lf_msg);
+        }
+    }
     try x64.machine.line(l, "; x64lang M2 -- x86-64 machine code lifted to LLVM IR");
     try x64.machine.line(l, f"; program: {path}");
     u32 i = 0;
@@ -929,46 +965,40 @@ static void!error lf_emit_declares(Prog *p)
          * right after @x64_load_image, before @x64_init_stack touches guest
          * memory. Declared here so the call type-checks. */
         try x64.machine.line(l, "declare i64 @x64_mmu_bootstrap()");
-        /* --soft-mmu-outline emits neither probe, so none of the arrays below is
-         * referenced: skipping the declarations is what makes the outlined IR
-         * (and the wasm built from it) smaller. The runtime still defines them;
-         * this is a declaration list, not a link request. */
-        if (!lf_mmu_outline_mode) {
-            /* X2w: the inline fast TLB. These four arrays live in wasm/x64_mmu.c
-             * and are probed directly by the emitted load/store path; the set
-             * count here must match X64_MMU_FTLB_SETS there (x64.machine.MmuFast
-             * carries the same number as the index mask).  `@x64_ftlb_etag` is the
-             * flush epoch the tag compare folds in (bits 52..63 of a tag), so a
-             * whole-array flush is one store instead of a 64 KiB clear. */
-            try x64.machine.line(l, "@x64_ftlb_rtag = external global [4096 x i64]");
-            try x64.machine.line(l, "@x64_ftlb_rent = external global [4096 x i64]");
-            try x64.machine.line(l, "@x64_ftlb_wtag = external global [4096 x i64]");
-            try x64.machine.line(l, "@x64_ftlb_went = external global [4096 x i64]");
-            try x64.machine.line(l, "@x64_ftlb_etag = external global i64");
-            /* The write arrays carry their own epoch: a fork retires only the write
-             * tags (item 6), so the write probe compares against this one. */
-            try x64.machine.line(l, "@x64_ftlb_wetag = external global i64");
-            /* W2c: the inline level-2 block TLB and the two scalars the probe
-             * needs.  The 64 sets are X64_MMU_IBTLB_SETS in wasm/x64_mmu.c (a
-             * MmuFast constant on this side). */
-            try x64.machine.line(l, "@x64_btlb_rtag = external global [64 x i64]");
-            try x64.machine.line(l, "@x64_btlb_rent = external global [64 x i64]");
-            try x64.machine.line(l, "@x64_btlb_wtag = external global [64 x i64]");
-            try x64.machine.line(l, "@x64_btlb_went = external global [64 x i64]");
-            try x64.machine.line(l, "@x64_btlb_gen = external global [64 x i64]");
-            try x64.machine.line(l, "@x64_mmu_cur_pid = external global i64");
-            try x64.machine.line(l, "@x64_mmu_cur_gen = external global i64");
-            try x64.machine.line(l, "@x64_mmu_frame_tab = external global i64");
-            try x64.machine.line(l, "@x64_btlb_ihits = external global i64");
-            /* Item 1: the plain fast path.  `@x64_mmu_plain_frame` is the arena
-             * base of the current pid's plain-window run (0 = checked path) and
-             * `@x64_mmu_plain_hits` the diagnostic counter the plain block bumps;
-             * both live in wasm/x64_mmu.c.  The window geometry itself (the range
-             * the compare tests) is a compile-time constant in the probe, emitted
-             * from the table below by set_mmu_plain_window(). */
-            try x64.machine.line(l, "@x64_mmu_plain_frame = external global i64");
-            try x64.machine.line(l, "@x64_mmu_plain_hits = external global i64");
-        }
+        /* X2w: the inline fast TLB. These four arrays live in wasm/x64_mmu.c
+         * and are probed directly by the emitted load/store path; the set
+         * count here must match X64_MMU_FTLB_SETS there (x64.machine.MmuFast
+         * carries the same number as the index mask).  `@x64_ftlb_etag` is the
+         * flush epoch the tag compare folds in (bits 52..63 of a tag), so a
+         * whole-array flush is one store instead of a 64 KiB clear. */
+        try x64.machine.line(l, "@x64_ftlb_rtag = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_rent = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_wtag = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_went = external global [4096 x i64]");
+        try x64.machine.line(l, "@x64_ftlb_etag = external global i64");
+        /* The write arrays carry their own epoch: a fork retires only the write
+         * tags (item 6), so the write probe compares against this one. */
+        try x64.machine.line(l, "@x64_ftlb_wetag = external global i64");
+        /* W2c: the inline level-2 block TLB and the two scalars the probe
+         * needs.  The 64 sets are X64_MMU_IBTLB_SETS in wasm/x64_mmu.c (a
+         * MmuFast constant on this side). */
+        try x64.machine.line(l, "@x64_btlb_rtag = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_rent = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_wtag = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_went = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_btlb_gen = external global [64 x i64]");
+        try x64.machine.line(l, "@x64_mmu_cur_pid = external global i64");
+        try x64.machine.line(l, "@x64_mmu_cur_gen = external global i64");
+        try x64.machine.line(l, "@x64_mmu_frame_tab = external global i64");
+        try x64.machine.line(l, "@x64_btlb_ihits = external global i64");
+        /* Item 1: the plain fast path.  `@x64_mmu_plain_frame` is the arena
+         * base of the current pid's plain-window run (0 = checked path) and
+         * `@x64_mmu_plain_hits` the diagnostic counter the plain block bumps;
+         * both live in wasm/x64_mmu.c.  The window geometry itself (the range
+         * the compare tests) is a compile-time constant in the probe, emitted
+         * from the table below by set_mmu_plain_window(). */
+        try x64.machine.line(l, "@x64_mmu_plain_frame = external global i64");
+        try x64.machine.line(l, "@x64_mmu_plain_hits = external global i64");
     }
     try x64.machine.line(l, "declare i64 @__x64_dlopen(i64, i64)");
     try x64.machine.line(l, "declare i64 @__x64_dlsym(i64, i64)");

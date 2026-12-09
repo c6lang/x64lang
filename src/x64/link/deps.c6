@@ -95,7 +95,13 @@ static bool lk_find_loaded(Linker *lk, const char *want, u32 *out)
 }
 
 /* Try to load `cand` as a dependency. A missing file is not an error (the
- * search goes on); a file that exists but does not parse is. */
+ * search goes on); a file that exists but does not parse is.
+ *
+ * The path-prefixed line for that second case lives in its own buffer: `ex.msg`
+ * may itself point into g_msg (a refusal raised by link_add_input), and
+ * snprintf() cannot copy a buffer onto itself. */
+static char g_dep_msg[LINK_PATH_MAX + 768];
+
 static u32!error lk_try_load(Linker *lk, const char *cand, bool *found)
 {
     Elf *e = malloc(sizeof(Elf));
@@ -108,7 +114,18 @@ static u32!error lk_try_load(Linker *lk, const char *cand, bool *found)
             *found = 0;
             return 0;
         }
-        return err(ex.id, ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
+        /* S6k: a dependency that exists but does not parse is refused *under
+         * its own path*. The caller of this function is main.c6's fail_input,
+         * which prefixes the MAIN program's path, and x64.elf's parse
+         * diagnostics carry no location of their own -- so without this prefix
+         * a refusal about libfoo.so was reported against the program that
+         * needed it. Every refusal that names a module names the module it is
+         * about. g_dep_msg, not g_msg: `ex.msg` may itself point into g_msg (a
+         * refusal raised by link_add_input), and snprintf() cannot copy a
+         * buffer onto itself. */
+        snprintf(g_dep_msg, sizeof(g_dep_msg), "%s: %s", cand,
+                 ex.msg == 0 ? "cannot load a DT_NEEDED module" : ex.msg);
+        return err(ex.id, g_dep_msg);
     };
     *found = 1;
     u32 id = link_add_input(lk, e, cand, 0) catch ex {
@@ -323,35 +340,32 @@ void!error link_resolve_needed(Linker *lk)
 
 void!error link_assign_bases(Linker *lk)
 {
-    /* The TLS window is the fifth row: it holds no module image, but an
-     * ET_EXEC main linked into it would be overwritten by the static TLS
-     * layout, so a module may never be placed there. */
-    static const char *const WIN_NAME[5] = {"heap", "mmap", "rt", "stack", "tls"};
-    static const u64 WIN_BASE[5] = {
-        (u64)HEAP_BASE, (u64)MMAP_BASE, (u64)RT_BASE, 140737471643648ull,
-        (u64)TLS_BASE
+    /* The four fixed windows a module may never intersect. The TLS window is
+     * not in this list on purpose: it is placed *after* the modules (below),
+     * so by construction it cannot overlap one, and putting its preferred
+     * place here would refuse exactly the closures this slice makes room for
+     * (a module cursor that has advanced past 0x20000000 moves TLS, it does
+     * not fail the placement). */
+    static const char *const WIN_NAME[4] = {"heap", "mmap", "rt", "stack"};
+    static const u64 WIN_BASE[4] = {
+        (u64)HEAP_BASE, (u64)MMAP_BASE, (u64)RT_BASE, 140737471643648ull
     };
-    static const u64 WIN_SIZE[5] = {
-        (u64)HEAP_SIZE, (u64)MMAP_SIZE, (u64)RT_SIZE, (u64)STACK_SIZE,
-        (u64)TLS_SIZE
+    static const u64 WIN_SIZE[4] = {
+        (u64)HEAP_SIZE, (u64)MMAP_SIZE, (u64)RT_SIZE, (u64)STACK_SIZE
     };
+    /* The ET_DYN cursor: module i's base is where the previous module's own
+     * span ended, rounded to a page, with MODULE_SLOT as the *minimum* stride
+     * so a small module leaves exactly the 16 MiB window it always did. That
+     * reproduces `MODULE_BASE + id * MODULE_SLOT` byte for byte whenever every
+     * image fits a slot (all existing programs), and grows instead of
+     * refusing when one does not (S6b: node's 54 MB ELF is one module). */
+    u64 cursor = (u64)MODULE_BASE;
     u32 i = 0;
     while (i < lk->nmod) {
         Module *m = &lk->mods[i];
         u64 base = 0;
         u64 size = m->elf->image_size;
-        /* Every ET_DYN image is placed in its own MODULE_SLOT-wide window.
-         * IMAGE_MAX == MODULE_SLOT today, but keep the invariant explicit:
-         * a larger image would silently occupy the next module's slot when
-         * no second module happens to be present to trigger the overlap
-         * check below. ET_EXEC keeps its link-time base and is checked
-         * against the other modules/windows instead. */
-        if (m->elf->type != (u16)ET_EXEC && size > (u64)MODULE_SLOT) {
-            snprintf(g_msg, sizeof(g_msg),
-                     "%s: image span 0x%llx exceeds MODULE_SLOT 0x%llx",
-                     m->name, (unsigned long long)size, (unsigned long long)MODULE_SLOT);
-            return err(OVERLAP, g_msg);
-        }
+        u64 span = (size + (u64)PAGE_SIZE - 1ull) & ~((u64)PAGE_SIZE - 1ull);
         if (m->elf->type == (u16)ET_EXEC) {
             base = m->elf->image_base;
             if ((base & (u64)((u32)PAGE_SIZE - 1)) != 0) {
@@ -361,7 +375,7 @@ void!error link_assign_bases(Linker *lk)
                 return err(RELOC, g_msg);
             }
         } else {
-            base = (u64)MODULE_BASE + (u64)m->id * (u64)MODULE_SLOT;
+            base = cursor;
         }
         u32 j = 0;
         while (j < i) {
@@ -375,7 +389,7 @@ void!error link_assign_bases(Linker *lk)
             j++;
         }
         u32 w = 0;
-        while (w < 5) {
+        while (w < 4) {
             if (lk_overlap(base, size, WIN_BASE[w], WIN_SIZE[w])) {
                 snprintf(g_msg, sizeof(g_msg),
                          "module '%s' at 0x%016llx overlaps the %s window at 0x%016llx",
@@ -386,7 +400,38 @@ void!error link_assign_bases(Linker *lk)
         }
         m->base = base;
         m->image_size = size;
+        /* Advance the cursor by the module's own span, or by one slot if the
+         * image is smaller, so a module id keeps addressing the same slot it
+         * always did. ET_EXEC consumes its slot too: the old formula used
+         * `id`, not "how many ET_DYN came before", so a static main plus a
+         * --lib still puts the DSO at 0x11000000. */
+        if (span < (u64)MODULE_SLOT)
+            span = (u64)MODULE_SLOT;
+        cursor = cursor + span;
         i++;
+    }
+    /* The static TLS window: keep the historic 0x20000000 whenever the module
+     * images did not reach it (every program that fit the old 16 slots, so
+     * every pinned artifact and its TLS immediates keep their bytes), and move
+     * it to the first page above the last module otherwise. The moved window
+     * is checked against the four fixed windows, so a monstrous closure still
+     * fails with a named overlap instead of wrapping into the stack. */
+    if (cursor <= (u64)TLS_BASE) {
+        lk->tls_window = (u64)TLS_BASE;
+    } else {
+        lk->tls_window = cursor;
+    }
+    u32 w2 = 0;
+    while (w2 < 4) {
+        if (lk_overlap(lk->tls_window, (u64)TLS_SIZE, WIN_BASE[w2], WIN_SIZE[w2])) {
+            snprintf(g_msg, sizeof(g_msg),
+                     "the static TLS window at 0x%016llx overlaps the %s window "
+                     "at 0x%016llx (the module images end at 0x%016llx)",
+                     (unsigned long long)lk->tls_window, WIN_NAME[w2],
+                     (unsigned long long)WIN_BASE[w2], (unsigned long long)cursor);
+            return err(OVERLAP, g_msg);
+        }
+        w2++;
     }
 }
 

@@ -1370,6 +1370,54 @@ void!error emit_insn(Lifter *l, Insn *ins)
     case M_STD:
         try emit_df(l, 1);
         return 0;
+    case M_PUSHF: {
+        /* 9c: push an RFLAGS image of the size the decoder recorded (8 by
+         * default, 2 for pushfw). The model keeps CF/PF/ZF/SF/DF/OF in one
+         * word already laid out in the real RFLAGS bit positions (see
+         * x64.types.FlagBit), so the pushed value is that word with bit 1 --
+         * which hardware pins to 1 -- set. AF and the control bits (IF/TF/
+         * IOPL) are not modelled and read 0 here; no instruction in the
+         * subset can observe them, and the word itself keeps its own value
+         * because popfq below only writes the modelled bits. */
+        u32 f = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(f)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+        u32 v = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v)} = or i64 {r_tmp(f)}, 2");
+        try push_value(l, v, ins->dst.size);
+        return 0;
+    }
+    case M_POPF: {
+        /* 9d: pop the image and write back the modelled bits only -- CF, PF,
+         * ZF, SF, DF and OF, mask 0x8d5. At CPL 3 hardware ignores IF/TF/IOPL
+         * in the operand regardless, and AF is not modelled, so every other
+         * bit of the flag word keeps the value it already had. A 16-bit
+         * popfw carries exactly the same six bits, so one width test on the
+         * load is all the operand-size handling this needs. */
+        u8 size = ins->dst.size;
+        u32 sp = try x64.machine.load_reg(l, RSP, 8);
+        u32 p = try x64.machine.checked_ptr(l, sp, (u64)size);
+        u32 v = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(v)} = load volatile {r_ty(size)},");
+        try x64.machine.line(l, f" ptr {r_tmp(p)}, align 1");
+        u32 z = v;
+        if (size < 8) {
+            z = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(z)} = zext {r_ty(size)} {r_tmp(v)} to i64");
+        }
+        u32 ns = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ns)} = add i64 {r_tmp(sp)}, {(int)size}");
+        try x64.machine.store_reg(l, RSP, 8, ns);
+        u32 f = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(f)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
+        u32 keep = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(keep)} = and i64 {r_tmp(f)}, -2262");
+        u32 in = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(in)} = and i64 {r_tmp(z)}, 2261");
+        u32 outv = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(outv)} = or i64 {r_tmp(keep)}, {r_tmp(in)}");
+        try x64.machine.line(l, f"  store i64 {r_tmp(outv)}, ptr {r_tmp(l->fr.flg_p)}");
+        return 0;
+    }
     case M_CMC: {
         /* CF = !CF, with every other rflags bit left as it was: flags_set_cf
          * owns exactly bit 0. */
@@ -1446,6 +1494,58 @@ void!error emit_insn(Lifter *l, Insn *ins)
          * block this function does not emit (emit_cond_edges). */
         /* A terminal jcc may fall through alignment padding into the next
          * entry; lf_mark_leaders resolved that address into fall_entry. */
+        u64 fto = ins->fall_entry != 0 ? ins->fall_entry : fall;
+        bool taken_in = x64.machine.find_insn(l, target) >= 0;
+        bool fall_in = ins->fall_entry == 0 && x64.machine.find_insn(l, fall) >= 0;
+        if ((taken_in && (fall_in || x64.machine.find_func_at(l, fto) == 0))
+            || (!taken_in && x64.machine.find_func_at(l, target) == 0))
+            try x64.machine.branch_cond(l, cond, target, fall);
+        else
+            try emit_cond_edges(l, ins, target, cond, fto, !taken_in, !fall_in);
+        return 0;
+    }
+    case M_LOOP:
+    case M_LOOPE:
+    case M_LOOPNE: {
+        /* E2/E1/E0 rel8: decrement the address-size counter, then branch when
+         * it is still non-zero -- `loope` also needs ZF == 1 and `loopne`
+         * ZF == 0, while `loop` ignores the flags entirely. Nothing here
+         * writes a flag, and the counter is architectural rather than decoded:
+         * RCX by default, ECX under 0x67, whose 32-bit write clears the high
+         * half (same rule as JRCXZ below, docs/semantics.md 2.3). The
+         * decrement happens before the test *and* before any branch, so it
+         * must be emitted here rather than folded into the condition. */
+        u8 csize = ins->addr32 != 0 ? 4 : 8;
+        u32 v = try x64.machine.load_reg(l, RCX, csize);
+        u32 one = try const_i64(l, 1);
+        u32 nv = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(nv)} = sub i64 {r_tmp(v)}, {r_tmp(one)}");
+        if (csize == 4) {
+            /* The 32-bit form wraps at 2^32 and zero-extends into RCX, so the
+             * value that is both stored and tested is the masked one. */
+            u32 m = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(m)} = and i64 {r_tmp(nv)}, 4294967295");
+            nv = m;
+        }
+        try x64.machine.store_reg(l, RCX, csize, nv);
+        u32 cond = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cond)} = icmp ne i64 {r_tmp(nv)}, 0");
+        if (ins->mnem != M_LOOP) {
+            u32 zf = try x64.machine.flag_bit(l, 64);
+            if (ins->mnem == M_LOOPNE) {
+                u32 nzf = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(nzf)} = xor i1 {r_tmp(zf)}, true");
+                zf = nzf;
+            }
+            u32 both = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(both)} = and i1 {r_tmp(cond)}, {r_tmp(zf)}");
+            cond = both;
+        }
+        u64 target = (u64)ins->dst.disp;
+        u64 fall = ins->addr + (u64)ins->len;
+        /* The same two-successor rule JRCXZ uses just below: a seeded
+         * cross-function entry is called, everything else keeps the ordinary
+         * block branch. */
         u64 fto = ins->fall_entry != 0 ? ins->fall_entry : fall;
         bool taken_in = x64.machine.find_insn(l, target) >= 0;
         bool fall_in = ins->fall_entry == 0 && x64.machine.find_insn(l, fall) >= 0;
@@ -1629,8 +1729,12 @@ bool is_term(int mnem)
      * because the lowering dispatches and then returns. JRCXZ is a conditional
      * branch like jcc, and XBEGIN ends its block unconditionally in this
      * model: its only successor is the fallback target, never the
-     * transactional fall-through (docs/semantics.md 2.4). */
-    return mnem == M_JMP || mnem == M_JCC || mnem == M_JRCXZ || mnem == M_XBEGIN
+     * transactional fall-through (docs/semantics.md 2.4). The three counter
+     * branches are conditional branches too: each one has a taken edge and a
+     * fall-through. */
+    return mnem == M_JMP || mnem == M_JCC || mnem == M_JRCXZ
+           || mnem == M_LOOP || mnem == M_LOOPE || mnem == M_LOOPNE
+           || mnem == M_XBEGIN
            || mnem == M_RET || mnem == M_RET_IMM || mnem == M_UD2
            || mnem == M_INT3 || mnem == M_HLT || mnem == M_JMP_IND;
 }

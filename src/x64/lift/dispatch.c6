@@ -862,7 +862,7 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     defer free(p->disp);
     defer free(p->blocks);
     defer free(p->exports);
-    defer free(p->ifuncs);
+    defer lf_free_ifuncs(p);
     defer free(p->plt_aliases);
     defer free(p->skips);
     Lifter l = {0};
@@ -989,7 +989,7 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
     defer free(p->disp);
     defer free(p->blocks);
     defer free(p->exports);
-    defer free(p->ifuncs);
+    defer lf_free_ifuncs(p);
     defer free(p->plt_aliases);
     defer free(p->skips);
     Lifter l = {0};
@@ -1008,15 +1008,43 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
     try lf_prescan(p);
     try lf_mark_runtime(p);
     try lf_collect_exports(p);
-    try lf_build_dispatch(p);
+    /* The dispatcher's *count* is the only thing a plan reports from it
+     * (Plan.dispatcher), so the case rows -- 128 bytes each, 96 of them the IR
+     * callee name -- are not built here at all; lf_count_dispatch runs the same
+     * merge over the same sorted leader list and stops at the number. The IR
+     * chain (lift_program) still builds the rows, because it emits them. */
+    try lf_count_dispatch(p);
     out->funcs = 0;
     out->nfunc = 0;
     out->blocks = 0;
     out->nblocks = 0;
+    /* D3 S3: the two tables a backend with no dynamic loader of its own needs --
+     * the load-time relocations with their COPY second pass, and the .plt
+     * aliases. Both are lf_reloc_row's and lf_plt_lookup's own answers, produced
+     * for the IR chain at the same points, so the plan cannot describe a
+     * different program than the IR path lifts: a slot the IR chain would fill
+     * with S is filled with the same S here, and a branch the IR chain would
+     * rewrite to a definition resolves to the same definition. A relocation this
+     * backend cannot apply is a named refusal from the planner instead of a
+     * silently unscaled slot at run time. */
+    try lf_plan_load_time(p, out);
+    try lf_plan_plts(p, out);
+    /* The loader's last step before the entry: the constructors, which the
+     * guest's own startup cannot reach (see lf_plan_inits). */
+    try lf_plan_inits(p, out);
     out->entry = l.entry;
     out->nmod = p->nmod;
     out->dispatcher = (u64)p->ndisp;
     out->skips = (u32)p->nskips;
+    /* The relocation rows this program needs at load time: counted, not
+     * emitted, by the same lf_count_rows/lf_reloc_row pair that fills
+     * @x64_reloc_* in the IR chain (lift/relocs.c6), so a backend that cannot
+     * apply them yet can still report how many it is missing instead of
+     * guessing. It walks every module's Elf->relocs, so the number belongs to
+     * the program and not to the main module. */
+    u32 nrows = 0;
+    try lf_count_rows(p, &nrows);
+    out->relocs = (u64)nrows;
     /* Function table: every module's, concatenated (the direct backend lifts
      * one program, and a program is one module until D3 brings DSOs in). */
     u32 total = 0;
@@ -1048,27 +1076,20 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
         out->nfunc = n;
     }
     if (p->nblocks != 0) {
-        PlanBlock *bs = calloc((usize)p->nblocks, sizeof(PlanBlock));
-        if (bs == 0) {
-            free(out->funcs);
-            out->funcs = 0;
-            return err(x64.machine.OOM, diag.plain("out of memory for the block plan"));
-        }
-        u32 i = 0;
-        while (i < p->nblocks) {
-            bs[i].addr = p->blocks[i].addr;
-            bs[i].fn_addr = p->blocks[i].fn_addr;
-            /* lf_build_dispatch sorted the raw records by (address, owner,
-             * module), so the plan's block table is ascending and unique per
-             * address, which is what a backend's address -> slot search wants.
-             * The named flag rides along: it is the lifter's own answer to
-             * "can a run-time transfer reach this leader from outside its
-             * function", never a second opinion of the backend's. */
-            bs[i].named = p->blocks[i].named;
-            i++;
-        }
-        out->blocks = bs;
+        /* The plan's block table *is* the lifter's leader array. lf_count_dispatch
+         * sorted it by (address, owner, module) -- ascending, which is what a
+         * backend's address -> slot search wants -- and a plan consumer reads
+         * exactly the three fields that record carries: addr, fn_addr, and the
+         * `named` flag, the lifter's own answer to "can a run-time transfer
+         * reach this leader from outside its function", never a second opinion
+         * of the backend's. So ownership moves instead of a second 24-byte
+         * table being allocated beside the first one; p->blocks is cleared so
+         * the owned-pointer list above and lift_plan_free cannot both claim
+         * it. */
+        out->blocks = p->blocks;
         out->nblocks = p->nblocks;
+        p->blocks = 0;
+        p->capblocks = 0;
     }
     return 0;
 }
@@ -1079,10 +1100,37 @@ void lift_plan_free(Plan *plan)
         return;
     free(plan->funcs);
     free(plan->blocks);
+    /* D3 S3's load-time tables. A plan that refused mid-way carries whichever of
+     * them was already filled, so every one of them is released
+     * unconditionally. */
+    free(plan->reloc_rows);
+    free(plan->copies);
+    free(plan->plts);
+    /* D3 S6: the IFUNC rows own one candidate list each, so the row loop comes
+     * before the array is released. */
+    u32 ii = 0;
+    while (ii < plan->nifunc) {
+        free(plan->ifuncs[ii].cands);
+        plan->ifuncs[ii].cands = 0;
+        plan->ifuncs[ii].ncands = 0;
+        ii++;
+    }
+    free(plan->ifuncs);
+    free(plan->inits);
     plan->funcs = 0;
     plan->blocks = 0;
+    plan->reloc_rows = 0;
+    plan->copies = 0;
+    plan->plts = 0;
+    plan->ifuncs = 0;
+    plan->inits = 0;
+    plan->ninits = 0;
     plan->nfunc = 0;
     plan->nblocks = 0;
+    plan->nrelocs = 0;
+    plan->ncopies = 0;
+    plan->nplts = 0;
+    plan->relocs = 0;
 }
 
 /* One-module wrapper: the M1 CLI and its tests keep calling this until M2-6

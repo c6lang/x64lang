@@ -103,8 +103,8 @@ static int cmp_disp(const void *pa, const void *pb)
  * symbol, and it is the one the dispatcher should call. */
 static int cmp_block(const void *pa, const void *pb)
 {
-    const BlockCase *a = (const BlockCase *)pa;
-    const BlockCase *b = (const BlockCase *)pb;
+    const PlanBlock *a = (const PlanBlock *)pa;
+    const PlanBlock *b = (const PlanBlock *)pb;
     if (a->addr < b->addr)
         return -1;
     if (a->addr > b->addr)
@@ -117,6 +117,162 @@ static int cmp_block(const void *pa, const void *pb)
         return -1;
     if (a->mod > b->mod)
         return 1;
+    return 0;
+}
+
+/* Plan-mode dispatcher count: the same merge lf_build_dispatch just above
+ * performs, with the one thing a plan does not need left out -- the case rows.
+ * lift_plan() reports `dispatcher=` and nothing else from the dispatcher, and a
+ * DispCase row is 128 bytes (96 of them the IR callee name), so building the
+ * table only to count it was 9.2 MB of a 23.8 MB plan on the static busybox.
+ *
+ * It is not a re-derivation: every decision below is the same one, in the same
+ * order, against the same sorted block list --
+ *
+ *   - one row per non-skipped lifted function, one per used runtime trampoline
+ *     (both appended unconditionally, exactly like the emitter's first two
+ *     passes, and both searched for duplicates afterwards);
+ *   - one row per .plt alias whose stub address is not already claimed;
+ *   - one row per distinct block-leader address that is neither a function entry
+ *     nor an earlier block row, preferring the outermost owner (the first row of
+ *     the sorted run, which cmp_block's (addr, fn_addr, mod) order defines).
+ *
+ * The claimed set is a u64 per row instead of a DispCase: 4 KiB-scale for a
+ * static busybox (3,932 entries) where the row table was 9.2 MB. The function
+ * and trampoline addresses are sorted once and binary-searched, the (at most a
+ * few hundred) .plt stubs are appended to the same array and scanned linearly,
+ * and a block address that is <= the last accepted block address is claimed by
+ * construction: the walk is ascending and unique per address, so everything at
+ * or below the last accepted address has already been seen. */
+static int cmp_addr64(const void *pa, const void *pb)
+{
+    u64 a = *(const u64 *)pa;
+    u64 b = *(const u64 *)pb;
+    if (a < b)
+        return -1;
+    if (a > b)
+        return 1;
+    return 0;
+}
+
+/* 1 when `v` is one of the first `n` (ascending) entries of `set`. */
+static bool lf_addr_in(const u64 *set, u32 n, u64 v)
+{
+    u32 lo = 0;
+    u32 hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (set[mid] == v)
+            return 1;
+        if (set[mid] < v)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+static void!error lf_count_dispatch(Prog *p)
+{
+    /* Upper bound on the claimed set: every row the emitter's first two passes
+     * append, plus one per .plt alias. A block row never needs its own slot
+     * (the ascending-walk rule above covers it), so this is also the bound on
+     * the whole operation's scratch. */
+    u32 cap = p->total_funcs + 4 + p->nplt;
+    u64 *claim = calloc(cap == 0 ? 1 : (usize)cap, sizeof(u64));
+    if (claim == 0)
+        return err(x64.machine.OOM, diag.plain("out of memory for the dispatcher"));
+    defer free(claim);
+    u32 nbase = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            Func *f = &m->funcs[fi];
+            if (f->skip) {
+                fi++;
+                continue;
+            }
+            claim[nbase] = f->addr;
+            nbase++;
+            fi++;
+        }
+        mid++;
+    }
+    u32 rt = 0;
+    while (rt < 4) {
+        if (p->rt_used[rt]) {
+            claim[nbase] = lf_rt_addr(rt);
+            nbase++;
+        }
+        rt++;
+    }
+    qsort(claim, nbase, sizeof(u64), cmp_addr64);
+    /* The emitter's post-sort uniqueness check. A block or .plt row can never
+     * collide: both are appended only after a membership test against every row
+     * before them. Only the two unconditional passes can, so the check is exact
+     * on this array. */
+    u32 k = 1;
+    while (k < nbase) {
+        if (claim[k - 1] == claim[k]) {
+            snprintf(lf_msg, sizeof(lf_msg), "two dispatcher cases claim 0x%016llx",
+                     claim[k]);
+            return err(x64.machine.DISPATCH, lf_msg);
+        }
+        k++;
+    }
+    /* .plt aliases: kept in address order so the block walk can binary-search
+     * the base rows and scan this tail linearly. */
+    u32 nclaim = nbase;
+    u32 ai = 0;
+    while (ai < p->nplt) {
+        u64 stub = p->plt_aliases[ai].stub;
+        ai++;
+        bool taken = lf_addr_in(claim, nbase, stub);
+        u32 s = nbase;
+        while (!taken && s < nclaim) {
+            if (claim[s] == stub)
+                taken = 1;
+            s++;
+        }
+        if (taken)
+            continue;
+        claim[nclaim] = stub;
+        nclaim++;
+    }
+    if (p->nblocks != 0)
+        qsort(p->blocks, p->nblocks, sizeof(PlanBlock), cmp_block);
+    u32 nblocks = 0;        /* block rows the dispatcher would hold */
+    u64 last = 0;           /* the last accepted block address */
+    u32 bi = 0;
+    while (bi < p->nblocks) {
+        u64 addr = p->blocks[bi].addr;
+        u32 mod = p->blocks[bi].mod;
+        u64 fn_addr = p->blocks[bi].fn_addr;
+        /* Equal addresses from nested fragments collapse to the outermost
+         * owner, the first row of the sorted run. */
+        bi++;
+        while (bi < p->nblocks && p->blocks[bi].addr == addr)
+            bi++;
+        if (addr <= last)
+            continue;
+        if (lf_addr_in(claim, nclaim, addr))
+            continue;
+        /* Same ownership check the emitter makes, and the same diagnostic: a
+         * block row whose owner is not a lifted function would name a case the
+         * dispatcher cannot call. */
+        Func *f = lf_func_in(p, mod, fn_addr);
+        if (f == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "internal: block entry 0x%016llx has no lifted function "
+                     "0x%016llx", addr, fn_addr);
+            return err(x64.machine.DISPATCH, lf_msg);
+        }
+        last = addr;
+        nblocks++;
+    }
+    p->ndisp = nclaim + nblocks;
     return 0;
 }
 
@@ -201,7 +357,7 @@ static void!error lf_build_dispatch(Prog *p)
         ai++;
     }
     if (p->nblocks != 0)
-        qsort(p->blocks, p->nblocks, sizeof(BlockCase), cmp_block);
+        qsort(p->blocks, p->nblocks, sizeof(PlanBlock), cmp_block);
     u32 bi = 0;
     while (bi < p->nblocks) {
         u64 addr = p->blocks[bi].addr;

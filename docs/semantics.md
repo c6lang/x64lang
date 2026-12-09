@@ -53,7 +53,10 @@
   后继都是真实的（落空边是有锁的 RMW，taken 边是无锁的同一个操作）。这条规则
   **只**对 `jcc` 生效，并且要求从目标地址独立线性解码到符号末尾：解码失败、
   出现零长度指令、或任何指令跨出符号界都是带**精确地址与字节**的硬错误。目标
-  落在立即数或位移里（它前面不是前缀串）没有这个例外，`call`/尾跳也不走它；
+  落在立即数或位移里（它前面不是前缀串）没有这个例外，`call`/尾跳也不走它。
+  **这条只覆盖函数入口**；同一个形状出现在**函数内部**（目标落在本函数的一条
+  指令中间）时归块模型的 leader 规则管，direct 后端为此另有一条更窄的拆分规则，
+  见 §2.29；
 - **条件分支的两个后继都保留**：`jcc`/`jrcxz` 的 taken 边到另一个已提升
   入口（符号入口或上一条的中段入口）时，它进入一个合成块
   `call void @<目标>(ptr %st)` + `ret void`（与跨函数 tail `jmp` 同一形状），
@@ -136,7 +139,7 @@
 | `test a, b` | 计算 `a & b` 并更新 flags，不写回。编码：`84/85` 为 `r/m, r`（寄存器形式的标准编码），`a8/a9` 为 `al/eax, imm`，`f6/f7 /0` 为 `r/m, imm`（imm8；`0x66` 取 imm16，否则 imm32 并符号扩展到操作数宽度，所以 `48 f7 /0 imm32` 的 64 位形式与硬件一致）。`0x66` 只在 `66 f7 /0` 上选 16 位操作数；`66 f6` 仍是字节（没有 16 位字节形式，前缀按硬件忽略）。`f6/f7 /1` 不是有文档的编码，是硬错误（见下面的清单） |
 | `inc/dec` | `±1`、更新除 CF 以外的 flags（CF 保持原值；OF 见 §3.1）；`0xFE /0,/1` 为 `r/m8`，`0xFF /0,/1` 为 `r/m16/32/64`（`0x66` 选 16 位） |
 | `bsf r, r/m` / `bsr r, r/m` | `0f bc` / `0f bd`。目的操作数只能是寄存器（`ModRM.reg`），源可以是 `r/m`：`0x66` 取 16 位、`REX.W` 取 64 位、否则 32 位。源非零时结果是最低/最高有效置位的 **0 基下标**，`ZF=0`；源为零时 `ZF=1`。Intel 对**零源的目的值**与**其余四个算术 flags** 都只说 undefined：本实现把这两处都定死并记录在此——零源**不改目的寄存器**（连 32 位目的的高 32 位也不清），`SF/CF/OF/PF` **完全不写**（保留上一条指令留下的值）。因此零源时的目的值是**本实现的确定性选择，不是架构承诺**；`tests/fixtures/bitscan.c` 把非零源在 16/32/64 位、寄存器/内存源上与真实 CPU 逐条对比（结果 + `setcc` 取的 ZF），零源则打印目的值以钉住所选行为（本机 CPU 恰好也是「不变」，文档不据此声称架构正确）；另外四个 flags **不参与对比**——本机 CPU 的 `bsf`/`bsr` 会把 `OF`/`SF` 清零，与这里「完全不写」不同，而两者都不是架构契约，所以 fixture 只打印 `ZF`。`f3 0f bc`/`f3 0f bd` **不是** `bsf`/`bsr`：那是下一行的 `tzcnt`/`lzcnt`（零源结果有定义且不同），本实现按各自的助记符解码与降级，绝不混用 |
-| `tzcnt r, r/m` / `lzcnt r, r/m` | `f3 0f bc` / `f3 0f bd`。F3 是**强制前缀**（与 SSE 的 `0x66`/F2/F3 同类），所以解码后 `Insn.rep` 被清零；宽度规则与位扫描相同：`0x66` 取 16 位、`REX.W` 取 64 位、否则 32 位，且 `66 f3` 与 `f3 66` 两种前缀顺序都接受。计数在**操作数宽度**上计算：结果是尾部/头部零的个数，源为零时结果就是操作数宽度（16/32/64）。因此与 `bsf`/`bsr` 不同，这里没有未定义的目的值——目的寄存器**总被写**（16 位并入高 48 位、32 位清零高 32 位、64 位整写）。flags：`CF=1` 当且仅当源为零，`ZF=1` 当且仅当结果为零（即被扫描的那一端位为 1），二者是两个不同的谓词；`SF`/`OF` 按架构清零；`AF`/`PF` 架构上是 undefined——`AF` 在整条 lifter 里都不建模（从入口 rflags 继承，§3.1），`PF` 固定提交 0，这是与测试机 CPU 一致的**确定性选择**，不是架构承诺（`tests/fixtures/tzcnt.c` 打印 PF 并以原生运行为参照）。`f2 0f bc`/`f2 0f bd` 不是这两条指令，仍是前缀硬错误。**测试**：`src/x64/decode/bsf.c6` 钉住宽度、两种前缀顺序、`rep` 清零、`REX.R` 扩展与 `f2`/截断错误；`src/x64/lower/bsf.c6` 钉住 `cttz`/`ctlz` 的计算宽度（i16/i32/i64）、`is_zero_undef=false`、两个独立零测试与五 flag 提交；`tests/fixtures/tzcnt.c` 在 16/32/64 位、寄存器/内存源、零/非零源上把目的值与 `CF/ZF/SF/OF/PF`、退出码逐条与真实 CPU 对比 |
+| `tzcnt r, r/m` / `lzcnt r, r/m` | `f3 0f bc` / `f3 0f bd`。F3 是**强制前缀**（与 SSE 的 `0x66`/F2/F3 同类），所以解码后 `Insn.rep` 被清零；宽度规则与位扫描相同：`0x66` 取 16 位、`REX.W` 取 64 位、否则 32 位，且 `66 f3` 与 `f3 66` 两种前缀顺序都接受。计数在**操作数宽度**上计算：结果是尾部/头部零的个数，源为零时结果就是操作数宽度（16/32/64）。因此与 `bsf`/`bsr` 不同，这里没有未定义的目的值——目的寄存器**总被写**（16 位并入高 48 位、32 位清零高 32 位、64 位整写）。flags：`CF=1` 当且仅当源为零，`ZF=1` 当且仅当结果为零（即被扫描的那一端位为 1），二者是两个不同的谓词；`SF`/`OF` 按架构清零；`AF`/`PF` 架构上是 undefined——`AF` 在整条 lifter 里都不建模（从入口 rflags 继承，§3.1），`PF` 固定提交 0，这是与测试机 CPU 一致的**确定性选择**，不是架构承诺（`tests/fixtures/tzcnt.c` 打印 PF 并以原生运行为参照）。**direct 后端**（`d3-s6e`）见 §2.28：`i64.ctz`/`i64.clz` 按操作数宽度算，`ZF` 要在宽度掩码**之后**判断——16 位形式的写入会把目的高 48 位并进临时槽，未掩码的零测试会让 `tzcnt ax, ax` 配源 1 丢 `ZF`，`tzcnt.c` 的 `tz16.1` 行抓到过这条。`f2 0f bc`/`f2 0f bd` 不是这两条指令，仍是前缀硬错误。**测试**：`src/x64/decode/bsf.c6` 钉住宽度、两种前缀顺序、`rep` 清零、`REX.R` 扩展与 `f2`/截断错误；`src/x64/lower/bsf.c6` 钉住 `cttz`/`ctlz` 的计算宽度（i16/i32/i64）、`is_zero_undef=false`、两个独立零测试与五 flag 提交；`tests/fixtures/tzcnt.c` 在 16/32/64 位、寄存器/内存源、零/非零源上把目的值与 `CF/ZF/SF/OF/PF`、退出码逐条与真实 CPU 对比 |
 | `bt/bts/btr/btc r/m, r` / `r/m, imm8` | `0f a3/ab/b3/bb` 与 `0f ba /4../7`。位测试/置位/清位/取反；`0x66` 取 16 位、`REX.W` 取 64 位、否则 32 位。CF = 被选位的**旧值**，`ZF/SF/OF/PF` 一个位都不写；`bt` 不写操作数。内存目的地是**位串**：寄存器偏移是有符号字偏移，imm8 先按操作数宽度取模，细节、页边界行为与 LOCK 规则见 §2.11 |
 | `neg` | `0 - x`；CF = `x != 0`，OF = `x == INT_MIN`，其余 flags 按结果；`0x66` 时 `x` 是 16 位（`66 f7 /3`） |
 | `not` | 按位取反；Intel 对该形式不定义 flags，实现也不改 flags；`0x66` 时是 16 位取反（`66 f7 /2`） |
@@ -577,6 +580,10 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
   （不声明 RTM 的 CPU 上这两条指令就是 `#UD`），而不是伪造事务或伪造
   「不在事务中」的返回值。`tests/insns.sh` 的 `xend`/`xtest` trap 用例和
   `xbegin` 属性用例分别覆盖这两半。
+- **direct 后端**（`d3-s6e`）把这一组逐条落地：`xend`/`xtest` 与 `ud2` 同一个
+  body（reason 3），`xabort` 是显式 no-op 行，`xbegin` 写 `EAX = 4` 后无条件下转
+  fallback，因此它在块模型里是单后继终止指令、事务体是不可达块但仍被提升；
+  fallback 目标落在别的函数里时按名字拒绝。见 §2.28。
 - **测试**：`tests/fixtures/cpuid.c` 打印六个叶（含一个未知叶），
   `tests/expected/cpuid.out` 是模型的逐字节期望；`tests/run.sh` 的 cpuid 段
   只比较**提升运行**与模型，**不**与 native 比较 —— native 打印的是宿主的叶，
@@ -878,10 +885,26 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
   `K_NONE`），下降只发射一条 `fence seq_cst`。`seq_cst` 比 `lfence`/
   `sfence` 更强，只会多排序、不会少排序；无 wasm threads 的后端可以把它
   降成空指令。
-- **同组其它形式仍是硬错误**：`/0`/`/1` 的访存形式是 fxsave/fxrstor，
+- **两个后端各发什么（fence 语义的唯一口径就是这一条）**：IR 链发
+  `fence seq_cst`（`src/x64/lower/x87.c6` 的 `M_LFENCE/M_MFENCE/M_SFENCE`
+  分支），因为优化器会围着它重排，约束必须交给后端；direct 后端发**一条显式
+  的 wasm `nop`**（`src/x64/wasm/lower.c6` 的 `wl_fence`），而不是"什么都
+  不发"。理由：单线程 guest 里 fence 不改变任何可观察的值（wasm32 的内存模型
+  已经排好单线程的每一次访存），但这条指令必须被解码、进块模型、并在 body 里
+  留下一个显式的排序点——将来接 wasm threads / shared memory 时，靠走查 body
+  找齐 fence 站点是唯一可行的做法，被静默丢掉的指令会让那次走查出错。所以它
+  也不复用 `WD_NOP`：`0x90` 与 `0f 1f /0` 是真的什么都不发，fence 是"本后端
+  已经满足的约束"，不是"本后端缺的指令"。块模型这边 fence 是普通直落指令
+  （不是块出口，`wb_edges` 走 default 分支给一条直落边），所以它既不会标出
+  leader、也不会改后继，reason-4/dispatcher 的账与没有 fence 的同形函数完全
+  相同。
+- **同组其它形式**：`/0`/`/1` 的访存形式是 fxsave/fxrstor（§2.12.3），
   `/2`/`/3` 的访存形式是 ldmxcsr/stmxcsr（§2.12.1）；`/4../7` 的访存形式
-  （xsave/xrstor/xsaveopt/clflush）和 `/0../4` 的 mod=3 形式都报
-  `unsupported 0f ae form`，不会被当成 fence 或 CPU-feature skip。
+  （xsave/xrstor/xsaveopt/clflush）和 `/0../4` 的 mod=3 形式**各自按名字**
+  拒绝（`xsave (0f ae /4) is not in this subset` … `clflush (0f ae /7) is not
+  in this subset`，mod=3 报 `#UD`），不会被当成 fence 或 CPU-feature skip。
+  在这一片之前这四种共用一个 `unsupported 0f ae form`，整程序 survey 时无法
+  分辨撞上的是哪一种。
 - **`--lift-all` 的分类按行收窄**：只有真正未实现的扩展状态/缓存形式才进
   `lf_skip_feature`；fence 行解码失败是硬错误，因此 uya-agent 的
   `__memmove_sse2_unaligned_erms`（首条 `sfence`）不再被跳过。
@@ -889,7 +912,67 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
   与其它成员拒绝；`src/x64/lower/atomics.c6` 钉住三条都只发射一条
   `fence seq_cst`；`tests/fixtures/fences.c` 在已知寄存器/flags、fence 前
   store 与 fence 后 reload 的条件下打印 9 条记录，`tests/run.sh` 比较
-  native、提升 native 与 wasm32 的 stdout 与退出码。
+  native、提升 native 与 wasm32 的 stdout 与退出码。direct 侧另有两条：
+  `src/x64/wasm/module.c6` 把三条编码各建一次模块，要求三个模块逐字节相同、
+  每个比同长度的 `0f 1f 00` 体正好多一个字节、且多出来的那个字节是
+  `WOP_NOP`（`0x01`）；`tests/fixtures/fencesdirect.c` 是 direct 后端的
+  端到端腿（`tests/run.sh` 的 `d6_case`），把三条 fence 与 load/store、
+  分支、循环交错，native 与 direct 的 stdout 逐字节比较。
+
+### 2.12.3 direct 后端的 FXSAVE 镜像与 MXCSR（`d3-s6d`）
+
+§2.12 的 `fxsave`/`fxrstor` 与 §2.12.1 的 `ldmxcsr`/`stmxcsr` 两条后端都要
+有；本节是它们的**唯一口径**，IR 描述"这个 512 字节映像是什么"，direct 描述
+"同一份映像如何从它自己的 x87 栈机与 XMM 寄存器文件里取出来"。
+
+- **双方的映像逐字段同构**：cw@0、sw@2、缩写标记字@4（按**物理**寄存器一位，
+  1 = 非空）、byte 5 保留写 0、FOP@6、FIP@8、FDP@16、mxcsr@24 =
+  **在线** MXCSR、mxcsr_mask@28 = `0x0000ffff`；`ST(i)` 在 `32+16i`
+  （**逻辑**顺序，载荷后 6 字节写 0）；`XMM(i)` 在 `160+16i`；416–511 字节
+  **不动**。direct 的 8 个槽位就是它自己的线性内存里的 8 × 16 字节区域
+  （`XM_SLOT`，`x64/wasm/lower.c6`），XMM 槽来自每函数的 v128 局部——所以
+  镜像只能在 `wl_x87` 里**内联**发射，不能做成一个 helper 函数。
+- **整个 512 字节一次窗口校验**：`wl_xlate_tmp` 的宽度参数从 `u8` 放宽到
+  `u32`，`fxsave`/`fxrstor` 用 512 而不是 16 × 16——软 MMU 下"跨窗口"和
+  "越界"要在第一条字节写入之前就判定，分 16 次探测会出现"写到一半才 fault"。
+- **16 字节对齐是硬要求**：两条指令的地址 `& 15 != 0` 直接发 reason 6
+  （`misaligned SSE memory operand`），不静默降级成非对齐访问。reason 6 的
+  文字说 SSE 是因为这张表比 x87 映像组更早（§8 冻结），地址与理由都是精确的。
+  `tests/fixtures/fxsavedirect.c` 的 `-DFXS_ALIGN` 一遍：原生 SIGSEGV（139）、
+  提升程序 132。
+- **MXCSR 与 `ldmxcsr`/`stmxcsr` 是同一个字**：direct 的 MXCSR 是一个 wasm
+  全局（`WG_MXCSR`，起动 `0x1f80`），`ldmxcsr` 原样存、`stmxcsr` 原样还、
+  `fxsave` 写@24、`fxrstor` 从@24 装，四条路径同一个字，所以"镜像里的
+  mxcsr"与"`stmxcsr` 读到的字"是**构造上**相等，不是两个碰巧一样的常量。
+- **哪些位是" honoured"，哪些只是"carried"**：舍入控制位 13–14 **被遵守**
+  ——direct 的 `cvtsd2si`/`cvtss2si`（`0f 2d`）读 `wl_rc()` 再舍入，所以
+  RC=00 下 `cvtsd2si(2.7)` 是 3、RC=11 下是 2（夹具的 `rcnear`/`rctrunc`）。
+  FZ（bit 15）、DAZ（bit 6）、异常屏蔽位与粘性位**只被搬运**：direct 后端
+  没有任何一条下降会 flush denormal 或抬起一个浮点异常，所以开了 FZ/DAZ 的
+  客户机拿到的是 IEEE-754 结果。这是**差距，不是近似**：位被原样保留、原样
+  读回（夹具的 `mxcarry`/`mxcarry2`），但运算不据此改变。动态位无法"按名字
+  拒绝"——拒绝它就等于在硬件不 trap 的地方编一个 trap，比说清楚更糟。
+- **`fxrstor` 装 cw 用架构规则** `(v & 0x1f3f) | 0x0040`（bit 6 强制 1），
+  sw 用 `& 0x7f7f`；空槽的载荷是**未定义**状态：硬件留着被弹出的值，direct
+  的 `XF_POP` 写一个 SNaN 形状的哨兵（读空寄存器时得到 indefinite + IE，
+  而不是复活弹出的值），两条都不被任何指令观察到，所以映像里那一格只保证
+  "写了"，不保证"是什么"（夹具因此只钉 `st7w` 这个"没留下 0xaa"的记录）。
+- **已知差距**：§2.12 的 1（FIP/FDP/FOP 写 0）在 direct 上同样成立——这是
+  direct 侧唯一不能与硬件逐字节比较的形态字段，夹具用 `fipfdpw` 记录"写了
+  而不是留着客户机的旧字节"。§2.12 的 2、3、4、5 在 direct 上原样沿用。
+- **`fldcw`/`fldenv` 的 bit 6 是既有偏差，本节不修**：它们仍存
+  `v & 0x1f3f`（丢掉强制位 6），只有 `fxrstor` 用了完整规则。修它会给每个
+  装控制字的程序多发字节（静态 busybox 钉值会从 `42,215,441` 变
+  `42,215,473`），不属于这一片的范围，记在
+  `docs/x64lang-direct-d3-plan.md` §9f.10 交给管控制字的那一片。
+- **测试**：解码侧 `src/x64/decode/x87.c6`（/0 /1 的访存形式、mod=3 拒绝、
+  `0x66`）与 `src/x64/decode/tests.c6`（四种访存形式的 SIB/disp8/RIP 相对/
+  `%gs`/REX.B/REX.R 拼写、`/4../7` 各自的名字、mod=3 的 `#UD`）；
+  `src/x64/wasm/module.c6` 的"子集外指令按地址/字节/名字报错"钉子已改到
+  `0f 31`（`rdtsc`）——`fxsave` 不再是被拒的那一条。端到端是
+  `tests/fixtures/fxsavedirect.c`：31 条记录（镜像逐字段、save→clobber→
+  restore 的整机状态、MXCSR 四条路径、FZ/DAZ 搬运、RC 被遵守），native 与
+  direct 的 stdout 逐字节相同，`tests/run.sh` 的 `d6_case` 与一条对齐腿。
 
 ### 2.13 `xorps` / `xorpd`（`0f 57`、`66 0f 57`）
 
@@ -966,9 +1049,14 @@ trap。区别只有逻辑运算本身：`and i128` 而不是 `xor i128`。`f2 0f
   "没有 TSC"的路径，那也在模型语义内。两者并不矛盾：指令可执行 ≠ 宣称
   硬件 TSC；
 - 宿主时钟服务失败（`clock_gettime` 返回错误）不是"计数器暂时读不到"：
-  运行时打印诊断并退出 1，**不**伪造常量、不返回 0；
+  运行时打印诊断并退出 1，**不**伪造常量、不返回 0；direct 后端同一情形发
+  reason 9 的 trap（见 §2.28），也不返回 0；
 - **`rdtscp`（`0f 01 f9`）拒绝**：它还要写 `AUX`（TSC_AUX）寄存器，模型没有
-  这个状态，所以按 `0f 01` 组名硬错误，绝不静默当作 `rdtsc`。
+  这个状态。`d3-s6e` 起这是**带名字的**拒绝（诊断写清 `TSC_AUX` 不可建模），
+  不再是 `0f 01` 组名硬错误——因为 `rdtsc` 本身已经可下降，泛化的组名会让
+  "为什么这条不行"无从判断。仍然绝不静默当作 `rdtsc`。
+- **direct 后端**用同一个模型、不同的落地方式（不新增导入、钳制状态放在模块
+  低页、失败发 reason 9）：见 §2.28。
 
 **测试**：`src/x64/decode/tests.c6`/`src/x64/lower/tests.c6` 钉住无操作数、
 前缀处理、`rdtscp` 拒绝、EDX:EAX 的精确拆分（`EAX = 低 32 位`、`EDX = 高
@@ -1083,6 +1171,8 @@ trap。区别只有逻辑运算本身：`and i128` 而不是 `xor i128`。`f2 0f
   `tests/fixtures/rdssp.c` 是**只跑提升程序**的性质检查：64 位与 32 位形式
   都写 0、32 位写清零高半、CF/ZF 在读取前后不变。宿主 CPU 没有 CET，native
   执行会 `#UD`，所以不比较 native 值（与 §2.14 的 `rdtsc` 同一处理方式）。
+  **direct 后端**（`d3-s6e`）同一语义、同一写法（0 常量 + 宽度写策略），
+  由 `tests/fixtures/miscdirect_cet.c` 与 IR 链的 `rdssp.c` 各钉一次；见 §2.28。
 
 ### 2.18 `incsspd` / `incsspq`（CET 影子栈指针增减，`f3 [REX.W] 0f ae /5`）
 
@@ -1131,6 +1221,8 @@ trap。区别只有逻辑运算本身：`and i128` 而不是 `xor i128`。`f2 0f
   `incsspd %ecx`、`incsspq %rdx` 之后计数寄存器（含 32 位形式的整个 64 位
   值）不变，且 CF/ZF/SF/OF 在两套初值下都不变。宿主 CPU 没有 CET，native
   行为依赖硬件，所以不比较 native 值（与 §2.17 的 `rdssp` 同一处理方式）。
+  **direct 后端**（`d3-s6e`）不能"什么都不发"：它发一条显式 wasm `nop`（与
+  fence 同一处理，§2.12.2），语义仍是"读计数寄存器、什么都不改"；见 §2.28。
 
 ### 2.19 SSE2 的移位立即数组（`66 0f 71` / `66 0f 72` / `66 0f 73`）
 
@@ -1278,6 +1370,127 @@ ZF、`fcmovbe` 看 `CF|ZF`、`fcmovu` 看 PF，`db` 的四种拼写是它们的�
 陷阱与"按名字拒绝"的区别是刻意的：这些编码在动态模块（musl 的 long double
 printf/`exp2l`、`log1pl`）里**只出现在不会被执行的路径上**，精确解码让 `--lift-all`
 跑完整模块，真被执行时则显式 `__x64_trap` 而不是给出错误数值。
+
+### 2.28 direct 后端的 S6e 单点补口（`d3-s6e`）
+
+`d3-s6e` 补上 direct 后端（§9.1）最后五处"解码器建模、下降器没有"的单点缺口：
+`f3 0f bc/bd`（`tzcnt`/`lzcnt`，§2.2）、`0f 31`（`rdtsc`，§2.14）、
+`0f 01 d5/d6`、`c6 f8 ib`、`c7 f8`（`xend`/`xtest`/`xabort`/`xbegin`，§2.10）、
+`f3 [REX.W] 0f 1e /1`（`rdssp`，§2.17）与 `f3 [REX.W] 0f ae /5`（`incssp`，
+§2.18）。**一个模型、两条下降路径**：IR 链与 direct 后端在每一条上的可观测
+行为必须一致，所以本节只写 direct 侧的**落地形态**和它比 IR 链多受的两条约束
+（模块 ABI 不许长出新导入、trap 原因号只能扩不能改），语义本身仍归上面各节。
+
+**`tzcnt`/`lzcnt` 是这五组里唯一"不是模型问题"的**：direct 后端按操作数宽度算
+`i64.ctz`/`i64.clz`，零源的结果就是宽度本身（16/32/64），写入走 `wl_put_gpr`
+的 16 位并入 / 32 位清零 / 64 位整写策略，flags 与 IR 链逐位相同
+（`CF = 源 == 0`、`ZF = 计数 == 0`、`SF/OF/PF` 清零、`AF` 不建模）。**`ZF` 必须
+在操作数宽度上判断**：16 位形式的写入把目的高 48 位并进了临时槽，直接对合并后
+的值做零测试会让 `tzcnt ax, ax` 配源 1 丢掉 `ZF`；`tests/fixtures/tzcnt.c` 的
+`tz16.1` 行就是这么抓到这条的，direct 侧的记录因此写 `(WL_TMP3 & 宽度掩码) == 0`。
+
+**`rdtsc` 在 direct 后端不新增导入**。模块的 ABI 只有三项
+（`linux.syscall`、`env.__x64_bad_addr`、`env.__x64_trap`），而宿主的导入
+允许列表不是本切片能扩的，所以计数器来自
+`linux.syscall(228, CLOCK_MONOTONIC, ts, …)`：同一个时钟、同一份
+`sec*1e9 + nsec` 构造、同一个"`now < last` 就返回 `last`"的钳制（§2.14），
+只是钳制状态存在模块低页的 `0x190`/`0x1a0`（`--soft-mmu` 下这两个偏移要减去
+窗口 scratch 基址，因为模块自己的 scratch 不是客户机地址）。指针本身走
+`WM_SYS_PTR` 的 `{228, 2, 0}` 行，所以软 MMU 会像 `uname` 的缓冲区一样先把它
+翻译成线性偏移。**宿主时钟服务失败（负 errno）不是 0**：模块发
+`env.__x64_trap(rip, 9)`——本切片新增的原因号 9「宿主拒绝了这项服务」
+（`WT_HOST`），1..8 的既有编号一个都没动；已经存在但只认 1..8 的宿主会把它
+报成"unknown reason"，那也比伪造一个时间戳诚实。
+
+**`xend`/`xtest`/`xabort`/`xbegin`** 在 direct 后端逐条按 §2.10：`xend`/`xtest`
+是 reason 3 的确定性 trap（与 `ud2` 同一个 body，模块里按字节相同来钉），
+`xabort` 是显式 no-op 行（`WD_NOP`，一个字节都不发），`xbegin` 先写
+`EAX = 4` 再**无条件下转到 fallback 目标**。因此块模型把 `xbegin` 当成
+**单后继终止指令**（和 `jmp` 同一类）：fallback 目标成为它的唯一后继，事务体
+那一段成为不可达块——仍然被提升（客户机可以用地址进入），只是模型从不进入，
+这正是 §2.10 那条"always-abort 的 `xbegin` 永远执行不到 `xend`"在块图层面的
+形态。fallback 目标不在本函数内时按名字拒绝：一个挂在别的函数上的 fallback
+不是这个模型能兑现的形状，猜成尾调用会变成"声称 abort 了从未开始的事务"。
+
+**`rdssp`/`incssp`** 按 §2.17/§2.18：`rdssp` 写 0（32/64 位目的，写宽策略同 IR
+链）；`incssp` 发一条**显式 wasm `nop`**，与 fence（§2.12.2）同一处理——"读一下
+计数寄存器、什么都不改"是完整语义，但它在字节流里必须留下痕迹，否则"根本没写
+这条指令"和"写对了"在模块字节上无法区分。
+
+**测试**：`tests/fixtures/miscdirect.c` 是 `tzcnt`/`lzcnt`/`rdtsc`/`xabort` 的
+native-对-direct 逐字节差分（含零源、三个宽度、两个定义 flag、`rdtsc` 的单调性
+与两半写、`xabort` 在 CPUID 无 RTM 时的跳过）；`tests/fixtures/tzcnt.c`、
+`xbegin.c`、`rdtsclink.c` 是 IR 链的三条腿，本切片起也跑 direct 后端，两条路径
+因此被同一份期望约束（`rdtsclink.c` 才是"速率是构造出来的 1 GHz"的运行时证明）；
+`tests/fixtures/miscdirect_tsx.c`（两个 leg）钉住 `xend`/`xtest` 走到 reason 3、
+退出码 132、且指令之后那行永不执行；`tests/fixtures/miscdirect_cet.c` 钉住
+`rdssp` 写 0 与 `incssp` 的 no-op 契约（计数寄存器整 64 位不变、`rsp` 不动、
+`CF`/`ZF` 存活）。`src/x64/wasm/module.c6` 的子集外拒绝用例从 `0f 31` 移到
+`0f 01 f9`（`rdtscp`）：S6e 之后**解码器建模的指令全部有下降**，剩下的拒绝只
+有解码器的具名形式拒绝与块模型的形状拒绝，这一点记在
+`docs/x64lang-direct-d3-plan.md` §9f.11。
+
+### 2.29 跳进 LOCK 前缀之后：direct 后端的指令边界（`d3-s6f`）
+
+§1 的"jcc 的前缀跳过边界"那条规则只回答**函数入口**：一个直接分支的目标落在
+一个有长度的 `STT_FUNC` 内部、而它前面正好是一段 legacy 前缀时，提升器把目标
+当作一个独立入口播种。它没有回答**函数内部**的同一个形状——块模型的 leader 规则
+仍然要求每个直接分支的目标是"本函数线性解码出来的一条指令的起点"，于是一个
+`je` 跳过 `lock inc` 的 `f0` 会让**整个函数**以
+`branch target is not an instruction boundary of this function` 拒绝。
+uya-agent 的 `_dl_mcount` 就是这一处（§2.7 的 LOCK 与 §1 的中段入口都不覆盖它）：
+
+```
+8ecbb9  64 83 3c 25 18 00 00 00 00   cmp DWORD PTR fs:0x18,0x0   ; __libc_multiple_threads
+8ecbc2  74 01                        je  8ecbc5                  ; 单线程：跳过 lock
+8ecbc4  f0 ff 05 55 48 42 00         lock inc DWORD PTR [rip+0x424855]   ; narcs
+```
+
+**两条后继都是真的**：`0x8ecbc4` 跑有锁的 RMW，`0x8ecbc5` 跑无锁的同一个操作
+（同一条指令去掉前缀，6 字节，结束地址与有锁形式相同）。所以 `0x8ecbc5` 在硬件
+上是**指令起点**，不是"指令中间"。
+
+direct 后端把这条指令拆成 `[f0]=nop` + `[ff 05 …]=inc`，依据是它自己的内存模型：
+**本后端跑一个客户 CPU，LOCK 在这里是惰性的**（`x64/wasm/lower.c6` 的
+`wl_xadd`/`wl_cmpxchg`/`wl_bit` 对 `lock add`/`lock or`/`lock xchg` 说的是同一句
+——load/modify/store 本身就是整个事务），因此 `lock inc [m]` 与 `inc [m]` 发射
+**逐字节相同**的 body。拆开之后两条边都被忠实表达：落空边执行 nop 再执行无锁
+RMW，taken 边直接执行无锁 RMW。
+
+**这与 IR 链不冲突，因为 IR 链的 LOCK 不是惰性的**：§2.7 把
+`lock add/inc/dec/…` 下降成一条 `atomicrmw … seq_cst`。所以这条拆分**只在
+direct 后端自己的解码里做**（`x64/wasm/module.c6` 的 `wm_decode`），
+提升器的指令流（两个后端共享的那一份）一个字节都不动——`wm_view` 根本不把
+`Insn.locked` 带进 `WInsn`，正是"这个后端没有原子语义"的既有表述。
+
+规则是窄的，三条都是证明义务：
+
+- 目标必须由**直接转移**命名（`jmp`/`jcc`/`jrcxz`/`xbegin`，即块模型的
+  `wb_cond_flow` + `wb_jump_flow`），因为只有这些目标的 `dst.disp` 会被
+  `wb_leaders`/`wb_edges` 当客机地址去查；
+- 目标必须严格落在一条已解码指令内部，且两者之间的**每一个字节都是 `0xf0`**。
+  落在立即数、位移或 ModRM 里的目标没有这段前缀串，仍是同一条硬错误——那正是
+  **线性解码解同步**的样子，检查必须继续拒绝它。`0x66`/`0x67`/`f2`/`f3`/段前缀
+  同样不拆：它们在本模型里**有**语义（操作数宽度、重复、段基），去掉就变了；
+- 从目标地址**独立解码**出来的指令必须**正好结束在同一条指令的结束地址**上。
+  对 `0xf0` 这条恒成立（LOCK 不改变长度），它存在是为了让"前缀集合可以安全
+  放宽"这件事有一个可验证的门槛，而不是靠 `0xf0` 的特殊性。
+
+三条都成立时，跨过目标的那条指令变成 `[前缀 nop]` + `[裸 body]`：指令流仍然
+连续、有序、总长度不变，所以 `wb_find_insn` 的二分、`fall-through 是 i+1` 的
+规则与 D5 的字节切分看到的字节与拆分前完全一样——只是多了一个边界。**块模型的
+完整性检查一个字都没改**：它仍然要求每个直接分支目标是本函数的一条指令起点，
+仍然按同一条报文拒绝解同步的解码。
+
+**测试**：`src/x64/wasm/module.c6` 的四条用例。（1）上面那 19 个字节原样能发射，
+且与"`74 00`（目标落在 `lock inc` 第一个字节上，本来就不拆）"的参照体相比正好
+多一条指令、多一个块——`st.insns` 不数控制流，所以是 4 对 3、块 3 对 2；
+（2）同一形状把 `0xf0` 换成 `0x66`（`66 90`）必须继续按同一条边界错误拒绝；
+（3）`eb 03` 跳进 `48 8b 05 11 22 33 44` 的位移里必须继续拒绝——这两个用例钉住
+"新规则没有退化成'任何目标都接受'"；（4）`lock inc [m]` 与 `inc [m]` 发射
+逐字节相同的 body（操作数用绝对 `disp32` 形式、无锁那条补一个 `0x90`，让两个
+程序等长——函数体在末尾物化"最后一条指令之后"的客户地址），这一条就是拆分
+合法性的全部理由。`docs/x64lang-direct-d3-plan.md` §9f.12 是实测账。
 
 ## 3. flags
 
@@ -1571,6 +1784,7 @@ Wasm 代码，没有从 guest 字节取指的通路，本模型只约束读/写�
 | 6 | `movaps`/`movdqa` 等的内存操作数未 16 字节对齐（`#GP`） | `misaligned SSE memory operand` | 132 |
 | 7 | 客户机调用帧的 `%rsp` 未按 8 字节对齐 | `misaligned guest call stack` | 132 |
 | 8 | `ret` 弹出的值与调用点记录的返回地址不一致 | `guest return address mismatch` | 132 |
+| 9 | 主机拒绝了客户机无法绕过的服务（如 `rdtsc` 降成的 `clock_gettime(228)` 返回负 errno，见 §2.28） | `host refused a service` | 132 |
 
 格式：`x64lang: guest trap at 0x<16 位小写十六进制> reason N (<文字>)`。
 M1 的提升器只发射 reason 1/2/3；**M2 起** `@__x64_call` dispatcher 会发射
@@ -1895,7 +2109,11 @@ x64lang: libpacked.so: DT_RELR starts with a bitmap word
 `DT_RELR` 支持：packed bitmap 解码成 `R_X86_64_RELATIVE` 行，追加在
 `.rela.dyn`/`.rela.plt` 之后，计数进 `--stats relocs=`；只有畸形的表是硬错误
 （bitmap 先于地址字、槽落在 `PT_LOAD` 之外、`DT_RELRSZ` 不是 8 的倍数、
-`DT_RELRENT` 不是 8）。`DT_REL`/`TEXTREL`/`DT_SYMBOLIC`/版本化符号都不支持。
+`DT_RELRENT` 不是 8）。`DT_REL`/`TEXTREL`/版本化符号都不支持。`DT_SYMBOLIC`/
+`DF_SYMBOLIC` 自 S6j 起**支持**：它是一条查找序规则，链接期“自优先”由
+`x64.link` 建模（`Module.symbolic`），直连后端不发符号表，所以能观测到的部分
+全部兑现；唯一不可复现的是运行期 `dlsym(RTLD_DEFAULT)` 的调用者相关答案，
+那一对 (模块, 符号) 在 IR 链**按名字拒绝**。
 符号解析失败（`DT_NEEDED` 找不到、重复 SONAME、
 未定义强符号）在提升期报错，消息带模块名、重定位类型、
 偏移与符号名，例如：
@@ -1934,7 +2152,7 @@ x64lang: two inputs claim SONAME 'libadd.so': 'a/libadd.so' and 'b/libadd.so'
   `dlopen`；卸载后重新加载；
 - TLS、线程、信号、`fork`/`exec`、guest argv/env；
 - `STT_GNU_IFUNC` 符号查找、版本化符号、`DT_REL`、`TEXTREL`、
-  `DT_SYMBOLIC`、`DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
+  `DT_PREINIT_ARRAY`、`DT_FILTER`/`DT_AUXILIARY`；
 - 惰性绑定、非 IFUNC 的 `foo@plt` 作为函数指针（IFUNC 桩地址见 §12.3）、
   `jmp` 进入另一个函数中间；
 - `PROT_EXEC` 的取指执行保护、RELRO 页保护；真实 libc 的完整符号面。

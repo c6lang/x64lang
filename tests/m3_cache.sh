@@ -128,11 +128,10 @@ key_part() {
     fi
 }
 
-# key_of <main> <lib-or-empty> <lift_all> <soft_mmu> <mmu_outline>: the expected
-# sha256 of the canonical 7.4 text, computed independently of x64lang. The opt
-# line carries every flag that changes the IR; src/main.c6 cache_prepare()
-# writes "opt=lift_all=<0|1> soft_mmu=<0|1> mmu_outline=<0|1>", so the test
-# spells out all three.
+# key_of <main> <lib-or-empty> <lift_all> <soft_mmu>: the expected sha256 of
+# the canonical 7.4 text, computed independently of x64lang. The opt line
+# carries every flag that changes the IR; src/main.c6 cache_prepare() writes
+# "opt=lift_all=<0|1> soft_mmu=<0|1>", so the test spells out both.
 key_of() {
     canon="x64lang-cache-v1
 tool=0.4.0-m3
@@ -143,7 +142,7 @@ main=$(key_part "$1")"
 lib=$(key_part "$2")"
     fi
     canon="$canon
-opt=lift_all=$3 soft_mmu=$4 mmu_outline=$5"
+opt=lift_all=$3 soft_mmu=$4"
     printf '%s\n' "$canon" | sha256sum | awk '{print $1}'
 }
 
@@ -225,7 +224,7 @@ else
     bad "$CACHE/lift mode is $(stat -c %a "$CACHE/lift" 2>/dev/null), want 700"
 fi
 
-WANT_KEY=$(key_of "$MAIN" "$LIB" 0 0 0)
+WANT_KEY=$(key_of "$MAIN" "$LIB" 0 0)
 if [ "$KEY" = "$WANT_KEY" ]; then
     ok "the key matches sha256 of the canonical 7.4 text"
 else
@@ -254,11 +253,10 @@ WANT_IR_SIZE=$(wc -c <"$LL" | tr -d ' ')
 check_manifest "ir_size $WANT_IR_SIZE"
 check_manifest 'lift_all 0'
 check_manifest 'soft_mmu 0'
-check_manifest 'mmu_outline 0'
 check_manifest "$(input_line 0 "$MAIN")"
 check_manifest "$(input_line 1 "$LIB")"
 if [ "$MANIFEST_OK" -eq 1 ]; then
-    ok "the manifest header, key, tool/abi, ir_sha256/ir_size, lift_all, soft_mmu and mmu_outline match"
+    ok "the manifest header, key, tool/abi, ir_sha256/ir_size, lift_all and soft_mmu match"
 fi
 if [ "$(grep -c '^input ' "$MAN")" -eq 2 ]; then
     ok "the manifest has one input line per module (main + lib)"
@@ -362,7 +360,7 @@ else
 fi
 
 say "a second main program and --lift-all each change the key"
-SUB_KEY=$(key_of "$MAIN_SUB" "$LIB" 0 0 0)
+SUB_KEY=$(key_of "$MAIN_SUB" "$LIB" 0 0)
 rm -f "$WORK/out/sub.ll" "$WORK/out/sub.err"
 if lift "$MAIN_SUB" --lib "$LIB" -o "$WORK/out/sub.ll" \
         --cache-dir "$CACHE" --stats 2>"$WORK/out/sub.err" \
@@ -376,7 +374,7 @@ else
     bad "the second main program's cached run failed: $(cat "$WORK/out/sub.err")"
 fi
 
-ALL_KEY=$(key_of "$MAIN" "$LIB" 1 0 0)
+ALL_KEY=$(key_of "$MAIN" "$LIB" 1 0)
 rm -f "$WORK/out/all.ll" "$WORK/out/all.err"
 if lift "$MAIN" --lib "$LIB" --lift-all -o "$WORK/out/all.ll" \
         --cache-dir "$CACHE" --stats 2>"$WORK/out/all.err" \
@@ -407,7 +405,7 @@ fi
 # a default lift and a --soft-mmu lift of the same inputs may never collide.
 say "--soft-mmu keys a fourth, distinct entry"
 CACHE_S=$WORK/cache-soft
-SOFT_KEY=$(key_of "$MAIN" "$LIB" 0 1 0)
+SOFT_KEY=$(key_of "$MAIN" "$LIB" 0 1)
 rm -rf "$CACHE_S" "$WORK/out/soft.ll" "$WORK/out/soft.err"
 if lift "$MAIN" --lib "$LIB" --soft-mmu -o "$WORK/out/soft.ll" \
         --cache-dir "$CACHE_S" --stats 2>"$WORK/out/soft.err" \
@@ -440,51 +438,6 @@ if lift "$MAIN" --lib "$LIB" --soft-mmu -o "$WORK/out/soft2.ll" \
     fi
 else
     bad "--soft-mmu did not hit on the next run: $(cat "$WORK/out/soft2.err")"
-fi
-
-# --soft-mmu-outline changes the emitted access path too, so the key must carry
-# it: the same inputs lifted inline and outlined may never share an entry.
-say "--soft-mmu-outline keys a fifth, distinct entry"
-CACHE_O=$WORK/cache-outline
-OUTLINE_KEY=$(key_of "$MAIN" "$LIB" 0 1 1)
-rm -rf "$CACHE_O" "$WORK/out/outline.ll" "$WORK/out/outline.err"
-if lift "$MAIN" --lib "$LIB" --soft-mmu --soft-mmu-outline -o "$WORK/out/outline.ll" \
-        --cache-dir "$CACHE_O" --stats 2>"$WORK/out/outline.err" \
-        && grep -q ' cache=miss' "$WORK/out/outline.err"; then
-    if [ -f "$CACHE_O/lift/$OUTLINE_KEY.ll" ]; then
-        ok "--soft-mmu-outline stores its entry under $OUTLINE_KEY"
-    else
-        bad "--soft-mmu-outline did not create $OUTLINE_KEY.ll"
-    fi
-    if grep -qx 'mmu_outline 1' "$CACHE_O/lift/$OUTLINE_KEY.manifest"; then
-        ok "the outline manifest carries mmu_outline 1"
-    else
-        bad "the outline manifest does not carry mmu_outline 1"
-    fi
-    if cmp -s "$WORK/out/outline.ll" "$WORK/out/soft.ll"; then
-        bad "--soft-mmu-outline produced the inline IR, so its separate key is pointless"
-    else
-        ok "--soft-mmu-outline IR differs from the inline lift"
-    fi
-else
-    bad "the --soft-mmu-outline cached run failed: $(cat "$WORK/out/outline.err")"
-fi
-if [ "$OUTLINE_KEY" != "$WANT_KEY" ] && [ "$OUTLINE_KEY" != "$ALL_KEY" ] \
-        && [ "$OUTLINE_KEY" != "$SOFT_KEY" ]; then
-    ok "--soft-mmu-outline's key differs from the default, --lift-all and inline"
-else
-    bad "--soft-mmu-outline collides with another program shape"
-fi
-if lift "$MAIN" --lib "$LIB" --soft-mmu --soft-mmu-outline -o "$WORK/out/outline2.ll" \
-        --cache-dir "$CACHE_O" --stats 2>"$WORK/out/outline2.err" \
-        && grep -q ' cache=hit' "$WORK/out/outline2.err"; then
-    if cmp -s "$WORK/out/outline2.ll" "$WORK/out/outline.ll"; then
-        ok "--soft-mmu-outline hits its own entry with byte-identical IR"
-    else
-        bad "--soft-mmu-outline's hit returned different IR"
-    fi
-else
-    bad "--soft-mmu-outline did not hit on the next run: $(cat "$WORK/out/outline2.err")"
 fi
 
 # ---------------------------------------------------------------------------

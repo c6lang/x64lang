@@ -118,10 +118,17 @@ static void!error lk_symbol(Linker *lk, u32 mid, Reloc *r, SymbolView *view, u64
         lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
         return;
     }
-    /* Defined, global/weak, default visibility. A module outside the global
-     * scope (preloaded, not DT_NEEDED) sees itself first; an active module is
-     * preempted by earlier modules in the scope order. */
-    if (!lk_in_scope(lk, mid)) {
+    /* Defined, global/weak, default visibility. Two triggers put the module's
+     * *own* definition ahead of the scope order:
+     *   - the module is outside the global scope (preloaded, not DT_NEEDED);
+     *   - the module carries DT_SYMBOLIC / DF_SYMBOLIC (S6j).
+     * Both mean "search myself first, then the global scope", which is exactly
+     * what lk_own_global does, so the tag reuses that path instead of growing a
+     * second lookup. An ordinary active module is still preempted by earlier
+     * modules in the scope order. Note the tag does *not* stop the search: a
+     * module that does not define the name falls through to the global scope
+     * below, which is what "self first" means. */
+    if (m->symbolic || !lk_in_scope(lk, mid)) {
         bool own_def = 0;
         own_def = lk_own_global(m, sname, view) catch ex {
             return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
@@ -146,6 +153,74 @@ static void!error lk_symbol(Linker *lk, u32 mid, Reloc *r, SymbolView *view, u64
         }
     }
     lk_abs(m, s, addr) catch ex { return err(ex.id, ex.msg); };
+}
+
+/* S6j: the *runtime* half of DT_SYMBOLIC / DF_SYMBOLIC, and the one thing a
+ * flat symbol table cannot reproduce.
+ *
+ * The tag states two rules. (1) A reference *made from inside* the module
+ * searches the module first. That is a link-time decision: lk_symbol above
+ * makes it, every relocation becomes a constant in the artifact, and the
+ * emitted program reproduces it exactly. (2) A run-time
+ * dlsym(RTLD_DEFAULT, name) *issued from inside* the module answers with the
+ * module's own definition, because glibc resolves RTLD_DEFAULT against the
+ * caller's scope.
+ *
+ * (2) is not a link-time decision -- the answer depends on who asks. A backend
+ * that publishes one flat name->address table cannot express it: the IR
+ * chain's @x64_sym_* rows are sorted by (name, module) and __x64_dlsym returns
+ * the first match, which is always the global-scope winner. So this reports the
+ * first module/symbol pair where the module's own definition and the global
+ * scope's answer come from different modules -- exactly the pair such a table
+ * would answer wrongly. 0 means the tag changes no answer the closure exports,
+ * i.e. the flat table is right for every name and the runtime half is inert on
+ * this input (which is the measured shape of node's closure: all five tagged
+ * modules were bound statically by ld, so they carry no self-naming
+ * relocation).
+ *
+ * Cost is one scan over the tagged modules' exports, each name probed against
+ * the scope, stopping at the first conflict. The caller only reaches it when a
+ * module carries the tag *and* the chain publishes the table. */
+bool!error link_symbolic_conflict(Linker *lk, u32 *out_mod, const char **out_name)
+{
+    u32 mid = 0;
+    while (mid < lk->nmod) {
+        Module *m = &lk->mods[mid];
+        if (!m->symbolic || !lk_in_scope(lk, mid)) {
+            mid++;
+            continue;
+        }
+        u32 k = 0;
+        while (k < m->elf->ndynsym) {
+            Symbol *s = &m->elf->dynsyms[k];
+            u8 vis = lk_vis(m->elf, k);
+            k++;
+            /* The same filter lf_collect_exports uses to build the table: only
+             * a name the table actually carries can be answered wrongly. */
+            if (s->name == 0 || s->name[0] == 0)
+                continue;
+            if (s->shndx == (u16)SHN_UNDEF || s->bind == (u8)STB_LOCAL)
+                continue;
+            if (vis != (u8)STV_DEFAULT)
+                continue;
+            if (s->type != (u8)STT_FUNC && s->type != (u8)STT_OBJECT)
+                continue;
+            SymbolView win = {0};
+            bool have = 0;
+            have = find_global(lk, s->name, &win) catch ex {
+                return err(ex.id, ex.msg == 0 ? "symbol lookup failed" : ex.msg);
+            };
+            if (have && win.mod != mid) {
+                if (out_mod != 0)
+                    *out_mod = mid;
+                if (out_name != 0)
+                    *out_name = s->name;
+                return 1;
+            }
+        }
+        mid++;
+    }
+    return 0;
 }
 
 /* ---- TLS symbol references ----------------------------------------------- */
@@ -607,7 +682,11 @@ void!error link_copy_plan(Linker *lk, Copy *out, u32 cap, u32 *n)
             c->src_mod = v.mod;
             c->src = v.addr;
             c->size = v.sym->size;
-            lk_copy(c->name, LINK_NAME_MAX, name);
+            /* Borrowed, not copied: `name` points into the referencing module's
+             * ELF, which this Linker owns for longer than any Copy row. See
+             * struct Copy in x64/link.c6 for why the old char[LINK_NAME_MAX]
+             * was the wrong shape. */
+            c->name = name;
             *n = *n + 1;
         }
         i++;

@@ -173,19 +173,23 @@ test "rdtsc 的 rep 前缀与 rdtscp 都是带名字的硬错误" {
     return err(2, "f3 rdtsc must not decode");
 }
 
-test "rdtscp 与 rdtsc 是不同指令：0f 01 f9 保持组名硬错误" {
-    /* rdtscp has an AUX register this model does not define: refused by group,
-     * never decoded as rdtsc. */
+test "rdtscp 与 rdtsc 是不同指令：0f 01 f9 保持带名字的硬错误" {
+    /* rdtscp has an AUX register this model does not define: refused by name,
+     * never decoded as rdtsc. S6e named it, so the diagnostic now says which
+     * state it cannot model instead of "some group-7 form". */
     u8 tbuf[3] = {0x0f, 0x01, 0xf9};
     u8[:] tview = {tbuf, 3};
     Insn tins = {0};
     x64.decode.decode(tview, 0, 0x1000, &tins) catch ex {
-        if (ex.id != (int)x64.decode.OPCODE || ex.msg == 0
-            || strstr(ex.msg, "0f 01 group-7") == 0)
-            return err(1, "rdtscp must remain a refused 0f 01 group member");
+        if (ex.id != (int)x64.decode.OPCODE || ex.msg == 0)
+            return err(1, "rdtscp must stay a hard error");
+        if (strstr(ex.msg, "rdtscp") == 0)
+            return err(2, "the refusal does not name rdtscp");
+        if (strstr(ex.msg, "TSC_AUX") == 0)
+            return err(3, "the refusal does not name the state it cannot model");
         return 0;
     };
-    return err(2, "0f 01 f9 must not decode");
+    return err(4, "0f 01 f9 must not decode");
 }
 
 test "cdqe 把 eax 符号扩展到 rax" {
@@ -286,18 +290,18 @@ test "e3 是 JRCXZ/JECXZ：0x67 选 ECX，0x66/REX 不改变寄存器" {
     if (nins.dst.disp != 0x40100d)
         return err(13, "e3 fb at 0x401010 targets 0x401010+2-5");
 
-    /* The loop forms remain outside this subset, and 0x67 on them stays a
-     * named prefix error rather than falling into the generic opcode error. */
+    /* The counter branches are part of this subset, and 0x67 renames the
+     * counter instead of being refused: 67 e0 is `loopne` on ECX. */
     u8 loopne[3] = {0x67, 0xe0, 0x00};
     u8[:] loopnev = {loopne, 3};
     Insn lins = {0};
     x64.decode.decode(loopnev, 0, 0x401000, &lins) catch ex {
-        if (ex.id != (int)x64.decode.PREFIX || ex.msg == 0
-            || strstr(ex.msg, "loop form") == 0)
-            return err(14, "67 e0 must keep the named loop prefix error");
-        return 0;
+        return err(14, "67 e0 (loopne) must decode");
     };
-    return err(15, "67 e0 (loopne) must not decode");
+    if (lins.len != 3 || lins.mnem != (int)x64.decode.M_LOOPNE
+        || lins.addr32 != 1 || lins.dst.disp != 0x401003)
+        return err(15, "67 e0 00 is loopne over ECX targeting 0x401003");
+    return 0;
 }
 
 /* C7 F8 / C6 F8 are the RTM pair, not mov-immediate forms: XBEGIN takes a
@@ -670,4 +674,508 @@ test "f5 是 cmc：单字节、无操作数、REX 被忽略" {
     };
     if (i2.mnem != (int)x64.decode.M_CMC || i2.len != 2)
         return err(5, "REX before cmc is consumed, not an error");
+}
+
+/* ---- VEX (c4/c5): the AVX encodings of the modelled SSE forms ------------- */
+
+test "c5 两字节 VEX：vmovdqa/vpxor/vpmovmskb 的前缀位、vvvv 与 R̄" {
+    /* c5 f9 6f 06: R̄=1 (registers 0..7 only), vvvv=1111 (no third operand),
+     * L=0, pp=01 (the 66 class) -> vmovdqa xmm0, [rsi]. */
+    u8 b1[] = {0xc5, 0xf9, 0x6f, 0x06};
+    u8[:] v1 = {b1, 4};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "c5 f9 6f 06 must decode as vmovdqa");
+    };
+    if (i1.mnem != (int)x64.decode.M_SSE || i1.sse_op != (u8)x64.decode.SS_MOVDQA_LD)
+        return err(2, "vmovdqa is the 0f 6f form under the 66 class");
+    if (i1.vex != 1 || i1.vex_l != 0 || i1.len != 4)
+        return err(3, "a VEX instruction records the encoding, its L bit and its length");
+    if (i1.dst.kind != (int)x64.decode.K_REG || i1.dst.file != 1 || i1.dst.reg != 0)
+        return err(4, "vmovdqa's destination is xmm0");
+    if (i1.src.kind != (int)x64.decode.K_MEM || i1.src.reg != 6 || i1.src.size != 16)
+        return err(5, "its source is the 16-byte [rsi]");
+    if (i1.vsrc.kind != (int)x64.decode.K_NONE)
+        return err(6, "a two-operand VEX form has no vvvv source");
+
+    /* c5 e9 ef cb: vvvv=2, opcode ef is pxor -> vpxor xmm1, xmm2, xmm3. The
+     * first source is the *prefix's* register, not the destination. */
+    u8 b2[] = {0xc5, 0xe9, 0xef, 0xcb};
+    u8[:] v2 = {b2, 4};
+    Insn i2 = {0};
+    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
+        return err(7, "c5 e9 ef cb must decode as vpxor");
+    };
+    if (i2.sse_op != (u8)x64.decode.SS_PXOR || i2.dst.reg != 1 || i2.src.reg != 3)
+        return err(8, "vpxor xmm1, xmm2, xmm3: dst 1, r/m 3");
+    if (i2.vsrc.kind != (int)x64.decode.K_REG || i2.vsrc.file != 1
+        || i2.vsrc.reg != 2 || i2.vsrc.size != 16)
+        return err(9, "the vvvv field is the third source and a 16-byte XMM");
+
+    /* c5 a9 ef cb: vvvv is four bits, so it reaches xmm8..xmm15 as well
+     * (~10 = 0101) -- which is why the field is decoded, not masked to 0..7. */
+    u8 b3[] = {0xc5, 0xa9, 0xef, 0xcb};
+    u8[:] v3 = {b3, 4};
+    Insn i3 = {0};
+    x64.decode.decode(v3, 0, 0x401000, &i3) catch ex {
+        return err(10, "vvvv may name xmm10");
+    };
+    if (i3.vsrc.reg != 10)
+        return err(11, "vsrc carries the full four-bit vvvv");
+
+    /* c5 f9 d7 c1: vpmovmskb eax, xmm1 -- a GPR destination under a 66 class. */
+    u8 b4[] = {0xc5, 0xf9, 0xd7, 0xc1};
+    u8[:] v4 = {b4, 4};
+    Insn i4 = {0};
+    x64.decode.decode(v4, 0, 0x401000, &i4) catch ex {
+        return err(12, "vpmovmskb must decode");
+    };
+    if (i4.sse_op != (u8)x64.decode.SS_PMOVMSKB || i4.dst.file != 0
+        || i4.dst.reg != 0 || i4.dst.size != 4 || i4.src.reg != 1)
+        return err(13, "vpmovmskb writes the 32-bit mask into a GPR");
+}
+
+test "c4 三字节 VEX：0f 38 映射、pp 与 R̄X̄B̄ 的逆序扩展" {
+    /* c4 e2 69 00 cb: R̄X̄B̄=111, mmmmm=2 (0F 38), W=0, vvvv=2, L=0, pp=01 ->
+     * vpshufb xmm1, xmm2, xmm3. */
+    u8 b1[] = {0xc4, 0xe2, 0x69, 0x00, 0xcb};
+    u8[:] v1 = {b1, 5};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, ex.msg);
+    };
+    if (i1.mnem != (int)x64.decode.M_SSE || i1.sse_op != (u8)x64.decode.SS_PSHUFB)
+        return err(2, "the 0F 38 00 the VEX map selects is pshufb");
+    if (i1.vex != 1 || i1.len != 5 || i1.vex_l != 0)
+        return err(3, "three-byte VEX: five bytes, L=0");
+    if (i1.dst.reg != 1 || i1.src.reg != 3 || i1.vsrc.reg != 2)
+        return err(4, "vpshufb xmm1, xmm2, xmm3");
+
+    /* c4 c2 69 00 cb: B̄=0 extends the r/m register by 8 -> xmm11, while the
+     * ModRM's own field still says 3. The bit is stored inverted, so a zero is
+     * the extension -- exactly like REX.B. */
+    u8 b2[] = {0xc4, 0xc2, 0x69, 0x00, 0xcb};
+    u8[:] v2 = {b2, 5};
+    Insn i2 = {0};
+    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
+        return err(5, "B̄=0 must extend the r/m register");
+    };
+    if (i2.src.reg != 11)
+        return err(6, "B̄ is inverted: 0 means +8");
+    if (i2.dst.reg != 1)
+        return err(7, "R̄=1 keeps the ModRM.reg register unextended");
+
+    /* 0f 77 with no third operand: vzeroupper is the no-op this model makes it
+     * (vzeroall, the L=1 form, is refused -- see the next test). */
+    u8 b3[] = {0xc5, 0xf8, 0x77};
+    u8[:] v3 = {b3, 3};
+    Insn i3 = {0};
+    x64.decode.decode(v3, 0, 0x401000, &i3) catch ex {
+        return err(8, "vzeroupper must decode");
+    };
+    if (i3.mnem != (int)x64.decode.M_NOP)
+        return err(9, "vzeroupper is the model's M_NOP");
+    if (i3.len != 3)
+        return err(10, "vzeroupper is three bytes");
+    if (i3.vex != 1)
+        return err(11, "vzeroupper is VEX-encoded");
+}
+
+test "VEX 的 256 位形式按长度解码成一条陷阱" {
+    /* c5 fe 6f 06 is the instruction uya-agent used to refuse at 0x89899d:
+     * vmovdqu ymm0, [rsi] (pp=F3, L=1). The model keeps one i128 per XMM
+     * register, so the 256-bit form cannot carry its semantics -- but its
+     * length is exact (prefix + opcode + modrm), and this CPU's CPUID clears
+     * AVX, so the honest answer is one #UD trap of the true length. That is
+     * what lets a body holding one of these lift at all. */
+    u8 b1[] = {0xc5, 0xfe, 0x6f, 0x06};
+    u8[:] v1 = {b1, 4};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "a length-provable VEX form must decode as a trap");
+    };
+    if (i1.mnem != (int)x64.decode.M_UD2)
+        return err(2, "an unmodelled VEX form is M_UD2");
+    if (i1.len != 4)
+        return err(3, "the trap keeps the true length: prefix + opcode + modrm");
+}
+
+test "VEX.L=1 的 0f 77 是 vzeroall，不是 vzeroupper 那个空操作" {
+    /* 0f 77 has no ModRM and no immediate, so the trap's length is exactly
+     * prefix + opcode: three bytes. L=0 stays the M_NOP vzeroupper. */
+    u8 b1[] = {0xc5, 0xfc, 0x77};
+    u8[:] v1 = {b1, 3};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "L=1 0f 77 must decode as a trap");
+    };
+    if (i1.mnem != (int)x64.decode.M_UD2 || i1.len != 3)
+        return err(2, "vzeroall is a three-byte M_UD2 trap");
+}
+
+test "VEX 保留映射按名字拒绝" {
+    /* c4 e4 79 6f 06: mmmmm=4 is not one of the three real maps. */
+    u8 b1[] = {0xc4, 0xe4, 0x79, 0x6f, 0x06};
+    u8[:] v1 = {b1, 5};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "reserved map") == 0)
+            return err(1, "mmmmm=4 must be a reserved map");
+        return 0;
+    };
+    return err(2, "a reserved VEX map must not decode");
+}
+
+test "VEX 未建模的家族按长度陷阱，长度精确" {
+    /* c4 e2 78 f3 c0: map 0F 38 with pp=0 is the BMI1/BMI2 GPR group. The map
+     * has no imm8 member, so the length is prefix + opcode + modrm = 5. */
+    u8 b1[] = {0xc4, 0xe2, 0x78, 0xf3, 0xc0};
+    u8[:] v1 = {b1, 5};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "a BMI VEX form must decode as a trap");
+    };
+    if (i1.mnem != (int)x64.decode.M_UD2 || i1.len != 5)
+        return err(2, "the BMI family is a five-byte M_UD2 trap");
+
+    /* c4 e2 79 58 c0: vpbroadcastd -- a broadcast is not a modelled SSE form,
+     * so it is trapped instead of being aliased to a shuffle. Same map, same
+     * length rule. */
+    u8 b2[] = {0xc4, 0xe2, 0x79, 0x58, 0xc0};
+    u8[:] v2 = {b2, 5};
+    Insn i2 = {0};
+    x64.decode.decode(v2, 0, 0x401000, &i2) catch ex {
+        return err(3, "vpbroadcastd must decode as a trap");
+    };
+    if (i2.mnem != (int)x64.decode.M_UD2 || i2.len != 5)
+        return err(4, "vpbroadcastd is a five-byte M_UD2 trap");
+}
+
+test "VEX 的掩码寄存器家族是陷阱，不是另一条指令" {
+    /* c5 f8 92 c0: the k-register moves (kmovd) name a file this model has no
+     * representation for. The 2-byte VEX prefix, opcode and modrm fix the
+     * length at 4. */
+    u8 b1[] = {0xc5, 0xf8, 0x92, 0xc0};
+    u8[:] v1 = {b1, 4};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "kmovd must decode as a trap");
+    };
+    if (i1.mnem != (int)x64.decode.M_UD2 || i1.len != 4)
+        return err(2, "kmovd is a four-byte M_UD2 trap");
+}
+
+test "VEX 的旧前缀与 vvvv 误用是 #UD，不是另一个指令" {
+    /* 66 c5 f9 ef cb: the mandatory prefix lives inside the VEX prefix, so a
+     * legacy 66 in front of it is #UD and must be a PREFIX error, not a
+     * silently different pxor. */
+    u8 b1[] = {0x66, 0xc5, 0xf9, 0xef, 0xcb};
+    u8[:] v1 = {b1, 5};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        if (ex.id != (int)x64.decode.PREFIX || strstr(ex.msg, "VEX") == 0)
+            return err(1, "a legacy prefix before VEX is a prefix error");
+        return 0;
+    };
+    return err(2, "66 before a VEX prefix must not decode");
+}
+
+test "VEX 二操作数形式的 vvvv 必须是 1111b" {
+    /* c5 e9 6f 06: vmovdqa has no third operand, so a non-1111 vvvv is #UD.
+     * The instruction still has an exact length, so it is the same trap as any
+     * other unmodelled VEX form. */
+    u8 b1[] = {0xc5, 0xe9, 0x6f, 0x06};
+    u8[:] v1 = {b1, 4};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "vvvv on a two-operand form must decode as a trap");
+    };
+    if (i1.mnem != (int)x64.decode.M_UD2 || i1.len != 4)
+        return err(2, "the #UD vvvv form is a four-byte M_UD2 trap");
+}
+
+test "62 是 EVEX 前缀，按长度解码成一条陷阱" {
+    /* 62 f1 7c 48 28 c0: an EVEX-encoded vmovaps. In 64-bit mode 0x62 can only
+     * be the AVX-512 prefix (BOUND is invalid there). Its length is P0..P2 +
+     * opcode + modrm = 6, map 1 has no imm8 for 0x28, and the guest's CPUID
+     * clears every AVX-512 bit, so executing it is #UD: one trap of the true
+     * length, never a guess. */
+    u8 b1[] = {0x62, 0xf1, 0x7c, 0x48, 0x28, 0xc0};
+    u8[:] v1 = {b1, 6};
+    Insn i1 = {0};
+    x64.decode.decode(v1, 0, 0x401000, &i1) catch ex {
+        return err(1, "an EVEX form must decode as a trap");
+    };
+    if (i1.mnem != (int)x64.decode.M_UD2 || i1.len != 6)
+        return err(2, "the EVEX form is a six-byte M_UD2 trap");
+}
+
+test "0f ae 组：/2 /3 是 ldmxcsr/stmxcsr，mod=3 /5 /6 /7 是三条 fence" {
+    /* The five 0F AE members this subset implements, decoded from their real
+     * encodings: the two m32 MXCSR forms (/2, /3) and the three fences (/5, /6,
+     * /7 with ModRM.mod = 3). The fences are operand-free and ignore ModRM.r/m
+     * and every REX field; ldmxcsr/stmxcsr take one m32, never a register, and
+     * REX.W does not widen them. The F3-prefixed form of the same ModRM byte is
+     * incssp (a different instruction), which is what makes the unprefixed row
+     * a fence row and not a CET row.
+     *
+     * Flat table, five bytes per row: `lens[i]` bytes from `bytes[i*5]`, the
+     * mnemonic, and 1 when the member takes a memory operand. */
+    u8 bytes[40] = {
+        0x0f, 0xae, 0x14, 0x24, 0x00,       /* ldmxcsr (%rsp) */
+        0x0f, 0xae, 0x5c, 0x24, 0x2c,       /* stmxcsr 0x2c(%rsp) */
+        0x0f, 0xae, 0xe8, 0x00, 0x00,       /* lfence */
+        0x0f, 0xae, 0xf0, 0x00, 0x00,       /* mfence */
+        0x0f, 0xae, 0xf8, 0x00, 0x00,       /* sfence */
+        0x0f, 0xae, 0xe9, 0x00, 0x00,       /* lfence, r/m = 1 */
+        0x41, 0x0f, 0xae, 0xf0, 0x00,       /* mfence with REX.B */
+        0x65, 0x0f, 0xae, 0x1c, 0x24,       /* stmxcsr %gs:(%rsp) */
+    };
+    u8 lens[8] = {4, 5, 3, 3, 3, 3, 4, 5};
+    u8 mnems[8] = {M_LDMXCSR, M_STMXCSR, M_LFENCE, M_MFENCE, M_SFENCE,
+                   M_LFENCE, M_MFENCE, M_STMXCSR};
+    u8 mems[8] = {1, 1, 0, 0, 0, 0, 0, 1};
+    u32 i = 0;
+    while (i < 8) {
+        u8[:] v = {bytes + i * 5, lens[i]};
+        Insn ins = {0};
+        x64.decode.decode(v, 0, 0x401000, &ins) catch ex {
+            return err(1 + (int)i, "a member of the 0f ae group must decode");
+        };
+        if (ins.len != lens[i])
+            return err(11 + (int)i, "the decoded length is the encoding's");
+        if (ins.mnem != (int)mnems[i])
+            return err(21 + (int)i, "the 0f ae row and /digit select the instruction");
+        if (mems[i] != 0) {
+            if (ins.dst.kind != (int)K_MEM || ins.dst.size != 4)
+                return err(31 + (int)i, "ldmxcsr/stmxcsr take one m32");
+        } else if (ins.dst.kind != (int)K_NONE || ins.src.kind != (int)K_NONE
+                   || ins.aux.kind != (int)K_NONE) {
+            return err(41 + (int)i, "a fence has no decoded operand");
+        }
+        i++;
+    }
+    /* The same ModRM byte under F3 is incssp, not a fence: the count register is
+     * the decoded source, so the prefix is what tells the two rows apart. */
+    u8 ic[4] = {0xf3, 0x0f, 0xae, 0xe8};
+    u8[:] icv = {ic, 4};
+    Insn iins = {0};
+    x64.decode.decode(icv, 0, 0x401000, &iins) catch ex {
+        return err(60, "f3 0f ae e8 must decode as incssp");
+    };
+    if (iins.mnem != (int)M_INCSSP || iins.len != 4)
+        return err(61, "f3 0f ae e8 is a four-byte incssp, not a fence");
+    if (iins.src.kind != (int)K_REG)
+        return err(62, "incssp reads its count from the ModRM.r/m register");
+}
+
+/* Test helper for the 0f ae refusal table below: `code` must fail with
+ * `want_id` and a diagnostic that names the group. 0 when it does, 1 when
+ * nothing failed, 2 when the error class is wrong and 3 when the text does not
+ * name the group. (The other files' expect_msg/expect_decode_error helpers are
+ * included after this one in the module's own order.) */
+static int expect_0fae_named(u8[:] code, u64 addr, int want_id)
+{
+    Insn ins = {0};
+    decode(code, 0, addr, &ins) catch ex {
+        if (ex.id != want_id)
+            return 2;
+        if (ex.msg == 0 || strstr(ex.msg, "0f ae") == 0)
+            return 3;
+        return 0;
+    };
+    return 1;
+}
+
+test "0f ae 组：/4 /7 的访存形式与 mod=3 /0../4 仍按名字拒绝" {
+    /* The members this subset does not implement stay named refusals instead of
+     * becoming a silently different instruction: /4 xsave and /7 clflush are
+     * extended state and a cache opcode the model does not carry (OPCODE, naming
+     * the group and the bytes), the register forms of /0../4 are #UD on hardware,
+     * and 0x66 selects the SSE forms of the group (also #UD there), so all of
+     * them are refused by name. */
+    u8 bytes[35] = {
+        0x0f, 0xae, 0x20, 0x00, 0x00,       /* /4 memory: xsave (%rax) */
+        0x0f, 0xae, 0x38, 0x00, 0x00,       /* /7 memory: clflush (%rax) */
+        0x0f, 0xae, 0xd1, 0x00, 0x00,       /* mod=3 /2: no register ldmxcsr */
+        0x0f, 0xae, 0xd9, 0x00, 0x00,       /* mod=3 /3: no register stmxcsr */
+        0x0f, 0xae, 0xc0, 0x00, 0x00,       /* mod=3 /0: no register fxsave */
+        0x66, 0x0f, 0xae, 0xf0, 0x00,       /* 66 + mfence is #UD */
+        0x66, 0x0f, 0xae, 0x14, 0x24,       /* 66 + ldmxcsr is #UD */
+    };
+    u8 lens[7] = {3, 3, 3, 3, 3, 4, 5};
+    int ids[7] = {(int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
+                  (int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
+                  (int)x64.decode.OPCODE, (int)x64.decode.PREFIX,
+                  (int)x64.decode.PREFIX};
+    u32 i = 0;
+    while (i < 7) {
+        u8[:] v = {bytes + i * 5, lens[i]};
+        if (expect_0fae_named(v, 0x401000, ids[i]) != 0)
+            return err(1 + (int)i, "an unimplemented 0f ae form must be refused by name");
+        i++;
+    }
+}
+
+/* The four memory members of the 0F AE group that this subset implements, in
+ * the spellings a real program uses. `mem` is checked for kind, size and the
+ * addressing the encoding asked for: /0 fxsave and /1 fxrstor are 512-byte
+ * areas (decoded at the 16-byte chunk width, because Operand.size is a u8),
+ * /2 ldmxcsr and /3 stmxcsr are one m32 word. REX.R is part of the /digit and
+ * must be ignored (`44 0f ae 00` is still fxsave), REX.B/REX.X extend the base
+ * and index like any memory operand, and 0x64/0x65 reach it as a segment
+ * override -- the four forms differ only in the ModRM row and /digit. */
+static int fxsave_case(u8[:] code, int mnem, u8 seg, u8 size, u32 len, int base)
+{
+    Insn ins = {0};
+    decode(code, 0, 0x404000, &ins) catch ex {
+        return base;
+    };
+    if (ins.len != len)
+        return base + 1;
+    if (ins.mnem != mnem)
+        return base + 2;
+    if (ins.dst.kind != (int)x64.decode.K_MEM || ins.dst.size != size)
+        return base + 3;
+    if (ins.seg != seg)
+        return base + 4;
+    return 0;
+}
+
+test "0f ae 组：/0 /1 /2 /3 的访存拼写（SIB/disp8/RIP 相对/REX/段前缀）" {
+    /* fxsave 0x40(%rsp): SIB with disp8, the shape uya-agent's resolver uses
+     * (0f ae 44 24 40) and the one the direct fixture writes. */
+    u8 f1[5] = {0x0f, 0xae, 0x44, 0x24, 0x40};
+    u8[:] v1 = {f1, 5};
+    if (fxsave_case(v1, (int)x64.decode.M_X87, 0, 16, 5, 10) != 0)
+        return err(10, "fxsave 0x40(%rsp) is 0f ae /0 with an m512 operand");
+    /* fxrstor 0x40(%rsp) */
+    u8 f2[5] = {0x0f, 0xae, 0x4c, 0x24, 0x40};
+    u8[:] v2 = {f2, 5};
+    if (fxsave_case(v2, (int)x64.decode.M_X87, 0, 16, 5, 20) != 0)
+        return err(20, "fxrstor 0x40(%rsp) is 0f ae /1");
+    /* %gs:fxsave 0x40(%rsp) and %fs:fxrstor (%rax) */
+    u8 f3[6] = {0x65, 0x0f, 0xae, 0x44, 0x24, 0x40};
+    u8[:] v3 = {f3, 6};
+    if (fxsave_case(v3, (int)x64.decode.M_X87, 2, 16, 6, 30) != 0)
+        return err(30, "the 0x65 segment override reaches fxsave's operand");
+    u8 f4[4] = {0x64, 0x0f, 0xae, 0x08};
+    u8[:] v4 = {f4, 4};
+    if (fxsave_case(v4, (int)x64.decode.M_X87, 1, 16, 4, 40) != 0)
+        return err(40, "the 0x64 segment override reaches fxrstor's operand");
+    /* REX.B extends the base: 41 0f ae 00 = fxsave (%r8), 41 0f ae 0f =
+     * fxrstor (%r15). REX.R is the /digit and must be ignored: 44 0f ae 00 is
+     * still fxsave (%rax), not /8. */
+    u8 f5[4] = {0x41, 0x0f, 0xae, 0x00};
+    u8[:] v5 = {f5, 4};
+    if (fxsave_case(v5, (int)x64.decode.M_X87, 0, 16, 4, 50) != 0)
+        return err(50, "REX.B extends the base of fxsave");
+    u8 f6[4] = {0x41, 0x0f, 0xae, 0x0f};
+    u8[:] v6 = {f6, 4};
+    if (fxsave_case(v6, (int)x64.decode.M_X87, 0, 16, 4, 60) != 0)
+        return err(60, "REX.B extends the base of fxrstor");
+    u8 f7[4] = {0x44, 0x0f, 0xae, 0x00};
+    u8[:] v7 = {f7, 4};
+    if (fxsave_case(v7, (int)x64.decode.M_X87, 0, 16, 4, 70) != 0)
+        return err(70, "REX.R is part of the /digit and cannot change the row");
+    /* A RIP-relative area: the address is base+len+disp, the same rule every
+     * other memory operand follows. */
+    u8 f8[9] = {0x0f, 0xae, 0x05, 0x40, 0x00, 0x00, 0x00, 0x90, 0x90};
+    u8[:] v8 = {f8, 7};
+    Insn rip = {0};
+    x64.decode.decode(v8, 0, 0x404100, &rip) catch ex {
+        return err(80, "a RIP-relative fxsave must decode");
+    };
+    if (rip.dst.kind != (int)x64.decode.K_MEM || !rip.dst.rip || rip.dst.disp != 0x40
+        || rip.len != 7)
+        return err(81, "the RIP-relative fxsave keeps its displacement");
+    /* ldmxcsr/stmxcsr are the m32 pair of the same row, and REX.W does not
+     * widen them: 48 0f ae 1c 24 still stores four bytes. */
+    u8 m1[5] = {0x0f, 0xae, 0x14, 0x24, 0x00};
+    u8[:] vm1 = {m1, 4};
+    if (fxsave_case(vm1, (int)x64.decode.M_LDMXCSR, 0, 4, 4, 90) != 0)
+        return err(90, "ldmxcsr (%rsp) takes one m32");
+    u8 m2[5] = {0x48, 0x0f, 0xae, 0x1c, 0x24};
+    u8[:] vm2 = {m2, 5};
+    if (fxsave_case(vm2, (int)x64.decode.M_STMXCSR, 0, 4, 5, 100) != 0)
+        return err(100, "REX.W does not widen stmxcsr: the operand stays m32");
+    u8 m3[7] = {0x65, 0x48, 0x0f, 0xae, 0x5c, 0x24, 0x2c};
+    u8[:] vm3 = {m3, 7};
+    if (fxsave_case(vm3, (int)x64.decode.M_STMXCSR, 2, 4, 7, 110) != 0)
+        return err(110, "%gs:stmxcsr 0x2c(%rsp) keeps the segment override");
+}
+
+test "0f ae 组：/4../7 各自按名字拒绝，mod=3 的 /0../4 是 #UD" {
+    /* Four extended-state/cache members, four names: a survey of a whole image
+     * must be able to tell xsave from xrstor from xsaveopt from clflush, which
+     * one "unsupported 0f ae form" could not. Each refusal still carries the
+     * address and the bytes. */
+    u8 xs[3] = {0x0f, 0xae, 0x20};      /* xsave (%rax) */
+    u8[:] v1 = {xs, 3};
+    if (expect_0fae_named(v1, 0x401000, (int)x64.decode.OPCODE) != 0)
+        return err(10, "xsave is a named OPCODE refusal");
+    Insn i1 = {0};
+    decode(v1, 0, 0x401000, &i1) catch ex {
+        if (ex.msg == 0 || strstr(ex.msg, "xsave") == 0)
+            return err(11, "the refusal names xsave");
+        goto xsave_ok;
+    };
+    return err(12, "xsave must not decode");
+xsave_ok:
+    u8 xr[3] = {0x0f, 0xae, 0x28};      /* xrstor (%rax) */
+    u8[:] v2 = {xr, 3};
+    Insn i2 = {0};
+    decode(v2, 0, 0x401000, &i2) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "xrstor") == 0)
+            return err(20, "the refusal names xrstor");
+        goto xrstor_ok;
+    };
+    return err(21, "xrstor must not decode");
+xrstor_ok:
+    u8 xo[3] = {0x0f, 0xae, 0x30};      /* xsaveopt (%rax) */
+    u8[:] v3 = {xo, 3};
+    Insn i3 = {0};
+    decode(v3, 0, 0x401000, &i3) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "xsaveopt") == 0)
+            return err(30, "the refusal names xsaveopt");
+        goto xsaveopt_ok;
+    };
+    return err(31, "xsaveopt must not decode");
+xsaveopt_ok:
+    u8 cl[3] = {0x0f, 0xae, 0x38};      /* clflush (%rax) */
+    u8[:] v4 = {cl, 3};
+    Insn i4 = {0};
+    decode(v4, 0, 0x401000, &i4) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "clflush") == 0)
+            return err(40, "the refusal names clflush");
+        goto clflush_ok;
+    };
+    return err(41, "clflush must not decode");
+clflush_ok:
+    /* The register forms of /0../4 are a different failure: those instructions
+     * have no register operand at all, so mod=3 is #UD, and the refusal says
+     * so instead of claiming a missing feature. `0f ae f8` is the same ModRM
+     * byte with the fence row's /7, which is why the row and the digit are
+     * both needed. */
+    u8 r0[3] = {0x0f, 0xae, 0xc0};      /* mod=3 /0 */
+    u8[:] v5 = {r0, 3};
+    Insn i5 = {0};
+    decode(v5, 0, 0x401000, &i5) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "#UD") == 0)
+            return err(50, "mod=3 /0 is #UD and says so");
+        goto reg_ok;
+    };
+    return err(51, "mod=3 /0 must not decode");
+reg_ok:
+    u8 r1[3] = {0x0f, 0xae, 0xe0};      /* mod=3 /4 */
+    u8[:] v6 = {r1, 3};
+    Insn i6 = {0};
+    decode(v6, 0, 0x401000, &i6) catch ex {
+        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "#UD") == 0)
+            return err(60, "mod=3 /4 is #UD and says so");
+        goto reg4_ok;
+    };
+    return err(61, "mod=3 /4 must not decode");
+reg4_ok:
+    return 0;
 }

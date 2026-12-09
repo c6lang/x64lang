@@ -447,7 +447,14 @@ static void!error lf_bound_zero_entry(LiftMod *m, Symbol *s, Section *sec, u64 *
  * end when there is none. Aliases at the same value are not a bound; a symbol
  * outside its own section is malformed and ignored rather than used to shrink
  * the range. `lf_section_end` keeps an overlapping alloc section from leaking
- * into the decode. */
+ * into the decode.
+ *
+ * S6n adds one more bound of the same kind, and only for a module with no
+ * .symtab: the extent the module's own unwind index asserts for the function
+ * covering the symbol (x64.elf.unwind_extent). It is the same rule lf_synth_bounds
+ * applies to a synthesised seed, applied to the sibling path -- a stripped
+ * module's `.dynsym` may name a function and still give it no size -- and it can
+ * only ever make the bound smaller, never larger. */
 static u64 lf_zero_func_bound(Elf *e, Symbol *s, Section *sec)
 {
     u64 end = lf_section_end(e, sec);
@@ -467,6 +474,12 @@ static u64 lf_zero_func_bound(Elf *e, Symbol *s, Section *sec)
     }
     if (next != 0 && next < end)
         end = next;
+    if (!e->has_symtab) {
+        u64 ub = 0;
+        u64 ue = 0;
+        if (x64.elf.unwind_extent(e, s->value, &ub, &ue) && ue > s->value && ue < end)
+            end = ue;
+    }
     return end;
 }
 
@@ -683,7 +696,9 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
             }
         } else if (ins.mnem == M_JMP_IND) {
             term = 1;
-        } else if ((ins.mnem == M_JCC || ins.mnem == M_JRCXZ) && local) {
+        } else if ((ins.mnem == M_JCC || ins.mnem == M_JRCXZ
+                    || ins.mnem == M_LOOP || ins.mnem == M_LOOPE
+                    || ins.mnem == M_LOOPNE) && local) {
             u64 toff = target - start;
             if (toff > need)
                 need = toff;
@@ -866,6 +881,15 @@ static void!error lf_func_cap(Elf *e, u32 *out)
  * binary) lift without a fixed 4096-instruction wall; MAX_INSNS stays the
  * documented hard bound and is checked here, before allocation.
  *
+ * That bound is a memory bound too, and the two numbers are one decision:
+ * `*out` slots cost `*out * INSN_SLOT_BYTES` bytes of the three arrays, and
+ * MAX_INSNS * INSN_SLOT_BYTES must fit DECODE_ARRAYS_MAX (x64.machine asserts
+ * it at build time). This function is the only place that derives the number,
+ * and every consumer -- the decode guard in lf_decode_function, the fixup
+ * pre-scan's nfixup, the speculative-body clamp in lf_seed_code_ref -- reads
+ * Lifter.insn_cap and never MAX_INSNS, so a raised ceiling can never leave an
+ * array behind it.
+ *
  * A zero-sized .init/.fini entry is bounded at seeding time (see
  * lf_bound_zero_entry), and its decoded size is at most its section's size, so
  * the section size is the upper bound to size the arrays with. A zero-sized
@@ -878,10 +902,26 @@ static void!error lf_func_cap(Elf *e, u32 *out)
  * lifts is synthesised (lf_synth_bounds), so its bound is LF_SYNTH_MAX_BYTES:
  * that is exactly the longest body lf_synth_bounds will ever accept there. The
  * floor is applied only when the module has no .symtab, so an unstripped image
- * allocates exactly what it did before. */
+ * allocates exactly what it did before. That floor must stay under MAX_INSNS or
+ * every stripped image would be refused -- x64.lift asserts the pair at build
+ * time, next to the constants.
+ *
+ * S6l: when the bound is really broken, the refusal names the body. "a function
+ * needs more bytes than MAX_INSNS at 0x000000000002216a" put a byte count where
+ * every other diagnostic puts an address, and named neither the module nor the
+ * symbol, so the only way to find the offender was to read the whole symbol
+ * table by hand. The winner of the scan is therefore remembered: its module,
+ * its symbol, its guest address and its size all travel into the message. */
 static void!error lf_insn_cap(Linker *lk, u32 *out)
 {
     u64 max = 0;
+    /* The body that produced `max`. Borrowed from the linker's tables, which
+     * outlive the lift; `max_name` stays 0 when the floor above (a synthesised
+     * body, which has no symbol) is the winner. */
+    const char *max_mod = "<program>";
+    const char *max_name = 0;
+    u64 max_addr = 0;
+    bool max_main = 1;
     u32 i = 0;
     while (i < lk->nmod) {
         Elf *e = lk->mods[i].elf;
@@ -900,18 +940,69 @@ static void!error lf_insn_cap(Linker *lk, u32 *out)
                             n = end - s->value;
                     }
                 }
-                if (n > max)
+                if (n > max) {
                     max = n;
+                    max_mod = lk->mods[i].name;
+                    max_name = s->name;
+                    max_main = lk->mods[i].is_main;
+                    /* The guest address of the body, the same number
+                     * lf_decode_function's diagnostics and the runtime's trap
+                     * report: the ELF's st_value mapped through the module
+                     * base the linker assigned. */
+                    max_addr = lk->mods[i].base + (s->value - e->image_base);
+                }
             }
             k++;
         }
-        if (!e->has_symtab && max < (u64)LF_SYNTH_MAX_BYTES)
+        if (!e->has_symtab && max < (u64)LF_SYNTH_MAX_BYTES) {
             max = (u64)LF_SYNTH_MAX_BYTES;
+            max_mod = lk->mods[i].name;
+            max_name = 0;
+            max_addr = 0;
+            max_main = lk->mods[i].is_main;
+        }
+        /* S6n: in a module with no .symtab the bodies are synthesised, and the
+         * only statement about their extent is the module's own unwind index
+         * (lf_synth_bounds). The arrays must be able to hold the longest body
+         * that index asserts, or a bound the module states would be cut off by
+         * an array size derived from a floor -- the exact "bigger constant"
+         * this rule replaces. An extent over MAX_INSNS is not folded: that body
+         * cannot be decoded at all, and the seed is refused by name where it is
+         * seeded instead of failing the whole program here. */
+        if (!e->has_symtab) {
+            u64 uext = 0;
+            if (x64.elf.unwind_max_extent(e, &uext) && uext > max
+                && uext <= (u64)MAX_INSNS) {
+                max = uext;
+                max_mod = lk->mods[i].name;
+                max_name = 0;
+                max_addr = 0;
+                max_main = lk->mods[i].is_main;
+            }
+        }
         i++;
     }
-    if (max > (u64)MAX_INSNS)
-        return err(x64.machine.TOO_MANY,
-                   diag.at_addr("a function needs more bytes than MAX_INSNS", max));
+    if (max > (u64)MAX_INSNS) {
+        /* The CLI already prefixes the main program's path, so naming the main
+         * module again would read "x64lang: /p/prog: prog: ...". A DSO's name
+         * is not in the prefix and is the whole point (S6k): the refusal is
+         * about *that* module's symbol table, not the program's. */
+        if (max_main)
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "a function of %llu bytes is over MAX_INSNS (%u) at "
+                     "0x%016llx: %s",
+                     (unsigned long long)max, (unsigned)MAX_INSNS,
+                     (unsigned long long)max_addr,
+                     max_name == 0 ? "<synthesised body>" : max_name);
+        else
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: a function of %llu bytes is over MAX_INSNS (%u) at "
+                     "0x%016llx: %s",
+                     max_mod, (unsigned long long)max, (unsigned)MAX_INSNS,
+                     (unsigned long long)max_addr,
+                     max_name == 0 ? "<synthesised body>" : max_name);
+        return err(x64.machine.TOO_MANY, lf_msg);
+    }
     *out = max == 0 ? 1 : (u32)max;
     return 0;
 }
@@ -952,6 +1043,98 @@ static void!error lf_grow_funcs(LiftMod *m)
  * symbol's for a normal seed and `sub_<addr>` for a synthesised one; both run
  * through the same sanitizer, so the IR identifier and the diagnostic name are
  * built exactly as before. */
+/* ---- data tails: the bytes a truncated function proved are not code --------
+ *
+ * See struct LfDataTail in src/x64/lift/driver.c6 for what the range means and
+ * why it exists. These three helpers are the whole interface:
+ *
+ *   lf_note_tail    records one range (idempotent, bounded by LF_MAX_TAILS);
+ *   lf_in_tail      is `abs` inside one of this module's ranges;
+ *   lf_tail_at      the index of that range, or -1.
+ *
+ * Every seed path asks lf_in_tail before it turns an address into code. The
+ * answer is deliberately asymmetric: a *hard* edge (a call, a jmp, an init/fini
+ * slot, e_entry) that lands in a tail is a hard error, because it proves the
+ * truncation wrong -- the bytes there are reachable code and cannot be decoded,
+ * so the function cannot be lifted. A *speculative* seed (an address
+ * materialised into a register, a pointer-shaped data word, an IFUNC candidate)
+ * is simply not taken: those passes are guesses by construction, and this is the
+ * one place where a guess is checked against a proof. */
+static void!error lf_note_tail(LiftMod *m, u64 start, u64 end,
+                               const char *owner)
+{
+    if (end <= start)
+        return 0;
+    u32 i = 0;
+    while (i < m->ntail) {
+        if (m->tails[i].start == start && m->tails[i].stop == end)
+            return 0;
+        i++;
+    }
+    if (m->ntail >= (u32)LF_MAX_TAILS)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("a module has more data tails than LF_MAX_TAILS"));
+    if (m->ntail >= m->captail) {
+        u32 cap = m->captail == 0 ? 8 : m->captail * 2;
+        LfDataTail *grown = realloc(m->tails, (usize)cap * sizeof(LfDataTail));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the data-tail table"));
+        m->tails = grown;
+        m->captail = cap;
+    }
+    snprintf(m->tails[m->ntail].owner, (usize)MAX_NAME, "%s",
+             owner == 0 ? "" : owner);
+    m->tails[m->ntail].start = start;
+    m->tails[m->ntail].stop = end;
+    m->ntail++;
+    return 0;
+}
+
+static isize lf_tail_at(LiftMod *m, u64 abs)
+{
+    u32 i = 0;
+    while (i < m->ntail) {
+        if (abs >= m->tails[i].start && abs < m->tails[i].stop)
+            return (isize)i;
+        i++;
+    }
+    return -1;
+}
+
+static bool lf_in_tail(LiftMod *m, u64 abs)
+{
+    return lf_tail_at(m, abs) >= 0;
+}
+
+/* The diagnostic a hard edge into a tail deserves: it names the range and the
+ * symbol the range belongs to, because the reader's next question is always
+ * "which function said these bytes are data?".
+ *
+ * It formats into its own static buffer rather than a caller's stack frame,
+ * for the reason lf_msg2 exists: err() keeps the pointer it is given (it does
+ * not copy the text), and this frame is gone by the time the CLI prints the
+ * message. A stack buffer here printed whatever the unwinding left there. */
+static char lf_tail_text[512];
+
+static const char *lf_tail_msg(LiftMod *m, u64 abs, const char *what)
+{
+    isize idx = lf_tail_at(m, abs);
+    if (idx < 0) {
+        snprintf(lf_tail_text, sizeof(lf_tail_text), "%s: %s 0x%016llx",
+                 m->mod->name, what, (unsigned long long)abs);
+        return lf_tail_text;
+    }
+    snprintf(lf_tail_text, sizeof(lf_tail_text),
+             "%s: %s 0x%016llx lands inside the data tail 0x%016llx..0x%016llx"
+             " of %s", m->mod->name, what,
+             (unsigned long long)abs,
+             (unsigned long long)m->tails[idx].start,
+             (unsigned long long)m->tails[idx].stop,
+             m->tails[idx].owner);
+    return lf_tail_text;
+}
+
 static void!error lf_add_func_named(Prog *p, LiftMod *m, const char *name, u64 abs,
                                     u64 size)
 {
@@ -961,6 +1144,12 @@ static void!error lf_add_func_named(Prog *p, LiftMod *m, const char *name, u64 a
             return 0;
         i++;
     }
+    /* Backstop for every seed path: a data tail never becomes a code entry.
+     * The callers that own a hard edge already said so with lf_tail_msg; this
+     * keeps a future pass that forgets the check from silently re-creating the
+     * bug this range exists to prevent. */
+    if (lf_in_tail(m, abs))
+        return 0;
     if (m->nfunc >= m->cap)
         try lf_grow_funcs(m);
     if (p->total_funcs >= (u32)LF_MAX_FUNCS_TOTAL)
@@ -1073,17 +1262,54 @@ static u64 lf_next_func_vaddr(Elf *e, Section *sec, u64 vaddr)
     return next;
 }
 
+/* S6n: the extent the module itself asserts for the function that covers
+ * `vaddr`, or 0 when it asserts nothing a lift can be held to. See
+ * docs/x64lang-direct-d3-plan.md 9f.20.
+ *
+ * Two gates, both deliberate:
+ *
+ *   - only a module with no .symtab is asked. An unstripped image already states
+ *     every function's size in a table the linker wrote, and this rule must not
+ *     be able to change one body there -- that is what keeps the pinned
+ *     artifacts byte-identical *by construction* rather than by luck.
+ *   - the answer comes from the module's own CFI records
+ *     (PT_GNU_EH_FRAME -> the FDE covering the seed, x64.elf.unwind_extent),
+ *     never from a marker inside a body. An FDE start is a function entry the
+ *     compiler emitted a frame for; the lift uses that extent only to *bound* a
+ *     seed that is already one, so the rule cannot invent a boundary inside a
+ *     function and split it.
+ *
+ * `begin`, when asked for, is the FDE's pc_begin: equal to the seed for a seed
+ * that really is an entry, and below it for a seed that lands inside another
+ * function's frame (which the bound still has to respect). */
+static u64 lf_unwind_end(LiftMod *m, u64 vaddr, u64 *begin)
+{
+    if (!lf_symtab_stripped(m))
+        return 0;
+    u64 b = 0;
+    u64 e = 0;
+    if (!x64.elf.unwind_extent(m->elf, vaddr, &b, &e))
+        return 0;
+    if (e <= vaddr)
+        return 0;
+    if (begin != 0)
+        *begin = b;
+    return e;
+}
+
 /* The size of the function that starts at absolute `abs`. The body is decoded
  * linearly from the seed with lf_bound_linear, bounded by the nearest STT_FUNC
- * symbol above it, the end of its own executable section, `byte_cap` bytes and
- * `insn_max` instructions, whichever comes first, so a seed that never reaches
- * a terminator (a noreturn call as the last instruction, or a jump table the
- * decoder walks into) is a hard error naming the address and the cap instead of
- * a size invented from data. `gap` turns a body that fails on a skippable class
+ * symbol above it, the extent the module asserts for it (S6n: the FDE covering
+ * it, in a module with no .symtab), the end of its own executable section,
+ * `byte_cap` bytes and `insn_max` instructions, whichever comes first, so a seed
+ * that never reaches a terminator (a noreturn call as the last instruction, or a
+ * jump table the decoder walks into) is a hard error naming the address, the
+ * bound it computed and what the module was missing instead of a size invented
+ * from data. `gap` turns a body that fails on a skippable class
  * (lf_skip_feature) into a report for the caller: size 0 and the opcode filled
  * in, never an error. */
 static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_max,
-                                  u64 *size, SkipGap *gap)
+                                  u32 arrays, u64 *size, SkipGap *gap)
 {
     if (!lf_has_abs(m, abs)) {
         snprintf(lf_msg, sizeof(lf_msg),
@@ -1113,13 +1339,56 @@ static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_ma
     u64 next = lf_next_func_vaddr(m->elf, sec, vaddr);
     if (next > vaddr && next < end)
         end = next;
-    if (end > vaddr && end - vaddr > byte_cap)
-        end = vaddr + byte_cap;
+    /* S6n: what the module itself says the function's extent is. A CFI record
+     * is the compiler's own statement about the frame it emitted, so it beats
+     * both fallbacks above and, unlike them, it is not a cap: it replaces the
+     * byte and instruction caps rather than being clamped by them. What is left
+     * is the decode arrays, whose size lf_insn_cap derives from the input. */
+    u64 ubegin = 0;
+    u64 uend = lf_unwind_end(m, vaddr, &ubegin);
+    bool asserted = uend != 0;
+    if (asserted && uend < end)
+        end = uend;
+    u32 limit_insns = insn_max;
+    const char *bound_what = "decode cap";
+    char note[288] = {0};
+    if (asserted) {
+        bound_what = "unwind bound";
+        limit_insns = 0;
+        if (arrays != 0 && end > vaddr + (u64)arrays) {
+            end = vaddr + (u64)arrays;
+            snprintf(note, sizeof(note),
+                     "; the module asserts 0x%016llx but the decode arrays hold "
+                     "%u instructions", uend, arrays);
+        }
+    } else {
+        if (end > vaddr && end - vaddr > byte_cap)
+            end = vaddr + byte_cap;
+        /* The refusal has to say what the module was missing, not only which
+         * number it hit: "no boundary exists" and "the boundary exists but this
+         * module threw it away" are different problems for whoever reads it. */
+        snprintf(note, sizeof(note),
+                 "; the module asserts no extent for it: no .symtab row above "
+                 "it, no FDE covering it in its PT_GNU_EH_FRAME index, so "
+                 "%llu bytes of LF_SEED_CAP_BYTES is the only bound",
+                 (unsigned long long)byte_cap);
+    }
     char desc[MAX_NAME + 48] = {0};
     snprintf(desc, sizeof(desc), "synthesized seed sub_%016llx at 0x%016llx",
              (unsigned long long)abs, (unsigned long long)vaddr);
-    try lf_bound_linear(m, vaddr, sec, end, desc, "decode cap",
-                        (u32)LF_BOUND_SYNTH, insn_max, size, gap);
+    lf_bound_linear(m, vaddr, sec, end, desc, bound_what,
+                    (u32)LF_BOUND_SYNTH, limit_insns, size, gap) catch ex {
+        /* Append the anchor note only when the bound the walk hit really was a
+         * cap or the clamped FDE end: a decode error has its own reason and the
+         * note would be noise. */
+        bool at_bound = end == vaddr + byte_cap
+            || (asserted && arrays != 0 && end == vaddr + (u64)arrays);
+        if (!at_bound || note[0] == 0)
+            return err(ex.id, ex.msg);
+        snprintf(lf_msg2, sizeof(lf_msg2), "%s%s",
+                 ex.msg == 0 ? "synthesised entry" : ex.msg, note);
+        return err(ex.id, lf_msg2);
+    };
     return 0;
 }
 
@@ -1142,6 +1411,12 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
         known->cand = cand ? 1 : 0;
         return 1;
     }
+    /* The bytes are a data tail (see struct LfDataTail): a lifted function
+     * proved they are not code, so no synthesis may turn them into one. The
+     * caller is told nothing was made, which is exactly the "this address is
+     * not a code entry" answer its own diagnostic reports. */
+    if (lf_in_tail(m, abs))
+        return 0;
     if (!lf_has_abs(m, abs))
         return 0;
     u64 vaddr = m->elf->image_base + (abs - m->mod->base);
@@ -1159,7 +1434,8 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
         byte_cap = (u64)p->l->insn_cap;
     u64 size = 0;
     SkipGap gap = {0};
-    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, &gap);
+    try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
+                        p->l->insn_cap, &size, &gap);
     char name[MAX_NAME] = {0};
     snprintf(name, sizeof(name), "sub_%016llx", (unsigned long long)abs);
     if (size == 0 && gap.feature[0] != 0) {
@@ -1171,7 +1447,8 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
          * registered so no later pass retries it, and a call to it is the
          * reason-4 trap a skipped function always is. */
         if ((!p->lift_all && !cand) || (m->id == 0 && abs == p->l->entry)) {
-            try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, 0);
+            try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
+                                p->l->insn_cap, &size, 0);
             return 0;
         }
         try lf_add_func_named(p, m, name, abs, 0);
@@ -1214,7 +1491,8 @@ static bool lf_try_synth_seed(Prog *p, u32 mod, u64 abs)
  * that guest label (lf_emit_function). The function's own start is skipped
  * because the function-entry case already covers it. Called from the same
  * pre-scan that decodes every reachable function, so no extra decode is
- * needed; lf_build_dispatch merges this raw list into p->disp.
+ * needed; lf_count_dispatch (lift_plan) or lf_build_dispatch (the IR chain)
+ * consumes the list.
  *
  * `named` says the leader is also the target of a *run-time* transfer, i.e. one
  * of the two discoveries that put an address into a register or a data word
@@ -1237,14 +1515,14 @@ static void!error lf_record_block_case(Prog *p, LiftMod *m, Func *f, u64 addr,
             cap = (u32)LF_MAX_BLOCK_ENTRIES;
         else
             cap = cap * 2;
-        BlockCase *grown = realloc(p->blocks, (usize)cap * sizeof(BlockCase));
+        PlanBlock *grown = realloc(p->blocks, (usize)cap * sizeof(PlanBlock));
         if (grown == 0)
             return err(x64.machine.OOM,
                        diag.plain("out of memory for the block-level dispatcher entries"));
         p->blocks = grown;
         p->capblocks = cap;
     }
-    BlockCase *c = &p->blocks[p->nblocks];
+    PlanBlock *c = &p->blocks[p->nblocks];
     c->addr = addr;
     c->fn_addr = f->addr;
     c->mod = m->id;
@@ -1331,6 +1609,11 @@ static void!error lf_seed_abs(Prog *p, u64 abs, const char *what)
             return 0;
         }
     }
+    /* A DT_INIT/DT_FINI/init-array target inside a data tail contradicts the
+     * truncation that produced the range: the bytes it names are reachable
+     * code and cannot be decoded, so the module cannot be lifted honestly. */
+    if (m != 0 && lf_in_tail(m, abs))
+        return err(x64.machine.PROGRAM, lf_tail_msg(m, abs, what));
     Symbol *s = 0;
     u64 size = 0;
     if (m != 0)
@@ -2040,9 +2323,25 @@ static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
  * without symbols, and it stays a fixed point of lf_discover's worklist: the
  * seeds it adds are drained by the next pass, which can make more words
  * "inside a lifted function" and repeat. Termination is the ordinary one
- * (nothing is seeded twice, LF_MAX_FUNCS_TOTAL bounds the total). Only ET_EXEC
- * is scanned, for the same reason as the scan above: a dynamic image's pointer
- * slots are relocation addends, not file bytes. */
+ * (nothing is seeded twice, LF_MAX_FUNCS_TOTAL bounds the total).
+ *
+ * Two sources feed that one decision, because a pointer slot is a file word in
+ * one kind of image and a relocation in the other:
+ *
+ *   - ET_EXEC: the slot holds the absolute address, so the file bytes are the
+ *     value the guest uses, and every alloc/non-exec data-pointer section is
+ *     scanned word by word (the branch this pass always had);
+ *   - ET_DYN: the slot holds a *link-time vaddr* and the loader adds the load
+ *     base, so the file bytes are an addend, not the value. The dynamic section
+ *     lists exactly those slots again -- as `R_X86_64_RELATIVE` rows, with a
+ *     DT_RELR table already expanded into the same shape by
+ *     `x64.elf.parse_relocs` -- and `lf_abs` performs the `base + addend`
+ *     conversion the loader would. Scanning bytes there instead would read
+ *     zeroes (a PIE leaves these slots empty on disk) or stale addends, which
+ *     is why the ET_EXEC branch never applied to a PIE.
+ *
+ * Both branches end in lf_seed_pointer_value, so a word and an addend are
+ * classified by the same three rules. */
 static Func *lf_func_holding(Prog *p, LiftMod *m, u64 abs)
 {
     u32 fi = 0;
@@ -2055,11 +2354,93 @@ static Func *lf_func_holding(Prog *p, LiftMod *m, u64 abs)
     return 0;
 }
 
+/* One candidate pointer value -- a data word of an ET_EXEC image or the addend
+ * of an R_X86_64_RELATIVE slot of an ET_DYN one -- classified against the
+ * lifted set. `val` is the address in its module's own terms, so the
+ * image-bounds check is the same one the scan above uses and lf_abs makes it
+ * absolute. The three destinations are the ones this pass has always had:
+ *
+ *   - already a lifted entry: nothing to do (idempotent by address);
+ *   - inside a lifted function: a switch-table case label, recorded as an
+ *     extra block so the indirect jump reaches a dispatcher case;
+ *   - in an executable section and in no lifted function: the only reference
+ *     to a function no branch reached, so a synthesised entry.
+ *
+ * The guards are the three the synthesised path always applies -- lf_has_abs,
+ * an executable section, not a .plt stub -- and they are what lets an ET_DYN
+ * relocation table be fed here wholesale: a relative slot also names
+ * `__dso_handle` pointers into .data, string literals in .rodata, the
+ * `.init_array`/`.fini_array` functions lf_resolve_init already seeded, and
+ * `.bss` objects. None of those is in an executable section, so none becomes a
+ * seed, and LF_MAX_FUNCS_TOTAL inside lf_add_func_* still bounds the total. */
+static bool!error lf_seed_pointer_value(Prog *p, LiftMod *m, u64 val, bool *changed)
+{
+    Elf *e = m->elf;
+    if (val < e->image_base || val - e->image_base >= e->image_size)
+        return 0;
+    u64 abs = lf_abs(m, val);
+    if (lf_func_in(p, m->id, abs) != 0)
+        return 0;
+    if (lf_func_holding(p, m, abs) != 0) {
+        u32 before = p->nxblocks;
+        try lf_add_extra_block(p, abs);
+        if (p->nxblocks != before)
+            *changed = 1;
+        return 1;
+    }
+    /* Not inside any lifted function: only an executable section of this module
+     * can make it a seed, and the PLT and the size cap are the same checks
+     * every synthesised entry passes. */
+    if (!lf_has_abs(m, abs))
+        return 0;
+    u64 vaddr = e->image_base + (abs - m->mod->base);
+    if (lf_exec_section_at(m, vaddr) == 0)
+        return 0;
+    if (lf_plt_section(m, vaddr) != 0)
+        return 0;
+    if (lf_try_synth_seed(p, m->id, abs))
+        *changed = 1;
+    return 0;
+}
+
+/* The ET_DYN half: every R_X86_64_RELATIVE slot of this module, whose addend is
+ * the address the loader would have stored. `R_X86_64_RELR` has no separate row
+ * shape here -- x64.elf.parse_relocs decodes the packed table into the same
+ * R_X86_64_RELATIVE rows, reading each addend from the slot itself -- so this
+ * loop covers .rela.dyn and .relr.dyn alike, which is the whole point: a PIE's
+ * pointer table has no file bytes to scan and no symbol to vouch for it.
+ *
+ * The slot list is bounded by RELOC_MAX in the parser, and the classification
+ * is lf_seed_pointer_value's: a slot whose addend names .data/.rodata/.bss (or
+ * a .plt stub, or a lifted entry) changes nothing. A zero addend names the
+ * image base rather than an instruction, so it is skipped up front instead of
+ * being handed to the executable-section check. */
+static bool!error lf_seed_relative_addends(Prog *p, LiftMod *m)
+{
+    Elf *e = m->elf;
+    bool changed = 0;
+    u32 ri = 0;
+    while (ri < e->nreloc) {
+        Reloc *r = &e->relocs[ri];
+        ri++;
+        if (r->type != (u32)LF_R_RELATIVE)
+            continue;
+        /* The runtime value is `load base + addend`, and lf_abs is that
+         * conversion; a non-positive addend is not a link-time address. */
+        if (r->addend <= 0)
+            continue;
+        try lf_seed_pointer_value(p, m, (u64)r->addend, &changed);
+    }
+    return changed;
+}
+
 /* True when this pass added at least one seed or block label, so the caller
  * drains the worklist again. */
 static bool!error lf_seed_stripped_pointers(Prog *p, LiftMod *m)
 {
     Elf *e = m->elf;
+    if (e->type == (u16)LF_ET_DYN)
+        return try lf_seed_relative_addends(p, m);
     if (e->type != (u16)LF_ET_EXEC)
         return 0;
     bool changed = 0;
@@ -2088,30 +2469,7 @@ static bool!error lf_seed_stripped_pointers(Prog *p, LiftMod *m)
                 b++;
             }
             wi++;
-            if (val < e->image_base || val - e->image_base >= e->image_size)
-                continue;
-            u64 abs = lf_abs(m, val);
-            if (lf_func_in(p, m->id, abs) != 0)
-                continue;
-            if (lf_func_holding(p, m, abs) != 0) {
-                u32 before = p->nxblocks;
-                try lf_add_extra_block(p, abs);
-                if (p->nxblocks != before)
-                    changed = 1;
-                continue;
-            }
-            /* Not inside any lifted function: only an executable section of
-             * this module can make it a seed, and the PLT and the size cap are
-             * the same checks every synthesised entry passes. */
-            if (!lf_has_abs(m, abs))
-                continue;
-            u64 vaddr = e->image_base + (abs - m->mod->base);
-            if (lf_exec_section_at(m, vaddr) == 0)
-                continue;
-            if (lf_plt_section(m, vaddr) != 0)
-                continue;
-            if (lf_try_synth_seed(p, m->id, abs))
-                changed = 1;
+            try lf_seed_pointer_value(p, m, val, &changed);
         }
     }
     return changed;
@@ -2267,6 +2625,12 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
         known->cand = cand ? 1 : 0;
         return 0;
     }
+    /* A branch into a data tail proves the truncation wrong: those bytes are
+     * reachable code by the branch's own evidence, and they do not decode.
+     * Naming the range is the honest answer; seeding a string as a function,
+     * or dropping the edge, would both be guesses about what runs. */
+    if (lf_in_tail(m, abs))
+        return err(eid, lf_tail_msg(m, abs, what));
     u64 size = 0;
     Symbol *s = try lf_entry_at(m, abs, &size);
     if (s == 0)

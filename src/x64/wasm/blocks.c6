@@ -80,6 +80,9 @@ enum WBConst {
      * (plus the dispatcher's loop and trap labels and one `if`). */
     WB_MAX_LABELS = 1024,
     WB_MAX_BLOCKS = 65536,
+    /* Deepest nesting of wb_items_nested that gets a pooled chain buffer. A
+     * body nested deeper falls back to a fresh allocation (the old path). */
+    WB_NEST_MAX = 64,
 };
 
 /* One basic block: an instruction range and its resolved successors. */
@@ -100,6 +103,18 @@ struct WBlock {
     bool has_fall;  /* the last instruction can fall through */
 };
 
+/* The four arrays a WBlocks owns, as one reusable bundle. See the pool comment
+ * below wb_init. */
+struct WBAnapool {
+    WBlock *b;
+    u32 bcap;
+    u32 *bid;
+    u32 *order;
+    u32 *loop_end;
+    u32 acap;
+    bool busy;
+};
+
 struct WBlocks {
     WBlock *b;
     u32 n;
@@ -111,7 +126,126 @@ struct WBlocks {
     bool indirect;    /* the function contains an indirect jump */
     bool irreducible; /* the CFG fails the reducibility test */
     u32 nloops;
+    /* The analysis bundle this model's four arrays came from, or 0 when this
+     * body could not take the bundle (see wb_analyse). wb_free gives it back. */
+    struct WBAnapool *pool;
 };
+
+/* ---- reusable buffers (D5 step 2) -------------------------------------- *
+ *
+ * The freestanding runtime this build links against has a bump allocator whose
+ * free() is a no-op (docs/x64lang-lifter-memory.md §2), so every per-body array
+ * that is calloc'd and then freed is permanent memory: the per-body cost is
+ * O(bodies x blocks) instead of O(largest body). module.c6 analyses and emits
+ * one body at a time, and its WBlocks is dead before the next wb_analyse
+ * (wb_free runs at the end of wm_emit_fn), so the arrays can be handed to the
+ * next body instead of leaked. Three pools hold them:
+ *
+ *   wb_anapool  the four arrays WBlocks owns (b, bid, order, loop_end). It is
+ *               taken by wb_analyse and given back by wb_free, so the model the
+ *               emitter reads never moves while the body is being emitted.
+ *   wb_arena    the analysis-only arrays (leaders, dominator CSR, DFS stacks,
+ *               loop marks). Only wb_analyse reads them, and they are dead
+ *               before wb_emit runs, so the arena is reset at the next
+ *               wb_analyse -- never while a body is being emitted.
+ *   wb_evpool   the emitter's label stack, chain-item buffer and nested-chain
+ *               buffers (declared with struct WLab below). They are dead when
+ *               wb_emit returns, so the dispatcher retry of the same body and
+ *               every later body reuse them.
+ *
+ * Every buffer grows to the largest body and is then reused, so the whole
+ * program holds about one worst-case body set instead of one per body.
+ */
+
+static u8 *wb_arena;
+static u64 wb_arena_cap;
+static u64 wb_arena_used;
+
+/* Reset the analysis arena and size it for `n` instructions. Only the top of
+ * wb_analyse calls this, after the previous body's analysis is dead, so no
+ * pointer handed out before can still be live. */
+static void!error wb_arena_reset(u32 n)
+{
+    /* The analysis arrays total 32n bytes worst case (leaders n, dominator CSR
+     * 4n+4 and 8n, fill 4n, DFS 4n+4n+n+n, loop marks n+4n); 40n leaves room
+     * for the 16-byte alignment of each of the ten allocations. */
+    u64 need = (u64)n * 40 + 4096;
+    wb_arena_used = 0;
+    if (wb_arena_cap >= need && wb_arena != 0)
+        return 0;
+    u64 cap = wb_arena_cap == 0 ? 65536 : wb_arena_cap;
+    while (cap < need)
+        cap *= 2;
+    u8 *p = malloc((usize)cap);
+    if (p == 0)
+        return err(OOM, "out of memory for the block analysis");
+    wb_arena = p;
+    wb_arena_cap = cap;
+    return 0;
+}
+
+/* A zeroed analysis-only array. A request the arena was not sized for falls
+ * back to calloc -- the old per-body behaviour -- rather than relocating the
+ * arena under pointers it already handed out. */
+static void *wb_tmp(u64 bytes)
+{
+    u64 need = (bytes + 15) & ~(u64)15;
+    if (bytes == 0)
+        need = 16;
+    if (wb_arena == 0 || wb_arena_used + need > wb_arena_cap)
+        return calloc(1, (usize)(bytes == 0 ? 1 : bytes));
+    u8 *p = wb_arena + wb_arena_used;
+    wb_arena_used += need;
+    memset(p, 0, (usize)bytes);
+    return p;
+}
+
+static struct WBAnapool wb_anapool;
+
+/* Grow the bundled block table to at least `need` blocks. `need` is the
+ * instruction count (an upper bound on the block count), clamped to the model's
+ * block limit by the caller. */
+static void!error wb_ana_blocks(struct WBAnapool *p, u32 need)
+{
+    if (p->bcap >= need && p->b != 0)
+        return 0;
+    u32 cap = p->bcap == 0 ? 32 : p->bcap;
+    while (cap < need) {
+        if (cap > (u32)WB_MAX_BLOCKS / 2)
+            return err(SHAPE, "the function has more basic blocks than the backend models");
+        cap *= 2;
+    }
+    WBlock *nb = malloc((usize)cap * sizeof(WBlock));
+    if (nb == 0)
+        return err(OOM, "out of memory for the block table");
+    p->b = nb;
+    p->bcap = cap;
+    return 0;
+}
+
+/* Grow the three per-instruction arrays (bid/order/loop_end) together: they are
+ * always sized for the same instruction count, so one capacity covers all. */
+static void!error wb_ana_insns(struct WBAnapool *p, u32 need)
+{
+    if (p->acap >= need && p->bid != 0 && p->order != 0 && p->loop_end != 0)
+        return 0;
+    u32 cap = p->acap == 0 ? 64 : p->acap;
+    while (cap < need) {
+        if (cap > ((u32)1 << 30))
+            return err(OOM, "out of memory for the block tables");
+        cap *= 2;
+    }
+    u32 *bid = malloc((usize)cap * sizeof(u32));
+    u32 *order = malloc((usize)cap * sizeof(u32));
+    u32 *loop_end = malloc((usize)cap * sizeof(u32));
+    if (bid == 0 || order == 0 || loop_end == 0)
+        return err(OOM, "out of memory for the block tables");
+    p->bid = bid;
+    p->order = order;
+    p->loop_end = loop_end;
+    p->acap = cap;
+    return 0;
+}
 
 void wb_init(WBlocks *w)
 {
@@ -120,10 +254,24 @@ void wb_init(WBlocks *w)
 
 void wb_free(WBlocks *w)
 {
-    free(w->b);
-    free(w->bid);
-    free(w->order);
-    free(w->loop_end);
+    if (w->pool != 0) {
+        /* Hand the arrays back to the bundle instead of freeing them. The
+         * block table may have grown through realloc, so its pointer and
+         * capacity are written back here rather than at take time. */
+        struct WBAnapool *p = w->pool;
+        p->b = w->b;
+        p->bcap = w->cap;
+        p->bid = w->bid;
+        p->order = w->order;
+        p->loop_end = w->loop_end;
+        p->busy = 0;
+    } else {
+        free(w->b);
+        free(w->bid);
+        free(w->order);
+        free(w->loop_end);
+    }
+    w->pool = 0;
     w->b = 0;
     w->bid = 0;
     w->order = 0;
@@ -176,6 +324,51 @@ static u32 wb_find_insn(WInsn *ins, u32 n, u64 addr)
     return (u32)WBN_NONE;
 }
 
+/* Is this mnemonic a block exit with *two* successors (taken edge and
+ * fall-through)?
+ *
+ * WM_JCC is the flag-tested family (`jcc rel8/rel32`); WM_JRCXZ is `e3 rel8`,
+ * whose condition is the counter register being zero and not a flag at all;
+ * and WM_LOOPNE/WM_LOOPE/WM_LOOP are `e0/e1/e2 rel8`, whose condition is the
+ * decremented counter (plus ZF for the two flag-reading forms).
+ * All of them are conditional branches as far as the CFG is concerned -- same
+ * leaders, same two successors, same conditional tail call when the target
+ * leaves the function -- so the analysis below asks this one question and never
+ * tests WM_JCC alone. What they do *not* share is how the condition is
+ * produced, which is wb_cond's single job. */
+static bool wb_cond_flow(int mnem)
+{
+    return mnem == (int)WM_JCC || mnem == (int)WM_JRCXZ
+           || mnem == (int)WM_LOOP || mnem == (int)WM_LOOPE
+           || mnem == (int)WM_LOOPNE;
+}
+
+/* The three counter branches (e0/e1/e2 rel8). They are the subset of
+ * wb_cond_flow whose counter decrement is architectural on its own: the block
+ * model emits it even when both edges land on the same block and drops the
+ * condition. */
+static bool wb_counter_flow(int mnem)
+{
+    return mnem == (int)WM_LOOP || mnem == (int)WM_LOOPE
+           || mnem == (int)WM_LOOPNE;
+}
+
+/* Is this mnemonic a *single*-successor transfer whose successor is the decoded
+ * target rather than the next instruction?
+ *
+ * WM_JMP is the plain form. WM_XBEGIN is the model's other one: with no
+ * transactional memory it is the deterministic immediate abort -- EAX = 4 and
+ * control to the fallback target, never into the body (docs/semantics.md 2.10)
+ * -- so as far as the CFG is concerned it is a jump, and the instructions
+ * between it and the fallback target are unreachable code that is still lifted
+ * (a guest can name them by address; the model just never enters them). The
+ * one thing it does *not* share with WM_JMP is that the lowering also writes
+ * EAX, which is wb_plain's single addition for it. */
+static bool wb_jump_flow(int mnem)
+{
+    return mnem == (int)WM_JMP || mnem == (int)WM_XBEGIN;
+}
+
 /* Is the last instruction of block `b` an unconditional transfer that was
  * already resolved to a block id? Set by wb_analyse. */
 
@@ -198,18 +391,20 @@ static u32 wb_find_insn(WInsn *ins, u32 n, u64 addr)
 static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr,
                              u64 *extra, u32 nextra, u32 *extra_block)
 {
-    w->bid = calloc((usize)n, sizeof(u32));
-    if (w->bid == 0)
-        return err(OOM, "out of memory for the block map");
+    /* A body that took the analysis bundle already has the map. */
+    if (w->bid == 0) {
+        w->bid = calloc((usize)n, sizeof(u32));
+        if (w->bid == 0)
+            return err(OOM, "out of memory for the block map");
+    }
     u32 i = 0;
     while (i < n) {
         w->bid[i] = (u32)WBN_NONE;
         i++;
     }
-    bool *lead = calloc((usize)n, sizeof(bool));
+    bool *lead = wb_tmp((u64)n * sizeof(bool));
     if (lead == 0)
         return err(OOM, "out of memory for the block leaders");
-    defer free(lead);
     lead[0] = 1;
     /* Interior re-entry points: block leaders the *lifter* recorded because a
      * run-time transfer names them (a longjmp continuation, a data word, a
@@ -232,7 +427,7 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
     while (i < n) {
         WInsn *in = &ins[i];
         bool flow = 0;
-        if (in->mnem == (int)WM_JCC || in->mnem == (int)WM_JMP) {
+        if (wb_cond_flow(in->mnem) || wb_jump_flow(in->mnem)) {
             if (in->dst.kind != (int)WKO_REL)
                 return err(SHAPE, "control-flow instruction without a resolved target");
             u64 target = (u64)in->dst.disp;
@@ -302,7 +497,10 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
         b->nsucc = 0;
         b->has_fall = 0;
         switch (in->mnem) {
-        case WM_JMP: {
+        case WM_JMP:
+        case WM_XBEGIN: {
+            /* xbegin's single successor is the fallback target, exactly like a
+             * jmp's (wb_jump_flow says why). */
             u64 target = (u64)in->dst.disp;
             if (target >= entry && target < end_addr) {
                 u32 k = wb_find_insn(ins, w->nin, target);
@@ -314,7 +512,13 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
             /* outside: a tail call, no successor inside this function */
             break;
         }
-        case WM_JCC: {
+        case WM_JCC:
+        case WM_JRCXZ:
+        case WM_LOOP:
+        case WM_LOOPE:
+        case WM_LOOPNE: {
+            /* Every conditional form: the taken edge and the fall-through, with
+             * the same "target outside is a conditional tail call" rule. */
             u64 target = (u64)in->dst.disp;
             if (target >= entry && target < end_addr) {
                 u32 k = wb_find_insn(ins, w->nin, target);
@@ -357,7 +561,7 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
 /* Predecessor lists in CSR form: pred_off[b]..pred_off[b+1] indexes pred[]. */
 static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge_out)
 {
-    u32 *off = calloc((usize)w->n + 1, sizeof(u32));
+    u32 *off = wb_tmp(((u64)w->n + 1) * sizeof(u32));
     if (off == 0)
         return err(OOM, "out of memory for the predecessor table");
     u32 i = 0;
@@ -375,15 +579,12 @@ static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge
         i++;
     }
     u32 total = off[w->n];
-    u32 *pred = calloc((usize)(total == 0 ? 1 : total), sizeof(u32));
+    u32 *pred = wb_tmp((u64)(total == 0 ? 1 : total) * sizeof(u32));
     if (pred == 0)
         return err(OOM, "out of memory for the predecessor table");
-    u32 *fill = calloc((usize)w->n, sizeof(u32));
-    if (fill == 0) {
-        free(pred);
+    u32 *fill = wb_tmp((u64)w->n * sizeof(u32));
+    if (fill == 0)
         return err(OOM, "out of memory for the predecessor table");
-    }
-    defer free(fill);
     i = 0;
     while (i < w->n) {
         u32 s = 0;
@@ -404,22 +605,18 @@ static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge
 /* Reverse postorder from the entry block, by an explicit-stack DFS. */
 static void!error wb_rpo(WBlocks *w, u32 **out, u32 *nout)
 {
-    u32 *post = calloc((usize)w->n, sizeof(u32));
+    u32 *post = wb_tmp((u64)w->n * sizeof(u32));
     if (post == 0)
         return err(OOM, "out of memory for the block order");
-    defer free(post);
-    bool *seen = calloc((usize)w->n, sizeof(bool));
+    bool *seen = wb_tmp((u64)w->n * sizeof(bool));
     if (seen == 0)
         return err(OOM, "out of memory for the block order");
-    defer free(seen);
-    u32 *stk = calloc((usize)w->n, sizeof(u32));
+    u32 *stk = wb_tmp((u64)w->n * sizeof(u32));
     if (stk == 0)
         return err(OOM, "out of memory for the block order");
-    defer free(stk);
-    u8 *si = calloc((usize)w->n, sizeof(u8));
+    u8 *si = wb_tmp((u64)w->n * sizeof(u8));
     if (si == 0)
         return err(OOM, "out of memory for the block order");
-    defer free(si);
     u32 sp = 0;
     u32 npost = 0;
     seen[0] = 1;
@@ -442,11 +639,16 @@ static void!error wb_rpo(WBlocks *w, u32 **out, u32 *nout)
             sp--;
         }
     }
-    free(w->order);
-    u32 *order = calloc((usize)w->n, sizeof(u32));
+    /* w->order is part of the analysis bundle (or the calloc wb_analyse made
+     * for an unpooled body): the reverse postorder overwrites every one of its
+     * n entries, so the same block is reused instead of freed and replaced. */
+    u32 *order = w->order;
     if (order == 0) {
-        w->order = 0;
-        return err(OOM, "out of memory for the block order");
+        order = calloc((usize)w->n, sizeof(u32));
+        if (order == 0) {
+            w->order = 0;
+            return err(OOM, "out of memory for the block order");
+        }
     }
     u32 i = 0;
     while (i < npost) {
@@ -540,14 +742,12 @@ static void!error wb_doms(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norde
  * the dispatcher shape instead of a structured one. */
 static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norder)
 {
-    bool *mark = calloc((usize)w->n, sizeof(bool));
+    bool *mark = wb_tmp((u64)w->n * sizeof(bool));
     if (mark == 0)
         return err(OOM, "out of memory for the loop bodies");
-    defer free(mark);
-    u32 *work = calloc((usize)w->n, sizeof(u32));
+    u32 *work = wb_tmp((u64)w->n * sizeof(u32));
     if (work == 0)
         return err(OOM, "out of memory for the loop walk");
-    defer free(work);
     /* Every retreating edge must be a back edge, or the CFG is irreducible. */
     u32 u = 0;
     while (u < w->n) {
@@ -677,14 +877,39 @@ void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
     w->nin = n;
     if (n == 0)
         return err(SHAPE, "the function has no instructions");
+    /* Take the one analysis bundle. Its four arrays stay valid -- and are never
+     * recycled -- until wb_free, so the emitter that runs after this call reads
+     * the model this call built. If a caller keeps another WBlocks alive across
+     * this call, the bundle is busy and this body takes the old per-body path. */
+    if (!wb_anapool.busy) {
+        struct WBAnapool *p = &wb_anapool;
+        /* At most one block per instruction, but the model refuses to track
+         * more than WB_MAX_BLOCKS of them; sizing to the smaller bound keeps
+         * the old refusal and does not over-allocate for a long function. */
+        u32 bneed = n > (u32)WB_MAX_BLOCKS ? (u32)WB_MAX_BLOCKS : n;
+        try wb_ana_blocks(p, bneed);
+        try wb_ana_insns(p, n);
+        p->busy = 1;
+        w->pool = p;
+        w->b = p->b;
+        w->cap = p->bcap;
+        w->bid = p->bid;
+        w->order = p->order;
+        w->loop_end = p->loop_end;
+    }
+    try wb_arena_reset(n);
     try wb_leaders(ins, n, w, entry, end_addr, extra, nextra, extra_block);
     try wb_edges(ins, w, entry, end_addr);
-    w->loop_end = calloc((usize)w->n, sizeof(u32));
-    if (w->loop_end == 0)
-        return err(OOM, "out of memory for the loop table");
-    w->order = calloc((usize)w->n, sizeof(u32));
-    if (w->order == 0)
-        return err(OOM, "out of memory for the block order");
+    if (w->loop_end == 0) {
+        w->loop_end = calloc((usize)w->n, sizeof(u32));
+        if (w->loop_end == 0)
+            return err(OOM, "out of memory for the loop table");
+    }
+    if (w->order == 0) {
+        w->order = calloc((usize)w->n, sizeof(u32));
+        if (w->order == 0)
+            return err(OOM, "out of memory for the block order");
+    }
     u32 i = 0;
     while (i < w->n) {
         w->loop_end[i] = (u32)WBN_NONE;
@@ -701,8 +926,6 @@ void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
     u32 *pred = 0;
     u32 nedge = 0;
     try wb_preds(w, &off, &pred, &nedge);
-    defer free(off);
-    defer free(pred);
     u32 *order = 0;
     u32 norder = 0;
     /* wb_rpo replaces w->order (WBlocks owns it from here) and reports the
@@ -731,6 +954,65 @@ struct WLab {
     bool is_loop;
 };
 
+/* The emitter's scratch buffers, one set for the whole program. wb_emit is not
+ * recursive and every buffer here is dead when it returns, so the dispatcher
+ * retry of the same body -- and every later body -- reuses them. */
+struct WBEvpool {
+    struct WLab *lab;
+    u64 labcap;
+    u32 *scratch;
+    u64 scratchcap;
+    u32 *nest[WB_NEST_MAX];
+    u64 nestcap[WB_NEST_MAX];
+};
+
+static struct WBEvpool wb_evpool;
+
+static void!error wb_ev_lab(u32 need)
+{
+    if (wb_evpool.labcap >= (u64)need && wb_evpool.lab != 0)
+        return 0;
+    u64 cap = wb_evpool.labcap == 0 ? 256 : wb_evpool.labcap;
+    while (cap < (u64)need)
+        cap *= 2;
+    struct WLab *p = malloc((usize)(cap * sizeof(struct WLab)));
+    if (p == 0)
+        return err(OOM, "out of memory for the label stack");
+    wb_evpool.lab = p;
+    wb_evpool.labcap = cap;
+    return 0;
+}
+
+static void!error wb_ev_scratch(u32 need)
+{
+    if (wb_evpool.scratchcap >= (u64)need && wb_evpool.scratch != 0)
+        return 0;
+    u64 cap = wb_evpool.scratchcap == 0 ? 64 : wb_evpool.scratchcap;
+    while (cap < (u64)need)
+        cap *= 2;
+    u32 *p = malloc((usize)(cap * sizeof(u32)));
+    if (p == 0)
+        return err(OOM, "out of memory for the block chain");
+    wb_evpool.scratch = p;
+    wb_evpool.scratchcap = cap;
+    return 0;
+}
+
+static void!error wb_ev_nest(u32 depth, u32 need)
+{
+    if (wb_evpool.nestcap[depth] >= (u64)need && wb_evpool.nest[depth] != 0)
+        return 0;
+    u64 cap = wb_evpool.nestcap[depth] == 0 ? 64 : wb_evpool.nestcap[depth];
+    while (cap < (u64)need)
+        cap *= 2;
+    u32 *p = malloc((usize)(cap * sizeof(u32)));
+    if (p == 0)
+        return err(OOM, "out of memory for the block chain");
+    wb_evpool.nest[depth] = p;
+    wb_evpool.nestcap[depth] = cap;
+    return 0;
+}
+
 /* One pending emission. Positions, not block ids, are what the structured chain
  * is addressed in: the item order is the reverse postorder. */
 struct WEmit {
@@ -755,7 +1037,26 @@ struct WEmit {
     u32 loop_pos;     /* index of the dispatcher's loop label */
     u32 *scratch;     /* the chain item starts of the chain being emitted */
     u32 scratch_cap;
+    u32 nest;         /* depth of the nested chain being emitted (pool index) */
 };
+
+/* Materialise the taken-edge condition of a conditional block exit onto the wasm
+ * stack (one i32, ready for `if`).
+ *
+ * A jcc reads the flag word the previous instruction left pending; jrcxz reads
+ * RCX (or ECX under 0x67) and must leave the pending flags alone, so a jcc that
+ * follows it still sees the comparison before it. WEmit is declared below with
+ * the emission half of this file; only its address is used here. */
+struct WEmit;
+
+static void!error wb_cond(WEmit *e, WInsn *in)
+{
+    if (in->mnem == (int)WM_JRCXZ)
+        return wl_cond_rcx(e->m, in->addr32);
+    if (wb_counter_flow(in->mnem))
+        return wl_cond_loop(e->m, e->l, in->addr32, in->mnem);
+    return wl_cond(e->m, e->l, in->cc);
+}
 
 /* The position `p` is a chain item; a natural loop headed at `p` swallows
  * [p, loop_end[p]]. */
@@ -823,10 +1124,29 @@ static u32 wb_target(WEmit *e, WInsn *in)
 
 /* A `jmp` to another lifted function: tail call. The outer return address stays
  * on the guest stack, so the callee's entry check and its `ret` behave as if
- * this frame had never existed. */
+ * this frame had never existed.
+ *
+ * The target comes from wl_branch_slot, which is wl_find_fn plus the plan's .plt
+ * aliases: a tail jump into a PLT stub (`jmp __libc_start_main@plt`, the shape
+ * every musl `_start` ends with) is a jump to the stub's resolved definition, so
+ * it takes this same tail-call path instead of the hard error below. */
 static void!error wb_tail(WEmit *e, WInsn *in)
 {
-    u32 callee = wl_find_fn(e->l, (u64)in->dst.disp);
+    /* A tail jump into an IFUNC .plt stub: the slot holds the value the guest
+     * resolver stored before the entry, so the jump reads it and follows it as a
+     * value-loaded tail transfer -- wl_dispatch_miss is the same landing an
+     * indirect `jmp *%rax` uses (it resolves the value in WL_TMP2 against the
+     * funcref table, restores the frame expectation, and keeps the reason-4 trap
+     * for a value no lifted entry owns). This is the IR chain's dispatcher thunk
+     * for the same slot, and it is why the stub itself needs no body. */
+    u64 islot = 0;
+    if (wl_ifunc_slot(e->l, (u64)in->dst.disp, &islot)) {
+        try wl_set_rip(e->m, in->addr);
+        try wl_slot_value(e->m, e->l, islot);
+        return wl_dispatch_miss(e->m, e->l);
+    }
+    char msg[WL_MSG] = {0};
+    u32 callee = try wl_branch_slot(e->l, (u64)in->dst.disp, msg, sizeof(msg));
     if (callee == 0) {
         /* A direct branch to address 0: the linker resolved an undefined weak
          * function to null and a static link dropped the relocation that named
@@ -837,6 +1157,18 @@ static void!error wb_tail(WEmit *e, WInsn *in)
          * other address is a function this plan is missing, and that stays the
          * hard error below. */
         if (in->dst.disp == 0) {
+            try wl_set_rip(e->m, in->addr);
+            return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
+        }
+        /* A jump *into* a function the plan left out of the module (a --lift-all
+         * CPU-feature skip) is the tail-position twin of a call to one: the code
+         * the guest would run there is not in this module, and the plan already
+         * said so by name, so the answer is the dispatcher's reason-4 trap and
+         * not a hard error. glibc's multiarch entry points have exactly this
+         * shape -- `__mempcpy_avx_unaligned` is `mov; add; jmp` into
+         * `__memcpy_avx_unaligned+3`, whose body is VEX-encoded and skipped.
+         * Every other unresolvable address keeps the hard error below. */
+        if (wl_in_skipped(e->l, (u64)in->dst.disp)) {
             try wl_set_rip(e->m, in->addr);
             return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
         }
@@ -950,7 +1282,7 @@ static void!error wb_plain(WEmit *e, u32 pos)
     u32 i = b->start;
     while (i < last) {
         try wl_insn(e->l, e->m, &e->ins[i]);
-        if (e->ins[i].mnem == (int)WM_CALL)
+        if (e->ins[i].mnem == (int)WM_CALL || e->ins[i].mnem == (int)WM_CALL_IND)
             try wb_pending_guard(e);
         i++;
     }
@@ -959,15 +1291,20 @@ static void!error wb_plain(WEmit *e, u32 pos)
      * bid+1; the position it is emitted at comes from the reverse postorder. */
     u32 fall = (last + 1 < e->w->nin) ? e->w->b[bid + 1].rpo : (u32)WBN_NONE;
     switch (in->mnem) {
-    case WM_JCC: {
+    case WM_JCC:
+    case WM_JRCXZ:
+    case WM_LOOP:
+    case WM_LOOPE:
+    case WM_LOOPNE: {
         u32 t = wb_target(e, in);
         if (t == (u32)WBN_NONE) {
             /* The taken edge leaves the function: a conditional tail call. The
              * condition is materialised first (it reads the flags the previous
-             * instruction left pending), then the callee is called and this
-             * frame returns, exactly the shape the IR chain gives the same
-             * instruction. The fall-through edge continues in this function. */
-            try wl_cond(e->m, e->l, in->cc);
+             * instruction left pending, or the counter for jrcxz), then the
+             * callee is called and this frame returns, exactly the shape the IR
+             * chain gives the same instruction. The fall-through edge continues
+             * in this function. */
+            try wb_cond(e, in);
             try w_op_if(e->m, WT_VOID);
             try wb_tail(e, in);
             try w_op_end(e->m);
@@ -976,11 +1313,16 @@ static void!error wb_plain(WEmit *e, u32 pos)
             return wb_br(e, fall, 0);
         }
         if (fall != (u32)WBN_NONE && t == fall) {
-            /* Both edges go to the same block: no consumer of the flags, so
-             * neither the condition nor the materialisation is needed. */
+            /* Both edges go to the same block: nothing reads the condition, so
+             * neither the test nor a flag materialisation is needed. The
+             * counter decrement of e0..e2 is architectural on its own, though,
+             * so it is still emitted and the condition it would have produced
+             * is simply never made. */
+            if (wb_counter_flow(in->mnem))
+                try wl_loop_step(e->m, in->addr32);
             return wb_br(e, fall, 0);
         }
-        try wl_cond(e->m, e->l, in->cc);
+        try wb_cond(e, in);
         try w_op_if(e->m, WT_VOID);
         try wb_br(e, t, 1);
         try w_op_end(e->m);
@@ -994,13 +1336,30 @@ static void!error wb_plain(WEmit *e, u32 pos)
             return wb_tail(e, in);
         return wb_br(e, t, 0);
     }
+    case WM_XBEGIN: {
+        /* The immediate abort: EAX = 4 first (wl_insn's WD_XBEGIN row), then the
+         * fallback edge -- the body between here and the target is never
+         * entered. A fallback target outside this function is not a shape this
+         * model can honour (a tail call that claims to have aborted a
+         * transaction it never started), so it is a named refusal rather than a
+         * guess. */
+        u32 t = wb_target(e, in);
+        if (t == (u32)WBN_NONE)
+            return err(UNRESOLVED, "xbegin's fallback target is not a block of this function");
+        try wl_insn(e->l, e->m, in);
+        return wb_br(e, t, 0);
+    }
     case WM_JMP_IND:
         if (!e->dispatch)
             return err(UNRESOLVED, "an indirect jump needs the dispatcher shape");
         return wb_jmp_ind(e, in);
     default:
         try wl_insn(e->l, e->m, in);
-        if (in->mnem == (int)WM_CALL)
+        /* S5f2: `call *r/m` publishes an interior re-entry exactly like a direct
+         * call does -- a longjmp reached through a GOT slot
+         * (`call *longjmp@GOTPCREL(%rip)`) is the shape every -fno-plt build
+         * has, and the frame it unwinds through has to run the same guard. */
+        if (in->mnem == (int)WM_CALL || in->mnem == (int)WM_CALL_IND)
             try wb_pending_guard(e);
         if (in->mnem == (int)WM_RET || in->mnem == (int)WM_RET_IMM
                 || in->mnem == (int)WM_UD2 || in->mnem == (int)WM_INT3
@@ -1026,12 +1385,29 @@ static void!error wb_items_nested(WEmit *e, u32 lo, u32 hi)
 {
     u32 *saved = e->scratch;
     u32 saved_cap = e->scratch_cap;
-    u32 *buf = calloc((usize)(hi - lo), sizeof(u32));
-    if (buf == 0)
-        return err(OOM, "out of memory for the block chain");
+    /* One pool buffer per nesting depth: the enclosing chain is still walking
+     * the starts of the one it owns, so the two cannot share a block. A body
+     * nested deeper than the pool falls back to a fresh allocation. */
+    bool pooled = e->nest < (u32)WB_NEST_MAX;
+    u32 *buf = 0;
+    if (pooled) {
+        try wb_ev_nest(e->nest, hi - lo);
+        buf = wb_evpool.nest[e->nest];
+        e->nest++;
+    } else {
+        buf = calloc((usize)(hi - lo), sizeof(u32));
+        if (buf == 0)
+            return err(OOM, "out of memory for the block chain");
+    }
     e->scratch = buf;
     e->scratch_cap = hi - lo;
-    defer free(buf);
+    /* Block-scoped defers would fire at the end of an `if`, not of this call. */
+    defer {
+        if (pooled)
+            e->nest--;
+        else
+            free(buf);
+    }
     defer wb_restore_scratch(e, saved, saved_cap);
     try wb_items(e, lo, hi);
 }
@@ -1235,18 +1611,17 @@ void!error wb_emit(WModule *m, WLower *l, WInsn *ins, WBlocks *w, u64 entry,
     e.reenter = reenter && dispatch;
     e.ent = ent;
     e.nent = nent;
-    e.scratch = calloc((usize)n, sizeof(u32));
-    if (e.scratch == 0)
-        return err(OOM, "out of memory for the block chain");
-    defer free(e.scratch);
+    /* The emitter's two arrays are the pool's; they are dead when this call
+     * returns, including the structured attempt the caller abandons before
+     * retrying the dispatcher shape. */
+    try wb_ev_scratch(n);
+    e.scratch = wb_evpool.scratch;
     e.scratch_cap = n;
     /* One label per open wrapper, one per open loop, one per `if`, plus the
      * dispatcher's two: 2n+8 covers every chain and nested chain. */
     e.caplab = 2 * n + 8;
-    e.lab = calloc((usize)e.caplab, sizeof(struct WLab));
-    if (e.lab == 0)
-        return err(OOM, "out of memory for the label stack");
-    defer free(e.lab);
+    try wb_ev_lab(e.caplab);
+    e.lab = wb_evpool.lab;
     if (dispatch)
         return wb_dispatch_body(&e);
     return wb_items(&e, 0, w->n);

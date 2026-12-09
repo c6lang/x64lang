@@ -61,7 +61,9 @@
 - TLS 的通用动态部分（`R_X86_64_TLSGD/TLSLD`、`TLSDESC`、`__tls_get_addr`、
   每线程 DTV）、线程、信号、`fork`；静态 TLS 在 §13 的范围内。
 - IFUNC（`STT_GNU_IFUNC`、`R_X86_64_IRELATIVE`）、版本化符号选择、`DT_REL`、
-  `DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`、`DT_SYMBOLIC`。
+  `DT_TEXTREL`、`DT_FILTER`/`DT_AUXILIARY`。（`DT_SYMBOLIC`/`DF_SYMBOLIC` 曾在
+  这一列；S6j 起改为**建模**——链接期“自优先”由 `x64.link` 实现，见 §1.5、§4.2
+  与 `docs/x64lang-direct-d3-plan.md` §9f.16。）
 - `PT_GNU_RELRO` 的页保护（GOT 仍是普通可写客户机内存）、`mprotect`。
 - 真实 libc：M2 的“程序”是自包含二进制 + 本文夹具；`libc.so.6` 出现在
   `DT_NEEDED` 时会在符号解析处报缺失符号，不假装能跑。
@@ -140,7 +142,7 @@ struct Dynamic {
     bool has_rel;                   /* DT_REL：拒绝 */
     bool has_relr;                  /* DT_RELR：解码成 RELATIVE 行（§1.5） */
     bool has_textrel;               /* DT_TEXTREL / DF_TEXTREL：拒绝 */
-    bool has_symbolic;              /* DT_SYMBOLIC / DF_SYMBOLIC：拒绝 */
+    bool has_symbolic;              /* DT_SYMBOLIC / DF_SYMBOLIC：记录（S6j） */
 };
 
 struct Reloc {
@@ -209,7 +211,7 @@ u64!error vaddr_to_file(Elf *e, u64 vaddr, u64 size);
 | `DT_INIT`/`DT_FINI` | 12/13 | 单个函数指针，§7.2 |
 | `DT_SONAME` | 14 | 模块名（缺失时用 basename） |
 | `DT_RPATH`/`DT_RUNPATH` | 15/29 | 只支持字面 `$ORIGIN` 前缀（§2.3） |
-| `DT_SYMBOLIC` | 16 | 拒绝（会改变查找序） |
+| `DT_SYMBOLIC` | 16 | 记录；链接期“自优先”由 `x64.link` 建模（S6j，§1.5/§4.2） |
 | `DT_REL` 等 | 17–19 | 拒绝：`DT_REL is not supported` |
 | `DT_PLTREL` | 20 | 必须是 `DT_RELA` |
 | `DT_TEXTREL` | 22 | 拒绝（代码页永不改写） |
@@ -239,8 +241,17 @@ u64!error vaddr_to_file(Elf *e, u64 vaddr, u64 size);
   （`DT_RELR slot is outside the loadable image`）。
 - **`DT_REL`**：x86-64 Linux 用 RELA；REL 直接拒绝。
 - **`DT_TEXTREL`/`DF_TEXTREL`**：M2 不写可执行页（§9），文本重定位没有落点。
-- **`DT_SYMBOLIC`/`DF_SYMBOLIC`**：会改变符号查找序，M2 不实现“自优先”作用域，
-  拒绝比静默按全局序解析安全。
+- **`DT_SYMBOLIC`/`DF_SYMBOLIC`**：**支持**（S6j）。它是一条*查找序*规则，不是表
+  形状：带标签的模块在搜索全局作用域之前先搜自己。所以“哪一处定义赢”是链接期
+  决定，`x64.link` 在 `lk_symbol` 里按 `Module.symbolic` 建模，和“预载但不在全局
+  作用域”共用同一条 `lk_own_global` 路径（§4.2）。直连后端不发布符号表，这条规则
+  就是它对外可观测的全部，因此完全兑现。唯一不能复现的是**运行期**
+  `dlsym(RTLD_DEFAULT, name)` 由*调用者*所在的模块决定答案（glibc 按调用者作用域
+  解析；实测：从带标签的 DSO 内部 dlsym 得到它自己的 `foo`，同一调用从 main 发出
+  得到全局那一个）。IR 链的 `@x64_sym_*` 表按 (name, module) 排序、与调用者无关，
+  表达不了这条，于是在那一对 (模块, 符号) 上**按名字拒绝**，而不是按全局序给出
+  一个错答案。标签存在但两序答案处处相同（node 闭包里五个带标签模块全部如此，
+  因为 ld 的 `-Bsymbolic` 已静态绑定、没有自指重定位残留）时，运行期那半边是惰性的。
 - **版本化符号**：只解析 `.gnu.version` 的存在性（`DT_VERSYM`），**按无版本名匹配**。
   同名不同版本的符号在 M2 里等价；夹具不使用版本化依赖。
 - **IFUNC**：`STT_GNU_IFUNC` 与 `R_X86_64_IRELATIVE` 在 `x64.link` 处硬错误
@@ -504,7 +515,8 @@ via_addr:
 - **模块局部作用域**：`STB_LOCAL`、`STV_HIDDEN` 的定义只在定义它的模块内可见；
   `STV_PROTECTED` 的定义**导出但不可被抢占**（永远绑定自己）；`--lib` 预载但未被
   `dlopen(RTLD_GLOBAL)` 的模块**不在**全局作用域。
-- M2 只有这两层；没有 `RTLD_NEXT`、没有 `-Bsymbolic`（`DT_SYMBOLIC` 直接拒绝）。
+- M2 只有这两层；没有 `RTLD_NEXT`。`DT_SYMBOLIC`/`DF_SYMBOLIC`（S6j）在链接期把
+  “自身”插到这两层之前：带标签的模块先搜自己，再搜全局作用域。
 
 ### 4.2 查找算法（一次重定位的视角）
 
@@ -1572,7 +1584,9 @@ PASS: x64lang M2
   链接器把它留成需要改写的动态重定位，报 `unsupported relocation` 而不是猜。
 - **PLT stub 地址作为数据**（`lea foo@plt`）：M2 不支持（§6.2），GLOB_DAT 槽里
   放的是定义地址。
-- **`DT_SYMBOLIC`/版本化**：拒绝或忽略（§1.5），不要“看起来能跑”。
+- **`DT_SYMBOLIC`**：别只接受标签——链接期必须真的换成自优先（§1.5、S6j）。
+  可观测的那处运行期差别（调用者相关 `dlsym`）按名字拒绝，不要静默按全局序。
+  **版本化**：拒绝或忽略（§1.5），不要“看起来能跑”。
 - **libc**：M2 的验收夹具自包含；真实 libc 的 TLS/IFUNC/大量符号会撞上 §0.4 的
   边界，属于 M3。
 

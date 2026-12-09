@@ -74,9 +74,18 @@ static void!error lf_finish_funcs(Prog *p)
 static void!error lf_collect_entry(Prog *p)
 {
     LiftMod *m = &p->mods[0];
-    if (!m->has_text)
-        return err(x64.machine.NO_TEXT,
-                   diag.plain("ELF has no executable section to lift"));
+    /* S6k: a data-only *module* is legal -- libicudata.so.76 is one -- but a
+     * data-only *program* is not: the process entry is the one address the
+     * artifact must be able to run, so the module that holds it has to carry
+     * code. The refusal names the module it is about (the main one), instead of
+     * leaving a bare "ELF has no executable section" that the caller then
+     * prefixes with whatever path it happens to be holding. */
+    if (!m->has_text) {
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: no executable section to lift: the process entry must run "
+                 "code, and this module has none", m->mod->name);
+        return err(x64.machine.NO_TEXT, lf_msg);
+    }
     u64 abs = lf_abs(m, m->elf->entry);
     u64 size = 0;
     /* Use the same zero-sized-entry rule as other seeds: a relink can drop
@@ -120,31 +129,217 @@ static void lf_diag_name(char *out, u32 cap, const Func *f)
     snprintf(out, (usize)cap, "sub_%016llx", (unsigned long long)f->addr);
 }
 
+/* The index of the last decoded instruction the function entry can reach, or
+ * (u32)-1 when the walk cannot be done. Reachability is computed on the decoded
+ * array itself: an instruction is reachable when the entry reaches it by
+ * fall-through or by a direct branch/call whose displacement lands on an
+ * instruction of this same decode. Nothing is inferred from the byte pattern.
+ *
+ * This is what decides *where* a body stops being code. A linear decode cannot
+ * know, because OpenSSL puts string tables inside .text and inside a symbol's
+ * own st_size: RC4_options declares 0xd0 bytes, its reachable body ends with
+ * `repz ret` at +0x29, and the strings start at +0x50 -- but the padding and
+ * the strings themselves decode as *instructions* (`junk; jb +0x35; ...`), so a
+ * "does the first undecodable byte have a branch into it?" test answers yes and
+ * gives up. Asking instead "which instructions can the entry actually reach?"
+ * has one answer and no heuristic: everything after the last reachable
+ * instruction is data, whether it decodes or not. */
+/* Does this instruction have a fall-through successor? x64.lower.is_term
+ * answers a different question -- "does it end its block" -- and says yes for
+ * jcc/jrcxz/loop, because a conditional branch ends the straight line. The
+ * reachability walk needs BOTH successors of a conditional branch, so this is
+ * is_term minus the conditional forms. Getting this wrong is not cosmetic:
+ * `mov; testb; jne other` as a whole symbol (uya-agent's
+ * __strncasecmp_l_sse42 is exactly that 0x10-byte stub) made everything after
+ * the jne look unreachable, so the cut handed the real body -- 0x1a76 bytes of
+ * it -- to the data carve and then shrank the stub to zero instructions. */
+static bool lf_falls_through(int mnem)
+{
+    if (!x64.lower.is_term(mnem))
+        return 1;
+    return mnem == M_JCC || mnem == M_JRCXZ || mnem == M_LOOP
+           || mnem == M_LOOPE || mnem == M_LOOPNE;
+}
+
+static u32 lf_reachable_end(Lifter *l)
+{
+    u32 n = l->ninsn;
+    if (n == 0)
+        return 0;
+    bool *seen = calloc((usize)n, sizeof(bool));
+    if (seen == 0)
+        return (u32)-1;
+    defer free(seen);
+    u32 *stk = calloc((usize)n, sizeof(u32));
+    if (stk == 0)
+        return (u32)-1;
+    defer free(stk);
+    u32 sp = 0;
+    u32 last = 0;
+    seen[0] = 1;
+    stk[sp] = 0;
+    sp++;
+    while (sp > 0) {
+        sp--;
+        u32 i = stk[sp];
+        Insn *ins = &l->insns[i];
+        if (i > last)
+            last = i;
+        /* Both successors of a conditional branch: the taken target below and
+         * the next instruction here. lf_falls_through is the predicate that
+         * says "a next instruction exists". */
+        if (lf_falls_through(ins->mnem)
+            && !x64.lower.is_null_direct_branch(ins)
+            && i + 1 < n && !seen[i + 1]) {
+            seen[i + 1] = 1;
+            stk[sp] = i + 1;
+            sp++;
+        }
+        /* A relative displacement that resolves to an instruction of this same
+         * decode is an intra-function edge -- a taken jcc/jmp, or a call to a
+         * body this function also owns. A target outside the decode belongs to
+         * another function (or to no lifted instruction) and is not part of
+         * this function's reachable set. */
+        if (ins->dst.kind == K_REL) {
+            isize t = x64.machine.find_insn(l, (u64)ins->dst.disp);
+            if (t >= 0 && (u32)t < n && !seen[(u32)t]) {
+                seen[(u32)t] = 1;
+                stk[sp] = (u32)t;
+                sp++;
+            }
+        }
+    }
+    return last;
+}
+
+/* Can this function's tail -- everything after its last reachable instruction --
+ * be carried as data? It can when some instruction of the body was decoded but
+ * is unreachable, and the last reachable one cannot fall through (a terminator):
+ * that is exactly "the entry's body ends here and the rest never runs". Every
+ * other shape keeps the decoder's original hard error, because a reachable body
+ * that stops decoding is a real gap, not a string table. */
+static bool lf_tail_cut(Lifter *l, u32 last)
+{
+    if (last == (u32)-1 || last + 1 >= l->ninsn)
+        return 0;
+    if (!x64.lower.is_term(l->insns[last].mnem))
+        return 0;
+    /* An indirect jmp anywhere in the reachable body is a dispatch that this
+     * walk cannot enumerate: its case bodies are frequently laid out *after*
+     * the last `ret`, which is exactly the byte range the cut would hand to the
+     * data carve. Following only fall-through and direct displacements is then
+     * not a proof of unreachability, so the tail is not data and the original
+     * hard error stands. Measured on apk: cutting through a dispatch table's
+     * case bodies lifted cleanly and produced a guest whose `apk info` answered
+     * "'info' is not an apk command" -- a silent miscompile, which is the one
+     * outcome this front end refuses. calls are not considered here: an
+     * indirect `call` leaves the function, and its target is never this
+     * function's tail. */
+    u32 i = 0;
+    while (i <= last && i < l->ninsn) {
+        Insn *ins = &l->insns[i];
+        if (ins->mnem == M_JMP && ins->dst.kind != K_REL)
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Refuse a tail that a branch of the *reachable* body lands in. Such a target
+ * is code by the branch's own evidence, and it is inside the range the cut
+ * would hand to the data carve -- so the truncation would be a silent
+ * miscompile of exactly the kind this front end refuses.
+ *
+ * The reachability walk cannot see this case on its own: the target is past the
+ * byte where decode stopped, so find_insn has no instruction there and the
+ * target is not part of the decoded array. The branch target itself is the
+ * evidence and it is enough. Measured on uya-agent: __strcmp_sse42's body ends
+ * in an EVEX variant that the decode stops on at +0xc3, and a jcc at +0x16
+ * jumps to +0xd80 -- past that body, into what the cut called a string table.
+ * Following only the decoded array cut there and produced a module whose
+ * strcmp() jumped into data. */
+static bool lf_tail_branch_in(Lifter *l, u32 last, u64 cut, u64 stop)
+{
+    u32 i = 0;
+    while (i <= last && i < l->ninsn) {
+        Insn *ins = &l->insns[i];
+        if (ins->dst.kind == K_REL) {
+            u64 t = (u64)ins->dst.disp;
+            if (t >= cut && t < stop)
+                return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Refuse a tail that would swallow an address something else already claims as
+ * code: an STT_FUNC symbol, or a function an earlier seed registered. Either
+ * means the truncation would be a lie about code this lift has already accepted,
+ * so the caller keeps the decoder's hard error instead. */
+static bool lf_tail_conflict(LiftMod *m, u64 start, u64 end)
+{
+    u32 i = 0;
+    while (i < m->nfunc) {
+        if (m->funcs[i].addr >= start && m->funcs[i].addr < end)
+            return 1;
+        i++;
+    }
+    u32 k = 0;
+    while (k < m->elf->nsym) {
+        Symbol *sym = &m->elf->syms[k];
+        if (sym->type == (u8)LF_STT_FUNC && sym->size != 0) {
+            u64 v = m->mod->base + sym->value - m->elf->image_base;
+            if (v >= start && v < end)
+                return 1;
+        }
+        k++;
+    }
+    return 0;
+}
+
 static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
 {
     Lifter *l = p->l;
-    Elf *e = m->elf;
-    if (x64.elf.text_section(e) == 0)
-        return err(x64.machine.NO_TEXT,
-                   diag.plain("ELF has no executable section to lift"));
-    if (!lf_has_abs(m, f->addr))
-        return err(x64.machine.FUNC_RANGE,
-                   diag.at_addr("function starts outside its module image", f->addr));
-    u64 vaddr = e->image_base + (f->addr - m->mod->base);
-    /* The function's own executable section, not always `.text`: a zero-sized
-     * _init/_fini is seeded from `.init`/`.fini` (lf_bound_zero_entry), and a
-     * sized entry could equally live in a compiler-specific exec section. */
+    u64 vaddr = m->elf->image_base + (f->addr - m->mod->base);
     Section *sec = lf_exec_section_at(m, vaddr);
-    if (sec == 0)
-        return err(x64.machine.FUNC_RANGE,
-                   diag.at_addr("function starts outside its executable section", f->addr));
-    u8[:] code = x64.elf.bytes_of(e, sec);
+    if (sec == 0 || !x64.elf.has_bytes(m->elf, sec)) {
+        snprintf(lf_msg, sizeof(lf_msg), "%s: %s is not in an executable section",
+                 m->mod->name, f->name);
+        return err(x64.machine.NO_TEXT, lf_msg);
+    }
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
     u64 off = vaddr - sec->addr;
-    if (f->size == 0 || f->size > sec->size - off)
-        return err(x64.machine.FUNC_RANGE,
-                   diag.at_addr("function extends past its executable section", f->addr));
+    if (off + f->size > code.len) {
+        char bytes[32] = {0};
+        lf_fmt_bytes(bytes, sizeof(bytes), code, off);
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s runs past the end of %s at 0x%016llx [%s]",
+                 m->mod->name, f->name, sec->name, f->addr, bytes);
+        return err(x64.machine.FUNC_RANGE, lf_msg);
+    }
     u64 pos = 0;
     l->ninsn = 0;
+    u64 term_end = 0;
+    u32 term_idx = 0;
+    bool have_term = 0;
+    /* A body whose last reachable terminator is behind the failure point ends
+     * there: the rest of st_size is data (a string table, a jump table,
+     * padding), and the range is recorded so no later pass turns it into code.
+     * lf_reachable_end is the whole decision; "have a terminator behind here" is
+     * only the cheap premiss, because a function that never reached one has no
+     * tail to cut.
+     *
+     * The decision is *taken* here but *carried out* after the loop, outside the
+     * catch: a catch block is the error's landing pad, and doing heap work --
+     * calloc in lf_reachable_end, realloc in lf_note_tail -- on that path
+     * corrupts the heap. That is not theoretical: uya-agent's __strcmp_sse42
+     * truncated correctly and then died in strlen() on a garbage pointer, while
+     * apk's libc survived the same shape. So the catch only copies the error id
+     * and text aside; every allocation happens below, on the ordinary path. */
+    int eid = 0;
+    bool failed = 0;
+    char emsg[192] = {0};
     while (pos < f->size) {
         if (l->ninsn >= l->insn_cap)
             return err(x64.machine.TOO_MANY,
@@ -156,24 +351,53 @@ static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
          * fixup table index 0 (m2-design.md 5.3). */
         ins->fixup = x64.machine.fixup_none();
         decode(code, off + pos, f->addr + pos, ins) catch ex {
-            /* docs/m3-design.md §6.5: the decoder's prefix and byte list stay
-             * byte-identical; only " in <symbol>" is appended, the same symbol
-             * the runtime's diagnostic table would report for this address. */
-            char sym[MAX_NAME] = {0};
-            lf_diag_name(sym, MAX_NAME, f);
-            snprintf(lf_msg, sizeof(lf_msg), "%s in %s",
-                     ex.msg == 0 ? "decode failed" : ex.msg, sym);
-            return err(ex.id, lf_msg);
+            eid = (int)ex.id;
+            snprintf(emsg, sizeof(emsg), "%s",
+                     ex.msg == 0 ? "decode failed" : ex.msg);
+            failed = 1;
         };
+        if (failed)
+            break;
         if ((u64)ins->len > f->size - pos)
             return err(x64.machine.FUNC_RANGE,
                        diag.at_insn("instruction crosses the end of its function",
                                     ins->addr, ins->raw));
+        if (x64.lower.is_term(ins->mnem)) {
+            term_idx = l->ninsn;
+            term_end = ins->addr + (u64)ins->len;
+            have_term = 1;
+        }
         l->leaders[l->ninsn] = 0;
         l->ninsn++;
         pos += (u64)ins->len;
     }
-    return 0;
+    if (!failed)
+        return 0;
+    if (have_term && f->addr + pos >= term_end) {
+        u32 last = lf_reachable_end(l);
+        if (lf_tail_cut(l, last)) {
+            Insn *endins = &l->insns[last];
+            u64 cut = endins->addr + (u64)endins->len;
+            u64 stop = f->addr + f->size;
+            if (cut <= stop && !lf_tail_conflict(m, cut, stop)
+                && !lf_tail_branch_in(l, last, cut, stop)) {
+                /* The function's own range shrinks to its code, so find_func_at
+                 * and the block model stop claiming the data bytes, and the
+                 * tail is recorded as what it is. */
+                f->size = cut - f->addr;
+                l->ninsn = last + 1;
+                try lf_note_tail(m, cut, stop, f->name);
+                return 0;
+            }
+        }
+    }
+    /* docs/m3-design.md §6.5: the decoder's prefix and byte list stay
+     * byte-identical; only " in <symbol>" is appended, the same symbol the
+     * runtime's diagnostic table would report for this address. */
+    char sym[MAX_NAME] = {0};
+    lf_diag_name(sym, MAX_NAME, f);
+    snprintf(lf_msg, sizeof(lf_msg), "%s in %s", emsg, sym);
+    return err(eid, lf_msg);
 }
 
 /* The address a run of alignment nops starting at `addr` leads to, or 0 when
@@ -265,14 +489,104 @@ static bool lf_is_setjmp_cont(Lifter *l, u64 addr)
     return 0;
 }
 
+/* ---- S5f2: the same continuation when the callee is reached through a slot
+ *
+ * A dynamically linked program does not `call setjmp`: it calls the GOT slot a
+ * GLOB_DAT/JUMP_SLOT row fills, `call *disp(%rip)` (busybox's ash at
+ * 0x47ed3). The call is M_CALL_IND, so lf_setjmp_call's direct-call rule never
+ * fired, and the return site -- the one address `longjmp`'s `jmp *0x38(%rdi)`
+ * restores %rip to -- was not a leader and not a `named` block: the guest
+ * printed its output and then trapped reason 4 at the continuation
+ * (docs/x64lang-s5-tcb-argv-plan.md 5.6.5, -4 and -5).
+ *
+ * The name is still not guessed. Every step below is a record the plan already
+ * carries, and a form that is not one of them stays the reason-4 trap:
+ *
+ *   1. the operand is a RIP-relative 8-byte slot with no base and no index --
+ *      the exact shape of `call *foo@GOTPCREL(%rip)`; `call *%rax`,
+ *      `call *(%rax)` and `call *(%rax,%rcx,8)` name no static slot;
+ *   2. the slot is the offset of a JUMP_SLOT or GLOB_DAT row of this module
+ *      (lf_plt_reloc, the same rule the PLT walk uses); an IRELATIVE slot holds
+ *      whatever the guest resolver returns at run time, so it is refused;
+ *   3. the row's dynamic symbol is *defined* -- an import has no body to run and
+ *      would be the loader's answer, not ours;
+ *   4. the loader's own value for the row is that definition's own start: the
+ *      value equals the symbol view's address (GLOB_DAT and JUMP_SLOT are S and
+ *      ignore the addend, docs/m2-design.md 5.2), so S+A cannot slip through;
+ *   5. the body at that address writes the jmp_buf layout (lf_setjmp_impl,
+ *      discover.c6) -- identity by body shape, which is the same conclusion the
+ *      FX_FUNC name reaches for a direct call.
+ *
+ * Only then is the return site marked, exactly like the direct form. The set of
+ * names is still exactly the entry points a longjmp can name. */
+static bool lf_setjmp_slot(Prog *p, LiftMod *m, Lifter *l, Insn *ins)
+{
+    if (ins->dst.kind != K_MEM || ins->dst.size != 8) {
+        return 0;
+    }
+    if (!ins->dst.rip || ins->dst.reg != (u8)REG_NONE
+        || ins->dst.index != (u8)REG_NONE) {
+        return 0;
+    }
+    u64 slot_abs = ins->addr + (u64)ins->len + (u64)ins->dst.disp;
+    if (!lf_has_abs(m, slot_abs)) {
+        return 0;
+    }
+    u64 slot_va = m->elf->image_base + (slot_abs - m->mod->base);
+    Reloc *r = lf_plt_reloc(m->elf, slot_va);
+    if (r == 0 || r->type == (u32)LF_R_IRELATIVE) {
+        return 0;
+    }
+    /* The row's own symbol, before reloc_value() runs. It is usually an import
+     * here: busybox's `.dynsym` has `setjmp` as UNDEF and libc defines it. A
+     * module-lifted DSO turns an undefined symbol into an import row, so the
+     * definition is resolved through the link's global scope first -- this pass
+     * must not add a second import row just to be told there is no body. */
+    Symbol *ds = x64.elf.dynsym_at(m->elf, r->sym);
+    if (ds == 0 || ds->name == 0)
+        return 0;
+    if (ds->shndx == (u16)LF_SHN_UNDEF) {
+        SymbolView g = {0};
+        bool found = x64.link.find_global(p->lk, ds->name, &g) catch ex {
+            return 0;
+        };
+        if (!found || g.sym == 0 || g.sym->type != (u8)LF_STT_FUNC) {
+            return 0;
+        }
+    }
+    u64 value = 0;
+    u8 width = 0;
+    u8 kind = 0;
+    SymbolView view = {0};
+    x64.link.reloc_value(p->lk, m->id, r, &value, &width, &kind, &view) catch ex {
+        return 0;
+    };
+    if (kind != (u8)x64.link.RK_DATA || width != 8) {
+        return 0;
+    }
+    if (view.sym == 0 || view.sym->type != (u8)LF_STT_FUNC) {
+        return 0;
+    }
+    if (view.sym->shndx == (u16)LF_SHN_UNDEF)
+        return 0;
+    if (value == 0 || value != view.addr) {
+        return 0;
+    }
+    return lf_setjmp_impl(p, l, value);
+}
+
 /* The named form is the exact one: an FX_FUNC fixup carries the callee's
  * sanitized symbol. When there is no such fixup -- a stripped image has no
  * symbol table at all -- the callee is classified by the jmp_buf layout it
  * writes instead (lf_setjmp_impl in discover.c6), which is the same fact the
- * symbol would have stated. Both routes end at the same conclusion: this call
- * returns twice, so its return site must be a dispatcher target. */
-static bool lf_setjmp_call(Prog *p, Lifter *l, Insn *ins)
+ * symbol would have stated. A call through a GOT slot has neither a fixup nor
+ * a displacement target, so it takes the S5f2 slot rule above. All three
+ * routes end at the same conclusion: this call returns twice, so its return
+ * site must be a dispatcher target. */
+static bool lf_setjmp_call(Prog *p, LiftMod *m, Lifter *l, Insn *ins)
 {
+    if (ins->mnem == M_CALL_IND && ins->dst.kind == K_MEM)
+        return lf_setjmp_slot(p, m, l, ins);
     if (ins->mnem != M_CALL || ins->dst.kind != K_REL)
         return 0;
     if (ins->fixup != x64.machine.fixup_none()) {
@@ -312,7 +626,9 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
          * emit_cond_external already owns the other direction) and discovery
          * lifted the fall-through address as an entry of its own; anything else
          * keeps the hard error instead of IR that cannot verify. */
-        if ((ins->mnem == M_JCC || ins->mnem == M_JRCXZ) && i + 1 >= l->ninsn) {
+        if ((ins->mnem == M_JCC || ins->mnem == M_JRCXZ
+             || ins->mnem == M_LOOP || ins->mnem == M_LOOPE
+             || ins->mnem == M_LOOPNE) && i + 1 >= l->ninsn) {
             u64 fall = ins->addr + (u64)ins->len;
             u64 taken = (u64)ins->dst.disp;
             /* The taken edge already has its own rule (lf_follow_cond_branch
@@ -351,7 +667,7 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
          * longjmp can re-enter this function: the continuation after the call
          * becomes a dispatcher-visible block entry so the restored guest %rip
          * resolves instead of trapping. Ordinary calls are unchanged. */
-        if (lf_setjmp_call(p, l, ins) && i + 1 < l->ninsn) {
+        if (lf_setjmp_call(p, m, l, ins) && i + 1 < l->ninsn) {
             l->leaders[i + 1] = 1;
             lf_note_setjmp_cont(l, ins->addr + (u64)ins->len);
         }
@@ -367,6 +683,8 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
          * such second-successor lowering, and any target that is not a lifted
          * entry stays a hard error. */
         bool cond_target = ins->mnem == M_JCC || ins->mnem == M_JRCXZ
+                           || ins->mnem == M_LOOP || ins->mnem == M_LOOPE
+                           || ins->mnem == M_LOOPNE
                            || ins->mnem == M_XBEGIN;
         if (ins->mnem == M_JMP || cond_target) {
             u64 target = (u64)ins->dst.disp;

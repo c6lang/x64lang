@@ -202,7 +202,7 @@ static void!error t_world(Linker *lk, Elf *me, Elf *le, Symbol *ms, Symbol *ls,
 /* ---- fabricated-input tests ---------------------------------------------- */
 
 test "link 常量与错误码段" {
-    if ((u32)MODULE_MAX != 16)
+    if ((u32)MODULE_MAX != 64)
         return err(1, "MODULE_MAX");
     if ((u32)LINK_NAME_MAX != 96)
         return err(2, "LINK_NAME_MAX");
@@ -228,6 +228,11 @@ test "link 常量与错误码段" {
         (u32)RELOC != (u32)UNDEF + 1 || (u32)IFUNC != (u32)RELOC + 1 ||
         (u32)TOO_MANY != (u32)IFUNC + 1)
         return err(10, "error ids stay consecutive");
+    /* S6h: the per-module DT_NEEDED ceiling is the module table's capacity.
+     * x64.link's own _Static_assert refuses a drift at build time; this pins
+     * the number the two halves are asserted to agree on. */
+    if ((u32)NEEDED_MAX != (u32)MODULE_MAX)
+        return err(11, "NEEDED_MAX must equal MODULE_MAX");
 }
 
 test "link 输入、去重与 ET_EXEC 拒绝" {
@@ -284,9 +289,89 @@ test "link MODULE_MAX 与 TOO_MANY" {
     t_elf(&elfs[MODULE_MAX], (u16)ET_DYN, 0x1000, 0x1000);
     if (!t_fail_add(&lk, &elfs[MODULE_MAX], paths[MODULE_MAX], (int)TOO_MANY,
                     "MODULE_MAX", 0))
-        return err(2, "a 17th module is TOO_MANY");
+        return err(2, "a 65th module is TOO_MANY");
     if (lk.nmod != (u32)MODULE_MAX)
         return err(3, "the rejected module is not appended");
+}
+
+/* S6i: the closure's relocation-row budget. x64.elf refuses one file with more
+ * than RELOC_MAX (262144) rows; this is the other half -- a *program* whose
+ * modules each fit and whose sum does not. Five modules at 200,000 rows are
+ * 1,000,000 rows, still inside RELOC_TOTAL_MAX (1048576); the sixth is the one
+ * that has to be refused, and every one of the six is a legal file on its own,
+ * which is exactly what no per-module ceiling can catch.
+ *
+ * The refusal must come from link_add_input, before the row is appended, and
+ * it must name the budget *and* both counts -- a refusal that says only "too
+ * many" is what made node's RELOC_MAX line unactionable. The last assertion is
+ * the other direction: a refused module is not silently dropped from a shorter
+ * closure, i.e. the budget never truncates. */
+test "link 闭包的重定位行超过 RELOC_TOTAL_MAX 按名字拒绝" {
+    Linker lk = {0};
+    Elf elfs[6] = {0};
+    char paths[6][40] = {0};
+    link_init(&lk);
+    u32 i = 0;
+    while (i < 5) {
+        t_elf(&elfs[i], i == 0 ? (u16)ET_EXEC : (u16)ET_DYN, 0x400000, 0x1000);
+        elfs[i].nreloc = 200000;
+        snprintf(paths[i], 40, "/x/rows%u", (unsigned)i);
+        try t_add(&lk, &elfs[i], paths[i], 0);
+        i++;
+    }
+    if (lk.nmod != 5)
+        return err(1, "5 modules at 200000 rows each stay inside the budget");
+    t_elf(&elfs[5], (u16)ET_DYN, 0x1000, 0x1000);
+    elfs[5].nreloc = 200000;
+    snprintf(paths[5], 40, "/x/rows5");
+    if (!t_fail_add(&lk, &elfs[5], paths[5], (int)TOO_MANY,
+                    "RELOC_TOTAL_MAX (1048576)", "1000000"))
+        return err(2, "a closure past RELOC_TOTAL_MAX is TOO_MANY, with the numbers");
+    if (lk.nmod != 5)
+        return err(3, "the rejected module is not appended");
+}
+
+/* S6h: ONE module with 17 DT_NEEDED entries -- node's main-program shape and
+ * one over the old 16 ceiling. This is the fan-out counterpart of the
+ * 18-module chain in tests/run.sh's M2 L18: there every module declared
+ * exactly one dependency, so the per-module ceiling was never reached. Here
+ * one module declares 17, so the ceiling itself is what is under test.
+ *
+ * x64.elf now refuses only at NEEDED_MAX (64) and Module.needed_names is the
+ * same width, so link_add_input must keep all 17 names in file order -- a
+ * 16-wide table would have dropped the 17th silently, because the copy loop's
+ * cap *was* the array. The names are distinct so a drop, a reorder or a
+ * duplicate all show up as a name mismatch. */
+test "link 一个模块 17 条 DT_NEEDED 全部保留" {
+    Linker lk = {0};
+    Elf main_elf = {0};
+    Elf lib = {0};
+    u8 raw[512] = {0};
+    Segment seg = {0};
+    char want[17][16] = {0};
+    link_init(&lk);
+    t_elf(&main_elf, (u16)ET_EXEC, 0x400000, 0x1000);
+    try t_add(&lk, &main_elf, "/x/main_needed17", 0);
+    t_elf(&lib, (u16)ET_DYN, 0x1000, 0x1000);
+    t_dyn(&lib, raw, sizeof(raw), &seg);
+    u32 off = 1;
+    u32 i = 0;
+    while (i < 17) {
+        snprintf(want[i], 16, "libs6h%u.so", (unsigned)i);
+        lib.dyn.needed[i] = (u64)off;
+        off = t_str(raw, off, want[i]);
+        i++;
+    }
+    lib.dyn.nneeded = 17;
+    try t_add(&lk, &lib, "/x/libs6h0.so", 0);
+    if (lk.mods[1].nneeded_names != 17)
+        return err(1, "all 17 DT_NEEDED names are kept");
+    i = 0;
+    while (i < 17) {
+        if (strcmp(lk.mods[1].needed_names[i], want[i]) != 0)
+            return err(2, "the 17 names are kept in file order");
+        i++;
+    }
 }
 
 test "link SONAME 命名与冲突" {
@@ -354,6 +439,11 @@ test "link 基址分配与窗口重叠" {
     if (pie.mods[1].base != 0x11000000)
         return err(6, "a DSO after a PIE main takes slot 1");
 
+    /* S6b: the cursor advances by the previous module's *span*, so an ET_EXEC
+     * main that reaches into slot 1 pushes the DSO past it (0x12000000) rather
+     * than letting the DSO's own slot overlap it. Module-module overlap is
+     * therefore prevented by construction; the fixed-window checks below are
+     * what still refuse a placement. */
     Linker ov = {0};
     Elf oe[2] = {0};
     link_init(&ov);
@@ -361,9 +451,9 @@ test "link 基址分配与窗口重叠" {
     t_elf(&oe[1], (u16)ET_DYN, 0x1000, 0x1000);
     try t_add(&ov, &oe[0], "/x/main_ov", 0);
     try t_add(&ov, &oe[1], "/x/libov.so", 1);
-    if (!t_fail_bases(&ov, (int)OVERLAP, "module 'libov.so' at 0x0000000011000000",
-                      "overlaps module 'main_ov' at 0x0000000010000000"))
-        return err(7, "overlapping modules are OVERLAP");
+    try link_assign_bases(&ov);
+    if (ov.mods[1].base != 0x12000000)
+        return err(7, "the DSO follows the 32 MiB ET_EXEC main");
 
     Linker hw = {0};
     Elf he = {0};
@@ -382,16 +472,56 @@ test "link 基址分配与窗口重叠" {
     if (!t_fail_bases(&al, (int)RELOC, "is not page aligned", "main_odd"))
         return err(9, "an unaligned ET_EXEC image base is rejected");
 
-    /* An ET_DYN image larger than one module slot must be refused even when
-     * it is the only module: otherwise it would silently cover the next
-     * slot instead of failing the pairwise overlap check. */
+    /* S6b: an ET_DYN image larger than one MODULE_SLOT is placed in a span of
+     * its own instead of being refused. The next module must start after that
+     * span, and a closure that still ends below TLS_BASE must keep the
+     * historic TLS window (every pre-S6b artifact's immediates depend on it). */
     Linker bs = {0};
     Elf be = {0};
+    Elf be2 = {0};
     link_init(&bs);
     t_elf(&be, (u16)ET_DYN, 0x1000, (u64)MODULE_SLOT + 0x1000);
+    t_elf(&be2, (u16)ET_DYN, 0x1000, 0x1000);
     try t_add(&bs, &be, "/x/libbig.so", 0);
-    if (!t_fail_bases(&bs, (int)OVERLAP, "exceeds MODULE_SLOT", "libbig.so"))
-        return err(10, "an image larger than MODULE_SLOT is rejected");
+    try t_add(&bs, &be2, "/x/libsmall.so.1", 0);
+    try link_assign_bases(&bs);
+    if (bs.mods[0].base != (u64)MODULE_BASE)
+        return err(10, "a big ET_DYN starts at MODULE_BASE");
+    if (bs.mods[1].base < bs.mods[0].base + bs.mods[0].image_size)
+        return err(11, "the next module starts after the big image's span");
+    if (bs.tls_window != (u64)TLS_BASE)
+        return err(12, "a two-module closure keeps TLS at TLS_BASE");
+}
+
+test "link 超过 TLS 的模块把 TLS 窗口上移" {
+    /* 20 modules x one MODULE_SLOT each advance the cursor past TLS_BASE, so
+     * the static TLS window has to move above the last module instead of
+     * overlapping it. The moved window must still clear the fixed windows. */
+    Linker lk = {0};
+    Elf elfs[20] = {0};
+    char paths[20][24] = {0};
+    link_init(&lk);
+    u32 i = 0;
+    while (i < 20) {
+        t_elf(&elfs[i], (u16)ET_DYN, 0x1000, (u64)MODULE_SLOT);
+        snprintf(paths[i], 24, "/x/lib%u.so", (unsigned)i);
+        try t_add(&lk, &elfs[i], paths[i], 0);
+        i++;
+    }
+    try link_assign_bases(&lk);
+    if (lk.mods[19].base <= (u64)TLS_BASE)
+        return err(1, "20 slots must pass TLS_BASE");
+    if (lk.tls_window <= lk.mods[19].base)
+        return err(2, "the TLS window moves above the last module");
+    if (lk.tls_window < (u64)TLS_BASE)
+        return err(3, "the TLS window never moves below its historic place");
+    /* A TCB-only layout (the direct backend sets force_tcb for a multi-module
+     * program) starts TP at the moved window's base. */
+    set_force_tcb(1);
+    try link_assign_tls(&lk);
+    set_force_tcb(0);
+    if (lk.tls_tp != lk.tls_window)
+        return err(4, "TP starts at the moved window");
 }
 
 test "link 全局作用域与强弱符号" {
@@ -546,6 +676,123 @@ test "link 符号绑定：ABS、LOCAL 与可见性" {
     if (!t_fail_reloc(&lk, 1, &r, (int)RELOC, "ABS symbol 'obj' has in-image value",
                       "0x0000000000000500"))
         return err(13, "an in-image ET_DYN ABS symbol is RELOC");
+}
+
+/* S6j: DT_SYMBOLIC / DF_SYMBOLIC. The fixture is the preemption leg of the
+ * test above: `name` is defined twice, once in main (0x400100) and once in the
+ * DSO (0x11000200). The *same* relocation, in the same module, through the
+ * same linker resolves to a different address depending only on whether the
+ * referencing module carries the tag. That difference is the point of the
+ * slice -- the rule changes an answer, so the linker has to model it instead of
+ * accepting the flag. */
+test "link DT_SYMBOLIC：模块先搜自己，再搜全局作用域" {
+    Linker lk = {0};
+    Elf me = {0};
+    Elf le = {0};
+    Symbol ms[2] = {0};
+    Symbol ls[2] = {0};
+    Segment segs[2] = {0};
+    Reloc rels[16] = {0};
+    try t_world(&lk, &me, &le, ms, ls, segs, rels, "name", 16);
+    /* Main also defines the name, so it wins the global scope. */
+    ms[1].shndx = 1;
+    ms[1].value = 0x400100;
+    ms[1].size = 16;
+    Reloc r = {0};
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    r.sym = 1;
+    r.type = (u32)LR_64;
+    r.offset = 0x1800;
+    /* Order 1 -- no tag: the DSO's own reference is preempted by main. */
+    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
+        return err(1, "the untagged DSO resolves");
+    if (v != 0x400100)
+        return err(2, "without the tag the global scope wins");
+    /* Order 2 -- the tag: the DSO's reference binds to the DSO itself. Only
+     * Module.symbolic changed between these two calls. */
+    lk.mods[1].symbolic = 1;
+    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
+        return err(3, "the tagged DSO resolves");
+    if (v != 0x11000200)
+        return err(4, "DT_SYMBOLIC makes the module search itself first");
+    /* "Self first" is not "self only": a name the module does not define still
+     * falls through to the global scope. */
+    ls[1].shndx = (u16)SHN_UNDEF;
+    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
+        return err(5, "an undefined reference in a tagged module resolves");
+    if (v != 0x400100)
+        return err(6, "a tagged module still searches the global scope");
+    /* Self-first beats an earlier *strong* definition even when the module's
+     * own definition is weak: the module's scope is searched before strength
+     * is compared across scopes (the order glibc implements). */
+    ls[1].shndx = 1;
+    ls[1].bind = (u8)STB_WEAK;
+    if (!t_reloc_ok(&lk, 1, &r, &v, &w, &k))
+        return err(7, "a weak self-definition resolves");
+    if (v != 0x11000200)
+        return err(8, "a tagged module's weak definition still wins self-first");
+    ls[1].bind = (u8)STB_GLOBAL;
+    /* The tag is per-module: main carries none, so its own reference keeps the
+     * scope order. r_offset must be inside main's image for this leg. */
+    r.offset = 0x402000;
+    if (!t_reloc_ok(&lk, 0, &r, &v, &w, &k))
+        return err(9, "a reference in the untagged main resolves");
+    if (v != 0x400100)
+        return err(10, "the tag does not leak into the referencing module");
+}
+
+/* S6j: link_symbolic_conflict names the (module, symbol) pair where the flat
+ * (name, module) table a backend may publish would answer
+ * dlsym(RTLD_DEFAULT, name) differently from the DT_SYMBOLIC rule. Same
+ * two-module world: both modules define `name`, main wins the global scope, and
+ * the tag on the DSO makes the DSO its own answer instead -- so the table would
+ * return main's definition to a caller inside the DSO. */
+test "link DT_SYMBOLIC：扁平符号表表达不了的那一对" {
+    Linker lk = {0};
+    Elf me = {0};
+    Elf le = {0};
+    Symbol ms[2] = {0};
+    Symbol ls[2] = {0};
+    Segment segs[2] = {0};
+    Reloc rels[16] = {0};
+    try t_world(&lk, &me, &le, ms, ls, segs, rels, "name", 16);
+    ms[1].shndx = 1;
+    ms[1].value = 0x400100;
+    ms[1].size = 16;
+    u32 bad_mod = 0;
+    const char *bad_name = 0;
+    bool got = 0;
+    /* No tag: the two orders agree (both answer with main), so there is
+     * nothing for a table to get wrong. */
+    got = link_symbolic_conflict(&lk, &bad_mod, &bad_name) catch ex {
+        return err(1, "link_symbolic_conflict must not fail");
+    };
+    if (got)
+        return err(2, "an untagged closure has no DT_SYMBOLIC conflict");
+    /* Tagging the DSO makes its own definition win self-first while the flat
+     * table still answers main: that is exactly the pair to refuse on. */
+    lk.mods[1].symbolic = 1;
+    got = link_symbolic_conflict(&lk, &bad_mod, &bad_name) catch ex {
+        return err(3, "link_symbolic_conflict must not fail");
+    };
+    if (!got)
+        return err(4, "a tagged module shadowed by the scope is a conflict");
+    if (bad_mod != 1)
+        return err(5, "the conflict names the tagged module");
+    if (bad_name == 0 || strcmp(bad_name, "name") != 0)
+        return err(6, "the conflict names the shadowed symbol");
+    /* A tag on the module whose own definition already *is* the global winner
+     * changes no answer -- for instance the executable, which is first in the
+     * scope -- so it is not a conflict. */
+    lk.mods[1].symbolic = 0;
+    lk.mods[0].symbolic = 1;
+    got = link_symbolic_conflict(&lk, &bad_mod, &bad_name) catch ex {
+        return err(7, "link_symbolic_conflict must not fail");
+    };
+    if (got)
+        return err(8, "a tag that changes no answer is not a conflict");
 }
 
 test "link 未定义符号、弱未定义与 IFUNC" {
@@ -1064,4 +1311,95 @@ test "TLS：没有 PT_TLS 的程序零成本，超预算报 TOO_BIG" {
     if (t_tls_layout(&big) != (u32)TOO_BIG)
         return err(3, "a TLS block larger than the window is TOO_BIG");
     link_release(&big);
+}
+
+/* --module mode's import table is the one place in the linker where a symbol
+ * name is *data*: x64.lift emits it verbatim as @x64_import_name_<i> and it is
+ * the key a runtime loader resolves by. It used to be a char[LINK_NAME_MAX = 96]
+ * filled by lk_copy(), which truncates at cap - 1 -- so a 520-byte Itanium
+ * mangled name (node's .symtab has one) silently became a different, 95-byte
+ * name, which is a wrong answer rather than a refusal. ImportRef.name is an
+ * owned exact-length copy now; this pins the round trip, the de-duplication key
+ * and the release path. */
+test "--module 导入表逐字节保留超长符号名（>512 字节）" {
+    /* 600 bytes: over the old NAME_MAX (512) and far over the old
+     * LINK_NAME_MAX (96). node's own longest are 520 (.symtab) and 691
+     * (.dynstr), so this is the middle of the real range. */
+    static char longname[601];
+    u32 i = 0;
+    while (i < 600) {
+        longname[i] = (char)('A' + (i % 26));
+        i++;
+    }
+    longname[600] = 0;
+    Linker lk = {0};
+    Elf me = {0};
+    Elf le = {0};
+    Symbol ms[2] = {0};
+    Symbol ls[2] = {0};
+    Segment segs[2] = {0};
+    Reloc rels[16] = {0};
+    try t_world(&lk, &me, &le, ms, ls, segs, rels, "obj", 8);
+    /* Module 0 names a symbol that no module defines. In --module mode that is
+     * an import row; in the whole-program lift it is still the hard UNDEF. */
+    ms[1].name = longname;
+    Reloc r = {0};
+    r.sym = 1;
+    r.type = (u32)LR_GLOB_DAT;
+    /* Inside main's read-write segment: an ET_EXEC module is placed by absolute
+     * vaddr, so 0x1000 (a DSO link-time offset) is out of range here. */
+    r.offset = 0x402000;
+    rels[0] = r;
+    me.nreloc = 1;
+    set_module_mode(1);
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    reloc_value(&lk, 0, &r, &v, &w, &k, 0) catch ex {
+        set_module_mode(0);
+        return err(1, "an undefined symbol in --module mode is an import row");
+    };
+    set_module_mode(0);
+    if (v != 0 || w != 8 || k != (u8)RK_DATA)
+        return err(2, "the placeholder slot is a zeroed 8-byte GLOB_DAT word");
+    if (link_import_count(&lk) != 1)
+        return err(3, "exactly one import row");
+    ImportRef *row = link_import_at(&lk, 0);
+    if (row == 0 || row->name == 0)
+        return err(4, "the row carries a name");
+    if (row->name == longname)
+        return err(5, "the row owns its copy; it must not alias the ELF view");
+    u32 n = 0;
+    while (row->name[n] != 0)
+        n++;
+    if (n != 600)
+        return err(6, "the whole 600-byte name survives, not 95 bytes of it");
+    i = 0;
+    while (i < 600) {
+        if (row->name[i] != longname[i])
+            return err(7, "every byte of the name round-trips");
+        i++;
+    }
+    if (row->mod != 0 || row->offset != 0x402000 || row->sym != 1)
+        return err(8, "the row's other fields are unchanged");
+    if (row->type != (u32)LR_GLOB_DAT || row->bind != (u8)STB_GLOBAL)
+        return err(9, "the row keeps its type and binding");
+    /* The de-duplication key is (module, offset, type) and not the name, so a
+     * second pass over the same relocation reuses the row -- including its
+     * exact-length name, which must not be re-copied or dropped. Both passes
+     * run in --module mode: outside it the same undefined symbol is still the
+     * whole-program hard UNDEF, which is the boundary this test is not about. */
+    set_module_mode(1);
+    reloc_value(&lk, 0, &r, &v, &w, &k, 0) catch ex {
+        set_module_mode(0);
+        return err(10, "the second pass must resolve");
+    };
+    set_module_mode(0);
+    if (link_import_count(&lk) != 1)
+        return err(11, "the second pass reuses the row");
+    ImportRef *again = link_import_at(&lk, 0);
+    if (again == 0 || again->name != row->name)
+        return err(12, "the reused row is the same row");
+    /* Exercises the per-row free path in link_release. */
+    link_release(&lk);
 }
