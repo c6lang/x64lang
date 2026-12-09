@@ -44,21 +44,21 @@ static long impl_two(long x)
 }
 
 #if defined(IFUNC_HAVE_AVX)
-/* noinline/used + explicit bytes: the VEX encoding must not depend on what gcc
+/* noinline/used + explicit bytes: the encoding must not depend on what gcc
  * emits around it, and the function must survive even though it is only named
- * by the resolver. vmovd/vpaddd/vmovd are VEX (0xc5), which the decoder rejects
- * as a not-yet-implemented CPU feature: this is the candidate that must be
+ * by the resolver. The body opens with vpermilps, a VEX form in the 0f 3a map
+ * that is outside the lifted subset, so this is the candidate that must be
  * reported skipped instead of aborting the lift. */
 __attribute__((noinline, used)) static long impl_avx(long x)
 {
     int r;
     __asm__ volatile (
-        ".byte 0xc5, 0xf9, 0x6e, 0xc7\n"   /* vmovd %edi,%xmm0 */
-        ".byte 0xc5, 0xf9, 0xfe, 0xc0\n"   /* vpaddd %xmm0,%xmm0,%xmm0 */
-        ".byte 0xc5, 0xf9, 0x7e, 0xc0\n"   /* vmovd %xmm0,%eax */
-        : "=a"(r)
+        ".byte 0xc4, 0xe3, 0x79, 0x04, 0xc1, 0x01\n"  /* vpermilps $1,%xmm1,%xmm0 */
+        "movl %k1, %0\n\t"
+        "addl %k1, %0\n\t"
+        : "=&a"(r)
         : "D"(x)
-        : "xmm0");
+        : "xmm0", "xmm1");
     return r;
 }
 #endif

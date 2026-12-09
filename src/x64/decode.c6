@@ -661,6 +661,61 @@ enum Mnem {
      * which the lifter preserves through flags_set_cf. */
     M_CLC = 109,
     M_STC = 110,
+    /* VEX/AVX additions, appended for the same reason as every block above.
+     *
+     * Operand conventions for the lifter (fields of `struct Insn`):
+     *   M_VEX        one mnemonic for the whole VEX-encoded vector family, in
+     *                the same style as M_SSE: `Insn.sse_op` selects the
+     *                operation from the *same* `enum SseOp` the legacy
+     *                encodings use, because a VEX form is the same operation
+     *                with a non-destructive third operand and (optionally) a
+     *                256-bit width. Nothing is duplicated per encoding.
+     *
+     *                `dst` is the operand the instruction writes and `src` the
+     *                r/m operand, exactly as for M_SSE (so a store form has the
+     *                memory operand in `dst` and the source register in `src`).
+     *                The third operand -- VEX.vvvv, the first source of every
+     *                three-operand form -- is `Insn.vreg`, a register number in
+     *                the vector file, or `VEX_NO_VREG` (0xff) when the encoding
+     *                does not use vvvv. `aux` keeps the imm8 where the encoding
+     *                has one (vpshufd and friends), exactly like M_SSE.
+     *
+     *                `Insn.vlen` is 16 for a VEX.128 form and 32 for VEX.256.
+     *                A register operand is always recorded as 16 bytes (one
+     *                128-bit half; the upper half of a ymm is state slot
+     *                reg + x64.machine.YMMH_BASE) while a 256-bit memory
+     *                operand keeps its encoded 32 so the access width stays a
+     *                decode fact.
+     *
+     *                `Insn.rep` is 0: 0x66/F2/F3 are the VEX `pp` field, i.e.
+     *                part of the opcode, never a repeat prefix. */
+    M_VEX = 111,
+    /* The VEX-encoded scalar GPR family (BMI1/BMI2), appended for the same
+     * reason as every block above. They share the C4/C5 prefix but are ordinary
+     * 32/64-bit register operations, so they are separate mnemonics rather than
+     * M_VEX:
+     *
+     *   M_ANDN       dst = ~vvvv & r/m (Intel order: dst, src1=vvvv, src2=r/m).
+     *   M_BLSI/M_BLSR/M_BLSMSK
+     *                dst = vvvv, src = r/m; the digit (/1 blsr, /2 blsmsk,
+     *                /3 blsi) selects the member, so vvvv is the destination
+     *                and `Insn.vreg` carries nothing (VEX_NO_VREG).
+     *   M_BZHI       dst = r/m & mask(vvvv): the index is the vvvv operand.
+     *   M_SHLX/M_SHRX/M_SARX
+     *                dst = vvvv, src = r/m and the *count* is ModRM.reg, which
+     *                is the one place the vvvv register is not the second
+     *                source; `Insn.vreg` holds the count register.
+     *
+     * For all of them `dst`/`src` are K_REG/K_MEM at the operand width (4, or 8
+     * with VEX.W) and `Insn.vlen` is 0. */
+    M_ANDN = 112,
+    M_BLSI = 113,
+    M_BLSR = 114,
+    M_BLSMSK = 115,
+    M_BZHI = 116,
+    M_SHLX = 117,
+    M_SHRX = 118,
+    M_SARX = 119,
 };
 
 /* The SSE/SSE2 instructions this decoder models. The list is exactly what the
@@ -884,6 +939,34 @@ enum SseOp {
     SS_MAXSS = 126,      /* f3 0f 5f /r   maxss xmm, xmm/m32 */
     SS_MAXSD = 127,      /* f2 0f 5f /r   maxsd xmm, xmm/m64 */
     SS_SHUFPS = 128,     /* 0f c6 /r ib  shufps xmm, xmm/m128, imm8 */
+    /* The VEX-only operations, appended for the same reason as every block
+     * above. Every other VEX encoding maps onto the *existing* ids: a VEX form
+     * is the same operation as its legacy spelling with the destination split
+     * from the first source (VEX.vvvv), so `vpxor`, `vpcmpeqb`, `vmovdqu`,
+     * `vpmovmskb` and the rest reuse the SSE id and the SSE lowering.
+     *
+     *   SS_VPBROADCASTB  VEX.66.0F38 78: broadcast the low byte of xmm/m8 to
+     *                    every byte of the destination.
+     *   SS_VPBROADCASTD  VEX.66.0F38 58: the same for the low dword of xmm/m32.
+     *   SS_VBROADCASTSS  VEX.66.0F38 18: the same for the low float of xmm/m32
+     *                    (an FP value that is only ever copied, never rounded).
+     *   SS_VZEROUPPER    VEX.128.0F 77: zero bits 128..255 of every ymm.
+     *   SS_VZEROALL      VEX.256.0F 77: zero the whole vector register file.
+     *                    Both are the AVX state transition, not a data
+     *                    operation: they write no flag and no GPR. */
+    SS_VPBROADCASTB = 129, /* VEX.66.0F38 78 /r  vpbroadcastb xmm|ymm, xmm/m8 */
+    SS_VPBROADCASTD = 130, /* VEX.66.0F38 58 /r  vpbroadcastd xmm|ymm, xmm/m32 */
+    SS_VBROADCASTSS = 131, /* VEX.66.0F38 18 /r  vbroadcastss xmm|ymm, xmm/m32 */
+    SS_VZEROUPPER = 132,   /* VEX.128.0F 77     vzeroupper */
+    SS_VZEROALL = 133,     /* VEX.256.0F 77     vzeroall */
+};
+
+/* `Insn.vreg` value for a form that does not use VEX.vvvv (2-operand
+ * encodings: vmovdqu, vmovd, vpmovmskb, vzeroupper, the BLS* group). 0xff is
+ * not a register number in any file, so a consumer that forgets to check it
+ * cannot silently read xmm15. */
+enum VexVreg {
+    VEX_NO_VREG = 0xff,
 };
 
 /* Mandatory-prefix class of an SSE encoding. */
@@ -1053,6 +1136,16 @@ struct Insn {
                     * with the same rule -- 0 (X87_FLD_ST) is a real
                     * instruction, so the field only means something when
                     * mnem == M_X87, and decode() zeroes it otherwise. */
+    u8 vreg;       /* M_VEX and the BMI mnemonics: the VEX.vvvv register
+                    * number (0..15) in the vector file, or VEX_NO_VREG (0xff)
+                    * when the encoding does not use vvvv. For the BMI group it
+                    * is the second source / shift count (see the mnemonics
+                    * above). decode() sets it to VEX_NO_VREG for every other
+                    * mnemonic, so a consumer never reads a stale number. */
+    u8 vlen;       /* M_VEX: 16 for VEX.128, 32 for VEX.256. 0 for every other
+                    * mnemonic. A register operand stays 16 bytes wide
+                    * regardless: the upper half of a ymm is the state slot
+                    * reg + x64.machine.YMMH_BASE. */
     Operand dst;
     Operand src;
     Operand aux;   /* third operand (M_IMUL3 immediate, M_SSE imm8); K_NONE
@@ -1362,7 +1455,14 @@ static int string_mnem(u8 op)
  * helpers are used in definition order, so never reorder these includes. */
 
 /* x64.decode part: SSE/SSE2 (src/x64/decode/sse.c6, was decode.c6:989-2733). */
+/* The VEX/EVEX prefixes are decoded before the legacy dispatch, because
+ * decode() itself (in decode/sse.c6) hands the three prefix bytes over. */
+#include "decode/vex.c6"
 #include "decode/sse.c6"
+
+/* x64.decode part: the VEX/EVEX/AVX-512 decode tests (src/x64/decode/vex_forms.c6).
+ * After sse.c6 because it calls decode(). */
+#include "decode/vex_forms.c6"
 
 /* x64.decode part: tests (src/x64/decode/tests.c6, was decode.c6:2734-2879). */
 #include "decode/tests.c6"

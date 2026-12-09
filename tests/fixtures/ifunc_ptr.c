@@ -44,18 +44,18 @@ static long impl_two(long x)
 }
 
 #if defined(IFUNC_HAVE_AVX)
-/* The same VEX candidate as ifunc.c: explicit bytes, so the decoder's
- * CPU-feature skip is independent of what this gcc emits around it. */
+/* The same VEX candidate as ifunc.c: explicit bytes, so the decoder's skip is
+ * independent of what this gcc emits around it. */
 __attribute__((noinline, used)) static long impl_avx(long x)
 {
     int r;
     __asm__ volatile (
-        ".byte 0xc5, 0xf9, 0x6e, 0xc7\n"   /* vmovd %edi,%xmm0 */
-        ".byte 0xc5, 0xf9, 0xfe, 0xc0\n"   /* vpaddd %xmm0,%xmm0,%xmm0 */
-        ".byte 0xc5, 0xf9, 0x7e, 0xc0\n"   /* vmovd %xmm0,%eax */
-        : "=a"(r)
+        ".byte 0xc4, 0xe3, 0x79, 0x04, 0xc1, 0x01\n"  /* vpermilps $1,%xmm1,%xmm0 */
+        "movl %k1, %0\n\t"
+        "addl %k1, %0\n\t"
+        : "=&a"(r)
         : "D"(x)
-        : "xmm0");
+        : "xmm0", "xmm1");
     return r;
 }
 #endif

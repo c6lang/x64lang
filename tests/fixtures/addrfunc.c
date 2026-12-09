@@ -61,11 +61,11 @@ __attribute__((noinline)) static void addrfunc_cb(void)
 {
 #ifdef ADDRFUNC_AVX
     /* Explicit .byte so the fixture's bytes do not depend on assembler flags.
-     * vmovd %eax,%xmm0 ; vmovd %xmm0,%eax. */
+     * vpermilps $1,%xmm1,%xmm0: a VEX form in the 0f 3a map, outside the
+     * subset this lifter implements. */
     __asm__ volatile (
-        ".byte 0xc5, 0xf9, 0x6e, 0xc0\n"
-        ".byte 0xc5, 0xf9, 0x7e, 0xc0\n"
-        ::: "xmm0");
+        ".byte 0xc4, 0xe3, 0x79, 0x04, 0xc1, 0x01\n"
+        ::: "xmm0", "xmm1");
 #endif
     xsys(SYS_write, 1, (long)"A", 1);
 }

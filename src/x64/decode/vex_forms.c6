@@ -1,0 +1,484 @@
+/* src/x64/decode/vex_forms.c6 -- part of x64.decode: VEX/EVEX prefixes. */
+module x64.decode;
+
+/* ---- VEX/AVX, EVEX and BMI -----------------------------------------------
+ *
+ * Every byte sequence below is a real encoding taken from an assembler, the
+ * same discipline the SSE form tests use. What they pin is what a wrong prefix
+ * decode loses:
+ *
+ *   - the length, because the prefix is 2, 3 or 4 bytes and a wrong length
+ *     desynchronises every following instruction;
+ *   - the *field* each operand comes from: `vvvv` is the first source of a
+ *     three-operand form (and the destination of a BLS* form, and the shift
+ *     count of shlx), so a decode that reads it as the second source silently
+ *     computes a different instruction;
+ *   - `vlen`, because 16 and 32 select a completely different amount of state;
+ *   - `rep`, because 0x66/F2/F3 are inside the VEX prefix and must never
+ *     survive as a repeat prefix.
+ */
+
+/* Decode `code` and require an M_VEX with `op`, `len`, `vlen` and the given
+ * operand shapes. A field passed as -1 is not checked. */
+static int check_vex(const u8 *code, u64 n, int op, u32 len, int vlen, int vreg,
+                     int dkind, int dfile, int dreg, int ssize,
+                     int skind, int sfile, int sreg)
+{
+    u8[:] view = {(u8 *)code, n};
+    Insn in = {0};
+    decode(view, 0, 0x401000, &in) catch ex {
+        return 1;
+    };
+    if (in.mnem != (int)x64.decode.M_VEX)
+        return 2;
+    if (in.sse_op != (u8)op)
+        return 3;
+    if (in.len != len)
+        return 4;
+    if (in.vlen != (u8)vlen)
+        return 5;
+    if (vreg >= 0 && in.vreg != (u8)vreg)
+        return 6;
+    if (in.rep != 0)
+        return 7;
+    if (in.dst.kind != (int)dkind)
+        return 8;
+    if (dfile >= 0 && in.dst.file != (u8)dfile)
+        return 9;
+    if (dreg >= 0 && in.dst.reg != (u8)dreg)
+        return 10;
+    if (in.src.kind != (int)skind)
+        return 11;
+    if (sfile >= 0 && in.src.file != (u8)sfile)
+        return 12;
+    if (sreg >= 0 && in.src.reg != (u8)sreg)
+        return 13;
+    (void)ssize;
+    return 0;
+}
+
+/* Decode `code` and require a hard error whose message names `want`: a refused
+ * VEX/EVEX form must say which instruction and which missing feature, not
+ * merely "unsupported opcode". */
+static int vex_reject(const u8 *code, u64 n, const char *want)
+{
+    u8[:] view = {(u8 *)code, n};
+    Insn in = {0};
+    decode(view, 0, 0x401000, &in) catch ex {
+        /* A prefix-level refusal is PREFIX, an opcode-level one OPCODE; both
+         * are hard errors that name the instruction. */
+        if (ex.id != (int)x64.decode.OPCODE && ex.id != (int)x64.decode.PREFIX)
+            return 2;
+        if (ex.msg == 0 || strstr(ex.msg, want) == 0)
+            return 3;
+        return 0;
+    };
+    return 1;
+}
+
+/* The 5-byte VEX3 form `c4 <b1> <b2> <op> <modrm>` with a register r/m. */
+static int check_vex3(const u8 *code, u64 n, int op, u32 len, int vlen, int vreg,
+                      int dreg, int sreg)
+{
+    return check_vex(code, n, op, len, vlen, vreg,
+                     (int)x64.decode.K_REG, 1, dreg, 16,
+                     (int)x64.decode.K_REG, 1, sreg);
+}
+
+test "VEX2/VEX3 前缀长度与 pp/L/W 字段" {
+    /* c5 fa 6f 01 = vmovdqu (%rcx),%xmm0: the 2-byte form, map = 0F. */
+    u8 a1[] = {0xc5, 0xfa, 0x6f, 0x01};
+    if (check_vex(a1, 4, (int)x64.decode.SS_MOVDQU_LD, 4, 16, (int)VEX_NO_VREG,
+                  (int)x64.decode.K_REG, 1, 0, 16,
+                  (int)x64.decode.K_MEM, -1, -1) != 0)
+        return err(1, "c5 fa 6f 01 must be vmovdqu (%rcx),%xmm0");
+    /* c5 fe 7f 01 = vmovdqu %ymm0,(%rcx): L = 1 makes it a 256-bit store and
+     * the memory width follows (32 bytes). */
+    u8 a2[] = {0xc5, 0xfe, 0x7f, 0x01};
+    u8[:] v2 = {a2, 4};
+    Insn in2 = {0};
+    decode(v2, 0, 0x401000, &in2) catch ex {
+        return err(2, "c5 fe 7f 01 must decode");
+    };
+    if (in2.mnem != (int)x64.decode.M_VEX || in2.sse_op != (int)x64.decode.SS_MOVDQU_ST)
+        return err(3, "c5 fe 7f 01 must be the vmovdqu store");
+    if (in2.len != 4 || in2.vlen != 32)
+        return err(4, "the 2-byte VEX with L = 1 is 4 bytes long and 256-bit");
+    if (in2.dst.kind != (int)x64.decode.K_MEM || in2.dst.size != 32)
+        return err(5, "a 256-bit store names 32 bytes of memory");
+    if (in2.src.kind != (int)x64.decode.K_REG || in2.src.size != 16)
+        return err(6, "the register operand stays one 128-bit half");
+
+    /* c4 e2 7d 58 01 = vpbroadcastd (%rcx),%ymm0: the 3-byte form, map = 0F38
+     * (mmmmm = 2), pp = 0x66, L = 1. */
+    u8 a3[] = {0xc4, 0xe2, 0x7d, 0x58, 0x01};
+    u8[:] v3 = {a3, 5};
+    Insn in3 = {0};
+    decode(v3, 0, 0x401000, &in3) catch ex {
+        return err(7, "c4 e2 7d 58 01 must decode");
+    };
+    if (in3.mnem != (int)x64.decode.M_VEX
+        || in3.sse_op != (int)x64.decode.SS_VPBROADCASTD)
+        return err(8, "c4 e2 7d 58 01 must be vpbroadcastd");
+    if (in3.len != 5 || in3.vlen != 32)
+        return err(9, "a 3-byte VEX instruction is 5 bytes here");
+    if (in3.dst.kind != (int)x64.decode.K_REG || in3.dst.reg != 0
+        || in3.dst.file != 1)
+        return err(10, "the destination is xmm0");
+    if (in3.src.kind != (int)x64.decode.K_MEM || in3.src.size != 4)
+        return err(11, "the memory source is one dword");
+}
+
+test "VEX.vvvv 是第三操作数，不是第二个源" {
+    /* c5 f1 ef c2 = vpxor %xmm2,%xmm1,%xmm0: dst = 0, vvvv = 1, r/m = 2. */
+    u8 a1[] = {0xc5, 0xf1, 0xef, 0xc2};
+    if (check_vex3(a1, 4, (int)x64.decode.SS_PXOR, 4, 16, 1, 0, 2) != 0)
+        return err(1, "c5 f1 ef c2 must be vpxor xmm2,xmm1 -> xmm0");
+    /* c5 fd df d1 = vpandn %ymm1,%ymm0,%ymm2: the 256-bit vvvv is still a
+     * single register number; the width lives in vlen. */
+    u8 a2[] = {0xc5, 0xfd, 0xdf, 0xd1};
+    if (check_vex3(a2, 4, (int)x64.decode.SS_PANDN, 4, 32, 0, 2, 1) != 0)
+        return err(2, "c5 fd df d1 must be vpandn ymm1,ymm0 -> ymm2");
+    /* c4 e2 7d 00 d1 = vpshufb %ymm1,%ymm0,%ymm2: map 0F38 with a vvvv. */
+    u8 a3[] = {0xc4, 0xe2, 0x7d, 0x00, 0xd1};
+    if (check_vex3(a3, 5, (int)x64.decode.SS_PSHUFB, 5, 32, 0, 2, 1) != 0)
+        return err(3, "c4 e2 7d 00 d1 must be vpshufb ymm1,ymm0 -> ymm2");
+    /* A two-operand form must encode vvvv as 1111b; c5 f0 6f 01 (= vvvv = 1)
+     * is not a vmovdqu and must be refused, not silently read as one. */
+    if (vex_reject((const u8[]){0xc5, 0xf2, 0x6f, 0x01}, 4, "vmovdqu") != 0)
+        return err(4, "VEX.vvvv must be 1111b on a two-operand form");
+}
+
+test "vmovd/vmovq 的 GPR 宽度由 VEX.W 选择" {
+    /* c5 f9 6e c1 = vmovd %ecx,%xmm0 */
+    u8 a1[] = {0xc5, 0xf9, 0x6e, 0xc1};
+    if (check_vex(a1, 4, (int)x64.decode.SS_MOVD_XMM, 4, 16, (int)VEX_NO_VREG,
+                  (int)x64.decode.K_REG, 1, 0, 16,
+                  (int)x64.decode.K_REG, 0, (int)RCX) != 0)
+        return err(1, "c5 f9 6e c1 must be vmovd ecx -> xmm0");
+    /* c4 e1 f9 6e c1 = vmovq %rcx,%xmm0: W = 1 widens the GPR to 64 bits. */
+    u8 a2[] = {0xc4, 0xe1, 0xf9, 0x6e, 0xc1};
+    u8[:] v2 = {a2, 5};
+    Insn in2 = {0};
+    decode(v2, 0, 0x401000, &in2) catch ex {
+        return err(2, "c4 e1 f9 6e c1 must decode");
+    };
+    if (in2.sse_op != (int)x64.decode.SS_MOVD_XMM || in2.len != 5)
+        return err(3, "c4 e1 f9 6e c1 must be the vmovq load form");
+    if (in2.src.kind != (int)x64.decode.K_REG || in2.src.size != 8)
+        return err(4, "VEX.W = 1 makes the GPR source 64 bits wide");
+    /* c5 f9 7e c1 = vmovd %xmm0,%ecx: the store direction. */
+    u8 a3[] = {0xc5, 0xf9, 0x7e, 0xc1};
+    if (check_vex(a3, 4, (int)x64.decode.SS_MOVD_RM, 4, 16, (int)VEX_NO_VREG,
+                  (int)x64.decode.K_REG, 0, (int)RCX, 16,
+                  (int)x64.decode.K_REG, 1, 0) != 0)
+        return err(5, "c5 f9 7e c1 must be vmovd xmm0 -> ecx");
+    /* c4 e1 f9 7e c8 = vmovq %xmm1,%rax */
+    u8 a4[] = {0xc4, 0xe1, 0xf9, 0x7e, 0xc8};
+    u8[:] v4 = {a4, 5};
+    Insn in4 = {0};
+    decode(v4, 0, 0x401000, &in4) catch ex {
+        return err(6, "c4 e1 f9 7e c8 must decode");
+    };
+    if (in4.sse_op != (int)x64.decode.SS_MOVD_RM
+        || in4.dst.size != 8 || in4.src.reg != 1)
+        return err(7, "c4 e1 f9 7e c8 must be vmovq xmm1 -> rax");
+}
+
+test "vzeroupper/vzeroall 由 VEX.L 选择，且不带操作数" {
+    /* c5 f8 77 = vzeroupper, c5 fc 77 = vzeroall */
+    u8 a1[] = {0xc5, 0xf8, 0x77};
+    u8[:] v1 = {a1, 3};
+    Insn in1 = {0};
+    decode(v1, 0, 0x401000, &in1) catch ex {
+        return err(1, "c5 f8 77 must decode");
+    };
+    if (in1.mnem != (int)x64.decode.M_VEX
+        || in1.sse_op != (int)x64.decode.SS_VZEROUPPER || in1.len != 3)
+        return err(2, "c5 f8 77 must be vzeroupper");
+    if (in1.dst.kind != (int)x64.decode.K_NONE || in1.src.kind != (int)x64.decode.K_NONE)
+        return err(3, "vzeroupper has no operands");
+    u8 a2[] = {0xc5, 0xfc, 0x77};
+    u8[:] v2 = {a2, 3};
+    Insn in2 = {0};
+    decode(v2, 0, 0x401000, &in2) catch ex {
+        return err(4, "c5 fc 77 must decode");
+    };
+    if (in2.sse_op != (int)x64.decode.SS_VZEROALL)
+        return err(5, "L = 1 makes it vzeroall");
+}
+
+test "vpmovmskb 的目的地是 GPR，256 位形式也写 32 位" {
+    /* c5 fd d7 c1 = vpmovmskb %ymm1,%eax */
+    u8 a1[] = {0xc5, 0xfd, 0xd7, 0xc1};
+    if (check_vex(a1, 4, (int)x64.decode.SS_PMOVMSKB, 4, 32, (int)VEX_NO_VREG,
+                  (int)x64.decode.K_REG, 0, (int)RAX, 4,
+                  (int)x64.decode.K_REG, 1, 1) != 0)
+        return err(1, "c5 fd d7 c1 must be vpmovmskb ymm1 -> eax");
+    /* A memory source is #UD for this encoding: the r/m field must name a
+     * register, so mod != 3 is refused rather than read as a load. */
+    if (vex_reject((const u8[]){0xc5, 0xfd, 0xd7, 0x01}, 4, "vpmovmskb") != 0)
+        return err(2, "vpmovmskb has no memory operand");
+    return 0;
+}
+
+test "BMI 的 andn/bls*/bzhi/sh*x：操作码字段与 VEX.W" {
+    /* c4 e2 68 f2 c1 = andn %ecx,%edx,%eax: dst = eax, src = ecx, vvvv = edx */
+    u8 a1[] = {0xc4, 0xe2, 0x68, 0xf2, 0xc1};
+    u8[:] v1 = {a1, 5};
+    Insn in1 = {0};
+    decode(v1, 0, 0x401000, &in1) catch ex {
+        return err(1, "c4 e2 68 f2 c1 must decode");
+    };
+    if (in1.mnem != (int)x64.decode.M_ANDN || in1.len != 5)
+        return err(2, "c4 e2 68 f2 c1 must be andn");
+    if (in1.vreg != (u8)RDX || in1.dst.reg != (u8)RAX || in1.src.reg != (u8)RCX)
+        return err(3, "andn's three registers are ModRM.reg, vvvv and r/m");
+    if (in1.vlen != 0)
+        return err(4, "a scalar BMI form has no vector width");
+    /* c4 e2 78 f3 c9 = blsr %ecx,%eax: the /1 digit selects the member and
+     * vvvv is the destination. */
+    u8 a2[] = {0xc4, 0xe2, 0x78, 0xf3, 0xc9};
+    u8[:] v2 = {a2, 5};
+    Insn in2 = {0};
+    decode(v2, 0, 0x401000, &in2) catch ex {
+        return err(5, "c4 e2 78 f3 c9 must decode");
+    };
+    if (in2.mnem != (int)x64.decode.M_BLSR || in2.dst.reg != (u8)RAX
+        || in2.src.reg != (u8)RCX)
+        return err(6, "blsr's destination is vvvv and its source the r/m register");
+    /* c4 e2 f8 f3 d1 = blsmsk %rcx,%rax: W = 1 is the 64-bit form. */
+    u8 a3[] = {0xc4, 0xe2, 0xf8, 0xf3, 0xd1};
+    u8[:] v3 = {a3, 5};
+    Insn in3 = {0};
+    decode(v3, 0, 0x401000, &in3) catch ex {
+        return err(7, "c4 e2 f8 f3 d1 must decode");
+    };
+    if (in3.mnem != (int)x64.decode.M_BLSMSK || in3.dst.size != 8)
+        return err(8, "blsmsk with W = 1 is a 64-bit operation");
+    /* c4 e2 78 f3 d1 = blsi %ecx,%eax (the /3 digit). */
+    u8 a4[] = {0xc4, 0xe2, 0x78, 0xf3, 0xd9};
+    u8[:] v4 = {a4, 5};
+    Insn in4 = {0};
+    decode(v4, 0, 0x401000, &in4) catch ex {
+        return err(9, "c4 e2 78 f3 d9 must decode");
+    };
+    if (in4.mnem != (int)x64.decode.M_BLSI)
+        return err(10, "the /3 digit is blsi");
+    /* c4 e2 68 f5 c1 = bzhi %edx,%ecx,%eax */
+    u8 a5[] = {0xc4, 0xe2, 0x68, 0xf5, 0xc1};
+    u8[:] v5 = {a5, 5};
+    Insn in5 = {0};
+    decode(v5, 0, 0x401000, &in5) catch ex {
+        return err(11, "c4 e2 68 f5 c1 must decode");
+    };
+    if (in5.mnem != (int)x64.decode.M_BZHI || in5.vreg != (u8)RDX
+        || in5.dst.reg != (u8)RAX || in5.src.reg != (u8)RCX)
+        return err(12, "bzhi's index is vvvv and its source the r/m register");
+    /* The three shift-by-double forms: pp selects the direction, and the count
+     * is ModRM.reg rather than vvvv. */
+    u8 s1[] = {0xc4, 0xe2, 0x69, 0xf7, 0xc1};   /* shlx %edx,%ecx,%eax */
+    u8 s2[] = {0xc4, 0xe2, 0x6b, 0xf7, 0xc1};   /* shrx */
+    u8 s3[] = {0xc4, 0xe2, 0x6a, 0xf7, 0xc1};   /* sarx */
+    u8[:] sv1 = {s1, 5};
+    Insn sh1 = {0};
+    decode(sv1, 0, 0x401000, &sh1) catch ex {
+        return err(13, "shlx must decode");
+    };
+    if (sh1.mnem != (int)x64.decode.M_SHLX || sh1.dst.reg != (u8)RAX
+        || sh1.vreg != (u8)RDX || sh1.src.reg != (u8)RCX)
+        return err(14, "shlx: dst = ModRM.reg (eax), count = vvvv (edx)");
+    u8[:] sv2 = {s2, 5};
+    Insn sh2 = {0};
+    decode(sv2, 0, 0x401000, &sh2) catch ex {
+        return err(15, "shrx must decode");
+    };
+    if (sh2.mnem != (int)x64.decode.M_SHRX)
+        return err(16, "pp = F2 is shrx");
+    u8[:] sv3 = {s3, 5};
+    Insn sh3 = {0};
+    decode(sv3, 0, 0x401000, &sh3) catch ex {
+        return err(17, "sarx must decode");
+    };
+    if (sh3.mnem != (int)x64.decode.M_SARX)
+        return err(18, "pp = F3 is sarx");
+}
+
+test "EVEX：能表达的接受，掩码/512 位/高寄存器按名字拒绝" {
+    /* 62 f1 7f 08 6f 01 = vmovdqu8 (%rcx),%xmm0: no mask, 128-bit, all
+     * registers below 16, so it is a plain unaligned block move. */
+    u8 a1[] = {0x62, 0xf1, 0x7f, 0x08, 0x6f, 0x01};
+    u8[:] v1 = {a1, 6};
+    Insn in1 = {0};
+    decode(v1, 0, 0x401000, &in1) catch ex {
+        return err(1, "an unmasked 128-bit EVEX vmovdqu8 must decode");
+    };
+    if (in1.mnem != (int)x64.decode.M_VEX
+        || in1.sse_op != (int)x64.decode.SS_MOVDQU_LD || in1.len != 6)
+        return err(2, "vmovdqu8 (%rcx),%xmm0 is a 6-byte unaligned load");
+    if (in1.vlen != 16 || in1.rep != 0)
+        return err(3, "L'L = 0 is 128 bits and the prefix is not a repeat");
+    /* 62 f1 fe 48 6f 01 = vmovdqu64 (%rcx),%zmm0: L'L = 2 is the 512-bit
+     * width, which the state does not carry. */
+    if (vex_reject((const u8[]){0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x01}, 6,
+                   "512-bit") != 0)
+        return err(4, "a 512-bit EVEX form must be refused by name");
+    /* 62 f1 7d 09 fc c1 = vpaddb %xmm1,%xmm0,%xmm0{%k1}: aaa = 1 names k1. */
+    if (vex_reject((const u8[]){0x62, 0xf1, 0x7d, 0x09, 0xfc, 0xc1}, 6,
+                   "k-mask") != 0)
+        return err(5, "a k-masked EVEX form must be refused by name");
+    /* 62 f1 7d 89 fc c1 = the same with {z}: zeroing is a different write
+     * rule, so it is refused even though the mask is the only other field. */
+    if (vex_reject((const u8[]){0x62, 0xf1, 0x7d, 0x89, 0xfc, 0xc1}, 6,
+                   "zero-masking") != 0)
+        return err(6, "a zero-masked EVEX form must be refused by name");
+    /* 62 f1 7d 08 fc c1 = vpaddb with no mask at all: the same operation as
+     * the VEX encoding, so it is accepted. */
+    u8 a5[] = {0x62, 0xf1, 0x7d, 0x08, 0xfc, 0xc1};
+    u8[:] v5 = {a5, 6};
+    Insn in5 = {0};
+    decode(v5, 0, 0x401000, &in5) catch ex {
+        return err(7, "an unmasked EVEX vpaddb must decode");
+    };
+    if (in5.sse_op != (int)x64.decode.SS_PADDB || in5.len != 6)
+        return err(8, "vpaddb %xmm1,%xmm0,%xmm0 is a 6-byte SS_PADDB");
+    /* 62 f1 7d 08 74 c1 = vpcmpeqb %xmm1,%xmm0,%k0: under EVEX the destination
+     * is a k register, which is not modelled, so it is refused by name. */
+    if (vex_reject((const u8[]){0x62, 0xf1, 0x7d, 0x08, 0x74, 0xc1}, 6,
+                   "k register") != 0)
+        return err(9, "an EVEX compare writes a k register and must be refused");
+    /* 62 61 7d 08 fc c1 = vpaddb %xmm17,...: R' = 0 puts the destination in
+     * xmm16..31, which the model does not carry either. */
+    if (vex_reject((const u8[]){0x62, 0x61, 0x7d, 0x08, 0xfc, 0xc1}, 6,
+                   "16..31") != 0)
+        return err(10, "an EVEX form with a register above 15 must be refused");
+}
+
+test "VEX 前缀的畸形字节按名字拒绝，不猜" {
+    /* c4 e7 .. : mmmmm = 7 is not a defined escape map. */
+    if (vex_reject((const u8[]){0xc4, 0xe7, 0x7d, 0x58, 0x01}, 5,
+                   "mmmmm") != 0)
+        return err(1, "an undefined VEX mmmmm escape map must be refused");
+    /* 66 c5 f8 77 = a legacy prefix in front of a VEX prefix: #UD. */
+    if (vex_reject((const u8[]){0x66, 0xc5, 0xf8, 0x77}, 4, "legacy prefix") != 0)
+        return err(2, "a legacy prefix before a VEX prefix must be refused");
+    /* 62 f1 7c 08: EVEX P1 bit 2 must be one; clearing it (0x78) is a malformed
+     * prefix, not a different instruction. */
+    if (vex_reject((const u8[]){0x62, 0xf1, 0x78, 0x08, 0xfc, 0xc1}, 6,
+                   "P1 bit 2") != 0)
+        return err(3, "EVEX P1 bit 2 = 0 must be refused");
+    /* c5 f1 10 c2 = a VEX vmovups with a real vvvv operand: the encoding has
+     * no vvvv, so it is refused rather than read as a plain load. */
+    if (vex_reject((const u8[]){0xc5, 0xf1, 0x10, 0xc2}, 4, "1111b") != 0)
+        return err(4, "vmovups does not take a vvvv operand");
+}
+test "VEX 的 store 形式允许寄存器目的地，vmovntdq 只能是内存" {
+    /* c5 fa 7f d3 = vmovdqu %xmm2,%xmm3: the /7F form with mod = 3 is a
+     * register-to-register move, exactly like the legacy 0f 7f. */
+    u8 a1[] = {0xc5, 0xfa, 0x7f, 0xd3};
+    u8[:] v1 = {a1, 4};
+    Insn in1 = {0};
+    decode(v1, 0, 0x401000, &in1) catch ex {
+        return err(1, "c5 fa 7f d3 must decode");
+    };
+    if (in1.sse_op != (int)x64.decode.SS_MOVDQU_ST || in1.len != 4)
+        return err(2, "c5 fa 7f d3 must be the vmovdqu store form");
+    if (in1.dst.kind != (int)x64.decode.K_REG || in1.dst.file != 1
+        || in1.dst.reg != 3)
+        return err(3, "the destination is xmm3");
+    if (in1.src.kind != (int)x64.decode.K_REG || in1.src.reg != 2)
+        return err(4, "the source is xmm2");
+    /* c5 7e 7f d3 = vmovdqu %ymm10,%ymm3: R is stored inverted, so a clear bit
+     * 7 is register 10 and L = 1 is the 256-bit form. */
+    u8 a2[] = {0xc5, 0x7e, 0x7f, 0xd3};
+    u8[:] v2 = {a2, 4};
+    Insn in2 = {0};
+    decode(v2, 0, 0x401000, &in2) catch ex {
+        return err(5, "c5 7e 7f d3 must decode");
+    };
+    if (in2.src.reg != 10 || in2.vlen != 32 || in2.dst.reg != 3)
+        return err(6, "c5 7e 7f d3 is vmovdqu %ymm10,%ymm3");
+    /* 0xe7 names memory only: vmovntdq needs a memory destination. */
+    if (vex_reject((const u8[]){0xc5, 0xfd, 0xe7, 0xd3}, 4, "memory only") != 0)
+        return err(5, "vmovntdq cannot write a register");
+}
+
+test "vex_skip_text 为跳过报告写出助记符与原因" {
+    u8 a1[] = {0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x01};
+    u8[:] v1 = {a1, 6};
+    char buf[96] = {0};
+    if (!vex_skip_text(v1, 0, buf, sizeof(buf)))
+        return err(1, "an EVEX prefix must produce a skip text");
+    if (strstr(buf, "EVEX") == 0 || strstr(buf, "vmovdqu64") == 0)
+        return err(2, "the text must name the instruction");
+    if (strstr(buf, "512-bit") == 0)
+        return err(3, "the text must name the missing 512-bit width");
+    /* A masked form names the k-mask file instead. */
+    u8 a2[] = {0x62, 0xf1, 0x7d, 0x09, 0xfc, 0xc1};
+    u8[:] v2 = {a2, 6};
+    char b2[96] = {0};
+    if (!vex_skip_text(v2, 0, b2, sizeof(b2)))
+        return err(4, "a masked EVEX prefix must produce a skip text");
+    if (strstr(b2, "k-mask") == 0)
+        return err(5, "the text must name the k-mask file");
+    /* The EVEX register-source broadcast must be named, not "unknown". */
+    u8 a6[] = {0x62, 0xe2, 0x7d, 0x28, 0x7a, 0xc6};
+    u8[:] v6 = {a6, 6};
+    char b6[96] = {0};
+    if (!vex_skip_text(v6, 0, b6, sizeof(b6)))
+        return err(11, "a refused vpbroadcastb must produce a skip text");
+    if (strstr(b6, "vpbroadcastb") == 0)
+        return err(12, "the text must name vpbroadcastb");
+    /* A VEX-encoded mask instruction names both the instruction and the
+     * missing register file. */
+    u8 a5[] = {0xc5, 0xfb, 0x92, 0xd0};
+    u8[:] v5 = {a5, 4};
+    char b5[96] = {0};
+    if (!vex_skip_text(v5, 0, b5, sizeof(b5)))
+        return err(9, "a refused kmov must produce a skip text");
+    if (strstr(b5, "kmovd") == 0 || strstr(b5, "k-mask") == 0)
+        return err(10, "the text must name kmovd and the k-mask file");
+    /* A VEX form outside the subset names its own mnemonic and reason. */
+    u8 a3[] = {0xc5, 0xfd, 0x70, 0xc1, 0x00};
+    u8[:] v3 = {a3, 5};
+    char b3[96] = {0};
+    if (!vex_skip_text(v3, 0, b3, sizeof(b3)))
+        return err(6, "a refused VEX form must produce a skip text");
+    if (strstr(b3, "vpshufd") == 0)
+        return err(7, "the text must name vpshufd");
+    /* Not a VEX prefix at all: no text, so the caller keeps its own name. */
+    u8 a4[] = {0x0f, 0xae, 0x64, 0x24, 0x40};
+    u8[:] v4 = {a4, 5};
+    char b4[96] = {0};
+    if (vex_skip_text(v4, 0, b4, sizeof(b4)))
+        return err(8, "0f ae is not a VEX prefix");
+}
+
+
+test "0f 3a map 的 VEX 形式：助记符精确，而且是子集缺口而非 CPU 特性" {
+    /* The 0f 3a map is where AVX's cross-lane permutes and blends live: an
+     * immediate byte picks the lane order. None of them are in the subset this
+     * lifter implements, so a skip row has to name the instruction instead of
+     * the map. */
+    if (strcmp(vex_mnem(3, 1, 0, 0x04, 0, 0), "vpermilps") != 0)
+        return err(1, "vpermilps must be named");
+    if (strcmp(vex_mnem(3, 1, 0, 0x0f, 0, 0), "vpalignr") != 0)
+        return err(2, "vpalignr must be named");
+    if (strcmp(vex_mnem(3, 0, 0, 0x18, 1, 0), "vinsertf128") != 0)
+        return err(3, "vinsertf128 must be named");
+    if (strcmp(vex_mnem(3, 1, 1, 0x25, 0, 1), "vpternlogq") != 0)
+        return err(4, "the W bit must select vpternlogq");
+    /* c4 e3 79 04 c1 01 = vpermilps $1,%xmm1,%xmm0: a real AVX instruction
+     * whose row must carry both the mnemonic and the reason. */
+    u8 a1[] = {0xc4, 0xe3, 0x79, 0x04, 0xc1, 0x01};
+    u8[:] v1 = {a1, 6};
+    char b1[96] = {0};
+    if (!vex_skip_text(v1, 0, b1, sizeof(b1)))
+        return err(5, "a refused vpermilps must produce a skip text");
+    if (strstr(b1, "VEX vpermilps") == 0)
+        return err(6, "the text must name vpermilps after the prefix name");
+    if (strstr(b1, "not in the lifted subset") == 0)
+        return err(7, "the text must say the form is outside the subset");
+    if (vex_reject(a1, 6, "not in the lifted VEX subset") != 0)
+        return err(8, "vpermilps must be refused as an opcode");
+}

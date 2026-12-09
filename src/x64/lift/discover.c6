@@ -526,7 +526,12 @@ enum LfBoundMode {
  * through `gap` instead of raised, and lf_synth_seed registers the address as a
  * skipped seed. A NULL `gap` (the symbol-bound caller) always raises. */
 typedef struct SkipGap {
-    const char *feature;            /* static name, or NULL */
+    /* The feature's name. A 96-byte buffer, not a pointer: the VEX/EVEX rows
+     * name the refused instruction and the part of the feature the model is
+     * missing (`EVEX vmovdqu64 (the 512-bit vector width is not modelled)`),
+     * which has to be formatted, so the row cannot borrow a static string. An
+     * empty first byte means "no feature". */
+    char feature[96];
     u64 where;                      /* guest address of the opcode bytes */
     u8 nbytes;
     u8 bytes[8];
@@ -603,7 +608,7 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
                     op++;
                 const char *feat = op < code.len ? lf_skip_feature(code, op, ex.id) : 0;
                 if (feat != 0) {
-                    gap->feature = feat;
+                    snprintf(gap->feature, sizeof(gap->feature), "%s", feat);
                     gap->where = start + (op - off);
                     u8 n = 0;
                     while (n < 8 && op + (u64)n < code.len) {
@@ -1157,7 +1162,7 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
     try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS, &size, &gap);
     char name[MAX_NAME] = {0};
     snprintf(name, sizeof(name), "sub_%016llx", (unsigned long long)abs);
-    if (size == 0 && gap.feature != 0) {
+    if (size == 0 && gap.feature[0] != 0) {
         /* The body cannot be bounded at all: its first non-decoding byte is an
          * encoding in a class the survey may skip. In a reachable lift (and for
          * the entry, which is never skipped) that stays the decoder's hard
@@ -2397,17 +2402,28 @@ static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
  * be turned into a skip. `eid` is the decoder's error id: the x87 class is only
  * ever an OPCODE refusal, and the SSE FP class admits PREFIX only with a
  * mandatory prefix byte in front of the 0f map. */
+/* The text of the last classification that had to be formatted. Both callers
+ * copy it at once -- into SkipGap.feature or into the skip row -- and the
+ * lifter is single threaded, so one buffer is enough. */
+static char lf_feat[96];
+
 static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
 {
     if (op >= code.len)
         return 0;
     u8 b0 = code[op];
-    if (b0 == 0xc4)
-        return "VEX3/AVX";
-    if (b0 == 0xc5)
-        return "VEX2/AVX";
-    if (b0 == 0x62)
-        return "EVEX/AVX-512";
+    /* The VEX and EVEX prefixes. 0xc4/0xc5 spell les/lds and 0x62 spells
+     * bound only in 32-bit mode, so in a 64-bit image they can only be a SIMD
+     * prefix, and a failure after one is always the AVX class. The name is
+     * formatted from the encoding itself (`vex_skip_text`), because a reader of
+     * the report needs to know which instruction and which missing piece of
+     * AVX/AVX-512 stopped the lift; the generic names stay as the fallback for
+     * a malformed prefix. */
+    if (b0 == 0xc4 || b0 == 0xc5 || b0 == 0x62) {
+        if (x64.decode.vex_skip_text(code, op, lf_feat, sizeof(lf_feat)))
+            return lf_feat;
+        return b0 == 0x62 ? "EVEX/AVX-512" : "VEX/AVX";
+    }
     /* The x87 escapes: in 64-bit mode 0xd8..0xdf can only be the FPU group (the
      * one-byte BCD/AAA opcodes those bytes spell in legacy modes are invalid
      * here), and every member this decoder refuses is a missing-semantics
@@ -2467,8 +2483,15 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
             return "XSAVE";
         return 0;
     }
-    if (b1 == 0x38)
+    /* The 0f 38 map: the only members glibc's string code uses are the movbe
+     * pair, which are ordinary byte-swapping loads and stores. Naming them
+     * tells a reader that the missing piece is movbe and not, say, a SIMD
+     * opcode; everything else in the map keeps the class name. */
+    if (b1 == 0x38) {
+        if (op + 2 < code.len && (code[op + 2] == 0xf0 || code[op + 2] == 0xf1))
+            return "movbe (byte-swapping load/store, not implemented)";
         return "SSSE3/SSE4 0f 38 map";
+    }
     if (b1 == 0xc6) {
         /* Unprefixed 0f c6 is shufps xmm, xmm/m128, imm8. The 66-prefixed form
          * (shufpd) is decoded and lowered, but this one is not implemented at
@@ -2490,8 +2513,19 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
             return "XSAVE";
         return 0;
     }
-    if (b1 == 0x3a)
+    /* The 0f 3a map, i.e. the forms with an immediate byte: palignr (a
+     * byte-granular rotate across the whole register) and pcmpistri (an SSE4.2
+     * string comparison that reports through ecx). Both are named because
+     * glibc's string and memcpy variants are built on exactly them. */
+    if (b1 == 0x3a) {
+        if (op + 2 < code.len) {
+            if (code[op + 2] == 0x0f)
+                return "palignr (byte-rotate across the register, not implemented)";
+            if (code[op + 2] == 0x63)
+                return "pcmpistri (SSE4.2 string compare, not implemented)";
+        }
         return "SSSE3/SSE4 0f 3a map";
+    }
     return 0;
 }
 
@@ -2585,7 +2619,7 @@ static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
     SkipFunc *s = &p->skips[p->nskips];
     s->mod = m->id;
     s->addr = f->addr;
-    s->feature = feature;
+    snprintf(s->feature, sizeof(s->feature), "%s", feature);
     s->nbytes = nbytes;
     u8 i = 0;
     while (i < nbytes) {

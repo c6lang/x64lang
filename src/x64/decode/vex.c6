@@ -1,0 +1,951 @@
+/* src/x64/decode/vex.c6 -- part of x64.decode: VEX (AVX/AVX2) and EVEX prefixes. */
+module x64.decode;
+
+/* ---- VEX / AVX, and the EVEX prefix --------------------------------------
+ *
+ * In 64-bit mode 0xc4, 0xc5 and 0x62 are the VEX and EVEX prefixes: LES, LDS
+ * and BOUND (the 32-bit-mode instructions those bytes spell) are invalid here,
+ * so the bytes can only be a SIMD prefix. Before this part existed the decoder
+ * refused all three by name and a --lift-all survey skipped every function that
+ * used one; a static glibc dispatches to __memcpy_avx_unaligned and friends
+ * through ifunc, so those functions are reachable at run time (see
+ * docs/semantics.md 2.19).
+ *
+ * The prefix carries the pieces a legacy encoding spells with a REX byte and a
+ * mandatory 0x66/F2/F3 prefix:
+ *
+ *   C5 ib          2-byte VEX: R vvvv L pp, map = 0F
+ *   C4 ib ib       3-byte VEX: R X B mmmmm / W vvvv L pp; mmmmm is the escape
+ *                  map -- 1 = 0F, 2 = 0F 38, 3 = 0F 3A
+ *   62 P0 P1 P2    EVEX: R X B R' 0 0 mm / W vvvv 1 pp / z L'L b V' aaa
+ *
+ * Every VEX field is stored *inverted* (R, X, B, vvvv), which is why the bits
+ * are flipped here once and never again. The encoding stores 1111b in vvvv for
+ * "this instruction has no vvvv operand", and that field decodes to register 0,
+ * so the *encoded* field is what decides between "xmm0" and "unused" (see
+ * Vex.venc_unused).
+ *
+ * The operation itself is the *same* operation as the legacy spelling: a VEX
+ * form differs in the prefix, the extra source operand and the optional
+ * 256-bit width, not in what it computes. So each arm below reuses the
+ * `enum SseOp` id of the corresponding legacy instruction and the SSE lowering
+ * does the work -- `vpxor` is `SS_PXOR`, `vmovdqu` is `SS_MOVDQU_LD`, and so
+ * on. Only the operations with no legacy spelling at all (the broadcasts and
+ * vzeroupper/vzeroall) get new ids.
+ *
+ * Width: `Insn.vlen` is 16 for VEX.L = 0 and 32 for VEX.L = 1. A 256-bit
+ * AVX/AVX2 form is defined as the same operation applied independently to the
+ * two 128-bit halves -- including the interleaves, the per-byte compares and
+ * the pointwise arithmetic, whose lanes never cross the 128-bit boundary -- so
+ * the lowering runs the 128-bit form twice, with the register number offset by
+ * x64.machine.YMMH_BASE for the upper half. x64.lower's lower/vex.c6 owns that;
+ * the decoder only records the width.
+ *
+ * EVEX: the prefix is decoded (so its byte length, ModRM and operands are
+ * exact) and accepted only for the forms the current IR can express, i.e. the
+ * ones that are a plain VEX instruction: no mask register (aaa = 0), no
+ * zeroing (z = 0), no broadcast (b = 0), 128/256-bit (L'L <= 1) and every
+ * vector register below 16. Anything else is refused *by name* with the
+ * reason. The AVX-512 register file (k0..k7, zmm16..zmm31) and the 512-bit
+ * width have no representation in %x64.state; see docs/semantics.md 2.19. */
+
+/* One parsed VEX/EVEX prefix. */
+struct Vex {
+    u8 map;         /* 1 = 0F, 2 = 0F 38, 3 = 0F 3A */
+    u8 pp;          /* mandatory prefix: 0 none, 1 = 0x66, 2 = 0xF3, 3 = 0xF2 */
+    u8 w;           /* VEX.W: selects the 64-bit operand where a form has one */
+    u8 l;           /* VEX.L: 0 = 128-bit, 1 = 256-bit */
+    u8 rex;         /* R/X/B in the decoder's own REX bit positions (4/2/1) */
+    u8 v;           /* VEX.vvvv as a register number 0..15 (un-inverted) */
+    u8 venc_unused; /* 1 when the *encoded* vvvv field is 1111b, which is how a
+                     * two-operand form spells "no vvvv operand". On a form
+                     * that *does* use vvvv the same field decodes to
+                     * register 0, so this flag is only ever consulted by
+                     * vex_need_unused. */
+    u8 evex;        /* 1 for the 0x62 prefix */
+    u8 ll;          /* EVEX L'L: 0 = 128, 1 = 256, 2 = 512 */
+    u8 mask;        /* EVEX aaa: 0 = no mask, else k1..k7 */
+    u8 zero;        /* EVEX z: zeroing masking */
+    u8 bcast;       /* EVEX b: embedded broadcast / rounding */
+    u8 r_hi;        /* EVEX R' says ModRM.reg is 16..31 */
+    u8 v_hi;        /* EVEX V' says vvvv is 16..31 */
+    u8 op3;         /* the opcode byte that follows the prefix, for diagnostics */
+};
+
+/* ---- the mnemonic of an encoding, for diagnostics ------------------------ *
+ *
+ * Only names are listed: the arms below decide what decodes. A name is needed
+ * twice -- the diagnostic of a refused form and the `; skipped ...` row a
+ * --lift-all survey writes -- and both must name the instruction the guest
+ * wrote instead of its opcode byte. Everything is a static literal, so a caller
+ * may keep the pointer. */
+/* The AVX-512 mask-register family. None of these can be lifted (there is no
+ * k register file in %x64.state), but naming them exactly is what makes the
+ * --lift-all report say "kmovd (the k-mask register file is not modelled)"
+ * instead of "unknown-vex-0f". The element width comes from pp/W, the operation
+ * from the opcode; a name is only a label here, never a decode decision. */
+static const char *vex_kname(u8 pp, u8 w, u8 op3)
+{
+    switch (op3) {
+    case 0x41:
+        return w != 0 ? "kandd" : "kandw";
+    case 0x42:
+        return w != 0 ? "kandq" : "kandb";
+    case 0x44:
+        return w != 0 ? "knotd" : "knotw";
+    case 0x45:
+        return w != 0 ? "kord" : "korw";
+    case 0x46:
+        return w != 0 ? "kxnord" : "kxnorw";
+    case 0x47:
+        return w != 0 ? "korq" : "korb";
+    case 0x4a:
+        return w != 0 ? "kxnorq" : "kxnorb";
+    case 0x4b:
+        return w != 0 ? "kunpckdq" : "kunpckbw";
+    /* kmov: the element width is the *prefix*, not W, except that the F2 form
+     * uses W to choose between the dword and qword GPR transfers. */
+    case 0x90:
+    case 0x91:
+    case 0x92:
+    case 0x93:
+        if (pp == 0)
+            return "kmovw";
+        if (pp == 1)
+            return "kmovb";
+        return w != 0 ? "kmovq" : "kmovd";
+    case 0x98:
+        return w != 0 ? "kortestq" : "kortestd";
+    case 0x99:
+        return w != 0 ? "ktestq" : "ktestd";
+    default:
+        return 0;
+    }
+}
+
+static const char *vex_name1(u8 pp, u8 w, u8 op3, u8 l)
+{
+    switch (op3) {
+    case 0x10:
+    case 0x11:
+        return pp == 0 ? "vmovups" : pp == 1 ? "vmovupd"
+             : pp == 2 ? "vmovss" : "vmovsd";
+    case 0x28:
+    case 0x29:
+        return pp == 1 ? "vmovapd" : "vmovaps";
+    case 0x6e:
+        return (pp == 1 && w != 0) ? "vmovq" : "vmovd";
+    case 0x7e:
+        if (pp == 2)
+            return "vmovq";
+        return (pp == 1 && w != 0) ? "vmovq" : "vmovd";
+    case 0x6f:
+    case 0x7f:
+        return pp == 1 ? "vmovdqa" : pp == 2 ? "vmovdqu" : "vmovdqa32";
+    case 0xd6:
+        return "vmovq";
+    case 0xd7:
+        return "vpmovmskb";
+    case 0x64:
+        return "vpcmpgtb";
+    case 0x65:
+        return "vpcmpgtw";
+    case 0x66:
+        return "vpcmpgtd";
+    case 0x74:
+        return "vpcmpeqb";
+    case 0x75:
+        return "vpcmpeqw";
+    case 0x76:
+        return "vpcmpeqd";
+    case 0xfc:
+        return "vpaddb";
+    case 0xfd:
+        return "vpaddw";
+    case 0xfe:
+        return "vpaddd";
+    case 0xd4:
+        return "vpaddq";
+    case 0xf8:
+        return "vpsubb";
+    case 0xf9:
+        return "vpsubw";
+    case 0xfa:
+        return "vpsubd";
+    case 0xfb:
+        return "vpsubq";
+    case 0xdb:
+        return "vpand";
+    case 0xdf:
+        return "vpandn";
+    case 0xeb:
+        return "vpor";
+    case 0xef:
+        return w != 0 ? "vpxorq" : "vpxor";
+    case 0xda:
+        return "vpminub";
+    case 0xde:
+        return "vpmaxub";
+    case 0xea:
+        return "vpminsw";
+    case 0xe7:
+        return "vmovntdq";
+    case 0x77:
+        return l != 0 ? "vzeroall" : "vzeroupper";
+    case 0x70:
+        return pp == 2 ? "vpshufhw" : pp == 3 ? "vpshuflw" : "vpshufd";
+    case 0xc2:
+        return pp == 1 ? "vcmppd" : pp == 2 ? "vcmpss"
+             : pp == 3 ? "vcmpsd" : "vcmpps";
+    case 0x73:
+        return pp == 1 ? "vpsrlq/vpsrldq/vpsllq/vpslldq" : "vex-0f-73";
+    case 0x41:
+    case 0x42:
+    case 0x44:
+    case 0x45:
+    case 0x46:
+    case 0x47:
+    case 0x4a:
+    case 0x4b:
+    case 0x90:
+    case 0x91:
+    case 0x92:
+    case 0x93:
+    case 0x98:
+    case 0x99: {
+        const char *k = vex_kname(pp, w, op3);
+        return k != 0 ? k : "unknown-vex-0f";
+    }
+    default:
+        return "unknown-vex-0f";
+    }
+}
+
+static const char *vex_name2(u8 pp, u8 w, u8 op3)
+{
+    switch (op3) {
+    case 0x00:
+        return "vpshufb";
+    case 0x18:
+        return "vbroadcastss";
+    case 0x26:
+        return pp == 2 ? "vptestnmb" : pp == 1 ? "vptestmb" : "vptestm";
+    case 0x3b:
+        return "vpminud";
+    case 0x58:
+        return "vpbroadcastd";
+    case 0x78:
+        return "vpbroadcastb";
+    /* The EVEX register-source broadcasts: the element comes from a GPR. */
+    case 0x7a:
+        return "vpbroadcastb";
+    case 0x7c:
+        return "vpbroadcastd";
+    case 0xf2:
+        return w != 0 ? "andn64" : "andn";
+    case 0xf3:
+        return "blsr/blsmsk/blsi";
+    case 0xf5:
+        return w != 0 ? "bzhi64" : "bzhi";
+    case 0xf7:
+        return pp == 1 ? "shlx" : pp == 3 ? "shrx"
+             : pp == 2 ? "sarx" : "vex-0f38-f7";
+    default:
+        return "unknown-vex-0f38";
+    }
+}
+
+static const char *vex_name3(u8 pp, u8 w, u8 op3)
+{
+    switch (op3) {
+    /* The 0f 3a map is the one with a trailing immediate byte: permutes,
+     * blends and roundings. None of them are in the subset this lifter
+     * implements, but naming them is what turns a bare "SSSE3/SSE4 0f 3a
+     * map" skip row into something a reader can act on. */
+    case 0x04:
+        return "vpermilps";
+    case 0x05:
+        return "vpermilpd";
+    case 0x06:
+        return "vperm2f128";
+    case 0x08:
+        return "vroundps";
+    case 0x09:
+        return "vroundpd";
+    case 0x0a:
+        return "vroundss";
+    case 0x0b:
+        return "vroundsd";
+    case 0x0f:
+        return "vpalignr";
+    case 0x18:
+        return "vinsertf128";
+    case 0x19:
+        return "vextractf128";
+    case 0x1d:
+        return "vcvtps2ph";
+    case 0x25:
+        return w != 0 ? "vpternlogq" : "vpternlogd";
+    case 0x38:
+    case 0x39:
+    case 0x3a:
+    case 0x3b:
+        return "vinserti128/vextracti128";
+    case 0x3e:
+        return pp == 1 ? "vpcmpub/vpcmpb/vpcmpd/vpcmpq" : "vex-0f3a-3e";
+    case 0x44:
+        return "vpclmulqdq";
+    case 0x4a:
+        return "vblendvps";
+    case 0x4b:
+        return "vblendvpd";
+    case 0x60:
+    case 0x61:
+    case 0x62:
+    case 0x63:
+        return "vpcmpestrm/vpcmpestri/vpcmpistrm/vpcmpistri";
+    default:
+        return "unknown-vex-0f3a";
+    }
+}
+
+/* The mnemonic of (map, pp, w, opcode, width). `evex` picks the AVX-512
+ * spellings where they differ (the element-width suffixes objdump prints). */
+const char *vex_mnem(u8 map, u8 pp, u8 w, u8 op3, u8 l, u8 evex)
+{
+    if (map == 2)
+        return vex_name2(pp, w, op3);
+    if (map == 3)
+        return vex_name3(pp, w, op3);
+    if (evex) {
+        /* The AVX-512 moves carry the element width in the mnemonic, and the
+         * 0x66/F3/F2 spellings are the dword/qword and byte/word variants. */
+        if (op3 == 0x6f || op3 == 0x7f) {
+            if (pp == 1)
+                return w != 0 ? "vmovdqa64" : "vmovdqa32";
+            if (pp == 2)
+                return w != 0 ? "vmovdqu64" : "vmovdqu32";
+            if (pp == 3)
+                return w != 0 ? "vmovdqu16" : "vmovdqu8";
+        }
+        if (op3 == 0xef)
+            return w != 0 ? "vpxorq" : "vpxord";
+    }
+    return vex_name1(pp, w, op3, l);
+}
+
+/* ---- the prefix ---------------------------------------------------------- */
+
+/* The architectural fact that stops an EVEX form from being liftable here, in
+ * the order the bytes carry it. Used for the refusal text, so a guest author
+ * reads which part of AVX-512 the model is missing. */
+static const char *vex_evex_reason(Vex *v)
+{
+    if (v->ll >= 2)
+        return "the 512-bit vector width is not modelled";
+    if (v->mask != 0 && v->zero != 0)
+        return "the k-mask register file and zero-masking are not modelled";
+    if (v->mask != 0)
+        return "the k-mask register file is not modelled";
+    if (v->zero != 0)
+        return "zero-masking is not modelled";
+    if (v->bcast != 0)
+        return "embedded broadcast/rounding is not modelled";
+    if (v->r_hi != 0 || v->v_hi != 0)
+        return "vector registers 16..31 are not modelled";
+    return 0;
+}
+
+/* Parse the prefix whose first byte (`b0`: 0xc4, 0xc5 or 0x62) the caller has
+ * already consumed. Every field is validated here -- a malformed prefix is
+ * refused by name instead of being reinterpreted -- and nothing is guessed:
+ * the inverted VEX fields are flipped exactly once, and the two reserved EVEX
+ * bits must be zero as the architecture requires. */
+static void!error vex_parse(Cur *c, Vex *v, u8 b0)
+{
+    v->map = 0;
+    v->pp = 0;
+    v->w = 0;
+    v->l = 0;
+    v->rex = 0;
+    v->v = (u8)VEX_NO_VREG;
+    v->venc_unused = 1;
+    v->evex = 0;
+    v->ll = 0;
+    v->mask = 0;
+    v->zero = 0;
+    v->bcast = 0;
+    v->r_hi = 0;
+    v->v_hi = 0;
+    v->op3 = 0;
+    if (b0 == 0xc5) {
+        u8 b1 = try cur_byte(c);
+        u8 venc = (u8)((b1 >> 3) & 0xf);
+        v->map = 1;
+        v->rex = (u8)(((b1 & 0x80) == 0) ? 0x04 : 0);
+        v->l = (u8)((b1 >> 2) & 1);
+        v->pp = (u8)(b1 & 3);
+        v->v = (u8)((~venc) & 0xf);
+        v->venc_unused = (u8)(venc == 0xf ? 1 : 0);
+        return 0;
+    }
+    if (b0 == 0xc4) {
+        u8 b1 = try cur_byte(c);
+        u8 b2 = try cur_byte(c);
+        u8 venc = (u8)((b2 >> 3) & 0xf);
+        v->map = (u8)(b1 & 0x1f);
+        v->rex = (u8)(((b1 & 0x80) == 0 ? 0x04 : 0)
+                      | ((b1 & 0x40) == 0 ? 0x02 : 0)
+                      | ((b1 & 0x20) == 0 ? 0x01 : 0));
+        v->w = (u8)((b2 >> 7) & 1);
+        v->l = (u8)((b2 >> 2) & 1);
+        v->pp = (u8)(b2 & 3);
+        v->v = (u8)((~venc) & 0xf);
+        v->venc_unused = (u8)(venc == 0xf ? 1 : 0);
+        if (v->map < 1 || v->map > 3)
+            return err(OPCODE, diag.at_insn("VEX3 prefix with an undefined "
+                                            "mmmmm escape map", c->base + c->start,
+                                            consumed(c)));
+        return 0;
+    }
+    /* 0x62: EVEX. Fields are stored inverted exactly like VEX's, and R'/V' are
+     * the fifth register bit ("hi" here). */
+    u8 p0 = try cur_byte(c);
+    u8 p1 = try cur_byte(c);
+    u8 p2 = try cur_byte(c);
+    u8 venc = (u8)((p1 >> 3) & 0xf);
+    v->evex = 1;
+    v->map = (u8)(p0 & 3);
+    v->rex = (u8)(((p0 & 0x80) == 0 ? 0x04 : 0)
+                  | ((p0 & 0x40) == 0 ? 0x02 : 0)
+                  | ((p0 & 0x20) == 0 ? 0x01 : 0));
+    v->r_hi = (u8)((p0 & 0x10) == 0 ? 1 : 0);
+    v->w = (u8)((p1 >> 7) & 1);
+    v->pp = (u8)(p1 & 3);
+    v->v = (u8)((~venc) & 0xf);
+    v->venc_unused = (u8)(venc == 0xf ? 1 : 0);
+    v->v_hi = (u8)((p2 & 0x08) == 0 ? 1 : 0);
+    v->ll = (u8)((p2 >> 5) & 3);
+    v->l = (u8)(v->ll == 1 ? 1 : 0);
+    v->zero = (u8)((p2 >> 7) & 1);
+    v->bcast = (u8)((p2 >> 4) & 1);
+    v->mask = (u8)(p2 & 7);
+    if ((p0 & 0x0c) != 0)
+        return err(OPCODE, diag.at_insn("EVEX P0 bits 3:2 must be zero",
+                                        c->base + c->start, consumed(c)));
+    if ((p1 & 0x04) == 0)
+        return err(OPCODE, diag.at_insn("EVEX P1 bit 2 must be one",
+                                        c->base + c->start, consumed(c)));
+    if (v->map < 1 || v->map > 3)
+        return err(OPCODE, diag.at_insn("EVEX with an undefined mm escape map",
+                                        c->base + c->start, consumed(c)));
+    return 0;
+}
+
+/* Refuse one VEX/EVEX form by name, with the reason and every byte consumed so
+ * far. `what` is a static string; the mnemonic comes from the table above. */
+static void!error vex_refuse(Cur *c, Vex *v, u8 op3, const char *what)
+{
+    const char *mn = vex_mnem(v->map, v->pp, v->w, op3, v->l, v->evex);
+    char msg[192] = {0};
+    snprintf(msg, sizeof(msg), "%s %s: %s", v->evex ? "EVEX" : "VEX", mn, what);
+    return err(OPCODE, diag.at_insn(msg, c->base + c->start, consumed(c)));
+}
+
+/* ---- operands ------------------------------------------------------------ */
+
+/* r/m operand of a vector form: a vector register (file 1, one 128-bit half)
+ * when mod = 3, or `mem` guest bytes otherwise. */
+static void!error vex_rm(Cur *c, Vex *v, u8 mem, Operand *out, u8 *reg)
+{
+    try read_rm(c, v->rex, mem, out, reg);
+    if (out->kind == K_REG) {
+        out->file = 1;
+        out->size = 16;
+    }
+}
+
+/* r/m operand that must be a vector register: the memory form of the encodings
+ * that use this (vpmovmskb, the register-only groups) is #UD, so a memory
+ * operand is refused instead of being read as a load. */
+static void!error vex_rm_reg(Cur *c, Vex *v, Operand *out, u8 *reg)
+{
+    try read_rm(c, v->rex, 16, out, reg);
+    if (out->kind != K_REG)
+        try vex_refuse(c, v, v->op3, "takes a register operand, not memory");
+    out->file = 1;
+    out->size = 16;
+}
+
+/* An EVEX r/m register operand above 15 needs the fifth register bit, which is
+ * exactly the register file this model does not carry: refuse by name rather
+ * than decode a different register. (A memory operand's X bit is a SIB index
+ * extension, which read_rm handles, so only mod = 3 is affected.) */
+static void!error vex_check_rm_hi(Cur *c, Vex *v, Operand *out)
+{
+    if (v->evex != 0 && out->kind == K_REG && (v->rex & 0x02) != 0)
+        try vex_refuse(c, v, v->op3, "an r/m register in 16..31 is not modelled");
+    return 0;
+}
+
+/* The vvvv operand is a source for every three-operand form and the
+ * destination for the BLS* family. A form that does not use it must encode the
+ * field as 1111b (the architecture makes anything else #UD), so a stray value
+ * is refused by name instead of being ignored. A form that passes this check
+ * records VEX_NO_VREG, which is what the lifter reads as "there is no third
+ * operand": the raw 1111b field decodes to register 0, so it must not be left
+ * in `Insn.vreg` for a two-operand form. */
+static void!error vex_need_unused(Cur *c, Vex *v, Insn *out)
+{
+    if (v->venc_unused == 0)
+        try vex_refuse(c, v, v->op3, "VEX.vvvv must be 1111b on a two-operand "
+                                        "form");
+    out->vreg = (u8)VEX_NO_VREG;
+    return 0;
+}
+
+/* The EVEX acceptance rule, run once the prefix is parsed: the form must be a
+ * plain VEX instruction (see the header). Anything else is refused with the
+ * architectural reason, by name. */
+static void!error vex_evex_ok(Cur *c, Vex *v, u8 op3)
+{
+    const char *why = vex_evex_reason(v);
+    if (why != 0)
+        return vex_refuse(c, v, op3, why);
+    return 0;
+}
+
+/* ---- the opcode maps ----------------------------------------------------- */
+
+/* A vector binary/compare form: ModRM.reg is the destination, the r/m operand
+ * is the second source and vvvv the first. `mem` is the encoded memory width
+ * (32 for a 256-bit form, 16 for a 128-bit one). */
+static void!error vex_vec3(Cur *c, Insn *out, Vex *v, u8 mem, u8 sop)
+{
+    u8 reg = 0;
+    try read_rm(c, v->rex, mem, &out->src, &reg);
+    if (out->src.kind == K_REG) {
+        out->src.file = 1;
+        out->src.size = 16;
+    }
+    try vex_check_rm_hi(c, v, &out->src);
+    op_xmm(&out->dst, reg);
+    out->sse_op = sop;
+    return 0;
+}
+
+/* A vector load form: dst = ModRM.reg, src = r/m (register or `mem` bytes). */
+static void!error vex_vec_load(Cur *c, Insn *out, Vex *v, u8 mem, u8 sop)
+{
+    u8 reg = 0;
+    try read_rm(c, v->rex, mem, &out->src, &reg);
+    if (out->src.kind == K_REG) {
+        out->src.file = 1;
+        out->src.size = 16;
+    }
+    try vex_check_rm_hi(c, v, &out->src);
+    try vex_need_unused(c, v, out);
+    op_xmm(&out->dst, reg);
+    out->sse_op = sop;
+    return 0;
+}
+
+/* A vector store form: dst = r/m, src = ModRM.reg. A mod = 3 operand is a
+ * register-to-register move (`vmovdqu %xmm2,%xmm3` is encoded as this form,
+ * exactly like the legacy 0f 7f), so it is accepted unless the encoding names
+ * memory only (`mem_only`: vmovntdq). */
+static void!error vex_vec_store(Cur *c, Insn *out, Vex *v, u8 mem, u8 sop,
+                                bool mem_only)
+{
+    u8 reg = 0;
+    try read_rm(c, v->rex, mem, &out->dst, &reg);
+    if (out->dst.kind == K_REG) {
+        if (mem_only)
+            try vex_refuse(c, v, v->op3, "writes memory only, not a register");
+        out->dst.file = 1;
+        out->dst.size = 16;
+        try vex_check_rm_hi(c, v, &out->dst);
+    }
+    try vex_need_unused(c, v, out);
+    op_xmm(&out->src, reg);
+    out->sse_op = sop;
+    return 0;
+}
+
+/* One VEX/EVEX instruction: the prefix is parsed, the opcode byte read and the
+ * encoding dispatched. Everything not listed here is refused by name; nothing
+ * falls through to a neighbour. */
+static void!error vex_insn(Cur *c, Insn *out, u8 b0)
+{
+    Vex v = {0};
+    try vex_parse(c, &v, b0);
+    u8 op3 = try cur_byte(c);
+    v.op3 = op3;
+    u8 mw = (u8)(v.l != 0 ? 32 : 16);
+    if (v.evex != 0)
+        try vex_evex_ok(c, &v, op3);
+    out->mnem = M_VEX;
+    out->vreg = v.v;
+    out->vlen = mw;
+    if (v.map == 1) {
+        switch (op3) {
+        case 0x10:          /* vmovups / vmovupd xmm|ymm, xmm/m */
+            if (v.pp != 0 && v.pp != 1)
+                try vex_refuse(c, &v, op3, "only the packed spellings decode");
+            try vex_vec_load(c, out, &v, mw, SS_MOVUPS_LD);
+            return 0;
+        case 0x11:          /* vmovups / vmovupd xmm/m, xmm|ymm */
+            if (v.pp != 0 && v.pp != 1)
+                try vex_refuse(c, &v, op3, "only the packed spellings decode");
+            try vex_vec_store(c, out, &v, mw, SS_MOVUPS_ST, 0);
+            return 0;
+        case 0x28:          /* vmovaps / vmovapd load */
+            try vex_vec_load(c, out, &v, mw,
+                             v.pp == 1 ? SS_MOVAPD_LD : SS_MOVAPS_LD);
+            return 0;
+        case 0x29:          /* vmovaps / vmovapd store */
+            try vex_vec_store(c, out, &v, mw,
+                              v.pp == 1 ? SS_MOVAPD_ST : SS_MOVAPS_ST, 0);
+            return 0;
+        case 0x6e: {        /* vmovd / vmovq xmm, r/m32|r/m64 */
+            u8 size = v.w != 0 ? 8 : 4;
+            u8 reg = 0;
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (v.l != 0)
+                try vex_refuse(c, &v, op3, "VEX.L must be zero");
+            try read_rm(c, v.rex, size, &out->src, &reg);
+            try vex_need_unused(c, &v, out);
+            op_xmm(&out->dst, reg);
+            out->sse_op = SS_MOVD_XMM;
+            return 0;
+        }
+        case 0x7e: {        /* vmovd/vmovq r/m32|r/m64, xmm  or  vmovq xmm, m64 */
+            u8 reg = 0;
+            if (v.l != 0)
+                try vex_refuse(c, &v, op3, "VEX.L must be zero");
+            if (v.pp == 2) {
+                /* VEX.F3.0F 7E: vmovq xmm, xmm/m64 (the register form zeroes
+                 * the target's upper half, exactly like the legacy encoding
+                 * the SSE lowering already implements). */
+                try read_rm(c, v.rex, 8, &out->src, &reg);
+                if (out->src.kind == K_REG) {
+                    out->src.file = 1;
+                    out->src.size = 16;
+                }
+                try vex_need_unused(c, &v, out);
+                op_xmm(&out->dst, reg);
+                out->sse_op = SS_MOVQ_XMM;
+                return 0;
+            }
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            {
+                u8 size = v.w != 0 ? 8 : 4;
+                try read_rm(c, v.rex, size, &out->dst, &reg);
+                try vex_need_unused(c, &v, out);
+                op_xmm(&out->src, reg);
+                out->sse_op = SS_MOVD_RM;
+                return 0;
+            }
+        }
+        case 0xd6:          /* vmovq xmm/m64, xmm */
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (v.l != 0)
+                try vex_refuse(c, &v, op3, "VEX.L must be zero");
+            {
+                u8 reg = 0;
+                try read_rm(c, v.rex, 8, &out->dst, &reg);
+                if (out->dst.kind == K_REG) {
+                    out->dst.file = 1;
+                    out->dst.size = 16;
+                }
+                try vex_need_unused(c, &v, out);
+                op_xmm(&out->src, reg);
+                out->sse_op = SS_MOVQ_RM;
+                return 0;
+            }
+        case 0x6f:          /* vmovdqa(32/64) / vmovdqu(8/16/32/64) load */
+        case 0x7f:          /* the same, store */
+            if (v.pp == 1) {
+                /* EVEX.66 6F/7F is vmovdqa32/64: the *aligned* move. */
+                if (op3 == 0x6f)
+                    try vex_vec_load(c, out, &v, mw, SS_MOVDQA_LD);
+                else
+                    try vex_vec_store(c, out, &v, mw, SS_MOVDQA_ST, 0);
+            } else if (v.pp == 2 || v.pp == 3) {
+                /* F3 is vmovdqu32/64 and F2 is vmovdqu8/16 (the EVEX-only byte
+                 * and word spellings). Without a mask they are the same
+                 * unaligned block move: the element width only selects which
+                 * lanes a mask would gate. */
+                if (op3 == 0x6f)
+                    try vex_vec_load(c, out, &v, mw, SS_MOVDQU_LD);
+                else
+                    try vex_vec_store(c, out, &v, mw, SS_MOVDQU_ST, 0);
+            } else {
+                try vex_refuse(c, &v, op3, "only the 0x66/F3/F2 spellings decode");
+            }
+            return 0;
+        case 0xe7:          /* vmovntdq m128|m256, xmm|ymm */
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_vec_store(c, out, &v, mw, SS_MOVNTDQ_ST, 1);
+            return 0;
+        case 0xd7: {        /* vpmovmskb r32, xmm|ymm */
+            u8 reg = 0;
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "has no EVEX encoding");
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (v.w != 0)
+                try vex_refuse(c, &v, op3, "VEX.W must be zero");
+            try vex_rm_reg(c, &v, &out->src, &reg);
+            try vex_need_unused(c, &v, out);
+            /* The destination is a GPR: 16 mask bits for a 128-bit source and
+             * 32 for a 256-bit one, both written at 32 bits. */
+            op_reg(&out->dst, reg, 4);
+            out->sse_op = SS_PMOVMSKB;
+            return 0;
+        }
+        case 0x74:
+        case 0x75:
+        case 0x76:
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "writes a k register, which is not "
+                                           "modelled");
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_vec3(c, out, &v, mw,
+                         op3 == 0x74 ? SS_PCMPEQB
+                         : op3 == 0x75 ? SS_PCMPEQW : SS_PCMPEQD);
+            return 0;
+        case 0x64:
+        case 0x65:
+        case 0x66:
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "writes a k register, which is not "
+                                           "modelled");
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (op3 != 0x64)
+                try vex_refuse(c, &v, op3, "only vpcmpgtb is in this subset");
+            try vex_vec3(c, out, &v, mw, SS_PCMPGTB);
+            return 0;
+        case 0xfc:
+        case 0xfd:
+        case 0xfe:
+        case 0xd4:
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (op3 == 0xfd)
+                try vex_refuse(c, &v, op3, "vpaddw has no 128-bit SseOp yet");
+            try vex_vec3(c, out, &v, mw,
+                         op3 == 0xfc ? SS_PADDB
+                         : op3 == 0xfe ? SS_PADDD : SS_PADDQ);
+            return 0;
+        case 0xf8:
+        case 0xf9:
+        case 0xfa:
+        case 0xfb:
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (op3 == 0xf9)
+                try vex_refuse(c, &v, op3, "vpsubw has no 128-bit SseOp yet");
+            try vex_vec3(c, out, &v, mw,
+                         op3 == 0xf8 ? SS_PSUBB
+                         : op3 == 0xfa ? SS_PSUBD : SS_PSUBQ);
+            return 0;
+        case 0xdb:
+        case 0xdf:
+        case 0xeb:
+        case 0xef:
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_vec3(c, out, &v, mw,
+                         op3 == 0xdb ? SS_PAND
+                         : op3 == 0xdf ? SS_PANDN
+                         : op3 == 0xeb ? SS_POR : SS_PXOR);
+            return 0;
+        case 0xda:
+        case 0xde:
+        case 0xea:
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            if (op3 == 0xda)
+                try vex_vec3(c, out, &v, mw, SS_PMINUB);
+            else if (op3 == 0xde)
+                try vex_vec3(c, out, &v, mw, SS_PMAXUB);
+            else
+                try vex_vec3(c, out, &v, mw, SS_PMINSW);
+            return 0;
+        case 0x77:          /* vzeroupper / vzeroall */
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "has no EVEX encoding");
+            if (v.pp != 0)
+                try vex_refuse(c, &v, op3, "the pp field must be zero");
+            try vex_need_unused(c, &v, out);
+            out->sse_op = v.l != 0 ? SS_VZEROALL : SS_VZEROUPPER;
+            return 0;
+        default:
+            try vex_refuse(c, &v, op3, "is not in the lifted VEX subset");
+            return 0;
+        }
+    }
+    if (v.map == 2) {
+        switch (op3) {
+        case 0x00:          /* vpshufb xmm|ymm, xmm, xmm/m */
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_vec3(c, out, &v, mw, SS_PSHUFB);
+            return 0;
+        case 0x3b:          /* vpminud */
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_vec3(c, out, &v, mw, SS_PMINUD);
+            return 0;
+        case 0x18:          /* vbroadcastss xmm|ymm, xmm/m32 */
+        case 0x58:          /* vpbroadcastd xmm|ymm, xmm/m32 */
+        case 0x78: {        /* vpbroadcastb xmm|ymm, xmm/m8 */
+            u8 reg = 0;
+            u8 msize = op3 == 0x78 ? 1 : 4;
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            /* The register source is a whole xmm operand; the memory source is
+             * the element itself, which is what the encoding names. */
+            try read_rm(c, v.rex, msize, &out->src, &reg);
+            if (out->src.kind == K_REG) {
+                out->src.file = 1;
+                out->src.size = 16;
+            }
+            try vex_need_unused(c, &v, out);
+            op_xmm(&out->dst, reg);
+            out->sse_op = op3 == 0x18 ? SS_VBROADCASTSS
+                         : op3 == 0x58 ? SS_VPBROADCASTD : SS_VPBROADCASTB;
+            return 0;
+        }
+        case 0xf2: {        /* andn r32|r64, r32|r64, r/m */
+            u8 size = v.w != 0 ? 8 : 4;
+            u8 reg = 0;
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "has no EVEX encoding");
+            if (v.l != 0 || v.pp != 0)
+                try vex_refuse(c, &v, op3, "VEX.L and pp must be zero");
+            try read_rm(c, v.rex, size, &out->src, &reg);
+            out->mnem = M_ANDN;
+            out->vlen = 0;
+            out->vreg = v.v;
+            op_reg(&out->dst, reg, size);
+            return 0;
+        }
+        case 0xf3: {        /* /1 blsr, /2 blsmsk, /3 blsi (dst = vvvv) */
+            u8 size = v.w != 0 ? 8 : 4;
+            u8 reg = 0;
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "has no EVEX encoding");
+            if (v.l != 0 || v.pp != 0)
+                try vex_refuse(c, &v, op3, "VEX.L and pp must be zero");
+            try read_rm(c, v.rex, size, &out->src, &reg);
+            /* ModRM.reg is the opcode extension, never a register: REX.R is
+             * part of the /digit and is ignored, exactly like every other
+             * /digit group. */
+            u8 digit = (u8)(reg & 7);
+            if (digit < 1 || digit > 3)
+                try vex_refuse(c, &v, op3, "only /1 blsr, /2 blsmsk and /3 blsi "
+                                           "exist");
+            out->mnem = digit == 1 ? M_BLSR : digit == 2 ? M_BLSMSK : M_BLSI;
+            out->vlen = 0;
+            out->vreg = (u8)VEX_NO_VREG;
+            op_reg(&out->dst, v.v, size);
+            return 0;
+        }
+        case 0xf5: {        /* bzhi r32|r64, r/m, r32|r64 */
+            u8 size = v.w != 0 ? 8 : 4;
+            u8 reg = 0;
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "has no EVEX encoding");
+            if (v.l != 0 || v.pp != 0)
+                try vex_refuse(c, &v, op3, "VEX.L and pp must be zero");
+            try read_rm(c, v.rex, size, &out->src, &reg);
+            out->mnem = M_BZHI;
+            out->vlen = 0;
+            out->vreg = v.v;
+            op_reg(&out->dst, reg, size);
+            return 0;
+        }
+        case 0xf7: {        /* shlx / shrx / sarx: dst = reg, count = vvvv */
+            u8 size = v.w != 0 ? 8 : 4;
+            u8 reg = 0;
+            if (v.evex != 0)
+                try vex_refuse(c, &v, op3, "has no EVEX encoding");
+            if (v.l != 0 || v.pp == 0)
+                try vex_refuse(c, &v, op3, "VEX.L must be zero and pp selects "
+                                           "the shift direction");
+            try read_rm(c, v.rex, size, &out->src, &reg);
+            /* pp selects the direction: 66 = shlx, F2 = shrx, F3 = sarx. These
+             * are VEX.NDS forms like andn: the destination is ModRM.reg, the
+             * shifted value is the r/m operand and the *count* is vvvv. */
+            out->mnem = v.pp == 1 ? M_SHLX : v.pp == 3 ? M_SHRX : M_SARX;
+            out->vlen = 0;
+            out->vreg = v.v;
+            op_reg(&out->dst, reg, size);
+            return 0;
+        }
+        default:
+            try vex_refuse(c, &v, op3, "is not in the lifted VEX subset");
+            return 0;
+        }
+    }
+    try vex_refuse(c, &v, op3, "is not in the lifted VEX subset");
+    return 0;
+}
+/* ---- the --lift-all survey ----------------------------------------------- *
+ *
+ * A function that uses a VEX/EVEX form outside this subset cannot be lifted,
+ * and the survey reports why. "EVEX/AVX-512" alone does not say *which*
+ * instruction or *what* is missing, and those are the two things a reader
+ * needs, so this re-reads the prefix from the bytes and formats
+ *
+ *     EVEX vmovdqu64 (the 512-bit vector width is not modelled)
+ *
+ * into the caller's buffer. It runs only after a failure has already been
+ * recorded, so a successful lift pays nothing for it. A byte run that is not a
+ * VEX/EVEX prefix (a malformed one, a truncated one, a legacy prefix in front
+ * of it) returns false and the caller keeps its generic feature name. */
+bool vex_skip_text(u8[:] code, u64 pos, char *buf, u32 cap)
+{
+    if (pos >= code.len || cap == 0)
+        return 0;
+    u8 b0 = code[pos];
+    if (b0 != 0xc4 && b0 != 0xc5 && b0 != 0x62)
+        return 0;
+    /* vex_parse takes over *after* the prefix's first byte, exactly like
+     * decode()'s prefix loop hands it over, so that byte is stepped over here
+     * rather than re-read. */
+    Cur c = {code, 0, pos, pos};
+    c.pos = pos + 1;
+    Vex v = {0};
+    vex_parse(&c, &v, b0) catch ex {
+        return 0;
+    };
+    u8 op3 = cur_byte(&c) catch ex {
+        return 0;
+    };
+    const char *mn = vex_mnem(v.map, v.pp, v.w, op3, v.l, v.evex);
+    const char *why = 0;
+    if (v.evex != 0)
+        why = vex_evex_reason(&v);
+    /* A VEX-encoded mask instruction names a k register that does not exist in
+     * %x64.state; saying so is more useful than the generic class name. */
+    if (why == 0 && v.map == 1 && vex_kname(v.pp, v.w, op3) != 0)
+        why = "the k-mask register file is not modelled";
+    /* A named opcode that still is not implemented is a subset gap, not a
+     * missing CPU feature; saying which one it is keeps the row useful. */
+    if (why == 0 && v.evex == 0 && strncmp(mn, "unknown-vex", 11) != 0)
+        why = "this form is not in the lifted subset";
+    if (why == 0)
+        snprintf(buf, cap, "%s %s", v.evex != 0 ? "EVEX" : "VEX", mn);
+    else
+        snprintf(buf, cap, "%s %s (%s)", v.evex != 0 ? "EVEX" : "VEX", mn, why);
+    return 1;
+}

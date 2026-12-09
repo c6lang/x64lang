@@ -260,12 +260,23 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
      * @x64_state_set_seg_base below, so no other module repeats the member
      * indices.
      *
-     * Member 5 is the 16 XMM registers, appended so members 0..4 keep their
-     * numbers: the segment accessors and every existing GEP stay valid. The
-     * `zeroinitializer` store that sets up %st in @_start (and in the
-     * constructor-path state) zeroes the XMMs with everything else, which is
+     * Member 5 is the vector register file, appended so members 0..4 keep
+     * their numbers: the segment accessors and every existing GEP stay valid.
+     * The `zeroinitializer` store that sets up %st in @_start (and in the
+     * constructor-path state) zeroes the vectors with everything else, which is
      * the documented initial value (x64.machine.load_xmm). An i128 array, not
      * two i64 arrays: x64.lower works on one 128-bit value per register.
+     *
+     * The array is 32 entries, not 16, because a YMM register is the pair
+     * (xmm[i], xmm[i + 16]): slots 0..15 are the 16 XMM registers as before
+     * and slots 16..31 hold the *upper* 128 bits of ymm0..ymm15
+     * (x64.machine.YMMH_BASE). AVX and AVX2 define every 256-bit form as the
+     * same operation applied independently to the two 128-bit halves -- the
+     * two halves of a vmovdqu are two 16-byte moves, a vpaddb is two 16-lane
+     * adds -- so a single 128-bit lowering serves both widths by running twice
+     * with the register number offset by YMMH_BASE. That keeps one
+     * representation instead of inventing a second, and it is why growing the
+     * array cannot renumber a member: index 0..15 still means xmm0..xmm15.
      *
      * Members 6..9 are the x87 data registers and the three state words, and
      * member 10 is MXCSR. Every one of them is appended for the same reason,
@@ -282,7 +293,7 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
      * frame), which is the one frame that has no guest return address to
      * check or restore. It is appended for the same reason as members 5..10. */
     try x64.machine.line(l, "%x64.state = type { [16 x i64], i64, i64, i64, i64,");
-    try x64.machine.line(l, "                            [16 x i128], [8 x i128], i64, i64, i64,");
+    try x64.machine.line(l, "                            [32 x i128], [8 x i128], i64, i64, i64,");
     try x64.machine.line(l, "                            i64, i64 }");
     try x64.machine.line(l, "");
     /* The guest windows. In the whole-program lift this module owns them: one

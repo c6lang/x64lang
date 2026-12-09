@@ -1135,6 +1135,8 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     out->rep = 0;
     out->sse_op = 0;
     out->x87_op = 0;
+    out->vreg = (u8)VEX_NO_VREG;
+    out->vlen = 0;
     out->fall_entry = 0;
     op_clear(&out->dst);
     op_clear(&out->src);
@@ -1234,6 +1236,21 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             rex = op;
         }
         op = try cur_byte(&c);
+    }
+    /* 0xc4, 0xc5 and 0x62: the VEX and EVEX prefixes. In 64-bit mode those
+     * three bytes are not les/lds/bound -- the 32-bit-mode instructions they
+     * spell are invalid -- so they can only start a SIMD prefix, and the
+     * whole AVX/AVX2/AVX-512 surface is decoded from here (decode/vex.c6).
+     * A VEX prefix must be the first prefix of its instruction: a REX or a
+     * legacy prefix in front of one is #UD in hardware, so it is refused by
+     * name instead of being carried into the VEX decode. */
+    if (op == 0xc4 || op == 0xc5 || op == 0x62) {
+        if (rex != 0 || prefix66 || locked || addr32 || seg != 0 || rep != 0)
+            return err(PREFIX, diag.at_insn("a legacy prefix in front of a "
+                                            "VEX/EVEX prefix", vaddr, consumed(&c)));
+        out->rex = 0;
+        try vex_insn(&c, out, op);
+        goto finish;
     }
     out->rex = rex;
     out->addr32 = addr32 ? 1 : 0;

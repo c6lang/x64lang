@@ -499,9 +499,9 @@ void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
     try line(l, f"  store i64 {ir.ref_tmp(v)}, ptr {ir.ref_tmp(p)}");
 }
 
-/* ---- XMM registers -------------------------------------------------------
+/* ---- XMM/YMM registers ---------------------------------------------------
  *
- * The 16 XMM registers are member 5 of %x64.state: one [16 x i128] array,
+ * The 16 XMM registers are member 5 of %x64.state: one [32 x i128] array,
  * zero-initialised with the rest of the state by `store %x64.state
  * zeroinitializer, ptr %st`. A guest that reads an XMM before writing it
  * therefore sees zeros -- hardware leaves the register undefined, and zeros
@@ -517,11 +517,20 @@ void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
  * the access to an i64 pair; nothing here assumes more alignment than the
  * state actually has.
  *
+ * The array is twice that: entries 0..15 are the XMM registers and entries
+ * 16..31 are the upper 128 bits of ymm0..ymm15 (YMMH_BASE). A 256-bit AVX/AVX2
+ * form is, by definition, the same operation applied to each 128-bit half
+ * independently, so one 128-bit lowering serves both widths by running twice
+ * with the register number offset by YMMH_BASE -- see x64.lower's
+ * lower/vex.c6. Growing the array cannot renumber anything: index 0..15 keeps
+ * meaning xmm0..xmm15.
+ *
  * The array member index (5) lives here, next to the other state-member
  * indices, and x64.lower never repeats it.
  */
 enum XmmState {
     XMM_MEMBER = 5,
+    YMMH_BASE = 16,
 };
 
 u32!error xmm_ptr(Lifter *l, u8 reg)

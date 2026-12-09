@@ -1,0 +1,250 @@
+/* src/x64/lower/vex_forms.c6 -- part of x64.lower: VEX/AVX2 and BMI lowering. */
+module x64.lower;
+
+/* ---- VEX/AVX2 and BMI lowering -------------------------------------------
+ *
+ * The decoder tests pin the prefixes and the operand fields; these pin what the
+ * emitted IR says the instruction does. Two things are worth stating on their
+ * own:
+ *
+ *   - a 256-bit form must produce *two* 128-bit operations, one against state
+ *     slot N and one against slot N + 16 (x64.machine.YMMH_BASE). Counting the
+ *     loads/stores of a given shape is what proves the second half ran; the
+ *     temp numbers themselves are emission order and are never asserted.
+ *   - VEX.128 must still zero the upper half of its destination, because that
+ *     is the AVX state transition the encoding specifies. That shows up as an
+ *     extra zero store to slot N + 16.
+ */
+
+/* Decode and lower `code`, then require every needle in the emitted IR. */
+static int vex_case(u8[:] code, const char *w1, const char *w2, const char *w3,
+                    int base)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 16384) != 0)
+        return base;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return base + 1;
+    };
+    bool o1 = strstr(b.p, w1) != 0;
+    bool o2 = strstr(b.p, w2) != 0;
+    bool o3 = strstr(b.p, w3) != 0;
+    x64.ir.release(&b);
+    if (!o1)
+        return base + 2;
+    if (!o2)
+        return base + 3;
+    if (!o3)
+        return base + 4;
+    return 0;
+}
+
+/* Lower `code` and count how often `needle` appears; -1 when it does not
+ * decode or lower. */
+static int vex_count(u8[:] code, const char *needle)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 16384) != 0)
+        return -1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return -1;
+    };
+    int n = count_of(b.p, needle);
+    x64.ir.release(&b);
+    return n;
+}
+
+test "VEX.128 的 vmovdqu 只搬 128 位并把目的槽的上半清零" {
+    /* c5 fa 6f 01 = vmovdqu (%rcx),%xmm0 */
+    u8 d[4] = {0xc5, 0xfa, 0x6f, 0x01};
+    u8[:] dv = {d, 4};
+    int rc = vex_case(dv, "= load volatile i128", "i32 5, i64 0", "i32 5, i64 16", 10);
+    if (rc != 0)
+        return err(rc, "vmovdqu (%rcx),%xmm0 必须写成员 5 的槽 0 并清零槽 16");
+    /* One 16-byte load, one register store, one zero store: VEX.128 zeroes the
+     * upper half instead of leaving it alone. */
+    if (vex_count(dv, "= load volatile i128") != 1)
+        return err(20, "a 128 位 vmovdqu 只能有一次 16 字节读");
+    if (vex_count(dv, "store i128") != 2)
+        return err(21, "VEX.128 必须再写一个零到目的寄存器的上半");
+
+    /* c5 fe 7f 01 = vmovdqu %ymm0,(%rcx): 256 位写到内存, two 16-byte stores
+     * at the encoded address and at address + 16. */
+    u8 s[4] = {0xc5, 0xfe, 0x7f, 0x01};
+    u8[:] sv = {s, 4};
+    if (vex_count(sv, "store volatile i128") != 2)
+        return err(22, "vmovdqu %ymm0,(%rcx) 必须是两个 16 字节写");
+    if (vex_count(sv, "= load i128") != 2)
+        return err(23, "256 位的寄存器源要读两个半寄存器");
+}
+
+test "VEX.256 的 vpaddb 跑两遍 128 位加法，一半一个槽" {
+    /* c5 fd fc c1 = vpaddb %ymm1,%ymm0,%ymm0 */
+    u8 d[4] = {0xc5, 0xfd, 0xfc, 0xc1};
+    u8[:] dv = {d, 4};
+    int rc = vex_case(dv, "i32 5, i64 1", "i32 5, i64 17", "add <16 x i8>", 10);
+    if (rc != 0)
+        return err(rc, "vpaddb %ymm1,%ymm0,%ymm0 必须读槽 1 和槽 17 并做两次 128 位加法");
+    if (vex_count(dv, "add <16 x i8>") != 2)
+        return err(20, "256 位的 vpaddb 必须正好两次 128 位加法");
+    if (vex_count(dv, "store i128") != 2)
+        return err(21, "256 位加法写两个半寄存器, 不写零");
+    /* The destination and vvvv are the same register, so the three-operand
+     * copy must not be emitted at all. */
+    if (vex_count(dv, "= load i128") != 4)
+        return err(22, "目的与 vvvv 相同时不该多读一份寄存器");
+}
+
+test "VEX 的三操作数形式先把 vvvv 搬进目的槽" {
+    /* c5 f1 ef c2 = vpxor %xmm2,%xmm1,%xmm0 */
+    u8 d[4] = {0xc5, 0xf1, 0xef, 0xc2};
+    u8[:] dv = {d, 4};
+    /* vpxor is the 128-bit xorps/pand path: xor <4 x i32>. The copy of vvvv
+     * (slot 1) into the destination (slot 0) is one load and one store. */
+    int rc = vex_case(dv, "i32 5, i64 1", "i32 5, i64 2", "xor i128", 10);
+    if (rc != 0)
+        return err(rc, "vpxor %xmm2,%xmm1,%xmm0 必须读 vvvv 槽 1 和源槽 2");
+    if (vex_count(dv, "= load i128") != 3)
+        return err(20, "vvvv 与目的不同, 必须先搬一份再算");
+    if (vex_count(dv, "store i128") != 3)
+        return err(21, "搬 vvvv、写结果、清上半: 一共三次寄存器写");
+}
+
+test "vzeroupper 清 16 个上半槽, vzeroall 清 32 个槽" {
+    /* c5 f8 77 = vzeroupper */
+    u8 u[3] = {0xc5, 0xf8, 0x77};
+    u8[:] uv = {u, 3};
+    if (vex_count(uv, "store i128") != 16)
+        return err(10, "vzeroupper 必须写 16 个上半槽");
+    if (vex_count(uv, "i32 5, i64 0") != 0)
+        return err(11, "vzeroupper 不能碰 xmm 本身");
+    /* c5 fc 77 = vzeroall */
+    u8 a[3] = {0xc5, 0xfc, 0x77};
+    u8[:] av = {a, 3};
+    if (vex_count(av, "store i128") != 32)
+        return err(12, "vzeroall 必须写满 32 个槽");
+}
+
+test "vpmovmskb 256 位把两个 16 位掩码拼成一个 32 位" {
+    /* c5 fd d7 c1 = vpmovmskb %ymm1,%eax */
+    u8 d[4] = {0xc5, 0xfd, 0xd7, 0xc1};
+    u8[:] dv = {d, 4};
+    int rc = vex_case(dv, "bitcast <16 x i1>", "shl i32 %t", "or i32", 10);
+    if (rc != 0)
+        return err(rc, "vmovmskb %ymm1,%eax 必须是两个 16 位掩码的拼接");
+    if (vex_count(dv, "icmp slt <16 x i8>") != 2)
+        return err(20, "两个半寄存器各要一次逐字节取符号");
+    /* c5 f9 d7 c1 = vpmovmskb %xmm1,%eax: one mask, no shift. */
+    u8 s[4] = {0xc5, 0xf9, 0xd7, 0xc1};
+    u8[:] sv = {s, 4};
+    if (vex_count(sv, "icmp slt <16 x i8>") != 1)
+        return err(21, "128 位形式只取一次符号位");
+    if (vex_count(sv, "shl i32") != 0)
+        return err(22, "128 位形式没有高半要拼");
+}
+
+test "vpbroadcastb/vpbroadcastd/vbroadcastss 都是拼接出整块" {
+    /* c4 e2 7d 78 c1 = vpbroadcastb %xmm1,%ymm0 */
+    u8 b[5] = {0xc4, 0xe2, 0x7d, 0x78, 0xc1};
+    u8[:] bv = {b, 5};
+    int rc = vex_case(bv, "extractelement <16 x i8>", "<16 x i32> zeroinitializer",
+                      "store i128", 10);
+    if (rc != 0)
+        return err(rc, "vpbroadcastb 必须取字节 0 再 shufflevector 铺满");
+    /* Two register writes: the broadcast is the same 128-bit value in both
+     * halves of the 256-bit destination. */
+    if (vex_count(bv, "store i128") != 2)
+        return err(20, "256 位广播写两个半寄存器");
+    /* A register source extracts an i8 lane, so it must be widened to the i64
+     * the splat is written against; a trunc here would name the wrong type. */
+    if (vex_count(bv, "= zext i8 %t") != 1)
+        return err(25, "寄存器源的字节要零扩展到 i64 再铺");
+    if (vex_count(bv, "= trunc i64 %t") != 1)
+        return err(26, "铺满前的截断要落在扩展出来的 i64 上");
+    /* c4 e2 7d 58 01 = vpbroadcastd (%rcx),%ymm0: a memory element source. */
+    u8 d[5] = {0xc4, 0xe2, 0x7d, 0x58, 0x01};
+    u8[:] dv = {d, 5};
+    if (vex_count(dv, "= load volatile i32") != 1)
+        return err(21, "vpbroadcastd 的内存形式只读一个 dword");
+    if (vex_count(dv, "= trunc i64 %t") != 1)
+        return err(22, "读出来的 dword 要截到 i32 再铺");
+    /* c4 e2 7d 18 c1 = vbroadcastss %xmm1,%ymm0: the same copy, no fpext. */
+    u8 s[5] = {0xc4, 0xe2, 0x7d, 0x18, 0xc1};
+    u8[:] sv = {s, 5};
+    if (vex_count(sv, "extractelement <4 x i32>") != 1)
+        return err(23, "vbroadcastss 取的是 32 位元素");
+    if (vex_count(sv, "= zext i32 %t") != 1)
+        return err(27, "寄存器源的 dword 要零扩展到 i64 再铺");
+    if (vex_count(sv, "fpext") != 0)
+        return err(24, "广播是纯拷贝, 不能出现浮点扩展");
+}
+
+test "BMI 的 andn/bls*/bzhi/sh*x 用普通整数 IR 实现" {
+    /* c4 e2 68 f2 c1 = andn %ecx,%edx,%eax: dst = ~edx & ecx */
+    u8 a[5] = {0xc4, 0xe2, 0x68, 0xf2, 0xc1};
+    u8[:] av = {a, 5};
+    int rc = vex_case(av, "= xor i32 %t", "= and i32", "-2246", 10);
+    if (rc != 0)
+        return err(rc, "andn 必须先取反 vvvv 再与 r/m 相与");
+    /* c4 e2 78 f3 c9 = blsr %ecx,%eax */
+    u8 b[5] = {0xc4, 0xe2, 0x78, 0xf3, 0xc9};
+    u8[:] bv = {b, 5};
+    if (vex_count(bv, "= sub i32 %t") != 1)
+        return err(20, "blsr 是 src & (src - 1)");
+    if (vex_count(bv, "= and i32 %t") != 1)
+        return err(21, "blsr 的结果与源相与");
+    /* c4 e2 f8 f3 d1 = blsmsk %rcx,%rax: 64 位, src ^ (src - 1) */
+    u8 c[5] = {0xc4, 0xe2, 0xf8, 0xf3, 0xd1};
+    u8[:] cv = {c, 5};
+    if (vex_count(cv, "= sub i64 %t") != 1)
+        return err(22, "REX.W 的 blsmsk 在 i64 上算");
+    if (vex_count(cv, "= xor i64 %t") != 1)
+        return err(23, "blsmsk 与源异或");
+    /* c4 e2 68 f5 c1 = bzhi %edx,%ecx,%eax */
+    u8 e[5] = {0xc4, 0xe2, 0x68, 0xf5, 0xc1};
+    u8[:] ev = {e, 5};
+    if (vex_count(ev, "= shl i32 %t") != 1)
+        return err(24, "bzhi 的掩码是 (1 << 索引) - 1");
+    /* The index is compared against the width unsigned; that comparison drives
+     * both the clamped shift amount and the out-of-range result select. */
+    if (vex_count(ev, "icmp uge i32") != 1)
+        return err(25, "bzhi 把索引与操作数宽度做无符号比较");
+    /* c4 e2 69 f7 c1 = shlx %edx,%ecx,%eax: no flag write at all. */
+    u8 f[5] = {0xc4, 0xe2, 0x69, 0xf7, 0xc1};
+    u8[:] fv = {f, 5};
+    if (vex_count(fv, "= shl i32 %t") != 1)
+        return err(26, "shlx 是掩码后的左移");
+    if (vex_count(fv, "-2246") != 0)
+        return err(27, "shlx 不能碰标志字");
+    /* c4 e2 6b f7 c1 = shrx, c4 e2 6a f7 c1 = sarx */
+    u8 g[5] = {0xc4, 0xe2, 0x6b, 0xf7, 0xc1};
+    u8[:] gv = {g, 5};
+    if (vex_count(gv, "= lshr i32 %t") != 1)
+        return err(28, "shrx 是逻辑右移");
+    u8 h[5] = {0xc4, 0xe2, 0x6a, 0xf7, 0xc1};
+    u8[:] hv = {h, 5};
+    if (vex_count(hv, "= ashr i32 %t") != 1)
+        return err(29, "sarx 是算术右移");
+}
+
+test "VEX 的 256 位对齐形式检查 32 字节对齐" {
+    /* c5 fd 6f 08 = vmovdqa %ymm0,%ymm1 是从对齐内存读? no: 6f /r is the load,
+     * so c5 fd 6f 08 = vmovdqa (%rax),%ymm1 -- 32-byte aligned required. */
+    u8 d[4] = {0xc5, 0xfd, 0x6f, 0x08};
+    u8[:] dv = {d, 4};
+    int rc = vex_case(dv, ", 31", "icmp ne i64", "x64trap", 10);
+    if (rc != 0)
+        return err(rc, "vmovdqa 的 256 位形式必须检查 32 字节对齐");
+    /* c5 fa 6f 08 = vmovdqu (%rax),%xmm1: no alignment trap at all. */
+    u8 u[4] = {0xc5, 0xfa, 0x6f, 0x08};
+    u8[:] uv = {u, 4};
+    if (vex_count(uv, "x64trap") != 0)
+        return err(20, "vmovdqu 不做对齐检查");
+}
+

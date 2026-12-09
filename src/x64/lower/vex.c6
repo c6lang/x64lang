@@ -1,0 +1,425 @@
+/* src/x64/lower/vex.c6 -- part of x64.lower: VEX/EVEX (AVX/AVX2) and BMI. */
+module x64.lower;
+
+/* ---- VEX/AVX: one 128-bit lowering, run once per 128-bit half ------------
+ *
+ * A 256-bit AVX/AVX2 instruction is *defined* as the same operation applied
+ * independently to the two 128-bit halves of each register: byte/word/dword
+ * lanes never cross bit 127, the interleaves (punpck*) work inside a 128-bit
+ * lane, the per-byte compares are per byte, and the only cross-lane operations
+ * in the whole AVX2 integer set are the broadcasts and vpmovmskb, which are
+ * handled explicitly below. So there is nothing to duplicate: run the existing
+ * 128-bit SSE lowering twice, and let the second run use the upper half.
+ *
+ * The upper half of ymm N is state slot N + x64.machine.YMMH_BASE, so
+ * "the upper half" is exactly "the same operand with the register number
+ * offset" and a memory operand is "the same address plus 16". Both are what
+ * vex_half writes down; it then calls emit_sse, so a 256-bit vpand is two
+ * 128-bit i128 `and`s and a 256-bit vmovdqu is two 16-byte block moves.
+ *
+ * VEX.128 zeroes the upper 128 bits of its destination register (that is the
+ * AVX state transition the encoding specifies, and it is why mixing legacy SSE
+ * with AVX is safe only in one direction); the 128-bit arms here therefore
+ * write zero to the upper-half slot after the operation. Legacy SSE never
+ * touches it, which is also architecturally right. */
+
+/* #GP(0) for a 256-bit packed access on an address that is not 32-byte
+ * aligned. The SSE lowering checks 16 bytes on each half, which would accept a
+ * 16-byte-aligned address that hardware faults on, so the full width is
+ * checked once here before either half runs. */
+static void!error vex_align32(Lifter *l, Insn *ins, u32 addr)
+{
+    u32 m = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(m)} = and i64 {r_tmp(addr)}, 31");
+    u32 bad = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bad)} = icmp ne i64 {r_tmp(m)}, 0");
+    try trap_if(l, bad, ins->addr, (i64)SSE_TRAP_ALIGN);
+}
+
+/* The packed forms that require the whole access to be aligned. */
+static bool vex_aligned(u8 sop)
+{
+    return sop == SS_MOVAPS_LD || sop == SS_MOVAPS_ST
+        || sop == SS_MOVAPD_LD || sop == SS_MOVAPD_ST
+        || sop == SS_MOVDQA_LD || sop == SS_MOVDQA_ST
+        || sop == SS_MOVNTDQ_ST;
+}
+
+/* One 128-bit half of a VEX form. `half` is 0 for the low half and 1 for the
+ * upper one; the operands are retargeted in place and restored afterwards, so
+ * the caller keeps the full-width decode. */
+static void!error vex_half(Lifter *l, Insn *ins, u8 half)
+{
+    u8 off = half != 0 ? (u8)x64.machine.YMMH_BASE : (u8)0;
+    u8 dreg = ins->dst.reg;
+    i64 ddisp = ins->dst.disp;
+    u8 dsize = ins->dst.size;
+    u8 sreg = ins->src.reg;
+    i64 sdisp = ins->src.disp;
+    u8 ssize = ins->src.size;
+    if (ins->dst.kind == K_REG && ins->dst.file == 1) {
+        ins->dst.reg = (u8)(dreg + off);
+    } else if (ins->dst.kind == K_MEM) {
+        /* A 256-bit memory operand is the low 16 bytes at the encoded address
+         * and the next 16 at address + 16; the displacement shift works for a
+         * rip-relative form too, because the base is the same. */
+        ins->dst.disp = ddisp + (i64)off;
+        ins->dst.size = 16;
+    }
+    if (ins->src.kind == K_REG && ins->src.file == 1) {
+        ins->src.reg = (u8)(sreg + off);
+    } else if (ins->src.kind == K_MEM) {
+        ins->src.disp = sdisp + (i64)off;
+        ins->src.size = 16;
+    }
+    /* VEX.vvvv is the destination's own first operand: the SSE operation is
+     * still two-operand (dst = op(dst, src)), so the destination slot has to
+     * hold vvvv before it runs. Copying one i128 into a state slot is the
+     * whole of that, and it is skipped when the encoding names the destination
+     * itself (the common case, e.g. vpaddb %ymm1,%ymm0,%ymm0). */
+    if (ins->vreg != (u8)VEX_NO_VREG && ins->dst.kind == K_REG
+        && ins->dst.file == 1 && ins->dst.reg != (u8)(ins->vreg + off)) {
+        u32 v = try x64.machine.load_xmm(l, (u8)(ins->vreg + off));
+        try x64.machine.store_xmm(l, ins->dst.reg, v);
+    }
+    try emit_sse(l, ins);
+    ins->dst.reg = dreg;
+    ins->dst.disp = ddisp;
+    ins->dst.size = dsize;
+    ins->src.reg = sreg;
+    ins->src.disp = sdisp;
+    ins->src.size = ssize;
+}
+
+/* vzeroupper / vzeroall: the AVX state transition. Both write no GPR and no
+ * flag, so "zero these 128-bit slots" is the whole instruction. */
+static void!error vex_zero(Lifter *l, u8 from, u8 count)
+{
+    u32 z = try const_i128(l, 0);
+    u8 i = 0;
+    while (i < count) {
+        try x64.machine.store_xmm(l, (u8)(from + i), z);
+        i++;
+    }
+}
+
+/* vpmovmskb r32, xmm|ymm: one mask bit per *byte* lane, bit N from byte N. For
+ * a 256-bit source the two 16-bit halves are the two 128-bit mask halves, so
+ * the combined mask is `low | high << 16` -- the only genuinely cross-lane
+ * operation in the integer AVX2 set. */
+static void!error vex_pmovmskb(Lifter *l, Insn *ins)
+{
+    u8 nhalf = (u8)(ins->vlen == 32 ? 2 : 1);
+    u32 acc = 0;
+    u8 half = 0;
+    while (half < nhalf) {
+        u32 v = try x64.machine.load_xmm(l, (u8)(ins->src.reg
+                                                 + (half != 0
+                                                    ? x64.machine.YMMH_BASE : 0)));
+        u32 v8 = try bits_to(l, v, "<16 x i8>");
+        u32 c = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(c)} = icmp slt <16 x i8> {r_tmp(v8)},");
+        try x64.machine.line(l, " zeroinitializer");
+        u32 b = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(b)} = bitcast <16 x i1> {r_tmp(c)} to i16");
+        u32 w = x64.machine.tnew(l);
+        if (half == 0) {
+            try x64.machine.line(l, f"  {r_tmp(w)} = zext i16 {r_tmp(b)} to i32");
+            acc = w;
+        } else {
+            u32 h = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(h)} = zext i16 {r_tmp(b)} to i32");
+            u32 sh = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(sh)} = shl i32 {r_tmp(h)}, 16");
+            u32 o = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(o)} = or i32 {r_tmp(acc)}, {r_tmp(sh)}");
+            acc = o;
+        }
+        half++;
+    }
+    u32 w64 = try x64.machine.from_w(l, acc, 4);
+    try x64.machine.store_reg(l, ins->dst.reg, 4, w64);
+}
+
+/* The broadcast family: copy one element (byte, dword or float's bits) to
+ * every lane of the destination. `vbroadcastss` is the same copy -- the value
+ * is never rounded or interpreted, so it is the dword broadcast with an FP
+ * mnemonic. A register source names the whole xmm operand and the element is
+ * its low lane; a memory source names the element itself. */
+static void!error vex_broadcast(Lifter *l, Insn *ins)
+{
+    u8 esize = ins->sse_op == SS_VPBROADCASTB ? (u8)1 : (u8)4;
+    u32 el = 0;
+    if (ins->src.kind == K_REG) {
+        try sse_expect_xmm(&ins->src);
+        u32 x = try x64.machine.load_xmm(l, ins->src.reg);
+        /* The splat below is written against a 64-bit element (that is what
+         * load_at hands back for the memory form), so the register form
+         * zero-extends its extracted lane to i64 as well. */
+        u32 e = x64.machine.tnew(l);
+        if (esize == 1) {
+            u32 n8 = x64.machine.tnew(l);
+            u32 v8 = try bits_to(l, x, "<16 x i8>");
+            try x64.machine.line(l, f"  {r_tmp(n8)} = extractelement <16 x i8> {r_tmp(v8)}, i32 0");
+            try x64.machine.line(l, f"  {r_tmp(e)} = zext i8 {r_tmp(n8)} to i64");
+        } else {
+            u32 n32 = x64.machine.tnew(l);
+            u32 v4 = try bits_to(l, x, "<4 x i32>");
+            try x64.machine.line(l, f"  {r_tmp(n32)} = extractelement <4 x i32> {r_tmp(v4)}, i32 0");
+            try x64.machine.line(l, f"  {r_tmp(e)} = zext i32 {r_tmp(n32)} to i64");
+        }
+        el = e;
+    } else {
+        u32 addr = try sse_addr(l, ins, &ins->src);
+        el = try load_at(l, addr, esize);
+    }
+    /* Splat: insert the element at lane 0 and shuffle it into every lane. */
+    u32 full = 0;
+    if (esize == 1) {
+        u32 e8 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(e8)} = trunc i64 {r_tmp(el)} to i8");
+        u32 s0 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s0)} = insertelement <16 x i8> undef, i8 {r_tmp(e8)}, i32 0");
+        u32 s1 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s1)} = shufflevector <16 x i8> {r_tmp(s0)}, <16 x i8> undef, <16 x i32> zeroinitializer");
+        full = try bits_from(l, s1, "<16 x i8>");
+    } else {
+        u32 e32 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(e32)} = trunc i64 {r_tmp(el)} to i32");
+        u32 s0 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s0)} = insertelement <4 x i32> undef, i32 {r_tmp(e32)}, i32 0");
+        u32 s1 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(s1)} = shufflevector <4 x i32> {r_tmp(s0)}, <4 x i32> undef, <4 x i32> zeroinitializer");
+        full = try bits_from(l, s1, "<4 x i32>");
+    }
+    try x64.machine.store_xmm(l, ins->dst.reg, full);
+    if (ins->vlen == 32) {
+        try x64.machine.store_xmm(l, (u8)(ins->dst.reg + x64.machine.YMMH_BASE), full);
+        return 0;
+    }
+    /* VEX.128 zeroes the upper half of the destination. */
+    u32 z = try const_i128(l, 0);
+    try x64.machine.store_xmm(l, (u8)(ins->dst.reg + x64.machine.YMMH_BASE), z);
+}
+
+void!error emit_vex(Lifter *l, Insn *ins)
+{
+    if (ins->sse_op == SS_VZEROUPPER) {
+        /* Bits 128..255 of every ymm register. The low halves are untouched:
+         * that is the whole reason a compiler emits it before a legacy SSE
+         * block. */
+        try vex_zero(l, (u8)x64.machine.YMMH_BASE, (u8)x64.machine.YMMH_BASE);
+        return 0;
+    }
+    if (ins->sse_op == SS_VZEROALL) {
+        try vex_zero(l, 0, (u8)(2 * x64.machine.YMMH_BASE));
+        return 0;
+    }
+    if (ins->sse_op == SS_PMOVMSKB) {
+        try vex_pmovmskb(l, ins);
+        return 0;
+    }
+    if (ins->sse_op == SS_VPBROADCASTB || ins->sse_op == SS_VPBROADCASTD
+        || ins->sse_op == SS_VBROADCASTSS) {
+        try vex_broadcast(l, ins);
+        return 0;
+    }
+    bool wide = ins->vlen == 32;
+    if (wide && vex_aligned(ins->sse_op)) {
+        if (ins->dst.kind == K_MEM) {
+            u32 a = try sse_addr(l, ins, &ins->dst);
+            try vex_align32(l, ins, a);
+        } else if (ins->src.kind == K_MEM) {
+            u32 a = try sse_addr(l, ins, &ins->src);
+            try vex_align32(l, ins, a);
+        }
+    }
+    try vex_half(l, ins, 0);
+    if (wide) {
+        try vex_half(l, ins, 1);
+        return 0;
+    }
+    /* VEX.128 writes 128 bits and zeroes the other 128 of its destination
+     * register. Only a register destination has an upper half to zero. */
+    if (ins->dst.kind == K_REG && ins->dst.file == 1) {
+        u32 z = try const_i128(l, 0);
+        try x64.machine.store_xmm(l, (u8)(ins->dst.reg + x64.machine.YMMH_BASE), z);
+    }
+}
+
+/* ---- BMI1/BMI2: the VEX-encoded scalar GPR family ------------------------ *
+ *
+ * These share the C4/C5 prefix and are otherwise ordinary integer
+ * instructions: two sources and a destination at 32 or 64 bits, no vector
+ * state. None of them touches AF or PF (Intel leaves both undefined), and all
+ * of them clear OF; the model commits PF as 0 exactly like tzcnt/lzcnt does
+ * (docs/semantics.md 2.18), which is the deterministic half of an undefined
+ * flag rather than a guess at hardware.
+ *
+ * Flag summary (Intel SDM):
+ *   andn        ZF/SF from the result, CF = 0, OF = 0
+ *   blsi        ZF/SF from the result, CF = (source != 0), OF = 0
+ *   blsr/blsmsk ZF/SF from the result, CF = (source == 0), OF = 0
+ *   bzhi        ZF/SF from the result, CF = (index >= operand width), OF = 0 */
+
+/* ZF/SF from the width-w result, CF as the caller computed it, OF = 0. */
+static void!error vex_bmi_flags(Lifter *l, u8 size, u32 rw, u32 cf)
+{
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, zf, rw);
+    u32 sf = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "slt", size, sf, rw);
+    u32 of = try x64.machine.flag_false(l);
+    u32 pf = try x64.machine.flag_false(l);
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+}
+
+/* andn: dst = ~vvvv & r/m. The destination never has to be read, so the two
+ * sources are loaded, inverted and combined at the operand width. */
+static void!error emit_andn(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 s1 = try x64.machine.load_reg(l, ins->vreg, size);
+    u32 s2 = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 a = try x64.machine.to_w(l, s1, size);
+    u32 b = try x64.machine.to_w(l, s2, size);
+    u32 na = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(na)} = xor {r_ty(size)} {r_tmp(a)},");
+    try x64.machine.line(l, f" {r_i64(-1)}");
+    u32 rw = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "and", size, rw, na, b);
+    u32 cf = try x64.machine.flag_false(l);
+    try vex_bmi_flags(l, size, rw, cf);
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r64);
+}
+
+/* blsi/blsr/blsmsk: all three are built from `src - 1`, which is why they
+ * share one emitter. `op` selects the combination:
+ *   blsi    src & -src  = src & (0 - src)
+ *   blsr    src & (src - 1)
+ *   blsmsk  src ^ (src - 1)
+ */
+static void!error emit_bls(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 s = try x64.machine.to_w(l, v, size);
+    u32 one = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(one)} = add {r_ty(size)} 0, 1");
+    u32 sub = 0;
+    if (ins->mnem == M_BLSI) {
+        sub = x64.machine.tnew(l);
+        try x64.machine.emit_bin(l, "sub", size, sub, one, s);
+    } else {
+        sub = x64.machine.tnew(l);
+        try x64.machine.emit_bin(l, "sub", size, sub, s, one);
+    }
+    u32 rw = x64.machine.tnew(l);
+    if (ins->mnem == M_BLSMSK)
+        try x64.machine.emit_bin(l, "xor", size, rw, s, sub);
+    else
+        try x64.machine.emit_bin(l, "and", size, rw, s, sub);
+    /* CF is the zero test of the *source*, and its polarity is the one place
+     * the three differ: blsi sets it for a nonzero source, the other two for a
+     * zero one. */
+    u32 z = x64.machine.tnew(l);
+    try x64.machine.emit_icmp0(l, "eq", size, z, s);
+    u32 cf = z;
+    if (ins->mnem == M_BLSI) {
+        cf = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cf)} = xor i1 {r_tmp(z)}, true");
+    }
+    try vex_bmi_flags(l, size, rw, cf);
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r64);
+}
+
+/* bzhi: dst = src & ((1 << index) - 1), and CF when the index is at or beyond
+ * the operand width. The shift amount is clamped to width - 1 first, so the
+ * LLVM shift is never out of range (an index >= width is the CF = 1 case and
+ * selects the unmodified source anyway). */
+static void!error emit_bzhi(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 bits = (u32)(8 * size);
+    u32 iv = try x64.machine.load_reg(l, ins->vreg, size);
+    u32 iw = try x64.machine.to_w(l, iv, size);
+    u32 idx = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(idx)} = and {r_ty(size)} {r_tmp(iw)},");
+    try x64.machine.line(l, " 255");
+    u32 v = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 s = try x64.machine.to_w(l, v, size);
+    u32 lim = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(lim)} = add {r_ty(size)} 0, {(int)bits}");
+    u32 big = x64.machine.tnew(l);
+    try x64.machine.emit_icmp(l, "uge", size, big, idx, lim);
+    u32 top = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(top)} = add {r_ty(size)} 0, {(int)(bits - 1)}");
+    u32 ci = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ci)} = select i1 {r_tmp(big)}, {r_ty(size)} {r_tmp(top)}, {r_ty(size)} {r_tmp(idx)}");
+    u32 one = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(one)} = add {r_ty(size)} 0, 1");
+    u32 sh = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "shl", size, sh, one, ci);
+    u32 m1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(m1)} = add {r_ty(size)} 0, 1");
+    u32 mask = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "sub", size, mask, sh, m1);
+    u32 masked = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "and", size, masked, s, mask);
+    u32 rw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rw)} = select i1 {r_tmp(big)}, {r_ty(size)} {r_tmp(s)}, {r_ty(size)} {r_tmp(masked)}");
+    try vex_bmi_flags(l, size, rw, big);
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r64);
+}
+
+/* shlx/shrx/sarx: dst = vvvv <shift> (r/m & (width - 1)). The count is masked
+ * exactly as hardware masks it, which also keeps the LLVM shift in range; no
+ * flag is written (that is the whole point of the family: it does not disturb
+ * the flags a branch chain is watching). */
+static void!error emit_shx(Lifter *l, Insn *ins)
+{
+    u8 size = ins->dst.size;
+    u32 bits = (u32)(8 * size);
+    u32 s = try x64.machine.operand_val(l, ins, &ins->src);
+    u32 sw = try x64.machine.to_w(l, s, size);
+    u32 c = try x64.machine.load_reg(l, ins->vreg, size);
+    u32 cw = try x64.machine.to_w(l, c, size);
+    u32 mask = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(mask)} = add {r_ty(size)} 0, {(int)(bits - 1)}");
+    u32 cnt = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, "and", size, cnt, cw, mask);
+    const char *op = ins->mnem == M_SHLX ? "shl"
+                   : ins->mnem == M_SHRX ? "lshr" : "ashr";
+    u32 rw = x64.machine.tnew(l);
+    try x64.machine.emit_bin(l, op, size, rw, sw, cnt);
+    u32 r64 = try x64.machine.from_w(l, rw, size);
+    try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, r64);
+}
+
+void!error emit_bmi(Lifter *l, Insn *ins)
+{
+    switch (ins->mnem) {
+    case M_ANDN:
+        try emit_andn(l, ins);
+        return 0;
+    case M_BLSI:
+    case M_BLSR:
+    case M_BLSMSK:
+        try emit_bls(l, ins);
+        return 0;
+    case M_BZHI:
+        try emit_bzhi(l, ins);
+        return 0;
+    case M_SHLX:
+    case M_SHRX:
+    case M_SARX:
+        try emit_shx(l, ins);
+        return 0;
+    default:
+        return err(x64.machine.CFG,
+                   diag.at_insn("internal: not a BMI mnemonic", ins->addr, ins->raw));
+    }
+}

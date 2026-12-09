@@ -11,9 +11,9 @@
  * function: --lift-all records it skipped with the feature name "x87 FP
  * (unmodelled)", leaves it out of the lifted module, and a call into it becomes
  * the dispatcher's reason-4 trap. No instruction is invented and a skipped
- * function never runs. The SSE half of the classifier is pinned with a VEX2
- * encoding ("VEX2/AVX"), which is a CPU-feature refusal rather than a
- * semantics gap.
+ * function never runs. The SSE half of the classifier is pinned with a VEX
+ * encoding from the 0f 3a map ("VEX vpermilps ..."), which is a subset gap
+ * rather than an x87 semantics gap.
  *
  * Three builds pin the three halves of that rule:
  *
@@ -88,16 +88,19 @@ __attribute__((noinline, used)) static int gap_unmodelled(void)
     return 7;
 }
 
-/* c5 f8 58 c1 = vaddps %xmm1,%xmm0,%xmm0. VEX is a CPU feature this front end
- * does not model, so this function's row exercises the *prefix* half of the
- * classifier: the row must point at the 0xc5 byte, the start of the encoding. */
+/* c4 e3 79 04 c1 01 = vpermilps $1,%xmm1,%xmm0. VEX is only partly modelled,
+ * and this member of the 0f 3a map is outside the subset, so this function's
+ * row exercises the *prefix* half of the classifier: the row must point at the
+ * 0xc4 byte, the start of the encoding. The arithmetic that follows is
+ * modelled scalar double adds, so the native result stays exact. */
 __attribute__((noinline, used)) static double gap_fpmin(double a, double b)
 {
     double r = 0.0;
     __asm__ volatile (
+        ".byte 0xc4, 0xe3, 0x79, 0x04, 0xc1, 0x01\n\t"  /* vpermilps -- refused */
         "movsd %[a], %%xmm0\n\t"
         "movsd %[b], %%xmm1\n\t"
-        ".byte 0xc5, 0xf8, 0x58, 0xc1\n\t"    /* vaddps %xmm1,%xmm0,%xmm0 */
+        "addsd %%xmm1, %%xmm0\n\t"
         "movsd %%xmm0, %[r]\n\t"
         : [r] "=m"(r) : [a] "m"(a), [b] "m"(b)
         : "xmm0", "xmm1", "memory");

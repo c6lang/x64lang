@@ -1837,7 +1837,7 @@ else
 $(head -1 "$BUILD/ifunc_skip.lift.err")"
 fi
 if grep -q "skipped=1" "$BUILD/ifunc_skip.lift.err" \
-        && grep -qE "^x64lang: skipped impl_avx at 0x$skip_avx_hex .*VEX2/AVX at 0x$skip_avx_hex \[c5 f9 6e c7" \
+        && grep -qE "^x64lang: skipped impl_avx at 0x$skip_avx_hex .*VEX vpermilps .*at 0x$skip_avx_hex \[c4 e3 79 04" \
             "$BUILD/ifunc_skip.lift.err" \
         && [ "$(grep -c '^x64lang: skipped ' "$BUILD/ifunc_skip.lift.err")" -eq 1 ]; then
     ok "the VEX candidate is reported once, skipped, with its address and bytes: \
@@ -2206,7 +2206,7 @@ else
 $(head -1 "$BUILD/addrfunc_avx.err")"
 fi
 if grep -q "skipped=1" "$BUILD/addrfunc_avx.err" \
-        && grep -qE "^x64lang: skipped addrfunc_cb at 0x$aa_cb_hex .*VEX2/AVX at 0x$aa_cb_hex \[c5 f9 6e c0" \
+        && grep -qE "^x64lang: skipped addrfunc_cb at 0x$aa_cb_hex .*VEX vpermilps .*at 0x$aa_cb_hex \[c4 e3 79 04" \
         "$BUILD/addrfunc_avx.err"; then
     ok "the address-taken AVX callback is reported skipped with its bytes: \
 $(grep '^x64lang: skipped ' "$BUILD/addrfunc_avx.err" | head -1)"
@@ -2252,10 +2252,10 @@ lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/addrfunc_avx_direct" \
     -o "$BUILD/addrfunc_avx_direct.ll" --stats \
     >"$BUILD/addrfunc_avx_direct.out" 2>"$BUILD/addrfunc_avx_direct.err" || ad_rc=$?
 if [ "$ad_rc" -ne 0 ] && [ "$ad_rc" -ne 132 ] \
-        && grep -qE "unsupported opcode at 0x$ad_cb_hex \[c5\] in addrfunc_cb" \
+        && grep -qE "VEX vpermilps: is not in the lifted VEX subset at 0x$ad_cb_hex \[c4 e3 79 04\] in addrfunc_cb" \
                 "$BUILD/addrfunc_avx_direct.err" \
         && [ ! -e "$BUILD/addrfunc_avx_direct.ll" ]; then
-    ok "direct call target addrfunc_cb stays a hard VEX2/AVX error and writes no .ll"
+    ok "direct call target addrfunc_cb stays a hard VEX error and writes no .ll"
 elif [ "$ad_rc" -eq 0 ]; then
     bad "a direct call target was skipped as a candidate: \
 $(grep 'skipped=' "$BUILD/addrfunc_avx_direct.err" | head -1)"
@@ -2388,7 +2388,7 @@ else
     bad "--stats does not report skipped=1: \
 $(grep -o 'skipped=[0-9]*' "$BUILD/funcptr.err" | head -1)"
 fi
-if grep -qE "^x64lang: skipped op_avx at 0x$fp_avx_hex .*VEX2/AVX at 0x$fp_avx_hex \[c5 f9 6e c7" \
+if grep -qE "^x64lang: skipped op_avx at 0x$fp_avx_hex .*VEX vpermilps .*at 0x$fp_avx_hex \[c4 e3 79 04" \
         "$BUILD/funcptr.err" \
         && [ "$(grep -c '^x64lang: skipped ' "$BUILD/funcptr.err")" -eq 1 ]; then
     ok "the AVX implementation is reported once, with its address and bytes: \
@@ -3481,13 +3481,13 @@ x87gap_fp=$(nm "$FIXTURES/x87gap" | awk '$3=="gap_fpmin"{print $1}')
 x87gap_fp_hex=$(printf '%016x' "$((16#${x87gap_fp:-0}))")
 x87gap_fp_op=$(objdump -d "$FIXTURES/x87gap" 2>/dev/null | awk '
     /^[0-9a-f]+ <.*>:$/ { infn = ($0 ~ /<gap_fpmin>:/); next }
-    infn && /vaddps/ { print $1; exit }' | tr -d ':')
-# A VEX refusal is recorded at the 0xc5 byte, which is the instruction start:
+    infn && /vpermilps/ { print $1; exit }' | tr -d ':')
+# A VEX refusal is recorded at the 0xc4 byte, which is the instruction start:
 # the classifier names the first opcode byte, not the map byte after a prefix.
 x87gap_fp_op_hex=$(printf '%016x' "$(( 16#${x87gap_fp_op:-0} ))")
 if [ -n "${x87gap_addr:-}" ] && [ -n "${x87gap_op:-}" ] \
         && [ -n "${x87gap_fp:-}" ] && [ -n "${x87gap_fp_op:-}" ]; then
-    ok "x87gap names gap_unmodelled at 0x$x87gap_hex (fneni at 0x$x87gap_op_hex) and gap_fpmin at 0x$x87gap_fp_hex (the VEX2 c5 at 0x$x87gap_fp_op_hex)"
+    ok "x87gap names gap_unmodelled at 0x$x87gap_hex (fneni at 0x$x87gap_op_hex) and gap_fpmin at 0x$x87gap_fp_hex (the VEX3 c4 at 0x$x87gap_fp_op_hex)"
 else
     bad "cannot read gap_unmodelled/gap_fpmin and their refusing opcodes from x87gap"
 fi
@@ -3502,7 +3502,7 @@ if grep -q 'skipped=2' "$BUILD/x87gap.lift.err" \
         && [ "$(grep -c '^x64lang: skipped ' "$BUILD/x87gap.lift.err")" -eq 2 ] \
         && grep -qE "^x64lang: skipped gap_unmodelled at 0x$x87gap_hex .*x87 FP \(unmodelled\) at 0x$x87gap_op_hex \[db e0" \
                 "$BUILD/x87gap.lift.err" \
-        && grep -qE "^x64lang: skipped gap_fpmin at 0x$x87gap_fp_hex .*VEX2/AVX at 0x$x87gap_fp_op_hex \[c5 f8 58 c1" \
+        && grep -qE "^x64lang: skipped gap_fpmin at 0x$x87gap_fp_hex .*VEX vpermilps .*at 0x$x87gap_fp_op_hex \[c4 e3 79 04" \
                 "$BUILD/x87gap.lift.err"; then
     ok "both classes are reported at the refusing opcode: \
 $(grep '^x64lang: skipped ' "$BUILD/x87gap.lift.err" | tail -1)"
@@ -3512,7 +3512,7 @@ $(head -3 "$BUILD/x87gap.lift.err")"
 fi
 if [ "$(grep -c '^; skipped ' "$BUILD/x87gap.ll")" -eq 2 ] \
         && grep -q 'x87 FP (unmodelled)' "$BUILD/x87gap.ll" \
-        && grep -q 'VEX2/AVX' "$BUILD/x87gap.ll"; then
+        && grep -q 'VEX vpermilps' "$BUILD/x87gap.ll"; then
     ok "the lifted module records both skipped functions in its header"
 else
     bad "the lifted module does not carry the two skipped rows"
