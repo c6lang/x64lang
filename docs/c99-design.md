@@ -68,7 +68,7 @@ scripts/c99.sh <elf> <out> [--cc clang] [--jobs N]
 | `--c99-max-includes N` | 自动增长：从 64 起，上限 16384 | 一个 **code** TU 最多 include 几个 `x64c_proto_*.h`（§6.2 规则 9）。默认**不是**硬上限：切不动时规划器按 2 的幂涨到当前计划的实际需要（实测 913 → 1024），最多 16384，并往 stderr 打一行 `x64lang: a translation unit needs 913 prototype headers (budget 64): raising --c99-max-includes to 1024 for this run`；超过上限仍是硬错误。显式传 N 则**关闭自动增长**，N 就是硬预算 |
 | `--c99-stream` | auto | 两遍流式翻译（§6.4）：峰值内存 = 模块表面 + 一个函数，产物与整模块路径**逐字节相同**。默认 auto：lift 出的 IR 超过 32 MiB（`IR_FILE_MAX`，整模块路径的硬上限）时驱动在翻译前自动选中流式路径，并往 **stderr** 打一行 `x64lang: IR is ... above the 32 MiB whole-module cap: translating incrementally ...`（stdout 不变）；显式传入则任何大小都强制流式。没有"强制整模块"的开关：超过上限时那条路径本来就不能跑 |
 | `--c99-progress` | 关 | 每 100 个函数往 **stderr** 打一行进度（函数数/分片数/已写字节）；stdout 永远为空，进度也绝不进生成文件 |
-| `--c99-target native\|c6os` | native | 目标宿主。`native` 是 host `cc` + 真实 Linux 进程镜像，产物与引入该选项之前**逐字节相同**；`c6os` 产出自由站立 C，由 `c6c --target=wasm32` 编成 c6wasm 模块（入口、syscall 接缝、Makefile 都不同，见 §6.7）。只改"给谁编译"，不改 lift/IR/分片 |
+| `--c99-target native\|c6os` | native | 目标宿主。`native` 是 host `cc` + 真实 Linux 进程镜像，产物与引入该选项之前**逐字节相同**；`c6os` 产出自由站立 C，由生成的 Makefile 用 clang 按 TU 编成 c6wasm 模块（入口、syscall 接缝、Makefile 都不同，见 §6.7）。只改"给谁编译"，不改 lift/IR/分片 |
 
 `-o` 以 `.c` 结尾 → 单文件；否则当目录，产出多文件源码树（见 §6.2）。产物树自带
 `Makefile`（`make -j` 增量编译），`scripts/c99.sh` 用它或自己开 N 个 `cc -c`。
@@ -200,9 +200,11 @@ C 后端只需要如实声明，避免 cc 在调用后继续生成代码。
 - `_start` 保持 IR 的签名 `uint64_t _start(void)`；`scripts/c99.sh` 链接时用
   `-Wl,-e,_start`，与 `--native` 参考一致。
 - c6os 目标（§6.7）不用上面这条入口：`x64c_native_entry` 是 x86-64 裸汇编，
-  c6wasm 模块里没有内核给的进程初始栈。c6c 自己导出 `_start: () -> i64` 并调用
-  模块的 `main`，所以 `x64c_c6os.c` 只写 `uint64_t main(void) { return _start(); }`：
-  退出码就是同一个 lifted `_start` 的返回值，客户机侧看不到差别。
+  c6wasm 模块里没有内核给的进程初始栈。生成的 Makefile 的 wasm-ld 链接
+  直接导出 lifted 的 `_start: () -> i64`（`--export=_start`），没有 c6c
+  合成 `_start→main` 那一跳；shell 的 `uint64_t main(void) { return _start(); }`
+  只为手工 c6c 编译保留、未导出。退出码就是同一个 lifted `_start` 的
+  返回值，客户机侧看不到差别。
 
 ## 6. 文件布局与所有权
 
@@ -601,41 +603,71 @@ part、全在 `module x64.c99;` 一个翻译单元里"：part 之间的调用退
 
 ### 6.7 c6os 目标（`--c99-target=c6os`）
 
-`--c99-target=c6os` 让同一套 emitter 产出**自由站立 C**，由 c6os 工具链的
-`c6c --target=wasm32 -nostdlib`（c6c 0.7.0）一次调用编成 c6wasm 模块
+`--c99-target=c6os` 让同一套 emitter 产出**自由站立 C**，由生成的
+`Makefile` 用 clang 按 TU 编译（`--target=wasm32-unknown-unknown
+-nostdlib`，`make -j` 并行）再由 wasm-ld 链接成 c6wasm 模块
 `<app>.c6wasm`。模块契约见 `docs/c6os-wasm-linux-app.md`：`c6os-wasm-linux-app/1`、
 `abi` 必须是运行时的 `X64_ABI_VERSION`、import 只允许 `linux.syscall`。
 native 目标在这个环境里一条都不成立：没有 host libc、没有 linker、没有进程初始栈。
+
+**为什么不是 c6 单次调用**（实测，monitor 记录）：`c6.bak` 对整棵树
+（5598 个文件）的一次 `c6c --target=wasm32` 调用在第 ~750 个文件附近超
+线性烧 CPU（14m40s 后 fd 在 EOF），rejected `__int128`
+（`support/x64_runtime.c:1034`）还会让它注定在末尾失败；superc 的
+`c6c 0.7.0` 对 124 个文件就超时（>100s），且拒绝 `-c` 配
+`--target=wasm32`。clang 19 按 TU 编译已证明可行。c6c 仍可手工编
+hello 级小树（shell 的 `__builtin_syscall` 定义留着），但不是生成
+Makefile 的路线。
 
 产物差异（lift、IR、分片、slice 规划**完全不变**，只有"给谁编译"这一层不同）：
 
 | 东西 | native（默认） | c6os |
 | --- | --- | --- |
 | 标准头 | `<stdint.h> <string.h> <stdlib.h> <math.h>` + `x64c_c99.h` | 只有 `x64c_c6os.h`（自带定宽类型和运行时 `memcpy`/`memset` 的声明，再 include 支持层） |
-| 入口 | 支持层 `x64c_native_entry`：裸汇编捕获内核初始栈，调 lifted `_start`，再 `exit_group(231)` | `x64c_c6os.c` 的 `uint64_t main(void) { return _start(); }`；导出 `_start: () -> i64`、`memory`、`__indirect_function_table` 由 c6c 负责 |
-| syscall 接缝 | `X64_LINUX_ABI` 的 native 路径：runtime 自己实现 `raw_syscall6` | runtime 只**声明** `__x64_linux_syscall`；`x64c_c6os.c` 用 `__builtin_syscall(nr, a1..a6)` 定义它，c6c 把它降成模块唯一的 import `linux.syscall` |
-| 运行时单元 | `wasm/x64_runtime.c` + `x64c_c99.c`，带 `-Dx64_init_stack=x64c_runtime_init_stack` | 同两个文件，带 `-DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_PROCESS=0` |
-| Makefile | `CC`/`make -j`/`-Wl,-e,x64c_native_entry` | 一条 `$(C6C) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) -o $@ $(SRCS)`；`APP ?= app.c6wasm`，`C6C ?= /media/winger/_dde_data/superc/c6c/build/c6c`（环境变量可覆盖），`X64C_SUPPORT`/`X64C_RUNTIME` 由生成器从输出树按相对路径探测 |
+| 入口 | 支持层 `x64c_native_entry`：裸汇编捕获内核初始栈，调 lifted `_start`，再 `exit_group(231)` | wasm-ld 直接导出 lifted 的 `_start: () -> i64` 与 `memory`（`scripts/build-wasm.sh` 的 program 链接旗标），取代 c6c 以控制器合成的 `_start→main→_start` 链；shell 的 `uint64_t main(void) { return _start(); }` 仍在但未导出（死代码）。没有 lifted `_start` 的模块在 `--export=_start` 处响亮失败 |
+| syscall 接缝 | `X64_LINUX_ABI` 的 native 路径：runtime 自己实现 `raw_syscall6` | seam 就是 import 本身：runtime 与 `x64c_c6os.h`（`#if defined(__clang__)`）各声明一份同签名的 `__attribute__((import_module("linux"), import_name("syscall")))`，wasm-ld 把重复声明合并成模块唯一的 `linux.syscall`。非 clang（c6c）下 shell 用 `__builtin_syscall` 定义同一个 seam（`#ifndef __clang__` 守卫） |
+| 运行时单元 | `wasm/x64_runtime.c` + `x64c_c99.c`，带 `-Dx64_init_stack=x64c_runtime_init_stack` | 同两个文件，带 `-DX64_ABI_PROVIDER=2 -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_NO_INT128=1 -DX64C_PROCESS=0` |
+| Makefile | `CC`/`make -j`/`-Wl,-e,x64c_native_entry` | `CLANG ?=` 按 TU 编译（`--target=wasm32-unknown-unknown -nostdlib $(C6OS_DEFS) $(C6OS_INC) $(C6OS_CFLAGS) -c`，`-O2 -fno-strict-aliasing`，无 `-Wall`）+ 一条 `$(CLANG) ... -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory -o $@ $(OBJS)`；`objects` 目标只编不链；`APP ?= app.c6wasm`；不加 `--allow-undefined`，未定义符号响亮失败 |
 
-为什么 shell 自己定义 `__x64_linux_syscall`：c6c **不支持**
-`__attribute__((import_module(...), import_name(...)))`（与 §6.6 同源的现状），
-未定义符号在链接期直接是诊断；它按**名字**识别 `__builtin_syscall`。所以只能由
-生成树给 runtime 的接缝提供定义，**不改 `wasm/x64_runtime.c`**：那边继续用
-`import_module` 声明（clang/wasm-ld 路线），c6os 路线把它替换成同一签名的定义。
+为什么接缝在头文件里声明、shell 只为 c6c 定义：clang 路线下
+`__x64_linux_syscall` **就是** import（`import_module("linux")` +
+`import_name("syscall")`，与 §6.6 无关——那是 c6c 的限制），声明放在
+`x64c_c6os.h` 这一个家，runtime TU 自己也声明同一份，wasm-ld 按
+（模块、名字、签名）合并成一条。生成树**不改 `wasm/x64_runtime.c`**。
+shell 里 `#ifndef __clang__` 的 `__builtin_syscall` 定义只服务手工 c6c
+编译：c6c 不支持 `import_module`，未定义符号在链接期直接是诊断，它按
+**名字**自己把内建降成同一个 import。
 
 支持层的 freestanding 化（`src/x64/c99/support/`）：
 
-- `x64c_c6os.h`（新增）：c6c 的 wasm32 是 LP64（实测 `sizeof(long) ==
-  sizeof(void *) == 8`），与 native 同构，所以定宽类型直接 typedef；`memcpy`/
-  `memset` 声明必须与 runtime 的 `unsigned long` 长度参数逐字一致（这两个是
-  runtime 提供的，不是 libc）。
+- `x64c_c6os.h`：两个 wasm32 工具链在 `long` 上分歧——c6c 的是 LP64
+  （`sizeof(long) == sizeof(void *) == 8`），clang 的是 ILP32
+  （`sizeof(long) == 4`、`long long == 8`）。64 位定宽类型因此拼
+  `long long`（两边都是 8 字节；拼 `long` 会在 clang 下让支持层的
+  `sizeof(int64_t) == 8` 检查失败）。`intptr_t`/`uintptr_t` 同样拼
+  `long long`：生成代码用它在指针与完整的 64 位客户机地址之间转换
+  （ptrtoint/inttoptr，§4.2），中间量必须能装下 64 位；宿主指针在
+  clang 下仍只有 4 字节（c6c 下 8），转换在指针类型处截断到 32 位
+  线性内存偏移。`memcpy`/`memset` 的 `unsigned long` 长度参数
+  **逐字不动**：那是 runtime 的 `x64_size` 两边都是各自工具链的
+  size_t，不要加宽。
 - `X64C_C6OS=1` 把三个引擎默认切到可移植分支：没有 `__int128`（走 `x64c_u128`
   结构体路径）、没有 `__atomic_*`（c6c 的 `__c6_at_*` 运行时不在 `-nostdlib`
-  里）、没有 SSE sqrt。三个都仍可用命令行宏显式覆盖。
+  里）、没有 SSE sqrt。三个都仍可用命令行宏显式覆盖。clang 额外由
+  Makefile 的 `-DX64C_NO_INT128=1` 钉死可移植 i128：clang 暴露
+  `__int128` 时支持层会选原生路径，可能发出此 freestanding 模块没有
+  的 `__multi3` 类 libcall——`X64C_C6OS` 本已默认关掉它，命令行的
+  钉子是不让将来任何一处选择逻辑把这个意图改回去。
 - 生成代码里的 `unreachable` 仍然是 `abort();`（`emit_cf.c6` 只发这一句，
   见 §6.2）：native 绑 libc 的 `abort`，c6os 由 `x64c_c6os.h` 声明、`x64c_c6os.c`
   定义成 `__builtin_trap()`（wasm `unreachable`）。这样 emitter 一个字都不用改，
   **native 产物逐字节不变**；每个调用点前面都是 noreturn 的 `__x64_trap`。
+- host 指针大小写符号式：guest 布局（`ty_size`，ptr=8）在 ast.c6 里不动，
+  但宿主 C 对象里 `[N x ptr]` 的元素是 `sizeof(void *)`——native/c6c
+  LP64 是 8、clang ILP32 是 4。GEP 缩放、ptr load/store 的 memcpy
+  大小、ptr alloca 的数组界都拼 `sizeof(void *)`（`emit_mem.c6`）；
+  命名结构体仍是字节 blob，字段偏移保持数值。写成字面 `8ull` 会让
+  clang wasm32 按 8 步进 4 字节指针表（hello 的 `x64_win_ptr` 故障）。
 - sqrt：c6c 既没有 `__builtin_sqrt[f]` 也没有 libm，`x64c_c99.c` 在
   `X64C_C6OS` 下用 Newton 迭代算 f64（64 轮），f32 在 double 里算完再窄化。
   **已知限制**：f64 结果 ≤ 1 ulp，不保证与 x86 `sqrtsd` 最后一位相同；f32 因
@@ -646,24 +678,28 @@ M1 的端到端验证（可复跑；`/home/winger/c6os` 是符号链接，harnes
 
 ```sh
 flock /tmp/c99os-build.lock ./build.sh
+gcc -nostdlib -static -no-pie -O1 -fno-asynchronous-unwind-tables \
+    -fno-stack-protector -fcf-protection=none -fno-pic \
+    tests/fixtures/hello.c -o build/c6/hello.elf
 ./build/x64lang --backend=c99 --c99-target=c6os build/c6/hello.elf -o build/c6os/hello.d/
 make -C build/c6os/hello.d                 # -> build/c6os/hello.d/app.c6wasm
 WASM_LINUX_ABI_GUEST=$PWD/build/c6os/hello.d/app.c6wasm \
-  node /media/winger/_dde_data/c6wk/c6os/tools/wasm-linux-abi/run-x64lang-guest.mjs
+  node /home/winger/c6os/tools/wasm-linux-abi/run-x64lang-guest.mjs
 ```
 
-实测结果：`guest_imports=linux.syscall:function`；`guest_exports=_start:function,
-memory:memory,__indirect_function_table:table`（另有 `__heap_base` global）；
-`stdout_hex=68656c6c6f2066726f6d206336207836342066726f6e74656e640a`，与 native
-`build/c6/hello.elf` 的输出逐字节相同；`guest_exit=0 exit_nr=60`（`exit_group`）；
-末行 `PASS: wasm-linux-abi x64lang-shaped guest`。`c6c` 侧的
-`tests/wasm/inspect.mjs` 也通过（imports=1，memory 982 页，≥ 256）。
+实测结果（clang 路线）：`guest_imports=linux.syscall:function`（恰一条，
+重复的 import 声明已合并）；exports 含 `memory:memory` 与
+`_start:function`（runner 只断言这两条的 kind；`__indirect_function_table`
+是 c6c 合成 `_start` 时代的产物，clang 链接没有它、runner 也不要求）；
+`stdout_text="hello from c6 x64 frontend\n"`（27 字节）；
+`guest_exit=0`、`exit_nr=60`（`exit_group`）；末行
+`PASS: wasm-linux-abi x64lang-shaped guest`。
 
 M1 的范围与不做的事：不生成 `.c6os/app.json` 清单/icon；不验收 DSO 多模块
 （`--module`）、SMC trap、TLS、信号、socket、execve 的语义差分；`scripts/c99.sh`
 仍只服务 native 目标（c6os 用生成的 Makefile）。单文件模式（`-o app.c`）在
-c6os 下也能用：shell 追加在同一个 TU 末尾，用同一条 c6c 命令编译即可，只是没有
-Makefile。
+c6os 下也能用：shell 追加在同一个 TU 末尾，Makefile 同样按 TU 用 clang
+编译、wasm-ld 链接它（旗标与树模式一致）。
 
 1. **回环**（parser 自证）：`tests/ir/*.ll` 每个文件 parse → `print_module`
    与输入逐字节相同。语料取自基线跑出的 192 个模块，覆盖整数、SSE、x87、
@@ -683,10 +719,10 @@ Makefile。
    - **头文件分片**：每个 `x64c_code_*.c` 只 include 它需要的 `x64c_proto_*.h`
      （用 grep 断言没有任何全量原型头），且每片 include 数 <= `--c99-max-includes`；
      把 `x64c_types.h`/`x64c_globals.h`/`x64c_proto_*.h` 的总字节数记录在报告里。
-5. **c6os 目标**（§6.7，M1）：`--c99-target=c6os` 的 hello 树经
-   `c6c --target=wasm32 -nostdlib` 编成 `.c6wasm` 后，
+5. **c6os 目标**（§6.7，M1）：`--c99-target=c6os` 的 hello 树经生成的
+   Makefile（clang 按 TU 编译 + wasm-ld 链接）编成 `.c6wasm` 后，
    `run-x64lang-guest.mjs` 断言 imports 恰好 `linux.syscall`、exports 含
-   `_start`/`memory`/`__indirect_function_table`、stdout 与 native 产物逐字节
+   `_start`/`memory`、stdout 与 native 产物逐字节
    相同、退出码相同（`exit_group`，nr=60）；native 目标的产物**逐字节不变**
    （`--c99-target` 不传就是旧路径，`emit_cf.c6` 与 `x64c_types.h` 也没有改动）。
 6. **总门禁**：新增 `L40 c99 backend: hello/sumloop/aluops/insns 差分`、
@@ -717,4 +753,6 @@ Makefile。
 - c6os 目标（§6.7）是 M1：只证明 hello 类程序"能编成模块、能跑、输出与 native
   逐字节一致"。f64 sqrt 是 Newton 迭代，≤ 1 ulp、不与 `sqrtsd` 保证逐位相同；
   原子指令走可移植回退（单线程，`-nostdlib` 里没有 `__c6_at_*` 运行时）；
-  DSO/信号/socket/execve 的语义差分没有对这个目标验收。
+  DSO/信号/socket/execve 的语义差分没有对这个目标验收。c6os 的导出面比
+  native 小：只有 `_start` + `memory`（没有 `__indirect_function_table`、
+  没有 ABI 探针导出），宿主若需要那些符号要另行加 `--export`。

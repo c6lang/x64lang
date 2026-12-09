@@ -483,6 +483,133 @@ test "访存组对缺失操作数报硬错误" {
     return 0;
 }
 
+
+test "host ptr GEP scaled by sizeof(void *)" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *arr = try ty_arr(&m, 4, ptr);
+    try global_add(&m, "ptrs", arr, try val_zero(&m));
+    Val *base = try val_global(&m, "ptrs");
+    Val *zero = try val_int(&m, 0);
+    Val *i = try val_ssa(&m, "i");
+    IrInsn *g = try mem_make_gep(&m, arr, ptr, base);
+    mem_gep_index(g, 0, t64, zero);
+    mem_gep_index(g, 1, t64, i);
+    try mem_expect_mem_text(&m, g,
+                        "t1 = (uint8_t *)(((uint8_t *)ptrs) + "
+                        "(((uint64_t)i) * sizeof(void *)));\n");
+    IrInsn *c = try mem_make_gep(&m, arr, ptr, base);
+    mem_gep_index(c, 0, t64, zero);
+    mem_gep_index(c, 1, t64, try val_int(&m, 2));
+    try mem_expect_mem_text(&m, c,
+                        "t1 = (uint8_t *)(((uint8_t *)ptrs) + "
+                        "(2 * sizeof(void *)));\n");
+    IrInsn *ng = try mem_make_gep(&m, arr, ptr, base);
+    mem_gep_index(ng, 0, t64, zero);
+    mem_gep_index(ng, 1, t64, try val_int_signed(&m, 1, 1));
+    try mem_expect_mem_text(&m, ng,
+                        "t1 = (uint8_t *)(((uint8_t *)ptrs) - "
+                        "(1 * sizeof(void *)));\n");
+    return 0;
+}
+
+test "host ptr load/alloca use sizeof(void *)" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *ptr = try ty_ptr(&m);
+    Val *pp = try val_ssa(&m, "p");
+    IrInsn *ld = try mem_make_mem(&m, OP_LOAD, ptr);
+    ld->ty2 = ptr;
+    ld->nops = 1;
+    ld->ops[0] = pp;
+    try mem_expect_mem_text(&m, ld,
+                        "/* load uint8_t * */\n"
+                        "memcpy(&t1, p, sizeof(void *));\n");
+    IrInsn *a = try mem_make_mem(&m, OP_ALLOCA, try ty_arr(&m, 4, ptr));
+    try mem_expect_mem_text(&m, a,
+                        "uint8_t t1_buf[(4 * sizeof(void *))] "
+                        "__attribute__((aligned(8))); /* alloca */\n"
+                        "t1 = t1_buf;\n");
+    return 0;
+}
+
+/* ---- host-pointer sizes (docs/c99-design.md 6.7) ------------------------
+ *
+ * Guest layout (ast.c6 ty_size) says a ptr is 8 bytes, and that is right
+ * for guest memory and byte blobs. Host C objects are different: emitted
+ * pointers are real uint8_t *, so a [N x ptr] host array element is
+ * sizeof(void *) -- 8 on LP64 hosts (native, c6c wasm32) but 4 on clang
+ * wasm32 (ILP32). A GEP/load/store/alloca over a host ptr object must
+ * therefore spell the size symbolically or clang wasm32 strides by 8
+ * through a 4-byte-pointer array (the x64_win_ptr hello fault). Struct
+ * field offsets stay numeric: named structs are byte blobs (emit.c6), so
+ * their layout is the guest one by construction. A load/store of a guest
+ * pointer value out of guest memory still copies 8 bytes in the IR
+ * model; every ptr load this backend emits today is from a host table
+ * or alloca, which the hello audit confirmed (see docs 6.7 note). */
+
+static bool mem_ty_is_ptr_kind(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r != 0 && r->kind == TY_PTR;
+}
+
+/* True when t is a ptr, or an array/vector whose element (recursively)
+ * is a ptr: the host-layout sizes that must stay symbolic. */
+static bool mem_ty_ptr_elem(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0)
+        return 0;
+    if (r->kind == TY_PTR)
+        return 1;
+    if (r->kind == TY_ARR || r->kind == TY_VEC)
+        return mem_ty_ptr_elem(r->elem);
+    return 0;
+}
+
+/* Emit the host size of t symbolically: sizeof(void *) for a ptr,
+ * (N * sizeof(void *)) for an [N x ptr] source, nested arrays
+ * recursively. Returns 0 (emitting nothing) for every non-ptr type, so
+ * those paths keep their numeric spelling byte for byte. */
+static bool mem_put_ptr_size(Emit *e, Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0)
+        return 0;
+    if (r->kind == TY_PTR) {
+        put_str(e, "sizeof(void *)");
+        return 1;
+    }
+    if (r->kind == TY_ARR || r->kind == TY_VEC) {
+        if (!mem_ty_ptr_elem(r->elem))
+            return 0;
+        u64 cnt = (u64)r->count;
+        if (cnt == 0)
+            cnt = 1;
+        put_str(e, "(");
+        put_u64(e, cnt);
+        put_str(e, " * ");
+        mem_put_ptr_size(e, r->elem);
+        put_str(e, ")");
+        return 1;
+    }
+    return 0;
+}
+
+/* memcpy size for a load/store of type ty: symbolic for a host ptr,
+ * the numeric guest size otherwise. */
+static void mem_put_size_of(Emit *e, Ty *ty, u64 n)
+{
+    if (mem_ty_is_ptr_kind(ty)) {
+        put_str(e, "sizeof(void *)");
+        return;
+    }
+    put_u64(e, n);
+}
+
 /* ---- load / store ------------------------------------------------------- */
 
 static bool!error mem_emit_load(Emit *e, IrInsn *in)
@@ -520,7 +647,7 @@ static bool!error mem_emit_load(Emit *e, IrInsn *in)
         put_str(e, ", (const void *)");
         put_str(e, view);
         put_str(e, ", ");
-        put_u64(e, n);
+        mem_put_size_of(e, in->ty, n);
         put_str(e, ");");
         put_line(e, "");
     } else {
@@ -530,7 +657,7 @@ static bool!error mem_emit_load(Emit *e, IrInsn *in)
         put_str(e, ", ");
         mem_put_ptr_value(e, in->ops[0]);
         put_str(e, ", ");
-        put_u64(e, n);
+        mem_put_size_of(e, in->ty, n);
         put_str(e, ");");
         put_line(e, "");
     }
@@ -588,7 +715,7 @@ static bool!error mem_emit_store(Emit *e, IrInsn *in)
         put_str(e, ", (const void *)&");
         put_str(e, tmp);
         put_str(e, ", ");
-        put_u64(e, n);
+        mem_put_size_of(e, in->ty, n);
         put_str(e, ");");
         put_line(e, "");
     } else {
@@ -598,7 +725,7 @@ static bool!error mem_emit_store(Emit *e, IrInsn *in)
         put_str(e, ", &");
         put_str(e, tmp);
         put_str(e, ", ");
-        put_u64(e, n);
+        mem_put_size_of(e, in->ty, n);
         put_str(e, ");");
         put_line(e, "");
     }
@@ -628,7 +755,8 @@ static bool!error mem_emit_alloca(Emit *e, IrInsn *in)
     put_str(e, "uint8_t ");
     put_str(e, buf);
     put_str(e, "[");
-    put_u64(e, size);
+    if (!mem_put_ptr_size(e, in->ty))
+        put_u64(e, size);
     put_str(e, "] __attribute__((aligned(");
     put_u64(e, (u64)align);
     put_str(e, "))); /* alloca */");
@@ -674,14 +802,28 @@ static void mem_put_gep_index(Emit *e, Ty *ity, Val *v)
     put_str(e, ")");
 }
 
-static bool!error mem_gep_add_scaled(Emit *e, Val *idx, Ty *ity, u64 scale, u64 *off)
+static bool!error mem_gep_add_scaled(Emit *e, Val *idx, Ty *ity, Ty *scale_ty, u64 scale, u64 *off)
 {
     if (idx == 0)
         return err(3, emit_error("getelementptr index is missing", e->line));
+    bool symbolic = mem_ty_ptr_elem(scale_ty);
     if (idx->kind == VAL_INT) {
         if (idx->ival_hi != 0)
             return err(3, emit_error("128-bit getelementptr index is not supported",
                                     e->line));
+        if (symbolic) {
+            if (idx->ival == 0)
+                return 1;
+            if (idx->neg)
+                put_str(e, " - (");
+            else
+                put_str(e, " + (");
+            put_u64(e, idx->ival);
+            put_str(e, " * ");
+            mem_put_ptr_size(e, scale_ty);
+            put_str(e, ")");
+            return 1;
+        }
         u64 delta = idx->ival * scale;
         if (idx->neg)
             *off = *off - delta;
@@ -700,7 +842,10 @@ static bool!error mem_gep_add_scaled(Emit *e, Val *idx, Ty *ity, u64 scale, u64 
         return err(3, emit_error("128-bit getelementptr index is not supported", e->line));
     put_str(e, " + (");
     mem_put_gep_index(e, ity, idx);
-    if (scale != 1) {
+    if (symbolic) {
+        put_str(e, " * ");
+        mem_put_ptr_size(e, scale_ty);
+    } else if (scale != 1) {
         put_str(e, " * ");
         put_u64(e, scale);
         put_str(e, "ull");
@@ -727,7 +872,7 @@ static bool!error mem_emit_gep(Emit *e, IrInsn *in)
         Val *idx = in->gep_idx[i];
         Ty *ity = in->gep_ty[i];
         if (i == 0) {
-            try mem_gep_add_scaled(e, idx, ity, ty_size(in->ty), &off);
+            try mem_gep_add_scaled(e, idx, ity, in->ty, ty_size(in->ty), &off);
         } else {
             cur = ty_resolve(cur);
             if (cur == 0)
@@ -755,7 +900,7 @@ static bool!error mem_emit_gep(Emit *e, IrInsn *in)
                 if (esize == 0)
                     return err(3, emit_error("getelementptr into a zero-sized element",
                                             in->line));
-                try mem_gep_add_scaled(e, idx, ity, esize, &off);
+                try mem_gep_add_scaled(e, idx, ity, elem, esize, &off);
                 cur = elem;
             } else {
                 return err(3, emit_error("getelementptr indexes into a non-aggregate",

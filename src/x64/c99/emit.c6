@@ -4007,15 +4007,18 @@ static void!error emit_write_main_file(IrModule *m, EmitFacts *f, EmitPlan *p, c
 
 /* ---- c6os module shell (docs/c99-design.md 6.7) -------------------------
  *
- * The c6os target is a wasm32 module, not a Linux process: c6c synthesises the
- * exported `_start: () -> i64` and calls the module's `main` from it, and the
- * runtime (wasm/x64_runtime.c built with provider c6os_wasm,
- * -DX64_ABI_PROVIDER=2) reaches the host
- * through exactly one function, __x64_linux_syscall().  Neither exists in the
- * native tree, so the c6os tree gets one extra translation unit holding those
- * two definitions and nothing else.  No syscall number is translated here:
- * the x86-64 number, the argument words and the -errno result stay the
- * runtime's (contract section 2).
+ * The c6os target is a wasm32 module, not a Linux process.  The generated
+ * Makefile's clang link exports the lifted `_start: () -> i64` directly
+ * (wasm-ld, --export=_start); main() below is emitted only so a hand c6c
+ * compile keeps working (c6c synthesises its own `_start` and calls main).
+ * The runtime (wasm/x64_runtime.c built with provider c6os_wasm,
+ * -DX64_ABI_PROVIDER=2) reaches the host through exactly one function,
+ * __x64_linux_syscall(): under clang that is the attributed import
+ * declared in x64c_c6os.h, under c6c the definition below.  Neither the
+ * shell nor the import exists in the native tree, so the c6os tree gets
+ * one extra translation unit holding them and nothing else.  No syscall
+ * number is translated here: the x86-64 number, the argument words and
+ * the -errno result stay the runtime's (contract section 2).
  */
 static bool emit_module_has_main(IrModule *m)
 {
@@ -4031,9 +4034,13 @@ static bool emit_module_has_main(IrModule *m)
 static void emit_c6os_shell_body(Emit *e, bool have_main)
 {
     if (have_main) {
-        put_line(e, "/* The module shell. c6c exports `_start: () -> i64` and");
-        put_line(e, " * calls this from it: the returned value is the guest's exit");
-        put_line(e, " * status, exactly what the native entry hands to exit_group(). */");
+        put_line(e, "/* The module shell. The generated Makefile's clang link exports");
+        put_line(e, " * the lifted `_start: () -> i64` directly, so this main() is no");
+        put_line(e, " * longer the entry (kept for a hand c6c compile, whose");
+        put_line(e, " * synthesised _start calls it; unexported here, it is dead");
+        put_line(e, " * code the linker may drop). Either way the returned value is");
+        put_line(e, " * the guest's exit status, exactly what the native entry hands");
+        put_line(e, " * to exit_group(). */");
         put_line(e, "uint64_t main(void)");
         put_line(e, "{");
         put_line(e, "  return _start();");
@@ -4041,17 +4048,24 @@ static void emit_c6os_shell_body(Emit *e, bool have_main)
         put_nl(e);
     }
     put_line(e, "/* The syscall seam of wasm/x64_runtime.c built with provider c6os_wasm");
-    put_line(e, " * (-DX64_ABI_PROVIDER=2; legacy -DX64_LINUX_ABI=1 kept for compatibility).");
-    put_line(e, " * (contract section 2). c6c has no import_module attribute, but it");
-    put_line(e, " * lowers __builtin_syscall(nr, a1..a6) to the module's single import");
-    put_line(e, " * `linux.syscall`, so this definition is what keeps the runtime's one");
-    put_line(e, " * host entry reachable with no libc and no second import. */");
+    put_line(e, " * (-DX64_ABI_PROVIDER=2; legacy -DX64_LINUX_ABI=1 kept for compatibility;");
+    put_line(e, " * contract section 2). The generated Makefile compiles with clang");
+    put_line(e, " * per TU: there the seam is the attributed import declared in");
+    put_line(e, " * x64c_c6os.h (`linux.syscall`), so no definition is emitted under");
+    put_line(e, " * clang and wasm-ld merges that declaration with the runtime TU's");
+    put_line(e, " * own into the module's single import. c6c has no import_module");
+    put_line(e, " * attribute; for a hand c6c compile the definition below lowers");
+    put_line(e, " * __builtin_syscall(nr, a1..a6) to that same import. Keep the");
+    put_line(e, " * signature spelled with `long long`: it must match the runtime's");
+    put_line(e, " * i64 typedef. */");
+    put_line(e, "#ifndef __clang__");
     put_line(e, "long long __x64_linux_syscall(long long nr, long long a1, long long a2,");
     put_line(e, "                               long long a3, long long a4, long long a5,");
     put_line(e, "                               long long a6)");
     put_line(e, "{");
     put_line(e, "  return __builtin_syscall(nr, a1, a2, a3, a4, a5, a6);");
     put_line(e, "}");
+    put_line(e, "#endif /* __clang__ */");
     put_nl(e);
     put_line(e, "/* The emitted IR `unreachable` is `abort();` (emit_cf.c6), which is the");
     put_line(e, " * one libc name the generated code still spells. c6os has no libc, so the");
@@ -4120,9 +4134,12 @@ static bool!error emit_data_slice(Emit *e, IrModule *m, u32 start, u32 end)
 
 /* ---- Makefile ----------------------------------------------------------- */
 
-/* The c6os variant (docs/c99-design.md 6.7): a single c6c command, because the
- * target is a wasm32 module rather than a host process.  The tree, the support
- * layer and wasm/x64_runtime.c are all inputs of that one command. */
+/* The c6os variant (docs/c99-design.md 6.7): per-TU clang compiles plus one
+ * wasm-ld link, because the target is a wasm32 module rather than a host
+ * process and a single-invocation build of either c6 compiler does not
+ * scale to a full program tree (docs 6.7 records the measurements).  The
+ * tree, the support layer and wasm/x64_runtime.c are copied into the tree;
+ * `make -j` parallelises the compiles and a second `make` is a no-op. */
 static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
                                bool have_main, const char *support_rel,
                                const char *runtime_rel)
@@ -4133,19 +4150,21 @@ static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
     put_line(e, "# SPDX-License-Identifier: MIT");
     put_line(e, "# Generated by x64lang --backend=c99 --c99-target=c6os; do not edit.");
     put_line(e, "# Self-contained: the support layer and wasm/x64_runtime.c are copied");
-    put_line(e, "# into support/ inside this tree, so `make` needs only c6c.");
-    put_line(e, "# One c6c invocation builds the whole module: no host cc, no linker;");
-    put_line(e, "# the result is the c6wasm module <app>.c6wasm (docs/c99-design.md 6.7).");
+    put_line(e, "# into support/ inside this tree, so `make` needs only clang (+wasm-ld).");
+    put_line(e, "# Per-translation-unit clang compiles (parallel under `make -j`) plus");
+    put_line(e, "# one wasm-ld link: a single c6c invocation does not scale to a full");
+    put_line(e, "# program tree (docs/c99-design.md 6.7). The result is the c6wasm");
+    put_line(e, "# module <app>.c6wasm.");
     if (o->jobs != 0) {
         put_line(e, "# suggested parallelism for this tree:");
         put_str(e, "# make -j");
         put_u64(e, (u64)o->jobs);
         put_nl(e);
     }
-    put_line(e, "# c6c of the c6os toolchain. The variable is also read from the");
-    put_line(e, "# environment, so C6C=<path> make works.");
-    put_line(e, "C6C ?= c6c");
-    put_line(e, "C6OS_TARGET ?= wasm32");
+    put_line(e, "# clang of the c6os toolchain. The variable is also read from the");
+    put_line(e, "# environment, so CLANG=<path> make works.");
+    put_line(e, "CLANG ?= clang");
+    put_line(e, "C6OS_TARGET ?= wasm32-unknown-unknown");
     put_line(e, "APP ?= app.c6wasm");
     put_line(e, "X64C_SUPPORT = support");
     put_line(e, "# -DX64_ABI_PROVIDER=2 : c6os_wasm provider (wasm/x64_abi_provider.h):");
@@ -4154,13 +4173,22 @@ static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
     put_line(e, "# -DX64_LINUX_ABI=1 : legacy spelling of provider 2, kept for");
     put_line(e, "#                    compatibility; the header rejects mismatches.");
     put_line(e, "# -DX64C_C6OS=1     : freestanding support layer, no libc/libm/__int128.");
+    put_line(e, "# -DX64C_NO_INT128=1: hold clang to the portable i128 engine. clang");
+    put_line(e, "#                    exposes __int128, whose native path can emit");
+    put_line(e, "#                    __multi3-class libcalls this freestanding module");
+    put_line(e, "#                    does not provide; docs 6.7 blocks that on purpose");
+    put_line(e, "#                    even though X64C_C6OS already defaults it off.");
     put_line(e, "# -DX64C_PROCESS=0  : the native entry shim is not built; x64c_c6os.c");
     put_line(e, "#                    supplies main() and the syscall seam instead.");
-    put_line(e, "C6OS_DEFS = -DX64_ABI_PROVIDER=2 -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_PROCESS=0");
+    put_line(e, "C6OS_DEFS = -DX64_ABI_PROVIDER=2 -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_NO_INT128=1 -DX64C_PROCESS=0");
     put_line(e, "# c6c --target=wasm32 defines __wasm32__ but not __wasm__ (clang defines both);");
-    put_line(e, "# the provider header and the runtime test __wasm__, so define it here.");
+    put_line(e, "# the provider header and the runtime test __wasm__, so define it here");
+    put_line(e, "# (harmless under clang, kept so the flags read the same either way).");
     put_line(e, "C6OS_DEFS += -D__wasm__=1");
     put_line(e, "C6OS_INC = -I$(X64C_SUPPORT)");
+    put_line(e, "# No -Wall for generated code, like the native tree Makefile; warnings");
+    put_line(e, "# in generated slices are expected noise and none of them is fatal.");
+    put_line(e, "C6OS_CFLAGS = -O2 -fno-strict-aliasing");
     put_line(e, "SRCS =");
     while (i < ndata) {
         put_str(e, "SRCS += x64c_data_");
@@ -4180,16 +4208,29 @@ static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
     put_line(e, "SRCS += x64c_c6os.c");
     put_line(e, "SRCS += $(X64C_SUPPORT)/x64c_c99.c");
     put_line(e, "SRCS += $(X64C_SUPPORT)/x64_runtime.c");
+    put_line(e, "OBJS = $(SRCS:.c=.o)");
     put_nl(e);
     put_line(e, "all: $(APP)");
     put_nl(e);
-    put_line(e, "# -nostdlib is what keeps the module free of libc imports: the");
-    put_line(e, "# runtime supplies memcpy/memset, and the only import c6c emits is");
-    put_line(e, "# the one __builtin_syscall() in x64c_c6os.c.");
-    put_line(e, "$(APP): $(SRCS)");
-    put_line(e, "\t$(C6C) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) -o $@ $(SRCS)");
+    put_line(e, "objects: $(OBJS)");
     put_nl(e);
-    put_line(e, ".PHONY: all");
+    put_line(e, "# -nostdlib is what keeps the module free of libc imports: the");
+    put_line(e, "# runtime supplies memcpy/memset, and the only import is the");
+    put_line(e, "# attributed linux.syscall seam (x64c_c6os.h / the runtime TU).");
+    put_line(e, "# One compile per TU, so `make -j` parallelises and an edit rebuilds");
+    put_line(e, "# only its slice. No --allow-undefined: undefined symbols fail the");
+    put_line(e, "# link loudly. The lifted _start is exported directly");
+    put_line(e, "# (scripts/build-wasm.sh's program link), replacing c6c's");
+    put_line(e, "# synthesised _start->main chain; the shell's main() stays as");
+    put_line(e, "# unexported dead code. A module with no lifted _start fails here");
+    put_line(e, "# on the missing export, also loudly.");
+    put_line(e, "%.o: %.c");
+    put_line(e, "\t$(CLANG) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) $(C6OS_CFLAGS) -c -o $@ $<");
+    put_nl(e);
+    put_line(e, "$(APP): $(OBJS)");
+    put_line(e, "\t$(CLANG) --target=$(C6OS_TARGET) -nostdlib -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory -o $@ $(OBJS)");
+    put_nl(e);
+    put_line(e, ".PHONY: all objects");
 }
 
 static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncode,
@@ -4296,23 +4337,38 @@ static void emit_makefile_single(Emit *e, EmitOpts *o, const char *src_name, boo
             put_u64(e, (u64)o->jobs);
             put_nl(e);
         }
-        put_line(e, "C6C ?= c6c");
-        put_line(e, "C6OS_TARGET ?= wasm32");
+        put_line(e, "# Per-TU clang compiles plus one wasm-ld link, like the tree");
+        put_line(e, "# Makefile (docs/c99-design.md 6.7); even one big TU is compiled");
+        put_line(e, "# on its own so the flags and the link are identical either way.");
+        put_line(e, "CLANG ?= clang");
+        put_line(e, "C6OS_TARGET ?= wasm32-unknown-unknown");
         put_line(e, "APP ?= app.c6wasm");
         put_line(e, "X64C_SUPPORT = support");
-        put_line(e, "C6OS_DEFS = -DX64_ABI_PROVIDER=2 -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_PROCESS=0");
+        put_line(e, "# -DX64C_NO_INT128=1: hold clang to the portable i128 engine (see");
+        put_line(e, "# the tree Makefile); no __int128 libcalls in a freestanding module.");
+        put_line(e, "C6OS_DEFS = -DX64_ABI_PROVIDER=2 -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_NO_INT128=1 -DX64C_PROCESS=0");
         put_line(e, "C6OS_DEFS += -D__wasm__=1");
         put_line(e, "C6OS_INC = -I$(X64C_SUPPORT)");
+        put_line(e, "C6OS_CFLAGS = -O2 -fno-strict-aliasing");
         put_str(e, "SRCS = ");
         put_str(e, src_name);
         put_line(e, " $(X64C_SUPPORT)/x64c_c99.c $(X64C_SUPPORT)/x64_runtime.c");
+        put_line(e, "OBJS = $(SRCS:.c=.o)");
         put_nl(e);
         put_line(e, "all: $(APP)");
         put_nl(e);
-        put_line(e, "$(APP): $(SRCS)");
-        put_line(e, "\t$(C6C) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) -o $@ $(SRCS)");
+        put_line(e, "objects: $(OBJS)");
         put_nl(e);
-        put_line(e, ".PHONY: all");
+        put_line(e, "# No --allow-undefined: undefined symbols fail the link loudly; the");
+        put_line(e, "# only import is the attributed linux.syscall seam. The lifted");
+        put_line(e, "# _start is exported directly (scripts/build-wasm.sh program link).");
+        put_line(e, "%.o: %.c");
+        put_line(e, "\t$(CLANG) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) $(C6OS_CFLAGS) -c -o $@ $<");
+        put_nl(e);
+        put_line(e, "$(APP): $(OBJS)");
+        put_line(e, "\t$(CLANG) --target=$(C6OS_TARGET) -nostdlib -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory -o $@ $(OBJS)");
+        put_nl(e);
+        put_line(e, ".PHONY: all objects");
         return;
     }
     put_line(e, "# SPDX-License-Identifier: MIT");
