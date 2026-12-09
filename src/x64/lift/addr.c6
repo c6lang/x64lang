@@ -41,7 +41,19 @@ module x64.lift;
  * addr - base <= size - width, all unsigned, i.e. "the whole access fits in
  * the window" with the subtraction wrapping on purpose.  The windows of the
  * whole-program layout are disjoint, so ordering them by base cannot change
- * which row owns an address. */
+ * which row owns an address.
+ *
+ * sub-027: @x64_win_find carries a one-entry memo of its last hit (row base,
+ * size, backing pointer, the NEXT row's base, and the table generation when
+ * filled). @x64_win_add bumps @x64_win_gen on every insert. A probe hits
+ * only when the generation is unchanged (so the table is byte-identical to
+ * fill time), the access fits the memo row, and addr is below the next
+ * row's base -- i.e. the memo row is still the greatest base <= addr, which
+ * is exactly the row the binary search would accept. Every other case
+ * falls through to the unchanged search, so the memo can only skip work
+ * the search would have redone, never change an answer. The guest is
+ * single-threaded (one lifted _start owns the table), so no concurrent
+ * writer can invalidate the memo between probe and use. */
 enum WinTable { LF_WIN_MAX = 32 };
 
 /* One row of the guest window table: the global holding the bytes, its guest
@@ -189,6 +201,16 @@ static void!error lf_emit_window_table(Prog *p)
         k++;
     }
     try x64.machine.line(l, "], align 8");
+    /* sub-027 memo slots for @x64_win_find (see the table comment above):
+     * the last hit's row, its successor's base (-1 = none), and the table
+     * generation at fill time. Zero-initialised = no memo (size 0 accepts
+     * nothing), so no init code is needed. */
+    try x64.machine.line(l, "@x64_win_memo_base = global i64 0, align 8");
+    try x64.machine.line(l, "@x64_win_memo_size = global i64 0, align 8");
+    try x64.machine.line(l, "@x64_win_memo_ptr = global ptr null, align 8");
+    try x64.machine.line(l, "@x64_win_memo_next = global i64 -1, align 8");
+    try x64.machine.line(l, "@x64_win_memo_gen = global i64 -1, align 8");
+    try x64.machine.line(l, "@x64_win_gen = global i64 0, align 8");
     return 0;
 }
 
@@ -316,6 +338,14 @@ static void!error lf_emit_win_add(Lifter *l)
     u32 nc = x64.machine.tnew(l);
     try x64.machine.line(l, f"  {ir.ref_tmp(nc)} = add i64 {ir.ref_tmp(cnt)}, 1");
     try x64.machine.line(l, f"  store i64 {ir.ref_tmp(nc)}, ptr @x64_win_count, align 8");
+    /* sub-027: every insert reshapes the sorted table, so the win_find memo
+     * must not survive it. Bumping the generation makes the memo's stored
+     * generation stale; the next probe misses and refills. */
+    u32 og = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(og)} = load i64, ptr @x64_win_gen, align 8");
+    u32 ng = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {ir.ref_tmp(ng)} = add i64 {ir.ref_tmp(og)}, 1");
+    try x64.machine.line(l, f"  store i64 {ir.ref_tmp(ng)}, ptr @x64_win_gen, align 8");
     try x64.machine.line(l, f"  ret i64 {ir.ref_tmp(pos)}");
     try x64.machine.line(l, "wfail:");
     try x64.machine.line(l, "  ret i64 -1");
@@ -343,12 +373,35 @@ static void!error lf_emit_win_find(Lifter *l)
     try x64.machine.line(l, "; the window lookup @x64_addr and @x64_probe share.");
     try x64.machine.line(l, "define internal ptr @x64_win_find(i64 %addr, i64 %width) noinline {");
     try x64.machine.line(l, "entry:");
+    /* sub-027 memo probe: same accept rule as %wcheck below, plus addr below
+     * the memo row's successor base, so the memo row is still the greatest
+     * base <= addr. Generation equality pins the table to fill time. */
+    try x64.machine.line(l, "  %mgen = load i64, ptr @x64_win_gen, align 8");
+    try x64.machine.line(l, "  %mfill = load i64, ptr @x64_win_memo_gen, align 8");
+    try x64.machine.line(l, "  %mgok = icmp eq i64 %mfill, %mgen");
+    try x64.machine.line(l, "  %membase = load i64, ptr @x64_win_memo_base, align 8");
+    try x64.machine.line(l, "  %msize = load i64, ptr @x64_win_memo_size, align 8");
+    try x64.machine.line(l, "  %mnext = load i64, ptr @x64_win_memo_next, align 8");
+    try x64.machine.line(l, "  %moff = sub i64 %addr, %membase");
+    try x64.machine.line(l, "  %mnz = icmp ugt i64 %width, 0");
+    try x64.machine.line(l, "  %mwok = icmp ule i64 %width, %msize");
+    try x64.machine.line(l, "  %mboth = and i1 %mnz, %mwok");
+    try x64.machine.line(l, "  %mlim = sub i64 %msize, %width");
+    try x64.machine.line(l, "  %moffok = icmp ule i64 %moff, %mlim");
+    try x64.machine.line(l, "  %mfit = and i1 %mboth, %moffok");
+    try x64.machine.line(l, "  %mnonext = icmp eq i64 %mnext, -1");
+    try x64.machine.line(l, "  %mbelow = icmp ult i64 %addr, %mnext");
+    try x64.machine.line(l, "  %minrange = or i1 %mnonext, %mbelow");
+    try x64.machine.line(l, "  %mfit2 = and i1 %mfit, %minrange");
+    try x64.machine.line(l, "  %mvalid = and i1 %mgok, %mfit2");
+    try x64.machine.line(l, "  br i1 %mvalid, label %mhit, label %wsearch0");
+    try x64.machine.line(l, "wsearch0:");
     try x64.machine.line(l, "  %cnt = load i64, ptr @x64_win_count, align 8");
     try x64.machine.line(l, "  %any = icmp ne i64 %cnt, 0");
     try x64.machine.line(l, "  br i1 %any, label %wsearch, label %wmiss");
     try x64.machine.line(l, "wsearch:");
-    try x64.machine.line(l, "  %lo = phi i64 [ 0, %entry ], [ %lonext, %wstep ]");
-    try x64.machine.line(l, "  %hi = phi i64 [ %cnt, %entry ], [ %hinext, %wstep ]");
+    try x64.machine.line(l, "  %lo = phi i64 [ 0, %wsearch0 ], [ %lonext, %wstep ]");
+    try x64.machine.line(l, "  %hi = phi i64 [ %cnt, %wsearch0 ], [ %hinext, %wstep ]");
     try x64.machine.line(l, "  %more = icmp ult i64 %lo, %hi");
     try x64.machine.line(l, "  br i1 %more, label %wstep, label %wcand");
     try x64.machine.line(l, "wstep:");
@@ -390,7 +443,30 @@ static void!error lf_emit_win_find(Lifter *l)
     try x64.machine.line(l, "");
     try x64.machine.line(l, "  %wptr = load ptr, ptr %wpp, align 8");
     try x64.machine.line(l, "  %host = getelementptr i8, ptr %wptr, i64 %off");
+    /* sub-027 memo fill: remember this row and its successor's base (the
+     * bound the probe checks), stamped with the current table generation.
+     * %mgen was loaded in entry and dominates this block. */
+    try x64.machine.line(l, "  store i64 %wbase, ptr @x64_win_memo_base, align 8");
+    try x64.machine.line(l, "  store i64 %wsize, ptr @x64_win_memo_size, align 8");
+    try x64.machine.line(l, "  store ptr %wptr, ptr @x64_win_memo_ptr, align 8");
+    try x64.machine.line(l, "  store i64 %mgen, ptr @x64_win_memo_gen, align 8");
+    try x64.machine.line(l, "  %idx1 = add i64 %idx, 1");
+    try x64.machine.line(l, "  %nonext = icmp uge i64 %idx1, %cnt");
+    try x64.machine.line(l, "  br i1 %nonext, label %wfillnone, label %wfillnext");
+    try x64.machine.line(l, "wfillnone:");
+    try x64.machine.line(l, "  store i64 -1, ptr @x64_win_memo_next, align 8");
     try x64.machine.line(l, "  ret ptr %host");
+    try x64.machine.line(l, "wfillnext:");
+    try ir.put(l->out, f"  %nbp = getelementptr [");
+    try ir.put(l->out, f"{ir.ref_u64((u64)LF_WIN_MAX)} x i64], ptr @x64_win_base, i64 0, i64 %idx1");
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "  %nbase = load i64, ptr %nbp, align 8");
+    try x64.machine.line(l, "  store i64 %nbase, ptr @x64_win_memo_next, align 8");
+    try x64.machine.line(l, "  ret ptr %host");
+    try x64.machine.line(l, "mhit:");
+    try x64.machine.line(l, "  %mptr = load ptr, ptr @x64_win_memo_ptr, align 8");
+    try x64.machine.line(l, "  %mhost = getelementptr i8, ptr %mptr, i64 %moff");
+    try x64.machine.line(l, "  ret ptr %mhost");
     try x64.machine.line(l, "wmiss:");
     try x64.machine.line(l, "  ret ptr null");
     try x64.machine.line(l, "}");
