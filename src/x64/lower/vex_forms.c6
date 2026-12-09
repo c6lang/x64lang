@@ -457,3 +457,99 @@ test "kunpckbw/wd corpus rows pack at byte/word width" {
     if (vex_count(cv, "shl i64") < 1)
         return err(62, "kunpckdq must shift the high source");
 }
+
+/* The three `xor i1 %tN, true` emissions in vex_cmp_to_k were written as
+ * `" tru" + "e"`: in C that is pointer arithmetic, not concatenation, so
+ * ir.line copied guest bytes from ~4MB past the literal into the IR. The
+ * lift still exited 0, so only a byte-level scan of the emitted buffer
+ * catches this class: no byte >= 0x80 and no control byte other than the
+ * \n/\t the emitter itself writes (a NUL inside the garbage is < 0x20 and
+ * is caught here even though strstr-based checks would stop at it). */
+static bool vex_buf_clean(ir.Buf *b)
+{
+    u64 i = 0;
+    while (i < b->len) {
+        u8 c = (u8)b->p[i];
+        if (c >= 0x80)
+            return 0;
+        if (c < 0x20 && c != (u8)'\n' && c != (u8)'\t')
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Count lines of the exact shape `= xor i1 %t<digits>, true\n`. */
+static int vex_true_xor_count(char *p, u64 len)
+{
+    int n = 0;
+    char *cur = p;
+    char *hit = 0;
+    while ((hit = strstr(cur, "xor i1 %t")) != 0) {
+        char *q = hit + 9;
+        while (q < p + len && *q >= '0' && *q <= '9')
+            q++;
+        if (q + 6 < p + len && q[0] == ',' && q[1] == ' '
+            && q[2] == 't' && q[3] == 'r' && q[4] == 'u' && q[5] == 'e'
+            && q[6] == '\n')
+            n++;
+        cur = q;
+    }
+    return n;
+}
+
+/* Lower `code`; 0 only when the buffer is clean text and contains exactly
+ * `want` well-formed xor-true lines. */
+static int vex_true_case(u8[:] code, int want)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 16384) != 0)
+        return 1;
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    bool clean = vex_buf_clean(&b);
+    int n = vex_true_xor_count(b.p, b.len);
+    x64.ir.release(&b);
+    if (!clean)
+        return 3;
+    if (n != want)
+        return 4;
+    return 0;
+}
+
+test "EVEX vptestnmb negates lhs with a clean xor-true line" {
+    /* 62 f2 76 08 26 d1 = vptestnmb %xmm1,%xmm1,%k2 (assembler-verified):
+     * map=2 (0F38), opcode 26, pp=2 (F2) selects ANDN, so the lhs is
+     * negated per byte element: 16 `xor i1 %tN, true` lines in 128 bits. */
+    u8 d[6] = {0x62, 0xf2, 0x76, 0x08, 0x26, 0xd1};
+    u8[:] dv = {d, 6};
+    int rc = vex_true_case(dv, 16);
+    if (rc != 0)
+        return err(300 + rc, "vptestnmb must emit 16 clean xor-true lines");
+}
+
+test "EVEX vpcmp with predicate 3 (false) emits clean xor-true lines" {
+    /* 62 f3 75 08 3e d1 03 = vpcmpub $3,%xmm1,%xmm1,%k2 (assembler-verified):
+     * map=3 (0F3A), opcode 3e, imm8[2:0]=3 is the false predicate; the
+     * decoder gives it dword elements here, so 4 xor-true lines per lane. */
+    u8 d[7] = {0x62, 0xf3, 0x75, 0x08, 0x3e, 0xd1, 0x03};
+    u8[:] dv = {d, 7};
+    int rc = vex_true_case(dv, 4);
+    if (rc != 0)
+        return err(310 + rc, "vpcmp imm 3 must emit 4 clean xor-true lines");
+}
+
+test "EVEX vpcmp with predicate 7 (true) emits clean xor-true lines" {
+    /* 62 f3 75 08 3e d1 07 = vpcmpub $7,%xmm1,%xmm1,%k2 (assembler-verified):
+     * imm8[2:0]=7 is the true predicate; qword elements here, so 2
+     * xor-true lines per 128-bit lane. */
+    u8 d[7] = {0x62, 0xf3, 0x75, 0x08, 0x3e, 0xd1, 0x07};
+    u8[:] dv = {d, 7};
+    int rc = vex_true_case(dv, 2);
+    if (rc != 0)
+        return err(320 + rc, "vpcmp imm 7 must emit 2 clean xor-true lines");
+}
