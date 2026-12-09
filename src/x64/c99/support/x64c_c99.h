@@ -20,6 +20,11 @@
  *   X64C_HAS_SQRT_INSN=0/1 default 1 on x86 with gcc/clang (sqrtsd/sqrtss)
  *   X64C_NO_BUILTIN=1   force the portable bit loops (__builtin_{ct,cl,ctz} off);
  *                       test-only: no shipped configuration sets it
+ *   X64C_C6OS=1         the c6os target (--c99-target=c6os): freestanding, no
+ *                       libc/libm/__int128/atomics.  x64c_c6os.h is the target
+ *                       header the generated C includes in that mode; it pulls
+ *                       this file in after declaring the fixed-width types and
+ *                       the two runtime memory calls (docs/c99-design.md 6.7)
  *
  * Semantics decisions that the tests pin down (docs/c99-design.md §4.2):
  *   - Division by zero: unreachable by construction (the lifter emits an
@@ -87,7 +92,21 @@ typedef struct { double lane[2]; } x64c_v2f64;
 typedef x64c_u8  x64c_mask8;
 typedef x64c_u16 x64c_mask16;
 
-/* ---- 2. engine selection ----------------------------------------------- */
+/* ---- 2. engine selection -----------------------------------------------
+ *
+ * X64C_C6OS is the c6os target (--c99-target=c6os): the tree is compiled by
+ * `c6c --target=wasm32 -nostdlib`, so there is no libc, no libm, no __int128
+ * and no runtime library (docs/c99-design.md 6.7).  The three engines below
+ * default to their portable arms there; each is still overridable from the
+ * command line, and the .c branches on the same macro for sqrt(). */
+#if defined(X64C_C6OS)
+#  if !defined(X64C_NO_INT128)
+#    define X64C_NO_INT128 1
+#  endif
+#  if !defined(X64C_NO_ATOMICS)
+#    define X64C_NO_ATOMICS 1
+#  endif
+#endif
 
 #if !defined(X64C_HAS_INT128)
 #  if defined(__GNUC__) && defined(__SIZEOF_INT128__) && !defined(X64C_NO_INT128)

@@ -100,6 +100,11 @@ struct EmitOpts {
     u32 jobs;                 /* -j hint for the generated Makefile; 0 = none */
     bool single_file;         /* true: everything into out_path, one .c */
     bool progress;            /* progress lines on stderr while translating */
+    /* --c99-target=c6os (docs/c99-design.md 6.7): emit freestanding C for the
+     * c6os toolchain (`c6c --target=wasm32`) and the c6os module shell instead
+     * of the native process image.  false is the native target and is byte
+     * identical to what this backend emitted before the target existed. */
+    bool c6os;
 };
 
 struct Emit {
@@ -257,6 +262,7 @@ static void put_const_as(Emit *e, Ty *ty, Val *v);
 static void put_alloca(Emit *e, IrInsn *in);
 static void measure(IrModule *m, EmitOpts *opt, EmitStats *st);
 static void emit_pad3(Emit *e, u32 v);
+static void emit_put_support_include(Emit *e, const char *support_rel, const char *name);
 static void emit_put_value_impl(Emit *e, Val *v, u32 depth);
 static bool!error emit_function(Emit *e, Function *f);
 static bool!error emit_one(Emit *e, IrInsn *in);
@@ -1802,23 +1808,25 @@ static void emit_extern_decls(Emit *e, IrModule *m)
     }
 }
 
-static bool!error emit_types_header(Emit *e, IrModule *m, const char *support_rel)
+static bool!error emit_types_header(Emit *e, IrModule *m, const char *support_rel,
+                                   bool c6os)
 {
     emit_header_open(e, "X64C_TYPES_H", "x64c_types.h - every type the generated C uses.");
     put_line(e, "/* The narrow header every slice includes (docs/c99-design.md 6.2");
     put_line(e, " * rule 1): the standard headers, the support layer, the compiler");
     put_line(e, " * extension macros and the named structs. */");
-    put_line(e, "#include <stdint.h>");
-    put_line(e, "#include <string.h>");
-    put_line(e, "#include <stdlib.h>");
-    put_line(e, "#include <math.h>");
-    put_nl(e);
-    if (support_rel[0] != 0) {
-        put_str(e, "#include \"");
-        put_str(e, support_rel);
-        put_line(e, "/x64c_c99.h\"");
+    if (c6os) {
+        put_line(e, "/* c6os target (--c99-target=c6os, docs/c99-design.md 6.7): no");
+        put_line(e, " * host libc.  x64c_c6os.h supplies the fixed-width types and the");
+        put_line(e, " * runtime's memcpy/memset, and pulls in the support layer. */");
+        emit_put_support_include(e, support_rel, "x64c_c6os.h");
     } else {
-        put_line(e, "#include \"x64c_c99.h\"   /* pass -I <src/x64/c99/support> */");
+        put_line(e, "#include <stdint.h>");
+        put_line(e, "#include <string.h>");
+        put_line(e, "#include <stdlib.h>");
+        put_line(e, "#include <math.h>");
+        put_nl(e);
+        emit_put_support_include(e, support_rel, "x64c_c99.h");
     }
     put_nl(e);
     put_line(e, "/* Compiler extensions (docs/c99-design.md 7.3). X64C_ALIGN is alignment");
@@ -2442,6 +2450,7 @@ static void emit_normalize_opts(EmitOpts *dst, EmitOpts *src)
         dst->jobs = 0;
         dst->single_file = 0;
         dst->progress = 0;
+        dst->c6os = 0;
         return;
     }
     dst->max_ops_per_file = src->max_ops_per_file == 0 ? (u32)MAX_OPS_DEFAULT
@@ -2457,6 +2466,7 @@ static void emit_normalize_opts(EmitOpts *dst, EmitOpts *src)
     dst->jobs = src->jobs;
     dst->single_file = src->single_file;
     dst->progress = src->progress;
+    dst->c6os = src->c6os;
 }
 
 static u32 emit_count_ops(Function *f)
@@ -3571,7 +3581,27 @@ static void emit_put_include(Emit *e, const char *name)
     put_line(e, "\"");
 }
 
-static void!error emit_write_types_file(IrModule *m, const char *dir, const char *rel)
+/* Include a header of the support layer (src/x64/c99/support).  `support_rel`
+ * is the directory as seen from the output tree, so the generated C compiles
+ * with no -I at all (docs/c99-design.md 6.2); an empty rel means the tree is
+ * outside the repository and the caller has to pass -I. */
+static void emit_put_support_include(Emit *e, const char *support_rel, const char *name)
+{
+    if (support_rel[0] != 0) {
+        put_str(e, "#include \"");
+        put_str(e, support_rel);
+        put_str(e, "/");
+        put_str(e, name);
+        put_line(e, "\"");
+        return;
+    }
+    put_str(e, "#include \"");
+    put_str(e, name);
+    put_line(e, "\"   /* pass -I <src/x64/c99/support> */");
+}
+
+static void!error emit_write_types_file(IrModule *m, const char *dir, const char *rel,
+                                        bool c6os)
 {
     x64.ir.Buf b = {0};
     try x64.ir.init(&b, 16384);
@@ -3579,7 +3609,7 @@ static void!error emit_write_types_file(IrModule *m, const char *dir, const char
     Emit e = {0};
     e.out = &b;
     e.m = m;
-    try emit_types_header(&e, m, rel);
+    try emit_types_header(&e, m, rel, c6os);
     try emit_write_at(dir, "x64c_types.h", &b);
     progress_bytes(b.len);
     return 0;
@@ -3868,6 +3898,107 @@ static void!error emit_write_main_file(IrModule *m, EmitFacts *f, EmitPlan *p, c
     return 0;
 }
 
+/* ---- c6os module shell (docs/c99-design.md 6.7) -------------------------
+ *
+ * The c6os target is a wasm32 module, not a Linux process: c6c synthesises the
+ * exported `_start: () -> i64` and calls the module's `main` from it, and the
+ * runtime (wasm/x64_runtime.c compiled with -DX64_LINUX_ABI) reaches the host
+ * through exactly one function, __x64_linux_syscall().  Neither exists in the
+ * native tree, so the c6os tree gets one extra translation unit holding those
+ * two definitions and nothing else.  No syscall number is translated here:
+ * the x86-64 number, the argument words and the -errno result stay the
+ * runtime's (contract section 2).
+ */
+static bool emit_module_has_main(IrModule *m)
+{
+    u32 i = 0;
+    while (i < m->nfuncs) {
+        if (emit_is_main_function(m->funcs[i]->name))
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+static void emit_c6os_shell_body(Emit *e, bool have_main)
+{
+    if (have_main) {
+        put_line(e, "/* The module shell. c6c exports `_start: () -> i64` and");
+        put_line(e, " * calls this from it: the returned value is the guest's exit");
+        put_line(e, " * status, exactly what the native entry hands to exit_group(). */");
+        put_line(e, "uint64_t main(void)");
+        put_line(e, "{");
+        put_line(e, "  return _start();");
+        put_line(e, "}");
+        put_nl(e);
+    }
+    put_line(e, "/* The syscall seam of wasm/x64_runtime.c built with -DX64_LINUX_ABI");
+    put_line(e, " * (contract section 2). c6c has no import_module attribute, but it");
+    put_line(e, " * lowers __builtin_syscall(nr, a1..a6) to the module's single import");
+    put_line(e, " * `linux.syscall`, so this definition is what keeps the runtime's one");
+    put_line(e, " * host entry reachable with no libc and no second import. */");
+    put_line(e, "long long __x64_linux_syscall(long long nr, long long a1, long long a2,");
+    put_line(e, "                               long long a3, long long a4, long long a5,");
+    put_line(e, "                               long long a6)");
+    put_line(e, "{");
+    put_line(e, "  return __builtin_syscall(nr, a1, a2, a3, a4, a5, a6);");
+    put_line(e, "}");
+    put_nl(e);
+    put_line(e, "/* The emitted IR `unreachable` is `abort();` (emit_cf.c6), which is the");
+    put_line(e, " * one libc name the generated code still spells. c6os has no libc, so the");
+    put_line(e, " * shell defines it: the compiler's trap, the wasm `unreachable`. Every");
+    put_line(e, " * call site follows a noreturn __x64_trap, so this never returns. */");
+    put_line(e, "void abort(void)");
+    put_line(e, "{");
+    put_line(e, "  __builtin_trap();");
+    put_line(e, "}");
+}
+
+static void!error emit_write_c6os_file(IrModule *m, const char *dir, bool have_main)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 4096);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_line(&e, "/* x64c_c6os.c - the c6os module shell: main() and the syscall seam. */");
+    emit_put_include(&e, "x64c_types.h");
+    emit_put_include(&e, "x64c_globals.h");
+    emit_put_include(&e, "x64c_proto_main.h");
+    put_nl(&e);
+    emit_c6os_shell_body(&e, have_main);
+    try emit_write_at(dir, "x64c_c6os.c", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* Where wasm/x64_runtime.c sits relative to the output tree.  The support
+ * directory is <root>/src/x64/c99/support, so the runtime is
+ * <root>/wasm/x64_runtime.c; empty when the tree is outside the repository or
+ * the support header was not found, and the Makefile then documents the
+ * fallback (make runs from the repository root in that case). */
+static void emit_runtime_rel(const char *support_rel, char *out, u32 cap)
+{
+    const char *suffix = "src/x64/c99/support";
+    const char *runtime = "wasm/x64_runtime.c";
+    u32 n = (u32)strlen(support_rel);
+    u32 sn = (u32)strlen(suffix);
+    u32 rn = (u32)strlen(runtime);
+    u32 k = 0;
+    out[0] = 0;
+    if (n < sn || strcmp(support_rel + (n - sn), suffix) != 0)
+        return;
+    k = n - sn;
+    if (k + rn + 1 > cap)
+        return;
+    emit_copy_text(out, cap, support_rel);
+    out[k] = 0;
+    emit_copy_text(out + k, cap - k, runtime);
+}
+
 static void emit_pad3(Emit *e, u32 v)
 {
     if (v < 10)
@@ -3894,9 +4025,94 @@ static bool!error emit_data_slice(Emit *e, IrModule *m, u32 start, u32 end)
 
 /* ---- Makefile ----------------------------------------------------------- */
 
-static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncode,
-                          bool have_main, const char *support_rel)
+/* The c6os variant (docs/c99-design.md 6.7): a single c6c command, because the
+ * target is a wasm32 module rather than a host process.  The tree, the support
+ * layer and wasm/x64_runtime.c are all inputs of that one command. */
+static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
+                               bool have_main, const char *support_rel,
+                               const char *runtime_rel)
 {
+    u32 i = 0;
+    put_line(e, "# SPDX-License-Identifier: MIT");
+    put_line(e, "# Generated by x64lang --backend=c99 --c99-target=c6os; do not edit.");
+    put_line(e, "# One c6c invocation builds the whole module: no host cc, no linker;");
+    put_line(e, "# the result is the c6wasm module <app>.c6wasm (docs/c99-design.md 6.7).");
+    if (o->jobs != 0) {
+        put_line(e, "# suggested parallelism for this tree:");
+        put_str(e, "# make -j");
+        put_u64(e, (u64)o->jobs);
+        put_nl(e);
+    }
+    put_line(e, "# c6c of the c6os toolchain. The variable is also read from the");
+    put_line(e, "# environment, so C6C=<path> make works.");
+    put_line(e, "C6C ?= /media/winger/_dde_data/superc/c6c/build/c6c");
+    put_line(e, "C6OS_TARGET ?= wasm32");
+    put_line(e, "APP ?= app.c6wasm");
+    put_line(e, "# The support layer (src/x64/c99/support) and the runtime unit, as seen");
+    put_line(e, "# from this tree. Override both if the tree was moved out of the repo.");
+    if (support_rel[0] != 0) {
+        put_str(e, "X64C_SUPPORT = ");
+        put_line(e, support_rel);
+    } else {
+        put_line(e, "X64C_SUPPORT =");
+        put_line(e, "# (not found: pass -I <src/x64/c99/support> yourself)");
+    }
+    if (runtime_rel[0] != 0) {
+        put_str(e, "X64C_RUNTIME = ");
+        put_line(e, runtime_rel);
+    } else {
+        put_line(e, "X64C_RUNTIME = wasm/x64_runtime.c");
+        put_line(e, "# (relative to the repository root: run make from there)");
+    }
+    put_line(e, "# -DX64_LINUX_ABI=1 : the runtime's only import is linux.syscall");
+    put_line(e, "#                    (contract section 2), not env.__x64_host_*.");
+    put_line(e, "# -DX64C_C6OS=1     : freestanding support layer, no libc/libm/__int128.");
+    put_line(e, "# -DX64C_PROCESS=0  : the native entry shim is not built; x64c_c6os.c");
+    put_line(e, "#                    supplies main() and the syscall seam instead.");
+    put_line(e, "C6OS_DEFS = -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_PROCESS=0");
+    put_line(e, "C6OS_INC = $(if $(X64C_SUPPORT),-I$(X64C_SUPPORT),)");
+    put_line(e, "SRCS =");
+    while (i < ndata) {
+        put_str(e, "SRCS += x64c_data_");
+        emit_pad3(e, i);
+        put_line(e, ".c");
+        i++;
+    }
+    i = 0;
+    while (i < ncode) {
+        put_str(e, "SRCS += x64c_code_");
+        emit_pad3(e, i);
+        put_line(e, ".c");
+        i++;
+    }
+    if (have_main)
+        put_line(e, "SRCS += x64c_main.c");
+    put_line(e, "SRCS += x64c_c6os.c");
+    if (support_rel[0] != 0)
+        put_line(e, "SRCS += $(X64C_SUPPORT)/x64c_c99.c");
+    else
+        put_line(e, "SRCS += x64c_c99.c");
+    put_line(e, "SRCS += $(X64C_RUNTIME)");
+    put_nl(e);
+    put_line(e, "all: $(APP)");
+    put_nl(e);
+    put_line(e, "# -nostdlib is what keeps the module free of libc imports: the");
+    put_line(e, "# runtime supplies memcpy/memset, and the only import c6c emits is");
+    put_line(e, "# the one __builtin_syscall() in x64c_c6os.c.");
+    put_line(e, "$(APP): $(SRCS)");
+    put_line(e, "\t$(C6C) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) -o $@ $(SRCS)");
+    put_nl(e);
+    put_line(e, ".PHONY: all");
+}
+
+static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncode,
+                          bool have_main, const char *support_rel,
+                          const char *runtime_rel)
+{
+    if (o->c6os) {
+        emit_makefile_c6os(e, o, ndata, ncode, have_main, support_rel, runtime_rel);
+        return;
+    }
     put_line(e, "# SPDX-License-Identifier: MIT");
     put_line(e, "# Generated by x64lang --backend=c99; do not edit.");
     put_line(e, "# Every slice includes only x64c_prefix.h, so `make -j` may build");
@@ -3973,7 +4189,8 @@ static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncod
 /* Everything single-file mode writes before the first body: the prefix, the
  * types, the prototypes and the globals. Shared by the whole-module writer and
  * the fused one so the two are the same bytes by construction. */
-static void!error emit_single_head(Emit *e, IrModule *m, const char *out_path)!error
+static void!error emit_single_head(Emit *e, IrModule *m, const char *out_path,
+                                  bool c6os)!error
 {
     char dir[PATH_BYTES] = {0};
     emit_dir_of(out_path, dir, (u32)PATH_BYTES);
@@ -3986,16 +4203,17 @@ static void!error emit_single_head(Emit *e, IrModule *m, const char *out_path)!e
     put_str(e, "/* SPDX-License-Identifier: MIT */");
     put_nl(e);
     put_line(e, "/* Single-file C99 output generated by x64lang --backend=c99. */");
-    put_line(e, "#include <stdint.h>");
-    put_line(e, "#include <string.h>");
-    put_line(e, "#include <stdlib.h>");
-    put_line(e, "#include <math.h>");
-    if (found) {
-        put_str(e, "#include \"");
-        put_str(e, rel);
-        put_line(e, "/x64c_c99.h\"");
+    if (c6os) {
+        put_line(e, "/* c6os target (--c99-target=c6os, docs/c99-design.md 6.7): no");
+        put_line(e, " * host libc; x64c_c6os.h supplies the fixed-width types and the");
+        put_line(e, " * runtime's memcpy/memset. */");
+        emit_put_support_include(e, found ? rel : "", "x64c_c6os.h");
     } else {
-        put_line(e, "#include \"x64c_c99.h\"   /* pass -I <src/x64/c99/support> */");
+        put_line(e, "#include <stdint.h>");
+        put_line(e, "#include <string.h>");
+        put_line(e, "#include <stdlib.h>");
+        put_line(e, "#include <math.h>");
+        emit_put_support_include(e, found ? rel : "", "x64c_c99.h");
     }
     put_line(e, "#if defined(__GNUC__)");
     put_line(e, "# define X64C_GNU_FALLBACK 1");
@@ -4048,7 +4266,7 @@ static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *ou
     Emit e = {0};
     e.out = &b;
     e.m = m;
-    try emit_single_head(&e, m, out_path);
+    try emit_single_head(&e, m, out_path, o->c6os);
     u32 i = 0;
     while (i < m->nfuncs) {
         Function *fn = m->funcs[i];
@@ -4059,6 +4277,10 @@ static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *ou
             x64.c99.parse.release_function(m, fn);
         progress_tick();
         i++;
+    }
+    if (o->c6os) {
+        put_nl(&e);
+        emit_c6os_shell_body(&e, emit_module_has_main(m));
     }
     progress_slice();
     try x64.ir.write_file(&b, out_path);
@@ -4087,9 +4309,11 @@ static void!error emit_translate_tree(IrModule *m, EmitFacts *f, EmitPlan *p, Em
     bool found = emit_discover_support_rel(dir, rel, (u32)PATH_BYTES);
     if (!found)
         rel[0] = 0;
+    char runtime_rel[PATH_BYTES] = {0};
+    emit_runtime_rel(rel, runtime_rel, (u32)PATH_BYTES);
     bool have_main = f->nmain != 0;
     /* headers (6.2 rule 1) */
-    try emit_write_types_file(m, dir, rel);
+    try emit_write_types_file(m, dir, rel, o->c6os);
     try emit_write_globals_files(m, dir);
     u32 s = 0;
     while (s < p->ncode) {
@@ -4113,6 +4337,8 @@ static void!error emit_translate_tree(IrModule *m, EmitFacts *f, EmitPlan *p, Em
     }
     if (have_main)
         try emit_write_main_file(m, f, p, dir, stream);
+    if (o->c6os)
+        try emit_write_c6os_file(m, dir, have_main);
     /* Makefile */
     x64.ir.Buf b = {0};
     try x64.ir.init(&b, 4096);
@@ -4120,7 +4346,7 @@ static void!error emit_translate_tree(IrModule *m, EmitFacts *f, EmitPlan *p, Em
     Emit e = {0};
     e.out = &b;
     e.m = m;
-    emit_makefile(&e, m, o, p->ndata, p->ncode, have_main, rel);
+    emit_makefile(&e, m, o, p->ndata, p->ncode, have_main, rel, runtime_rel);
     try emit_write_at(dir, "Makefile", &b);
     progress_bytes(b.len);
     return 0;
@@ -4747,7 +4973,9 @@ static void!error fuse_write_tree(Fuse *fu, IrModule *m, EmitFacts *f, EmitPlan 
                                   EmitOpts *o, const char *dir, const char *rel)!error
 {
     bool have_main = f->nmain != 0;
-    try emit_write_types_file(m, dir, rel);
+    char runtime_rel[PATH_BYTES] = {0};
+    emit_runtime_rel(rel, runtime_rel, (u32)PATH_BYTES);
+    try emit_write_types_file(m, dir, rel, o->c6os);
     try emit_write_globals_files(m, dir);
     u32 s = 0;
     while (s < p->ncode) {
@@ -4769,20 +4997,23 @@ static void!error fuse_write_tree(Fuse *fu, IrModule *m, EmitFacts *f, EmitPlan 
     }
     if (have_main)
         try fuse_write_main_file(fu, m, f, p, dir);
+    if (o->c6os)
+        try emit_write_c6os_file(m, dir, have_main);
     x64.ir.Buf b = {0};
     try x64.ir.init(&b, 4096);
     defer x64.ir.release(&b);
     Emit e = {0};
     e.out = &b;
     e.m = m;
-    emit_makefile(&e, m, o, p->ndata, p->ncode, have_main, rel);
+    emit_makefile(&e, m, o, p->ndata, p->ncode, have_main, rel, runtime_rel);
     try emit_write_at(dir, "Makefile", &b);
     progress_bytes(b.len);
     return 0;
 }
 
 /* Single-file output from the staged bodies, in module order. */
-static void!error fuse_write_single(Fuse *fu, IrModule *m, const char *out_path)!error
+static void!error fuse_write_single(Fuse *fu, IrModule *m, const char *out_path,
+                                   bool c6os)!error
 {
     x64.ir.Buf b = {0};
     try x64.ir.init(&b, 65536);
@@ -4790,11 +5021,15 @@ static void!error fuse_write_single(Fuse *fu, IrModule *m, const char *out_path)
     Emit e = {0};
     e.out = &b;
     e.m = m;
-    try emit_single_head(&e, m, out_path);
+    try emit_single_head(&e, m, out_path, c6os);
     u32 i = 0;
     while (i < m->nfuncs) {
         try fuse_put_body(fu, &e, i, emit_fn_wants_stackrealign(m, m->funcs[i]));
         i++;
+    }
+    if (c6os) {
+        put_nl(&e);
+        emit_c6os_shell_body(&e, emit_module_has_main(m));
     }
     progress_slice();
     try x64.ir.write_file(&b, out_path);
@@ -4912,7 +5147,7 @@ void!error translate_fused(const char *ir, u64 len, const char *ir_path,
     EmitStats st = {0};
     facts_stats(&f, &p, &m, &st);
     if (single)
-        try fuse_write_single(fu, &m, out_path);
+        try fuse_write_single(fu, &m, out_path, o.c6os);
     else
         try fuse_write_tree(fu, &m, &f, &p, &o, dir, rel);
     if (stats != 0)

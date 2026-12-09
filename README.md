@@ -187,6 +187,7 @@ node tests/run_host.mjs app.wasm --expect-exit N
 ./tests/run.sh                              # the M1+M2+M3+M4 acceptance gate
 ./tests/insns.sh                            # instruction differential (59 records)
 ./tests/m2_runtime.sh                       # dlopen/SMC runtime self-check (29)
+./tests/linux_abi_native.sh                 # native C99 syscall bridge (real mkdirat/open/read/ioctl)
 for m in types diag elf link decode ir machine lower lift; do
     c6c -I src -test "src/x64/$m.c6" || exit 1
 done

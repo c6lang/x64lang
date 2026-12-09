@@ -11,8 +11,15 @@
 
 #include "x64c_c99.h"
 
+#if defined(X64C_C6OS)
+/* The c6os target (docs/c99-design.md 6.7): no host libc.  x64c_c6os.h declares
+ * the fixed-width types and the runtime's memcpy/memset; both here and in the
+ * generated C this replaces <stdint.h>/<string.h> by exactly what is named. */
+#include "x64c_c6os.h"
+#else
 #include <stdint.h>
 #include <string.h>
+#endif
 
 /* The ABI is byte-layout based (bitcast, memcpy load/store); refuse to build
  * on a host whose basic types are not the ones the emitter assumes. */
@@ -849,6 +856,40 @@ x64c_u64 x64c_bswap_u64(x64c_u64 v)
 
 /* ---- scalar floating point --------------------------------------------- */
 
+#if defined(X64C_C6OS)
+/* No libm on the c6os target, and c6c has no sqrt builtin, so both roots are
+ * computed here with Newton-Raphson.  A positive double is its own seed: the
+ * first iterations halve the exponent (quadratic convergence starts when the
+ * guess is within a factor of two), and 64 rounds leave the result within one
+ * ulp of the true root.  The f32 form evaluates in double and converts once,
+ * which gives the correctly-rounded float for every input; the f64 form is
+ * accurate to 1 ulp but not guaranteed bit-identical to x86 sqrtsd at the
+ * last bit (docs/c99-design.md 6.7 records this limitation).  Nothing here
+ * runs unless the guest executes an SSE sqrt. */
+static double x64c__sqrt_newton(double v)
+{
+    double x;
+    unsigned i;
+
+    if (!(v > 0.0))
+        return v;              /* 0, -0, NaN and negatives: hardware shape */
+    x = v > 1.0 ? v : 1.0;
+    for (i = 0; i < 64; i++)
+        x = 0.5 * (x + v / x);
+    return x;
+}
+
+float x64c_sqrt_f32(float v)
+{
+    return (float)x64c__sqrt_newton((double)v);
+}
+
+double x64c_sqrt_f64(double v)
+{
+    return x64c__sqrt_newton(v);
+}
+#else
+
 float x64c_sqrt_f32(float v)
 {
 #if X64C_HAS_SQRT_INSN
@@ -872,6 +913,7 @@ double x64c_sqrt_f64(double v)
     return __builtin_sqrt(v); /* needs -lm unless the compiler folds it */
 #endif
 }
+#endif /* X64C_C6OS */
 
 x64c_u8 x64c_fptosi_i8(double v)
 {
