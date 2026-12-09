@@ -501,7 +501,7 @@ void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
 
 /* ---- XMM/YMM registers ---------------------------------------------------
  *
- * The 16 XMM registers are member 5 of %x64.state: one [32 x i128] array,
+ * The 16 XMM registers are member 5 of %x64.state: one [128 x i128] array,
  * zero-initialised with the rest of the state by `store %x64.state
  * zeroinitializer, ptr %st`. A guest that reads an XMM before writing it
  * therefore sees zeros -- hardware leaves the register undefined, and zeros
@@ -525,12 +525,22 @@ void!error store_reg(Lifter *l, u8 reg, u8 size, u32 val)
  * lower/vex.c6. Growing the array cannot renumber anything: index 0..15 keeps
  * meaning xmm0..xmm15.
  *
+ * EVEX (AVX-512) appends slots 32..127 behind the original 32, so nothing
+ * renumbers: 32..47 are xmm16..31, 48..63 the upper halves of ymm16..31,
+ * 64..95 lane 2 of zmm0..31 and 96..127 lane 3. vec_slot(reg, lane) below is
+ * the only place that map is spelled; member 12 is the k0..k7 mask file.
+ *
  * The array member index (5) lives here, next to the other state-member
  * indices, and x64.lower never repeats it.
  */
 enum XmmState {
     XMM_MEMBER = 5,
     YMMH_BASE = 16,
+    XMM16_BASE = 32,
+    YMM16H_BASE = 48,
+    ZMM2_BASE = 64,
+    ZMM3_BASE = 96,
+    K_MEMBER = 12,
 };
 
 u32!error xmm_ptr(Lifter *l, u8 reg)
@@ -555,6 +565,58 @@ void!error store_xmm(Lifter *l, u8 reg, u32 val)
 {
     u32 p = try xmm_ptr(l, reg);
     try line(l, f"  store i128 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}, align 8");
+}
+
+/* State slot of lane `lane` (0..3) of vector register `reg` (0..31) in the
+ * [128 x i128] array: slots 0..15 xmm0..15, 16..31 upper halves of ymm0..15
+ * (YMMH_BASE, unchanged), 32..47 xmm16..31, 48..63 upper halves of
+ * ymm16..31, 64..95 lane 2 of zmm0..31, 96..127 lane 3. Append-only: the
+ * EVEX widening added slots behind 31 and renumbered nothing. */
+u8 vec_slot(u8 reg, u8 lane)
+{
+    if (lane == 0) {
+        if (reg < 16)
+            return reg;
+        return (u8)(XMM16_BASE + (reg - 16));
+    }
+    if (lane == 1) {
+        if (reg < 16)
+            return (u8)(reg + YMMH_BASE);
+        return (u8)(YMM16H_BASE + (reg - 16));
+    }
+    if (lane == 2)
+        return (u8)(ZMM2_BASE + reg);
+    return (u8)(ZMM3_BASE + reg);
+}
+
+u32!error k_ptr(Lifter *l, u8 reg)
+{
+    u32 t = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(t)} = getelementptr %x64.state, ptr %st,");
+    try line(l, f" i32 0, i32 {(int)K_MEMBER}, i64 {(int)reg}");
+    return t;
+}
+
+/* k0 reads as all ones and ignores writes; k1..k7 are stored i64s. */
+u32!error load_k(Lifter *l, u8 reg)
+{
+    if (reg == 0) {
+        u32 t = tnew(l);
+        try line(l, f"  {ir.ref_tmp(t)} = add i64 0, -1");
+        return t;
+    }
+    u32 p = try k_ptr(l, reg);
+    u32 t = tnew(l);
+    try line(l, f"  {ir.ref_tmp(t)} = load i64, ptr {ir.ref_tmp(p)}");
+    return t;
+}
+
+void!error store_k(Lifter *l, u8 reg, u32 val)
+{
+    if (reg == 0)
+        return 0;
+    u32 p = try k_ptr(l, reg);
+    try line(l, f"  store i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(p)}");
 }
 
 /* i1: `addr` is not 16-byte aligned. The packed SSE forms that require

@@ -45,12 +45,94 @@ static bool vex_aligned(u8 sop)
         || sop == SS_MOVNTDQ_ST;
 }
 
+/* Masking element width of an EVEX form in bytes (Insn.kelem), sanitised. */
+static u8 vex_esize(Insn *ins)
+{
+    u8 e = ins->kelem;
+    if (e == 1 || e == 2 || e == 4 || e == 8)
+        return e;
+    return 8;
+}
+
+/* An i128 holding the low element mask (esize bytes of ones) at bytepos. */
+static u32!error vex_elem_mask(Lifter *l, u8 esize, u32 bytepos)
+{
+    u64 m = (u64)-1;
+    if (esize < 8)
+        m = (u64)((1ull << (8 * esize)) - 1);
+    u32 c = try const_i128(l, m);
+    if (bytepos == 0)
+        return c;
+    u32 t = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(t)} = shl i128 {r_tmp(c)}, {r_u64((u64)bytepos * 8)}");
+    return t;
+}
+
+/* EVEX writemask application for one 128-bit lane: combine the freshly
+ * computed lane value `newv` with the pre-instruction destination lane
+ * `oldv` element-wise under kmask. Bit `base + e` of k gates element e of
+ * this lane. Merging keeps oldv elements whose bit is clear; zeroing
+ * (kzero) writes zero there instead. Result in *out. */
+static void!error vex_apply_mask(Lifter *l, Insn *ins, u8 lane, u32 oldv, u32 newv, u32 *out)
+{
+    u8 esize = vex_esize(ins);
+    u32 nelem = 16 / esize;
+    u32 k = try x64.machine.load_k(l, ins->kmask);
+    u32 zero = try const_i128(l, 0);
+    if (ins->kzero != 0) {
+        u32 acc = zero;
+        u32 e = 0;
+        while (e < nelem) {
+            u32 bit = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(bit)} = lshr i64 {r_tmp(k)}, {r_u64((u64)lane * nelem + e)}");
+            u32 one = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(one)} = and i64 {r_tmp(bit)}, 1");
+            u32 b = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(b)} = icmp ne i64 {r_tmp(one)}, 0");
+            u32 em = try vex_elem_mask(l, esize, e * esize);
+            u32 sel = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(b)}, ");
+            try x64.machine.line(l, f"i128 {r_tmp(em)}, i128 {r_tmp(zero)}");
+            acc = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(acc)} = or i128 {r_tmp(acc)}, {r_tmp(sel)}");
+            e++;
+        }
+        u32 res = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(res)} = and i128 {r_tmp(newv)}, {r_tmp(acc)}");
+        *out = res;
+        return 0;
+    }
+    u32 diff = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(diff)} = xor i128 {r_tmp(newv)}, {r_tmp(oldv)}");
+    u32 acc = oldv;
+    u32 e = 0;
+    while (e < nelem) {
+        u32 bit = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(bit)} = lshr i64 {r_tmp(k)}, {r_u64((u64)lane * nelem + e)}");
+        u32 one = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(one)} = and i64 {r_tmp(bit)}, 1");
+        u32 b = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(b)} = icmp ne i64 {r_tmp(one)}, 0");
+        u32 em = try vex_elem_mask(l, esize, e * esize);
+        u32 selm = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(selm)} = and i128 {r_tmp(diff)}, {r_tmp(em)}");
+        u32 sel = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(b)}, ");
+        try x64.machine.line(l, f"i128 {r_tmp(selm)}, i128 {r_tmp(zero)}");
+        u32 nacc = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(nacc)} = xor i128 {r_tmp(acc)}, {r_tmp(sel)}");
+        acc = nacc;
+        e++;
+    }
+    *out = acc;
+    return 0;
+}
+
 /* One 128-bit half of a VEX form. `half` is 0 for the low half and 1 for the
  * upper one; the operands are retargeted in place and restored afterwards, so
  * the caller keeps the full-width decode. */
-static void!error vex_half(Lifter *l, Insn *ins, u8 half)
+static void!error vex_half(Lifter *l, Insn *ins, u8 lane)
 {
-    u8 off = half != 0 ? (u8)x64.machine.YMMH_BASE : (u8)0;
     u8 dreg = ins->dst.reg;
     i64 ddisp = ins->dst.disp;
     u8 dsize = ins->dst.size;
@@ -58,28 +140,22 @@ static void!error vex_half(Lifter *l, Insn *ins, u8 half)
     i64 sdisp = ins->src.disp;
     u8 ssize = ins->src.size;
     if (ins->dst.kind == K_REG && ins->dst.file == 1) {
-        ins->dst.reg = (u8)(dreg + off);
+        ins->dst.reg = x64.machine.vec_slot(dreg, lane);
     } else if (ins->dst.kind == K_MEM) {
-        /* A 256-bit memory operand is the low 16 bytes at the encoded address
-         * and the next 16 at address + 16; the displacement shift works for a
-         * rip-relative form too, because the base is the same. */
-        ins->dst.disp = ddisp + (i64)off;
+        ins->dst.disp = ddisp + (i64)lane * 16;
         ins->dst.size = 16;
     }
     if (ins->src.kind == K_REG && ins->src.file == 1) {
-        ins->src.reg = (u8)(sreg + off);
+        ins->src.reg = x64.machine.vec_slot(sreg, lane);
     } else if (ins->src.kind == K_MEM) {
-        ins->src.disp = sdisp + (i64)off;
+        ins->src.disp = sdisp + (i64)lane * 16;
         ins->src.size = 16;
     }
-    /* VEX.vvvv is the destination's own first operand: the SSE operation is
-     * still two-operand (dst = op(dst, src)), so the destination slot has to
-     * hold vvvv before it runs. Copying one i128 into a state slot is the
-     * whole of that, and it is skipped when the encoding names the destination
-     * itself (the common case, e.g. vpaddb %ymm1,%ymm0,%ymm0). */
+    /* VEX.vvvv is the destination's own first operand: copy this lane of
+     * vvvv into the destination slot before the two-operand SSE lowering. */
     if (ins->vreg != (u8)VEX_NO_VREG && ins->dst.kind == K_REG
-        && ins->dst.file == 1 && ins->dst.reg != (u8)(ins->vreg + off)) {
-        u32 v = try x64.machine.load_xmm(l, (u8)(ins->vreg + off));
+        && ins->dst.file == 1 && ins->dst.reg != x64.machine.vec_slot(ins->vreg, lane)) {
+        u32 v = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->vreg, lane));
         try x64.machine.store_xmm(l, ins->dst.reg, v);
     }
     try emit_sse(l, ins);
@@ -148,103 +224,519 @@ static void!error vex_pmovmskb(Lifter *l, Insn *ins)
  * its low lane; a memory source names the element itself. */
 static void!error vex_broadcast(Lifter *l, Insn *ins)
 {
-    u8 esize = ins->sse_op == SS_VPBROADCASTB ? (u8)1 : (u8)4;
+    u8 esize = ins->sse_op == SS_VPBROADCASTB ? (u8)1
+             : ins->sse_op == SS_VPBROADCASTW ? (u8)2
+             : ins->sse_op == SS_VPBROADCASTQ ? (u8)8 : (u8)4;
     u32 el = 0;
-    if (ins->src.kind == K_REG) {
+    if (ins->src.kind == K_REG && ins->src.file == 1) {
         try sse_expect_xmm(&ins->src);
-        u32 x = try x64.machine.load_xmm(l, ins->src.reg);
-        /* The splat below is written against a 64-bit element (that is what
-         * load_at hands back for the memory form), so the register form
-         * zero-extends its extracted lane to i64 as well. */
+        u32 x = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->src.reg, 0));
         u32 e = x64.machine.tnew(l);
         if (esize == 1) {
             u32 n8 = x64.machine.tnew(l);
             u32 v8 = try bits_to(l, x, "<16 x i8>");
             try x64.machine.line(l, f"  {r_tmp(n8)} = extractelement <16 x i8> {r_tmp(v8)}, i32 0");
             try x64.machine.line(l, f"  {r_tmp(e)} = zext i8 {r_tmp(n8)} to i64");
-        } else {
+        } else if (esize == 2) {
+            u32 n16 = x64.machine.tnew(l);
+            u32 v16 = try bits_to(l, x, "<8 x i16>");
+            try x64.machine.line(l, f"  {r_tmp(n16)} = extractelement <8 x i16> {r_tmp(v16)}, i32 0");
+            try x64.machine.line(l, f"  {r_tmp(e)} = zext i16 {r_tmp(n16)} to i64");
+        } else if (esize == 4) {
             u32 n32 = x64.machine.tnew(l);
             u32 v4 = try bits_to(l, x, "<4 x i32>");
             try x64.machine.line(l, f"  {r_tmp(n32)} = extractelement <4 x i32> {r_tmp(v4)}, i32 0");
             try x64.machine.line(l, f"  {r_tmp(e)} = zext i32 {r_tmp(n32)} to i64");
+        } else {
+            try x64.machine.line(l, f"  {r_tmp(e)} = trunc i128 {r_tmp(x)} to i64");
         }
         el = e;
+    } else if (ins->src.kind == K_REG) {
+        /* EVEX broadcast from a GPR: r32/r64 (low esize bytes, LE). */
+        el = try x64.machine.load_reg(l, ins->src.reg, esize == 1 ? (u8)4 : esize);
     } else {
         u32 addr = try sse_addr(l, ins, &ins->src);
         el = try load_at(l, addr, esize);
     }
-    /* Splat: insert the element at lane 0 and shuffle it into every lane. */
+    /* Splat by replication shifts (element masked to esize bytes first). */
     u32 full = 0;
-    if (esize == 1) {
-        u32 e8 = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(e8)} = trunc i64 {r_tmp(el)} to i8");
-        u32 s0 = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(s0)} = insertelement <16 x i8> undef, i8 {r_tmp(e8)}, i32 0");
-        u32 s1 = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(s1)} = shufflevector <16 x i8> {r_tmp(s0)}, <16 x i8> undef, <16 x i32> zeroinitializer");
-        full = try bits_from(l, s1, "<16 x i8>");
-    } else {
-        u32 e32 = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(e32)} = trunc i64 {r_tmp(el)} to i32");
-        u32 s0 = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(s0)} = insertelement <4 x i32> undef, i32 {r_tmp(e32)}, i32 0");
-        u32 s1 = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(s1)} = shufflevector <4 x i32> {r_tmp(s0)}, <4 x i32> undef, <4 x i32> zeroinitializer");
-        full = try bits_from(l, s1, "<4 x i32>");
+    {
+        u64 emask = esize >= 8 ? (u64)-1 : ((u64)1 << (8 * esize)) - 1;
+        u32 elm = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(elm)} = and i64 {r_tmp(el)}, {r_u64(emask)}");
+        u32 el128 = try zext128(l, elm);
+        u32 acc = try const_i128(l, 0);
+        u32 pos = 0;
+        while (pos < 16) {
+            u32 part = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(part)} = shl i128 {r_tmp(el128)}, {r_u64((u64)pos * 8)}");
+            u32 na2 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(na2)} = or i128 {r_tmp(acc)},");
+            try x64.machine.line(l, f" {r_tmp(part)}");
+            acc = na2;
+            pos += esize;
+        }
+        full = acc;
     }
-    try x64.machine.store_xmm(l, ins->dst.reg, full);
-    if (ins->vlen == 32) {
-        try x64.machine.store_xmm(l, (u8)(ins->dst.reg + x64.machine.YMMH_BASE), full);
+    u8 nlanes = ins->vlen == 64 ? (u8)4 : ins->vlen == 32 ? (u8)2 : (u8)1;
+    u8 lane = 0;
+    while (lane < nlanes) {
+        u8 slot = x64.machine.vec_slot(ins->dst.reg, lane);
+        if (ins->evex != 0 && ins->kmask != 0 && ins->dst.kind == K_REG && ins->dst.file == 1) {
+            u32 oldv = try x64.machine.load_xmm(l, slot);
+            u32 merged = 0;
+            try vex_apply_mask(l, ins, lane, oldv, full, &merged);
+            try x64.machine.store_xmm(l, slot, merged);
+        } else {
+            try x64.machine.store_xmm(l, slot, full);
+        }
+        lane++;
+    }
+    if (ins->evex == 0 && nlanes == 1 && ins->dst.kind == K_REG && ins->dst.file == 1) {
+        u32 z = try const_i128(l, 0);
+        try x64.machine.store_xmm(l, x64.machine.vec_slot(ins->dst.reg, 1), z);
+    }
+    if (ins->evex != 0 && ins->kmask == 0 && ins->kzero == 0) {
         return 0;
     }
-    /* VEX.128 zeroes the upper half of the destination. */
+}
+
+static void!error vex_zero_slot(Lifter *l, u8 slot)
+{
     u32 z = try const_i128(l, 0);
-    try x64.machine.store_xmm(l, (u8)(ins->dst.reg + x64.machine.YMMH_BASE), z);
+    try x64.machine.store_xmm(l, slot, z);
+}
+
+/* Extract element e (esize bytes) of a 128-bit lane as an i64. */
+static u32!error vex_elem_extract(Lifter *l, u32 lanev, u8 esize, u32 e)
+{
+    u32 sh = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i128 {r_tmp(lanev)}, {r_u64((u64)e * esize * 8)}");
+    u32 tt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(tt)} = trunc i128 {r_tmp(sh)} to i64");
+    if (esize < 8) {
+        u32 tm = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(tm)} = and i64 {r_tmp(tt)}, {r_u64((u64)((1ull << (8 * esize)) - 1))}");
+        tt = tm;
+    }
+    return tt;
+}
+
+/* EVEX masked store to memory, per element. */
+static void!error vex_masked_store(Lifter *l, Insn *ins)
+{
+    u8 esize = vex_esize(ins);
+    u8 nlanes = ins->vlen == 64 ? (u8)4 : ins->vlen == 32 ? (u8)2 : (u8)1;
+    u32 k = try x64.machine.load_k(l, ins->kmask);
+    u8 lane = 0;
+    u32 eidx = 0;
+    while (lane < nlanes) {
+        u32 sv = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->src.reg, lane));
+        u32 per = 16 / esize;
+        u32 e = 0;
+        while (e < per) {
+            u32 bit = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(bit)} = lshr i64 {r_tmp(k)}, {r_u64((u64)eidx)}");
+            u32 one = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(one)} = and i64 {r_tmp(bit)}, 1");
+            u32 hit = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(hit)} = icmp ne i64 {r_tmp(one)}, 0");
+            u32 em = try vex_elem_extract(l, sv, esize, e);
+            u32 addr = try sse_addr(l, ins, &ins->dst);
+            u32 ea = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(ea)} = add i64 {r_tmp(addr)}, {r_u64((u64)eidx * esize)}");
+            u32 id = x64.machine.tnew(l);
+            try ir.put(l->out, f"  br i1 {r_tmp(hit)}, label %x64ok{r_u64(id)},");
+            try x64.machine.line(l, f" label %x64skip{r_u64(id)}");
+            try x64.machine.line(l, f"x64ok{r_u64(id)}:");
+            try store_at(l, ea, esize, em);
+            try x64.machine.line(l, f"  br label %x64done{r_u64(id)}");
+            try x64.machine.line(l, f"x64skip{r_u64(id)}:");
+            try x64.machine.line(l, f"  br label %x64done{r_u64(id)}");
+            try x64.machine.line(l, f"x64done{r_u64(id)}:");
+            e++;
+            eidx++;
+        }
+        lane++;
+    }
+}
+
+/* EVEX compare/test to k: per-element icmp/and between the vvvv vector
+ * (first operand) and the r/m vector (second), packed into the destination
+ * k register (bits above the element count are zero). Modes:
+ *   pred 0 = eq (vpcmpeqb/w/d), 1 = ne, 2 = lt unsigned...
+ *   For vpctest: AND (vptestmb), ANDN (vptestnmb: ~a & b), OR (vptestm).
+ *   For vpcmp (0f3a 3e/3f): predicate from imm8[2:0] (0 eq,1 lt,2 le,3 false,
+ *   4 ne,5 nlt,6 nle,7 true) applied unsigned unless 3e-d/q signed forms
+ *   selected via SS_VPCMPB/D/Q (signed). Kelem sets the element width. */
+static void!error vex_cmp_to_k(Lifter *l, Insn *ins)
+{
+    u8 esize = vex_esize(ins);
+    u8 nlanes = ins->vlen == 64 ? (u8)4 : ins->vlen == 32 ? (u8)2 : (u8)1;
+    u32 kacc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(kacc)} = add i64 0, 0");
+    u8 lane = 0;
+    u32 eglob = 0;
+    while (lane < nlanes) {
+        u32 av = 0;
+        if (ins->vreg != (u8)VEX_NO_VREG)
+            av = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->vreg, lane));
+        else
+            av = try const_i128(l, 0);
+        u32 bv = 0;
+        u32 saved_dst_sz = ins->dst.size;
+        ins->dst.size = 16;
+        if (ins->src.kind == K_MEM) {
+            ins->src.size = 16;
+            ins->src.disp = ins->src.disp + (i64)lane * 16;
+            bv = try sse_ld128(l, ins, &ins->src, 0);
+            ins->src.disp = ins->src.disp - (i64)lane * 16;
+        } else {
+            bv = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->src.reg, lane));
+        }
+        ins->dst.size = saved_dst_sz;
+        u32 per = 16 / esize;
+        u32 e = 0;
+        while (e < per) {
+            u32 ea = try vex_elem_extract(l, av, esize, e);
+            u32 eb = try vex_elem_extract(l, bv, esize, e);
+            u32 hit = 0;
+            /* Real predicate emission (the branches above only reserve names). */
+            u32 hit2 = x64.machine.tnew(l);
+            if (ins->sse_op == (u8)SS_VPTESTMB || ins->sse_op == (u8)SS_VPTESTNMB
+                || ins->sse_op == (u8)SS_VPTESTM) {
+                u32 na = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(na)} = icmp ne i64 {r_tmp(ea)}, 0");
+                u32 nb = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(nb)} = icmp ne i64 {r_tmp(eb)}, 0");
+                u32 lhs = na;
+                if (ins->sse_op == (u8)SS_VPTESTNMB) {
+                    lhs = x64.machine.tnew(l);
+                    try ir.put(l->out, f"  {r_tmp(lhs)} = xor i1 {r_tmp(na)},");
+                    try x64.machine.line(l, " tru" + "e");
+                }
+                if (ins->sse_op == (u8)SS_VPTESTM) {
+                    try ir.put(l->out, f"  {r_tmp(hit2)} = or i1 {r_tmp(lhs)},");
+                } else {
+                    try ir.put(l->out, f"  {r_tmp(hit2)} = and i1 {r_tmp(lhs)},");
+                }
+                try x64.machine.line(l, f" {r_tmp(nb)}");
+            } else {
+                const char *pred = "eq";
+                u32 sgn = 0;
+                if (ins->sse_op == (u8)SS_PCMPEQB || ins->sse_op == (u8)SS_PCMPEQW
+                    || ins->sse_op == (u8)SS_PCMPEQD) {
+                    pred = "eq";
+                    sgn = 1;
+                } else {
+                    u64 p = ins->aux.imm & 7;
+                    sgn = (ins->sse_op == (u8)SS_VPCMPB || ins->sse_op == (u8)SS_VPCMPD
+                       || ins->sse_op == (u8)SS_VPCMPQ) ? 1 : 0;
+                    if (p == 0) pred = sgn ? "eq" : "eq";
+                    else if (p == 1) pred = sgn != 0 ? "slt" : "ult";
+                    else if (p == 2) pred = sgn != 0 ? "sle" : "ule";
+                    else if (p == 3) pred = "eq"; /* false handled below */
+                    else if (p == 4) pred = "ne";
+                    else if (p == 5) pred = sgn != 0 ? "sge" : "uge";
+                    else if (p == 6) pred = sgn != 0 ? "sgt" : "ugt";
+                    else pred = "ne"; /* true handled below */
+                    if (p == 3) {
+                        try x64.machine.line(l, f"  {r_tmp(hit2)} = icmp eq i64 {r_tmp(ea)}, {r_tmp(ea)}");
+                        u32 fl = x64.machine.tnew(l);
+                        try ir.put(l->out, f"  {r_tmp(fl)} = xor i1 {r_tmp(hit2)},");
+                        try x64.machine.line(l, " tru" + "e");
+                        hit2 = fl;
+                    } else if (p == 7) {
+                        try x64.machine.line(l, f"  {r_tmp(hit2)} = icmp ne i64 {r_tmp(ea)}, {r_tmp(ea)}");
+                        u32 fl2 = x64.machine.tnew(l);
+                        try ir.put(l->out, f"  {r_tmp(fl2)} = xor i1 {r_tmp(hit2)},");
+                        try x64.machine.line(l, " tru" + "e");
+                        hit2 = fl2;
+                    } else {
+                        try x64.machine.line(l, f"  {r_tmp(hit2)} = icmp {pred} i64 {r_tmp(ea)}, {r_tmp(eb)}");
+                    }
+                }
+                (void)sgn;
+            }
+            (void)hit;
+            if (ins->evex != 0 && ins->kmask != 0) {
+                u32 mw = try x64.machine.load_k(l, ins->kmask);
+                u32 mbit = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(mbit)} = lshr i64 {r_tmp(mw)}, {r_u64(eglob)}");
+                u32 mone = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(mone)} = and i64 {r_tmp(mbit)}, 1");
+                u32 mhit = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(mhit)} = icmp ne i64 {r_tmp(mone)}, 0");
+                u32 nh = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(nh)} = and i1 {r_tmp(hit2)},");
+                try x64.machine.line(l, f" {r_tmp(mhit)}");
+                hit2 = nh;
+            }
+            u32 one = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(one)} = shl i64 1, {r_u64(eglob)}");
+            u32 add = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(add)} = select i1 {r_tmp(hit2)},");
+            try x64.machine.line(l, f" i64 {r_tmp(one)}, i64 0");
+            u32 nk = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(nk)} = or i64 {r_tmp(kacc)},");
+            try x64.machine.line(l, f" {r_tmp(add)}");
+            kacc = nk;
+            e++;
+            eglob++;
+        }
+        lane++;
+    }
+    try x64.machine.store_k(l, ins->dst.reg, kacc);
 }
 
 void!error emit_vex(Lifter *l, Insn *ins)
 {
+    if (ins->sse_op == (u8)SS_TERNLOG) {
+        /* vpternlogd/q: dst = imm[(old<<2)|(vreg<<1)|rm] per bit (SDM truth
+         * table); XOR-fold of ANDed negated literals; EVEX mask per element. */
+        u8 nl2 = ins->vlen == 64 ? (u8)4 : ins->vlen == 32 ? (u8)2 : (u8)1;
+        u8 ln2 = 0;
+        while (ln2 < nl2) {
+            u32 oa = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->dst.reg, ln2));
+            u32 ob = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->vreg, ln2));
+            u32 oc = 0;
+            if (ins->src.kind == K_MEM) {
+                Operand sv2 = ins->src;
+                ins->src.size = 16;
+                ins->src.disp = ins->src.disp + (i64)ln2 * 16;
+                oc = try sse_ld128(l, ins, &ins->src, 0);
+                ins->src = sv2;
+            } else {
+                oc = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->src.reg, ln2));
+            }
+            u32 tacc = try const_i128(l, 0);
+            u32 tidx = 0;
+            while (tidx < 8) {
+                if ((ins->aux.imm & (1ull << tidx)) != 0) {
+                    u32 la2 = oa;
+                    if (((tidx >> 2) & 1) == 0) {
+                        la2 = x64.machine.tnew(l);
+                        try x64.machine.line(l, f"  {r_tmp(la2)} = xor i128 {r_tmp(oa)}, -1");
+                    }
+                    u32 lb2 = ob;
+                    if (((tidx >> 1) & 1) == 0) {
+                        lb2 = x64.machine.tnew(l);
+                        try x64.machine.line(l, f"  {r_tmp(lb2)} = xor i128 {r_tmp(ob)}, -1");
+                    }
+                    u32 lc2 = oc;
+                    if ((tidx & 1) == 0) {
+                        lc2 = x64.machine.tnew(l);
+                        try x64.machine.line(l, f"  {r_tmp(lc2)} = xor i128 {r_tmp(oc)}, -1");
+                    }
+                    u32 tt1 = x64.machine.tnew(l);
+                    try x64.machine.line(l, f"  {r_tmp(tt1)} = and i128 {r_tmp(la2)}, {r_tmp(lb2)}");
+                    u32 tt2 = x64.machine.tnew(l);
+                    try x64.machine.line(l, f"  {r_tmp(tt2)} = and i128 {r_tmp(tt1)}, {r_tmp(lc2)}");
+                    u32 tn2 = x64.machine.tnew(l);
+                    try x64.machine.line(l, f"  {r_tmp(tn2)} = xor i128 {r_tmp(tacc)},");
+                    try x64.machine.line(l, f" {r_tmp(tt2)}");
+                    tacc = tn2;
+                }
+                tidx++;
+            }
+            if (ins->evex != 0 && ins->kmask != 0) {
+                u32 tm = 0;
+                try vex_apply_mask(l, ins, ln2, oa, tacc, &tm);
+                tacc = tm;
+            }
+            try x64.machine.store_xmm(l, x64.machine.vec_slot(ins->dst.reg, ln2), tacc);
+            ln2++;
+        }
+        return 0;
+    }
+    if (ins->sse_op == (u8)SS_KLOGIC) {
+        /* kand/kandn/kor/kxor/kunpck/knot (VEX 0F 41/42/44/45/46/47/4B):
+         * dst.k = op(src1.k=vreg, src2.k=r/m), kunpck packs low halves. */
+        if (ins->aux.imm == 0x4b) {
+            u8 es2 = vex_esize(ins);
+            u32 sa = try x64.machine.load_k(l, ins->vreg);
+            u32 sb = try x64.machine.load_k(l, ins->src.reg);
+            /* kunpckbw/wd/dq: low `kelem` bytes of src1 (vvvv) stay low;
+             * low `kelem` bytes of src2 (r/m) shift up by 8*kelem bits --
+             * the pack places the second source's low half in the high
+             * half of the destination element pair. */
+            u32 lo1 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(lo1)} = and i64 {r_tmp(sa)}, {r_u64((u64)((1ull << (8 * es2)) - 1))}");
+            u32 lo2 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(lo2)} = and i64 {r_tmp(sb)}, {r_u64((u64)((1ull << (8 * es2)) - 1))}");
+            u32 sh2 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(sh2)} = shl i64 {r_tmp(lo2)}, {r_u64((u64)(8 * es2))}");
+            u32 ru = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(ru)} = or i64 {r_tmp(lo1)},");
+            try x64.machine.line(l, f" {r_tmp(sh2)}");
+            try x64.machine.store_k(l, ins->dst.reg, ru);
+            return 0;
+        }
+        u32 ka = try x64.machine.load_k(l, ins->vreg);
+        u32 kb = try x64.machine.load_k(l, ins->src.reg);
+        u32 kr = x64.machine.tnew(l);
+        if (ins->aux.imm == 0x44) {
+            try x64.machine.line(l, f"  {r_tmp(kr)} = xor i64 {r_tmp(kb)}, -1");
+        } else if (ins->aux.imm == 0x41) {
+            try x64.machine.line(l, f"  {r_tmp(kr)} = and i64 {r_tmp(ka)}, {r_tmp(kb)}");
+        } else if (ins->aux.imm == 0x42) {
+            u32 nk2 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(nk2)} = xor i64 {r_tmp(kb)}, -1");
+            try x64.machine.line(l, f"  {r_tmp(kr)} = and i64 {r_tmp(ka)}, {r_tmp(nk2)}");
+        } else if (ins->aux.imm == 0x45) {
+            try x64.machine.line(l, f"  {r_tmp(kr)} = or i64 {r_tmp(ka)}, {r_tmp(kb)}");
+        } else if (ins->aux.imm == 0x46) {
+            u32 kx = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(kx)} = xor i64 {r_tmp(ka)}, {r_tmp(kb)}");
+            try x64.machine.line(l, f"  {r_tmp(kr)} = xor i64 {r_tmp(kx)}, -1");
+        } else {
+            try x64.machine.line(l, f"  {r_tmp(kr)} = xor i64 {r_tmp(ka)}, {r_tmp(kb)}");
+        }
+        {
+            u8 kes = vex_esize(ins);
+            if (kes < 8) {
+                u32 km2 = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(km2)} = and i64 {r_tmp(kr)}, {r_u64((u64)((1ull << (8 * kes)) - 1))}");
+                kr = km2;
+            }
+        }
+        try x64.machine.store_k(l, ins->dst.reg, kr);
+        return 0;
+    }
+    if (ins->dst.kind == K_REG && ins->dst.file == 2) {
+        try vex_cmp_to_k(l, ins);
+        return 0;
+    }
     if (ins->sse_op == SS_VZEROUPPER) {
-        /* Bits 128..255 of every ymm register. The low halves are untouched:
-         * that is the whole reason a compiler emits it before a legacy SSE
-         * block. */
-        try vex_zero(l, (u8)x64.machine.YMMH_BASE, (u8)x64.machine.YMMH_BASE);
+        u8 vr = 0;
+        while (vr < 32) {
+            u8 ln = 1;
+            while (ln < 4) {
+                try vex_zero_slot(l, x64.machine.vec_slot(vr, ln));
+                ln++;
+            }
+            vr++;
+        }
         return 0;
     }
     if (ins->sse_op == SS_VZEROALL) {
-        try vex_zero(l, 0, (u8)(2 * x64.machine.YMMH_BASE));
+        u8 vr2 = 0;
+        while (vr2 < 32) {
+            u8 ln2 = 0;
+            while (ln2 < 4) {
+                try vex_zero_slot(l, x64.machine.vec_slot(vr2, ln2));
+                ln2++;
+            }
+            vr2++;
+        }
         return 0;
     }
     if (ins->sse_op == SS_PMOVMSKB) {
         try vex_pmovmskb(l, ins);
         return 0;
     }
-    if (ins->sse_op == SS_VPBROADCASTB || ins->sse_op == SS_VPBROADCASTD
+    if (ins->sse_op == SS_VPBROADCASTB || ins->sse_op == SS_VPBROADCASTW
+        || ins->sse_op == SS_VPBROADCASTD || ins->sse_op == SS_VPBROADCASTQ
         || ins->sse_op == SS_VBROADCASTSS) {
         try vex_broadcast(l, ins);
         return 0;
     }
-    bool wide = ins->vlen == 32;
-    if (wide && vex_aligned(ins->sse_op)) {
-        if (ins->dst.kind == K_MEM) {
-            u32 a = try sse_addr(l, ins, &ins->dst);
-            try vex_align32(l, ins, a);
-        } else if (ins->src.kind == K_MEM) {
-            u32 a = try sse_addr(l, ins, &ins->src);
-            try vex_align32(l, ins, a);
-        }
-    }
-    try vex_half(l, ins, 0);
-    if (wide) {
-        try vex_half(l, ins, 1);
+    u8 nlanes = ins->vlen == 64 ? (u8)4 : ins->vlen == 32 ? (u8)2 : (u8)1;
+    bool aligned = vex_aligned(ins->sse_op);
+    if (ins->evex != 0 && ins->kmask != 0 && ins->dst.kind == K_MEM) {
+        /* Masked store: element e of the vector is written to guest memory
+         * iff bit e of the writemask is set. Each element is a load+select+
+         * store pair (store_at), so masked-off bytes keep the memory's old
+         * value. Source lanes come from the pre-instruction vector file. */
+        try vex_masked_store(l, ins);
         return 0;
     }
-    /* VEX.128 writes 128 bits and zeroes the other 128 of its destination
-     * register. Only a register destination has an upper half to zero. */
-    if (ins->dst.kind == K_REG && ins->dst.file == 1) {
-        u32 z = try const_i128(l, 0);
-        try x64.machine.store_xmm(l, (u8)(ins->dst.reg + x64.machine.YMMH_BASE), z);
+    if (aligned && (ins->vlen == 32 || ins->vlen == 64)) {
+        u32 need = ins->vlen == 64 ? (u32)63 : (u32)31;
+        u32 a = 0;
+        u32 have = 0;
+        u32 ta = 0;
+        if (ins->dst.kind == K_MEM) {
+            a = try sse_addr(l, ins, &ins->dst);
+            have = 1;
+            ta = a;
+        } else if (ins->src.kind == K_MEM) {
+            a = try sse_addr(l, ins, &ins->src);
+            have = 1;
+            ta = a;
+        }
+        if (have != 0) {
+            u32 m = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(m)} = and i64 {r_tmp(ta)}, {r_u64((u64)need)}");
+            u32 bad = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(bad)} = icmp ne i64 {r_tmp(m)}, 0");
+            try trap_if(l, bad, ins->addr, (i64)SSE_TRAP_ALIGN);
+        }
     }
+    if (ins->evex != 0 && ins->kmask != 0 && ins->dst.kind == K_REG && ins->dst.file == 1) {
+        /* Per-lane masked merge: run the same 128-bit lowering with the old
+         * destination lane preserved as the merge source. vex_half copies
+         * vvvv into the dst slot first, so for a masked two-operand form
+         * (vpxorq dst = dst XOR src) the merge source must be the ORIGINAL
+         * destination, captured before any lane runs. */
+        u32 olds[4] = {0};
+        u8 ln = 0;
+        while (ln < nlanes) {
+            olds[ln] = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->dst.reg, ln));
+            ln++;
+        }
+        ln = 0;
+        while (ln < nlanes) {
+            /* vex_half copies vvvv into the dst slot; for a load form that
+             * would overwrite the merge source, but emit_sse then rewrites
+             * the slot wholesale, and the merge below reads the post-op lane
+             * as newv and `olds` as the merge base -- correct either way. */
+            try vex_half(l, ins, ln);
+            u32 newv = try x64.machine.load_xmm(l, x64.machine.vec_slot(ins->dst.reg, ln));
+            u32 merged = 0;
+            try vex_apply_mask(l, ins, ln, olds[ln], newv, &merged);
+            try x64.machine.store_xmm(l, x64.machine.vec_slot(ins->dst.reg, ln), merged);
+            ln++;
+        }
+        return 0;
+    }
+    u8 lane = 0;
+    while (lane < nlanes) {
+        try vex_half(l, ins, lane);
+        lane++;
+    }
+    if (nlanes == 1 && ins->evex == 0 && ins->dst.kind == K_REG && ins->dst.file == 1) {
+        u32 z = try const_i128(l, 0);
+        try x64.machine.store_xmm(l, x64.machine.vec_slot(ins->dst.reg, 1), z);
+    }
+}
+
+/* kmov: GPR/mem <-> k register at an element width of 1/2/4/8 bytes.
+ * The k file stores 64-bit words (machine.load_k); the transfer width is
+ * sse_op of the decoded form. k0 reads all-ones and ignores writes. */
+void!error emit_kmov(Lifter *l, Insn *ins)
+{
+    u8 esz = ins->sse_op;
+    if (ins->dst.file == 2) {
+        /* Load into k: dst.reg is the k register (0..7). */
+        u32 v = 0;
+        if (ins->src.kind == K_REG) {
+            v = try x64.machine.load_reg(l, ins->src.reg, esz == 8 ? (u8)8 : esz == 1 ? (u8)4 : esz);
+        } else {
+            u32 addr = try sse_addr(l, ins, &ins->src);
+            v = try load_at(l, addr, esz);
+        }
+        try x64.machine.store_k(l, ins->dst.reg, v);
+        return 0;
+    }
+    /* Store from k: src.reg is the k register. */
+    u32 v = try x64.machine.load_k(l, ins->src.reg);
+    if (ins->dst.kind == K_REG) {
+        try x64.machine.store_reg(l, ins->dst.reg, ins->dst.size, v);
+        return 0;
+    }
+    u32 addr = try sse_addr(l, ins, &ins->dst);
+    try store_at(l, addr, esz, v);
 }
 
 /* ---- BMI1/BMI2: the VEX-encoded scalar GPR family ------------------------ *
@@ -422,4 +914,93 @@ void!error emit_bmi(Lifter *l, Insn *ins)
         return err(x64.machine.CFG,
                    diag.at_insn("internal: not a BMI mnemonic", ins->addr, ins->raw));
     }
+}
+/* Byte reverse an i64 holding a sz-byte value (sz 2/4/8) into a fresh i64. */
+static u32!error emit_bswap64(Lifter *l, u32 v, u8 sz)
+{
+    u32 cur = v;
+    u32 i = 0;
+    u32 acc = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(acc)} = add i64 0, 0");
+    u32 n = sz == 2 ? (u32)2 : sz == 4 ? (u32)4 : (u32)8;
+    while (i < n) {
+        u32 sh = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(sh)} = lshr i64 {r_tmp(cur)}, {r_u64(i * 8)}");
+        u32 byte = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(byte)} = and i64 {r_tmp(sh)}, 255");
+        u32 pos = (n - 1 - i) * 8;
+        u32 part = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(part)} = shl i64 {r_tmp(byte)}, {r_u64(pos)}");
+        u32 na = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(na)} = or i64 {r_tmp(acc)},");
+        try x64.machine.line(l, f" {r_tmp(part)}");
+        acc = na;
+        i++;
+    }
+    return acc;
+}
+
+/* movbe: little-endian GPR load/store with byte reversal BY the instruction.
+ * Load: value = bswap(load(size)). Store: bswap(value) is what is stored. */
+void!error emit_movbe(Lifter *l, Insn *ins)
+{
+    u8 sz = ins->dst.size != 0 ? ins->dst.size : ins->src.size;
+    if (sz != 2 && sz != 4 && sz != 8)
+        sz = 4;
+    if (ins->mnem == M_MOVBE_LD) {
+        u32 addr = try sse_addr(l, ins, &ins->src);
+        u32 w = 0;
+        if (sz == 8) {
+            u32 p = try x64.machine.checked_ptr(l, addr, 8);
+            w = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(w)} = load volatile i64, ptr {r_tmp(p)}, align 1");
+        } else {
+            w = try load_at(l, addr, sz);
+        }
+        u32 b = try emit_bswap64(l, w, sz);
+        try x64.machine.store_reg(l, ins->dst.reg, sz, b);
+        return 0;
+    }
+    u32 v = try x64.machine.load_reg(l, ins->src.reg, sz);
+    u32 b = try emit_bswap64(l, v, sz);
+    u32 addr = try sse_addr(l, ins, &ins->dst);
+    try store_at(l, addr, sz, b);
+}
+
+/* kortest/ktest (VEX 0F 98/99 k,k): ZF/CF per SDM. kortest: temp=a|b,
+ * CF=(temp==all-ones@width), ZF=(temp==0). ktest: temp=a&b, ZF=(temp==0),
+ * CF=((b & ~a)==0). SF/OF/PF=0. Operands: dst.reg=k1 (ModRM.reg), src=k2 (r/m). */
+void!error emit_ktest(Lifter *l, Insn *ins)
+{
+    u8 kes = vex_esize(ins);
+    u32 ka = try x64.machine.load_k(l, ins->dst.reg);
+    u32 kb = try x64.machine.load_k(l, ins->src.reg);
+    u32 ff2 = try x64.machine.flag_false(l);
+    u32 zf2 = 0;
+    u32 cf2 = 0;
+    u64 fullm = kes >= 8 ? (u64)-1 : ((u64)1 << (8 * kes)) - 1;
+    if (ins->aux.imm == 0) {
+        u32 ko = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ko)} = or i64 {r_tmp(ka)}, {r_tmp(kb)}");
+        u32 kom = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(kom)} = and i64 {r_tmp(ko)}, {r_u64(fullm)}");
+        zf2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(zf2)} = icmp eq i64 {r_tmp(kom)}, 0");
+        cf2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cf2)} = icmp eq i64 {r_tmp(kom)}, {r_i64((i64)fullm)}");
+    } else {
+        u32 kan = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(kan)} = and i64 {r_tmp(ka)}, {r_tmp(kb)}");
+        zf2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(zf2)} = icmp eq i64 {r_tmp(kan)}, 0");
+        u32 kna = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(kna)} = xor i64 {r_tmp(ka)}, -1");
+        u32 kt2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(kt2)} = and i64 {r_tmp(kb)}, {r_tmp(kna)}");
+        u32 ktm = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(ktm)} = and i64 {r_tmp(kt2)}, {r_u64(fullm)}");
+        cf2 = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(cf2)} = icmp eq i64 {r_tmp(ktm)}, 0");
+    }
+    try x64.machine.flags_commit(l, zf2, ff2, cf2, ff2, ff2, 0);
 }

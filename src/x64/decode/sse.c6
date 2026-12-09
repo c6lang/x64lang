@@ -290,6 +290,23 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         op_xmm(&out->dst, reg);
         out->sse_op = px == SP_66 ? SS_CVTTPD2DQ : SS_CVTPD2DQ;
         return 1;
+    case 0x2b:
+        /* movntps (0f 2b) / movntpd (66 0f 2b): memory-only non-temporal
+         * store, same model treatment as movntdq (SS_MOVNTDQ_ST): keep the
+         * bytes, keep 16-byte alignment, drop the hint. mod=3 is #UD. */
+        if (px != SP_NONE && px != SP_66)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) == 3)
+                return err(OPCODE, diag.at_insn("0f 2b with a register operand "
+                                                "(movntps needs memory)",
+                                                out->addr, consumed(c)));
+            try read_rm(c, rex, 16, &out->dst, &reg);
+            op_xmm(&out->src, reg);
+            out->sse_op = SS_MOVNTPS_ST;
+            return 1;
+        }
     case 0xe7:
         /* 66 0f e7: movntdq m128, xmm. A non-temporal store is still a store:
          * the caching hint is dropped, the bytes and the 16-byte alignment
@@ -766,7 +783,29 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         return 1;
     /* ---- three-byte escape ---------------------------------------------- */
     case 0x38:
-        /* 0f 38 xx: the only two members of this map the survey found. */
+        /* 0f 38 xx. movbe is distinguished first because it has NO 66 prefix
+         * (the 66 requirement below is the pshufb/pminud/vmovdqu family
+         * rule), so it must be peeked before that check, not after it. */
+        {
+            u8 peek = try cur_peek(c);
+            if ((peek == 0xf0 || peek == 0xf1) && px == SP_NONE) {
+                u8 msz = (rex & 0x08) != 0 ? (u8)8 : (u8)4;
+                try cur_byte(c);
+                if (peek == 0xf0) {        /* movbe r, m */
+                    try read_rm(c, rex, msz, &out->src, &reg);
+                    op_reg(&out->dst, reg, msz);
+                    out->sse_op = 0;
+                    out->mnem = M_MOVBE_LD;
+                    return 1;
+                }
+                /* movbe m, r */
+                try read_rm(c, rex, msz, &out->dst, &reg);
+                op_reg(&out->src, reg, msz);
+                out->sse_op = 0;
+                out->mnem = M_MOVBE_ST;
+                return 1;
+            }
+        }
         if (px != SP_66)
             return 0;
         {
@@ -785,6 +824,30 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
             }
             /* A real 0f 38 member outside the subset: fall back to the
              * caller's hard error, which now names these bytes too. */
+            return 0;
+        }
+    case 0x3a:
+        /* 66 0f 3a xx /r ib: palignr (0f), pcmpistrm (62), pcmpistri (63).
+         * The imm8 is the last byte, so the r/m operand reads exactly like
+         * pshufd's. All three require the 66 prefix. */
+        if (px != SP_66)
+            return 0;
+        {
+            u8 op3 = try cur_byte(c);
+            if (op3 == 0x0f) {          /* palignr xmm, xmm/m128, imm8 */
+                try read_rm_xmm(c, rex, &out->src, &reg);
+                op_xmm(&out->dst, reg);
+                op_imm(&out->aux, try cur_byte(c), 1);
+                out->sse_op = SS_PALIGNR;
+                return 1;
+            }
+            if (op3 == 0x62 || op3 == 0x63) {  /* pcmpistrm / pcmpistri */
+                try read_rm_xmm(c, rex, &out->src, &reg);
+                op_xmm(&out->dst, reg);
+                op_imm(&out->aux, try cur_byte(c), 1);
+                out->sse_op = op3 == 0x62 ? SS_PCMPSTRM : SS_PCMPSTRI;
+                return 1;
+            }
             return 0;
         }
     default:
@@ -1137,6 +1200,11 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
     out->x87_op = 0;
     out->vreg = (u8)VEX_NO_VREG;
     out->vlen = 0;
+    out->kmask = 0;
+    out->kzero = 0;
+    out->kbcast = 0;
+    out->evex = 0;
+    out->kelem = 0;
     out->fall_entry = 0;
     op_clear(&out->dst);
     op_clear(&out->src);
@@ -1795,7 +1863,22 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             /* Mod=3 /0../4 and the memory forms /4 xsave, /5 xrstor,
              * /6 xsaveopt and /7 clflush stay unsupported: they save or
              * restore extended state this model does not carry, or invalidate
-             * a cache line the model has no cache for. */
+             * a cache line the model has no cache for.
+             *
+             * XSAVE skip, documented (census _dl_runtime_resolve_xsave
+             * 0f ae 64 24 40 and _dl_runtime_resolve_xsavec 0f c7 64 24 40):
+             * XSAVE/XSAVEC/XRSTOR/XSAVES/XSAVEOPT are refused rather than
+             * lowered with a fabricated area. A faithful lowering needs the
+             * host XSAVE buffer layout (XCR0-selected components, XSTATE
+             * header with XBM/XSS, alignment) and the guest's x87/SSE/AVX-512
+             * state in exactly that layout; the model carries x87/SSE state
+             * in %x64.state's own slots (member 5 vector file, members 6-9
+             * x87) and synthesizing the hardware layout would be a wrong
+             * success, which is worse than the named skip this refusal
+             * produces (lf_skip_feature names it "XSAVE"). The 0f c7
+             * /3../5 forms (xrstors/xsavec/xsaves) are refused the same way
+             * by the c6/c7 arm's non-zero-/digit error and classified
+             * "XSAVE" by the survey. */
             try cur_byte(&c);
             return err(OPCODE, diag.at_insn("unsupported 0f ae form", vaddr,
                                             consumed(&c)));
