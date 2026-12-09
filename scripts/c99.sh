@@ -65,12 +65,16 @@
 #
 # Pipeline:
 #   build/x64lang <input> --backend=c99 -o <output>.d/     (or .d/app.c)
-#   make -C <output>.d> -jN CC=... CFLAGS=...   # slices, incremental
-#     fallback when make is absent:
-#   (cd <output>.d> && find . -name '*.c' | sort | xargs -P N -n1 cc ... -c)
-#   cc ... -Dx64_init_stack=x64c_runtime_init_stack -c wasm/x64_runtime.c \
-#      -o <output>.d/x64_runtime.o
-#   cc ... -c src/x64/c99/support/x64c_c99.c -o <output>.d/x64c_c99_support.o
+#   # The tree is self-contained: support/x64c_c99.[ch], support/x64c_c6os.h
+#   # and support/x64_runtime.c are copied into it by the translator, and its
+#   # Makefile owns every object (runtime flags included). This script builds
+#   # objects only through that Makefile, then links (two-level when needed):
+#   make -C <output>.d> -jN CC=... CFLAGS=... objects
+#     fallback when make is absent (same objects, same flags):
+#   (cd <output>.d> && find . -maxdepth 1 -name '*.c' | sort | xargs -P N -n1 cc ... -c)
+#   cc ... -Dx64_init_stack=x64c_runtime_init_stack -DX64_LINUX_ABI -c \
+#      support/x64_runtime.c -o support/x64_runtime.o
+#   cc ... -c support/x64c_c99.c -o support/x64c_c99_support.o
 #   [cc -r ... x64c_group_NNN.o]   (only when code slices > 500)
 #   cc <all .o> -nostartfiles -no-pie -fno-lto \
 #      -Wl,-e,x64c_native_entry -o <output>
@@ -597,7 +601,7 @@ DATA_SLICES=$(find "$TREE" -maxdepth 1 -name 'x64c_data_*.c' -print | wc -l | tr
 if [ "$OPT" = auto ]; then
     # Count only the generated .c files, not the headers. cat streams them, so
     # even a 900 MB tree is never held in memory at once.
-    C_BYTES=$(find "$TREE" -type f -name '*.c' -exec cat {} + | wc -c | tr -d ' ')
+    C_BYTES=$(find "$TREE" -maxdepth 1 -type f -name '*.c' -exec cat {} + | wc -c | tr -d ' ')
     case $C_BYTES in
     ''|*[!0-9]*) C_BYTES=0 ;;
     esac
@@ -634,12 +638,22 @@ CFLAGS="$CFLAGS -fno-lto"
 RUNTIME_CFLAGS="$CFLAGS -Dx64_init_stack=x64c_runtime_init_stack -DX64_LINUX_ABI"
 
 # --- 2. compile the runtime, the support layer and the slices ---------------
+# The translator copies the support layer and wasm/x64_runtime.c into
+# $TREE/support/, and the tree Makefile builds every object from those copies
+# (runtime rename flags included in its rule). This script must therefore NOT
+# compile its own copies from $ROOT: a second support object next to
+# support/*.o is a duplicate-symbol link error. $RUNTIME/$SUPPORT in the
+# checkout are still required source material for the translator to have
+# copied from; the tree copies are what gets compiled.
 [ -f "$RUNTIME" ] || die "missing $RUNTIME: broken checkout"
 if [ ! -f "$SUPPORT" ]; then
     printf '%s\n' \
         "c99.sh: $SUPPORT is missing: the C99 support layer is not implemented yet (docs/c99-design.md §6)." >&2
     exit 3
 fi
+
+[ -f "$TREE/support/x64c_c99.c" ] || die "missing $TREE/support/x64c_c99.c: the translator did not copy the support layer into the tree (self-contained tree required)"
+[ -f "$TREE/support/x64_runtime.c" ] || die "missing $TREE/support/x64_runtime.c: the translator did not copy the runtime into the tree (self-contained tree required)"
 
 compile_bg() {
     src=$1
@@ -671,52 +685,59 @@ wait_bg() {
     return 0
 }
 
-# The runtime and the support layer are independent of every slice, so they
-# start immediately and overlap with the slice compilation.
-compile_bg "$RUNTIME" "$TREE/x64_runtime.o" "$LOGDIR/x64_runtime.log" \
-    "$RUNTIME_CFLAGS"
-compile_bg "$SUPPORT" "$TREE/x64c_c99_support.o" "$LOGDIR/x64c_c99_support.log"
+# Object building is owned by the tree Makefile (`objects` target): it compiles
+# the slices, support/x64c_c99.c and support/x64_runtime.c (with the runtime
+# rename flags) in parallel under -j$JOBS. This script then owns only the link
+# (single-level, or the two-level merge below for >500 code slices), which is
+# what --time reports as cc vs link. No object is compiled twice.
 if [ "$DO_TIME" -eq 1 ]; then
     T_CC_START=$(now_ns)
 fi
 
-if [ "$SINGLE" -eq 1 ]; then
-    compile_bg "$TREE/app.c" "$TREE/app.o" "$LOGDIR/app.log"
-else
-    HAVE_MAKE=0
-    if command -v make >/dev/null 2>&1; then
-        HAVE_MAKE=1
+HAVE_MAKE=0
+if command -v make >/dev/null 2>&1 && [ -f "$TREE/Makefile" ]; then
+    HAVE_MAKE=1
+fi
+if [ "$HAVE_MAKE" -eq 1 ]; then
+    show_cmd make -C "$TREE" -j"$JOBS" CC="$CC" CFLAGS="$CFLAGS" objects
+    if ! make -C "$TREE" -j"$JOBS" CC="$CC" CFLAGS="$CFLAGS" objects \
+            >"$LOGDIR/make.log" 2>&1; then
+        cat "$LOGDIR/make.log" >&2
+        die "make failed while compiling the objects under $TREE"
     fi
-    if [ "$HAVE_MAKE" -eq 1 ] && [ -f "$TREE/Makefile" ]; then
-        show_cmd make -C "$TREE" -j"$JOBS" CC="$CC" CFLAGS="$CFLAGS"
-        if ! make -C "$TREE" -j"$JOBS" CC="$CC" CFLAGS="$CFLAGS" \
-                >"$LOGDIR/make.log" 2>&1; then
-            cat "$LOGDIR/make.log" >&2
-            wait_bg >/dev/null 2>&1 || true
-            die "make failed while compiling the slices under $TREE"
-        fi
+else
+    if [ "$HAVE_MAKE" -eq 0 ] && ! command -v make >/dev/null 2>&1; then
+        printf 'c99.sh: make not found; compiling the objects with xargs -P %s instead\n' \
+            "$JOBS" >&2
     else
-        if [ "$HAVE_MAKE" -eq 0 ]; then
-            printf 'c99.sh: make not found; compiling the slices with xargs -P %s instead\n' \
-                "$JOBS" >&2
-        else
-            printf 'c99.sh: no Makefile in %s; compiling the slices with xargs -P %s\n' \
-                "$TREE" "$JOBS" >&2
-        fi
-        command -v xargs >/dev/null 2>&1 \
-            || die "make is unavailable and xargs is missing: cannot compile the C slices"
-        printf "+ (cd %s && find . -name '*.c' -print | sort | xargs -P %s -n1 %s %s -c)\n" \
+        printf 'c99.sh: no Makefile in %s; compiling the objects with xargs -P %s\n' \
+            "$TREE" "$JOBS" >&2
+    fi
+    command -v xargs >/dev/null 2>&1 \
+        || die "make is unavailable and xargs is missing: cannot compile the C slices"
+    if [ "$SINGLE" -eq 1 ]; then
+        compile_bg "$TREE/app.c" "$TREE/app_single.o" "$LOGDIR/app.log"
+    else
+        printf "+ (cd %s && find . -maxdepth 1 -name '*.c' -print | sort | xargs -P %s -n1 %s %s -c)\n" \
             "$TREE" "$JOBS" "$CC" "$CFLAGS" >&2
         if ! ( cd "$TREE" \
-                && find . -name '*.c' -print | sort \
+                && find . -maxdepth 1 -name '*.c' -print | sort \
                 | xargs -P "$JOBS" -n1 "$CC" $CFLAGS -c ) >"$LOGDIR/slices.log" 2>&1; then
             cat "$LOGDIR/slices.log" >&2
             wait_bg >/dev/null 2>&1 || true
             die "compiling the C slices under $TREE failed"
         fi
     fi
+    # Fallback support/runtime objects: the tree copies, the Makefile's flags.
+    compile_bg "$TREE/support/x64c_c99.c" "$TREE/support/x64c_c99_support.o" \
+        "$LOGDIR/x64c_c99_support.log"
+    compile_bg "$TREE/support/x64_runtime.c" "$TREE/support/x64_runtime.o" \
+        "$LOGDIR/x64_runtime.log" "$RUNTIME_CFLAGS"
+    wait_bg || die "compiling the support layer or runtime failed"
 fi
-wait_bg || die "compiling $RUNTIME or $SUPPORT failed"
+if [ "$DO_TIME" -eq 1 ]; then
+    T_CC_NS=$(( $(now_ns) - T_CC_START ))
+fi
 if [ "$DO_TIME" -eq 1 ]; then
     T_CC_NS=$(( $(now_ns) - T_CC_START ))
 fi
@@ -786,8 +807,8 @@ fi
 # The support object defines the product's ELF entry (x64c_native_entry) and the
 # x64_init_stack() the generated module binds to; every other definition is
 # unique, so the link is an ordinary one and the order does not matter.
-[ -f "$TREE/x64c_c99_support.o" ] \
-    || die "missing $TREE/x64c_c99_support.o: it carries the process entry"
+[ -f "$TREE/support/x64c_c99_support.o" ] \
+    || die "missing $TREE/support/x64c_c99_support.o: it carries the process entry"
 # -nostartfiles: the generated module defines the lifted @_start; glibc's
 # Scrt1.o defines its own entry and would both collide with it and demand a
 # main(). -no-pie: the slices are position-dependent machine-code transplant

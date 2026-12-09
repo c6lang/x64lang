@@ -3484,13 +3484,14 @@ static void emit_rel_path(const char *from, const char *to, char *out, u32 cap)
     out[w] = 0;
 }
 
-/* Where the support layer is, seen from the output directory: the generated
- * C includes x64c_c99.h by a relative path, so a tree outside the repository
- * still compiles without an -I (docs/c99-design.md 6.2). Tried in order: the
- * tree's own ancestors (a tree written inside the repository) and the current
- * working directory (the build scripts run from the repository root). No
- * absolute path is ever written into an artifact. */
-static bool emit_discover_support_rel(const char *dir, char *rel, u32 cap)
+/* The absolute directory of the support layer in this checkout, and the
+ * generated tree's own `support` directory. The emitter copies the support
+ * headers/sources and wasm/x64_runtime.c into <tree>/support so the tree is
+ * self-contained: it builds from a copy placed anywhere with only a system
+ * cc/c6c (no path outside the tree, no -I into the repository). Discovery
+ * walks up from the output directory, then the working directory; the copied
+ * files are found again on a re-run into the same tree. */
+static bool emit_support_abs(const char *dir, char *abs, u32 cap)
 {
     char cwd[PATH_BYTES] = {0};
     if (getcwd(cwd, sizeof(cwd)) == 0)
@@ -3504,7 +3505,14 @@ static bool emit_discover_support_rel(const char *dir, char *rel, u32 cap)
     if (realpath(tree, real_tree) == 0)
         emit_copy_text(real_tree, (u32)PATH_BYTES, tree);
     emit_strip_slashes(real_tree);
-    /* 1. the tree or one of its ancestors holds the repository */
+    if (snprintf(abs, (usize)cap, "%s/support", real_tree) >= (int)cap)
+        return 0;
+    {
+        char probe[PATH_BYTES] = {0};
+        snprintf(probe, sizeof(probe), "%s/support/x64c_c99.h", real_tree);
+        if (emit_path_is_file(probe))
+            return 1;
+    }
     u32 ups = 0;
     while (ups <= 8) {
         char probe[PATH_BYTES] = {0};
@@ -3522,27 +3530,102 @@ static bool emit_discover_support_rel(const char *dir, char *rel, u32 cap)
         snprintf(probe, sizeof(probe), "%s/%ssrc/x64/c99/support/x64c_c99.h",
                  real_tree, up);
         if (emit_path_is_file(probe)) {
-            snprintf(rel, (usize)cap, "%ssrc/x64/c99/support", up);
+            if (snprintf(abs, (usize)cap, "%s/%ssrc/x64/c99/support",
+                         real_tree, up) >= (int)cap)
+                return 0;
             return 1;
         }
         ups++;
     }
-    /* 2. the current directory is the repository root (or holds it) */
-    char cand[PATH_BYTES] = {0};
-    snprintf(cand, sizeof(cand), "%s/src/x64/c99/support/x64c_c99.h", cwd);
-    if (emit_path_is_file(cand)) {
-        char real_sup[PATH_BYTES] = {0};
-        char sup_dir[PATH_BYTES] = {0};
-        snprintf(sup_dir, sizeof(sup_dir), "%s/src/x64/c99/support", cwd);
-        if (realpath(sup_dir, real_sup) == 0)
-            emit_copy_text(real_sup, (u32)PATH_BYTES, sup_dir);
-        emit_strip_slashes(real_sup);
-        char out[PATH_BYTES] = {0};
-        emit_rel_path(real_tree, real_sup, out, (u32)PATH_BYTES);
-        if (out[0] == 0)
-            return 0;
-        emit_copy_text(rel, cap, out);
-        return 1;
+    {
+        char probe[PATH_BYTES] = {0};
+        snprintf(probe, sizeof(probe), "%s/src/x64/c99/support/x64c_c99.h", cwd);
+        if (emit_path_is_file(probe)) {
+            if (snprintf(abs, (usize)cap, "%s/src/x64/c99/support", cwd) >= (int)cap)
+                return 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Copy one whole file `src` to `dst` (streaming, binary safe). */
+static bool!error emit_copy_file(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb");
+    if (in == 0)
+        return err(IO, diag.with_text("cannot open the support/runtime source", src));
+    defer fclose(in);
+    FILE *out = fopen(dst, "wb");
+    if (out == 0)
+        return err(IO, diag.with_text("cannot create the copied support file", dst));
+    defer fclose(out);
+    char buf[16384] = {0};
+    for (;;) {
+        usize n = fread(buf, 1, sizeof(buf), in);
+        if (n != 0 && fwrite(buf, 1, n, out) != n)
+            return err(IO, diag.with_text("short write copying the support file", dst));
+        if (n < sizeof(buf))
+            break;
+    }
+    return 0;
+}
+
+/* Copy the support layer and the runtime into <tree>/support. `src_support`
+ * is the absolute support directory in this checkout (emit_support_abs);
+ * when it IS the tree's own copy (a re-run into the same tree) copying is a
+ * no-op for the headers already there. Returns 1 when the tree now holds its
+ * own support copy, 0 when the sources could not be found (the generated C
+ * then keeps the plain include and the Makefile documents the -I fallback,
+ * exactly as before this copying existed). */
+static bool!error emit_copy_support(const char *tree_dir, const char *src_support,
+                                    bool c6os)
+{
+    char dst_dir[PATH_BYTES] = {0};
+    if (snprintf(dst_dir, sizeof(dst_dir), "%s/support", tree_dir)
+            >= (int)sizeof(dst_dir))
+        return err(IO, "output path too long");
+    try emit_make_dirs(dst_dir);
+    const char *hdrs[2] = {"x64c_c99.h", "x64c_c6os.h"};
+    u32 i = 0;
+    while (i < 2) {
+        char sp[PATH_BYTES] = {0};
+        char dp[PATH_BYTES] = {0};
+        snprintf(sp, sizeof(sp), "%s/%s", src_support, hdrs[i]);
+        snprintf(dp, sizeof(dp), "%s/%s", dst_dir, hdrs[i]);
+        (void)c6os;
+        if (strcmp(sp, dp) != 0 && emit_path_is_file(sp))
+            try emit_copy_file(sp, dp);
+        i++;
+    }
+    {
+        char sp[PATH_BYTES] = {0};
+        char dp[PATH_BYTES] = {0};
+        snprintf(sp, sizeof(sp), "%s/x64c_c99.c", src_support);
+        snprintf(dp, sizeof(dp), "%s/x64c_c99.c", dst_dir);
+        if (strcmp(sp, dp) != 0 && emit_path_is_file(sp))
+            try emit_copy_file(sp, dp);
+    }
+    {
+        /* wasm/x64_runtime.c sits two levels above the support directory:
+         * <root>/src/x64/c99/support -> <root>/wasm/x64_runtime.c. */
+        char sp[PATH_BYTES] = {0};
+        char dp[PATH_BYTES] = {0};
+        char sup[PATH_BYTES] = {0};
+        emit_copy_text(sup, (u32)PATH_BYTES, src_support);
+        emit_strip_slashes(sup);
+        u32 n = (u32)strlen(sup);
+        const char *suf = "/src/x64/c99/support";
+        u32 sn = (u32)strlen(suf);
+        if (n >= sn && strcmp(sup + (n - sn), suf) == 0) {
+            sup[n - sn] = 0;
+            snprintf(sp, sizeof(sp), "%s/wasm/x64_runtime.c", sup);
+        } else {
+            snprintf(sp, sizeof(sp), "%s/x64_runtime.c", src_support);
+        }
+        snprintf(dp, sizeof(dp), "%s/x64_runtime.c", dst_dir);
+        if (strcmp(sp, dp) != 0 && emit_path_is_file(sp))
+            try emit_copy_file(sp, dp);
     }
     return 0;
 }
@@ -3975,28 +4058,14 @@ static void!error emit_write_c6os_file(IrModule *m, const char *dir, bool have_m
     return 0;
 }
 
-/* Where wasm/x64_runtime.c sits relative to the output tree.  The support
- * directory is <root>/src/x64/c99/support, so the runtime is
- * <root>/wasm/x64_runtime.c; empty when the tree is outside the repository or
- * the support header was not found, and the Makefile then documents the
- * fallback (make runs from the repository root in that case). */
+/* The runtime inside the tree: emit_copy_support() copies
+ * wasm/x64_runtime.c to <tree>/support/x64_runtime.c, so every generated
+ * Makefile names it relative to the tree. The support_rel parameter is kept
+ * for signature stability and ignored. */
 static void emit_runtime_rel(const char *support_rel, char *out, u32 cap)
 {
-    const char *suffix = "src/x64/c99/support";
-    const char *runtime = "wasm/x64_runtime.c";
-    u32 n = (u32)strlen(support_rel);
-    u32 sn = (u32)strlen(suffix);
-    u32 rn = (u32)strlen(runtime);
-    u32 k = 0;
-    out[0] = 0;
-    if (n < sn || strcmp(support_rel + (n - sn), suffix) != 0)
-        return;
-    k = n - sn;
-    if (k + rn + 1 > cap)
-        return;
-    emit_copy_text(out, cap, support_rel);
-    out[k] = 0;
-    emit_copy_text(out + k, cap - k, runtime);
+    (void)support_rel;
+    emit_copy_text(out, cap, "support/x64_runtime.c");
 }
 
 static void emit_pad3(Emit *e, u32 v)
@@ -4032,9 +4101,13 @@ static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
                                bool have_main, const char *support_rel,
                                const char *runtime_rel)
 {
+    (void)support_rel;
+    (void)runtime_rel;
     u32 i = 0;
     put_line(e, "# SPDX-License-Identifier: MIT");
     put_line(e, "# Generated by x64lang --backend=c99 --c99-target=c6os; do not edit.");
+    put_line(e, "# Self-contained: the support layer and wasm/x64_runtime.c are copied");
+    put_line(e, "# into support/ inside this tree, so `make` needs only c6c.");
     put_line(e, "# One c6c invocation builds the whole module: no host cc, no linker;");
     put_line(e, "# the result is the c6wasm module <app>.c6wasm (docs/c99-design.md 6.7).");
     if (o->jobs != 0) {
@@ -4045,32 +4118,17 @@ static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
     }
     put_line(e, "# c6c of the c6os toolchain. The variable is also read from the");
     put_line(e, "# environment, so C6C=<path> make works.");
-    put_line(e, "C6C ?= /media/winger/_dde_data/superc/c6c/build/c6c");
+    put_line(e, "C6C ?= c6c");
     put_line(e, "C6OS_TARGET ?= wasm32");
     put_line(e, "APP ?= app.c6wasm");
-    put_line(e, "# The support layer (src/x64/c99/support) and the runtime unit, as seen");
-    put_line(e, "# from this tree. Override both if the tree was moved out of the repo.");
-    if (support_rel[0] != 0) {
-        put_str(e, "X64C_SUPPORT = ");
-        put_line(e, support_rel);
-    } else {
-        put_line(e, "X64C_SUPPORT =");
-        put_line(e, "# (not found: pass -I <src/x64/c99/support> yourself)");
-    }
-    if (runtime_rel[0] != 0) {
-        put_str(e, "X64C_RUNTIME = ");
-        put_line(e, runtime_rel);
-    } else {
-        put_line(e, "X64C_RUNTIME = wasm/x64_runtime.c");
-        put_line(e, "# (relative to the repository root: run make from there)");
-    }
+    put_line(e, "X64C_SUPPORT = support");
     put_line(e, "# -DX64_LINUX_ABI=1 : the runtime's only import is linux.syscall");
     put_line(e, "#                    (contract section 2), not env.__x64_host_*.");
     put_line(e, "# -DX64C_C6OS=1     : freestanding support layer, no libc/libm/__int128.");
     put_line(e, "# -DX64C_PROCESS=0  : the native entry shim is not built; x64c_c6os.c");
     put_line(e, "#                    supplies main() and the syscall seam instead.");
     put_line(e, "C6OS_DEFS = -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_PROCESS=0");
-    put_line(e, "C6OS_INC = $(if $(X64C_SUPPORT),-I$(X64C_SUPPORT),)");
+    put_line(e, "C6OS_INC = -I$(X64C_SUPPORT)");
     put_line(e, "SRCS =");
     while (i < ndata) {
         put_str(e, "SRCS += x64c_data_");
@@ -4088,11 +4146,8 @@ static void emit_makefile_c6os(Emit *e, EmitOpts *o, u32 ndata, u32 ncode,
     if (have_main)
         put_line(e, "SRCS += x64c_main.c");
     put_line(e, "SRCS += x64c_c6os.c");
-    if (support_rel[0] != 0)
-        put_line(e, "SRCS += $(X64C_SUPPORT)/x64c_c99.c");
-    else
-        put_line(e, "SRCS += x64c_c99.c");
-    put_line(e, "SRCS += $(X64C_RUNTIME)");
+    put_line(e, "SRCS += $(X64C_SUPPORT)/x64c_c99.c");
+    put_line(e, "SRCS += $(X64C_SUPPORT)/x64_runtime.c");
     put_nl(e);
     put_line(e, "all: $(APP)");
     put_nl(e);
@@ -4109,12 +4164,17 @@ static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncod
                           bool have_main, const char *support_rel,
                           const char *runtime_rel)
 {
+    (void)m;
+    (void)support_rel;
+    (void)runtime_rel;
     if (o->c6os) {
         emit_makefile_c6os(e, o, ndata, ncode, have_main, support_rel, runtime_rel);
         return;
     }
     put_line(e, "# SPDX-License-Identifier: MIT");
     put_line(e, "# Generated by x64lang --backend=c99; do not edit.");
+    put_line(e, "# Self-contained: support/x64c_c99.c and support/x64_runtime.c are");
+    put_line(e, "# copied into this tree, so `make` needs only a host cc.");
     put_line(e, "# Every slice includes only x64c_prefix.h, so `make -j` may build");
     put_line(e, "# them in any order and in parallel (docs/c99-design.md 6.2).");
     if (o->jobs != 0) {
@@ -4126,17 +4186,10 @@ static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncod
     put_line(e, "CC ?= cc");
     put_line(e, "CFLAGS ?= -std=c99 -O2 -fno-strict-aliasing -Wall -Wextra \\");
     put_line(e, "          -Wno-unused-variable -Wno-unused-but-set-variable -I.");
-    put_line(e, "# The support layer (src/x64/c99/support) relative to this tree.");
-    if (support_rel[0] != 0) {
-        put_str(e, "X64C_SUPPORT = ");
-        put_str(e, support_rel);
-        put_nl(e);
-    } else {
-        put_line(e, "X64C_SUPPORT =");
-    }
+    put_line(e, "X64C_SUPPORT = support");
     put_line(e, "# scripts/c99.sh passes its own CFLAGS on the command line, which");
     put_line(e, "# overrides the ?= above; the override below keeps -I in the recipe.");
-    put_line(e, "override CFLAGS += -I. $(if $(X64C_SUPPORT),-I$(X64C_SUPPORT),)");
+    put_line(e, "override CFLAGS += -I. -I$(X64C_SUPPORT)");
     put_nl(e);
     put_line(e, "OBJS =");
     u32 i = 0;
@@ -4157,34 +4210,117 @@ static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncod
         put_line(e, "OBJS += x64c_main.o");
     put_nl(e);
     put_line(e, "APP ?= app");
-    put_line(e, "# Objects for the C99 support layer and wasm/x64_runtime.c, when the");
-    put_line(e, "# caller builds them next to this tree (scripts/c99.sh does).");
-    put_line(e, "LINK_EXTRA ?=");
+    put_line(e, "LINK_FLAG ?=");
+    put_line(e, "# The support layer and runtime objects, built from the copies in");
+    put_line(e, "# support/. The runtime carries the native renames scripts/c99.sh");
+    put_line(e, "# uses (-Dx64_init_stack=x64c_runtime_init_stack -DX64_LINUX_ABI).");
+    put_line(e, "SUPPORT_OBJS = support/x64c_c99_support.o support/x64_runtime.o");
     put_nl(e);
-    put_line(e, "all: $(OBJS)");
+    put_line(e, "all: $(APP)");
+    put_nl(e);
+    put_line(e, "objects: $(OBJS) $(SUPPORT_OBJS)");
     put_nl(e);
     put_line(e, ".c.o:");
     put_line(e, "\t$(CC) $(CFLAGS) -c $< -o $@");
+    put_nl(e);
+    put_line(e, "support/x64c_c99_support.o: support/x64c_c99.c");
+    put_line(e, "\t$(CC) $(CFLAGS) -c $< -o $@");
+    put_nl(e);
+    put_line(e, "support/x64_runtime.o: support/x64_runtime.c");
+    put_line(e, "\t$(CC) $(CFLAGS) -DX64_LINUX_ABI -Dx64_init_stack=x64c_runtime_init_stack -c $< -o $@");
     put_nl(e);
     put_line(e, "# -nostartfiles: the generated module defines the lifted _start itself;");
     put_line(e, "# libc and libgcc stay linked because memcpy/__divti3 come from them.");
     put_line(e, "# The entry is the support layer's x64c_native_entry, not _start: only the");
     put_line(e, "# first instruction of the process sees the kernel's initial stack, and the");
     put_line(e, "# shim captures argc/argv/envp there before calling the lifted _start");
-    put_line(e, "# (docs/c99-design.md 5). LINK_EXTRA carries the support object and");
-    put_line(e, "# x64_runtime.o, and the runtime is compiled with");
-    put_line(e, "# -Dx64_init_stack=x64c_runtime_init_stack so the support layer can call");
-    put_line(e, "# its frozen builder and then add the real process image");
-    put_line(e, "# (src/x64/c99/support/x64c_c99.c 17). No symbol is defined twice, so");
-    put_line(e, "# the link needs neither an object order nor --allow-multiple-definition.");
-    put_line(e, "link: $(OBJS)");
-    put_line(e, "\t$(CC) $(CFLAGS) $(OBJS) $(LINK_EXTRA) -nostartfiles -no-pie \\");
-    put_line(e, "\t    -fno-lto -Wl,-e,x64c_native_entry -o $(APP)");
+    put_line(e, "# (docs/c99-design.md 5). No symbol is defined twice, so the link needs");
+    put_line(e, "# neither an object order nor --allow-multiple-definition.");
+    put_line(e, "$(APP): $(OBJS) $(SUPPORT_OBJS)");
+    put_line(e, "\t$(CC) $(CFLAGS) $(OBJS) $(SUPPORT_OBJS) -nostartfiles -no-pie \\");
+    put_line(e, "\t    -fno-lto $(LINK_FLAG) -Wl,-e,x64c_native_entry -o $@");
     put_nl(e);
-    put_line(e, ".PHONY: all link");
+    put_line(e, "link: $(APP)");
+    put_nl(e);
+    put_line(e, ".PHONY: all objects link");
 }
 
 /* ---- translate ---------------------------------------------------------- */
+
+/* The Makefile for single-file mode: the one .c plus the copied support
+ * layer and runtime. app.c still includes "support/x64c_*.h" and calls the
+ * support/runtime symbols, so it is NOT standalone without them; the copies
+ * in support/ make the single-file directory build anywhere. `src_name` is
+ * the .c file name inside the tree (usually app.c). */
+static void emit_makefile_single(Emit *e, EmitOpts *o, const char *src_name, bool c6os)
+{
+    if (c6os) {
+        put_line(e, "# SPDX-License-Identifier: MIT");
+        put_line(e, "# Generated by x64lang --backend=c99 --c99-target=c6os (single file); do not edit.");
+        put_line(e, "# Self-contained: support/ holds the copied support layer and runtime.");
+        if (o->jobs != 0) {
+            put_line(e, "# make -j");
+            put_str(e, "# make -j");
+            put_u64(e, (u64)o->jobs);
+            put_nl(e);
+        }
+        put_line(e, "C6C ?= c6c");
+        put_line(e, "C6OS_TARGET ?= wasm32");
+        put_line(e, "APP ?= app.c6wasm");
+        put_line(e, "X64C_SUPPORT = support");
+        put_line(e, "C6OS_DEFS = -DX64_LINUX_ABI=1 -DX64C_C6OS=1 -DX64C_PROCESS=0");
+        put_line(e, "C6OS_INC = -I$(X64C_SUPPORT)");
+        put_str(e, "SRCS = ");
+        put_str(e, src_name);
+        put_line(e, " $(X64C_SUPPORT)/x64c_c99.c $(X64C_SUPPORT)/x64_runtime.c");
+        put_nl(e);
+        put_line(e, "all: $(APP)");
+        put_nl(e);
+        put_line(e, "$(APP): $(SRCS)");
+        put_line(e, "\t$(C6C) --target=$(C6OS_TARGET) -nostdlib $(C6OS_DEFS) $(C6OS_INC) -o $@ $(SRCS)");
+        put_nl(e);
+        put_line(e, ".PHONY: all");
+        return;
+    }
+    put_line(e, "# SPDX-License-Identifier: MIT");
+    put_line(e, "# Generated by x64lang --backend=c99 (single file); do not edit.");
+    put_line(e, "# Self-contained: the single .c still needs the support layer and");
+    put_line(e, "# the runtime, copied into support/ in this directory.");
+    if (o->jobs != 0) {
+        put_str(e, "# make -j");
+        put_u64(e, (u64)o->jobs);
+        put_nl(e);
+    }
+    put_line(e, "CC ?= cc");
+    put_line(e, "CFLAGS ?= -std=c99 -O2 -fno-strict-aliasing -Wall -Wextra -I.");
+    put_line(e, "X64C_SUPPORT = support");
+    put_line(e, "override CFLAGS += -I. -I$(X64C_SUPPORT)");
+    put_line(e, "LINK_FLAG ?=");
+    put_str(e, "SRC = ");
+    put_line(e, src_name);
+    put_line(e, "OBJS = app_single.o support/x64c_c99_support.o support/x64_runtime.o");
+    put_line(e, "APP ?= app");
+    put_nl(e);
+    put_line(e, "all: $(APP)");
+    put_nl(e);
+    put_line(e, "objects: $(OBJS)");
+    put_nl(e);
+    put_str(e, "app_single.o: $(SRC)");
+    put_nl(e);
+    put_line(e, "\t$(CC) $(CFLAGS) -c $< -o $@");
+    put_nl(e);
+    put_line(e, "support/x64c_c99_support.o: support/x64c_c99.c");
+    put_line(e, "\t$(CC) $(CFLAGS) -c $< -o $@");
+    put_nl(e);
+    put_line(e, "support/x64_runtime.o: support/x64_runtime.c");
+    put_line(e, "\t$(CC) $(CFLAGS) -DX64_LINUX_ABI -Dx64_init_stack=x64c_runtime_init_stack -c $< -o $@");
+    put_nl(e);
+    put_line(e, "$(APP): $(OBJS)");
+    put_line(e, "\t$(CC) $(CFLAGS) $(OBJS) -nostartfiles -no-pie \\");
+    put_line(e, "\t    -fno-lto $(LINK_FLAG) -Wl,-e,x64c_native_entry -o $@");
+    put_nl(e);
+    put_line(e, ".PHONY: all objects");
+}
 
 /* Everything single-file mode writes before the first body: the prefix, the
  * types, the prototypes and the globals. Shared by the whole-module writer and
@@ -4195,8 +4331,18 @@ static void!error emit_single_head(Emit *e, IrModule *m, const char *out_path,
     char dir[PATH_BYTES] = {0};
     emit_dir_of(out_path, dir, (u32)PATH_BYTES);
     try emit_make_dirs(dir);
+    /* The support copy lives in <dir>/support; the head includes it by that
+     * relative path. emit_copy_support() (called by the writers before this
+     * head) has already placed it there when the sources were found; when
+     * they were not, the plain include remains and -I is the fallback. */
     char rel[PATH_BYTES] = {0};
-    bool found = emit_discover_support_rel(dir, rel, (u32)PATH_BYTES);
+    emit_copy_text(rel, (u32)PATH_BYTES, "support");
+    bool found = 0;
+    {
+        char probe[PATH_BYTES] = {0};
+        snprintf(probe, sizeof(probe), "%s/support/x64c_c99.h", dir);
+        found = emit_path_is_file(probe);
+    }
     /* The prefix content is the same header, but in single-file mode there is
      * no separate header: emit its guarded body without the include guard
      * wrapper by emitting the same pieces in order. */
@@ -4257,6 +4403,41 @@ static void!error emit_single_head(Emit *e, IrModule *m, const char *out_path,
     return 0;
 }
 
+/* File name part of `path` ("app.c"), for the single-file Makefile. */
+static void emit_base_name(const char *path, char *d, u32 cap)
+{
+    u32 n = (u32)strlen(path);
+    u32 cut = 0;
+    u32 i = 0;
+    while (i < n) {
+        if (path[i] == '/')
+            cut = i + 1;
+        i++;
+    }
+    if (cut == 0 || cut >= n)
+        emit_copy_text(d, cap, "app.c");
+    else
+        emit_copy_text(d, cap, path + cut);
+}
+
+/* Write the single-file Makefile next to the .c (already written). */
+static void!error emit_write_single_makefile(EmitOpts *o, const char *out_path)
+{
+    char dir[PATH_BYTES] = {0};
+    emit_dir_of(out_path, dir, (u32)PATH_BYTES);
+    char src_name[PATH_BYTES] = {0};
+    emit_base_name(out_path, src_name, (u32)PATH_BYTES);
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 4096);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    emit_makefile_single(&e, o, src_name, o->c6os);
+    try emit_write_at(dir, "Makefile", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
 static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *out_path,
                                         bool stream)
 {
@@ -4285,6 +4466,14 @@ static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *ou
     progress_slice();
     try x64.ir.write_file(&b, out_path);
     progress_bytes(b.len);
+    {
+        char dir[PATH_BYTES] = {0};
+        emit_dir_of(out_path, dir, (u32)PATH_BYTES);
+        char sup_abs[PATH_BYTES] = {0};
+        if (emit_support_abs(dir, sup_abs, (u32)PATH_BYTES))
+            try emit_copy_support(dir, sup_abs, o->c6os);
+        try emit_write_single_makefile(o, out_path);
+    }
     return 0;
 }
 
@@ -4305,10 +4494,13 @@ static void!error emit_translate_tree(IrModule *m, EmitFacts *f, EmitPlan *p, Em
         dir[n] = 0;
     }
     try emit_make_dirs(dir);
+    char sup_abs[PATH_BYTES] = {0};
+    bool have_sup = emit_support_abs(dir, sup_abs, (u32)PATH_BYTES);
+    if (have_sup)
+        try emit_copy_support(dir, sup_abs, o->c6os);
+    /* Generated C includes the copied support layer as "support/...". */
     char rel[PATH_BYTES] = {0};
-    bool found = emit_discover_support_rel(dir, rel, (u32)PATH_BYTES);
-    if (!found)
-        rel[0] = 0;
+    emit_copy_text(rel, (u32)PATH_BYTES, have_sup ? "support" : "");
     char runtime_rel[PATH_BYTES] = {0};
     emit_runtime_rel(rel, runtime_rel, (u32)PATH_BYTES);
     bool have_main = f->nmain != 0;
@@ -5034,6 +5226,16 @@ static void!error fuse_write_single(Fuse *fu, IrModule *m, const char *out_path,
     progress_slice();
     try x64.ir.write_file(&b, out_path);
     progress_bytes(b.len);
+    {
+        char dir[PATH_BYTES] = {0};
+        emit_dir_of(out_path, dir, (u32)PATH_BYTES);
+        char sup_abs[PATH_BYTES] = {0};
+        EmitOpts o2 = {0};
+        o2.c6os = c6os;
+        if (emit_support_abs(dir, sup_abs, (u32)PATH_BYTES))
+            try emit_copy_support(dir, sup_abs, c6os);
+        try emit_write_single_makefile(&o2, out_path);
+    }
     return 0;
 }
 
@@ -5065,8 +5267,15 @@ void!error translate_fused(const char *ir, u64 len, const char *ir_path,
     }
     try emit_make_dirs(dir);
     char rel[PATH_BYTES] = {0};
-    if (!emit_discover_support_rel(dir, rel, (u32)PATH_BYTES))
-        rel[0] = 0;
+    {
+        char sup_abs[PATH_BYTES] = {0};
+        if (emit_support_abs(dir, sup_abs, (u32)PATH_BYTES) && !single) {
+            try emit_copy_support(dir, sup_abs, o.c6os);
+            emit_copy_text(rel, (u32)PATH_BYTES, "support");
+        } else {
+            rel[0] = 0;
+        }
+    }
     /* The bodies are staged in the output directory: same filesystem as the
      * files they become, no dependency on $TMPDIR having room for a whole
      * module, and nothing of it survives the run. */
