@@ -2638,6 +2638,18 @@ struct Scan {
     u64 brace_off;    /* offset of the first `{` at depth 0 of the item */
     u64 brace_end;    /* offset of the matching `}` */
     u32 brace_line;
+    /* The item's own bytes, accumulated as its lines arrive (docs 6.4). The
+     * file-backed pass used to re-read the item by offset; keeping the bytes
+     * here is what lets the same scanner feed the push path, where there is no
+     * file to seek into. One item at a time, so the bound is one definition. */
+    u8 *item;
+    u64 item_len;
+    u64 item_cap;
+    /* Push mode (parse_push_*): a finished `define` hands its parsed body back
+     * through `pending` instead of being recorded as a byte range. */
+    bool push;
+    Function *pending;
+    IrModule *pending_arena;
 };
 
 /* What starts a top-level item. Character classes are the lexer's, and the
@@ -2689,17 +2701,15 @@ static void!error parse_scan_end(Parser *p)!error
     return 0;
 }
 
-/* typedef / global / declare / attributes: read the item's bytes and run the
- * existing single-item parser on them. */
+/* typedef / global / declare / attributes: parse the item's own bytes with the
+ * existing single-item parser. The bytes were accumulated as the item's lines
+ * arrived (parse_scan_line), so neither pass has to re-read a file here. */
 static void!error parse_scan_plain(Scan *s)!error
 {
-    u64 len = s->item_end - s->item_off;
-    u8 *buf = 0;
-    try parse_read_span(s->path, s->item_off, len, s->item_line, &buf);
-    defer free(buf);
+    u64 len = s->item_len;
     Parser ps = {0};
     defer free(ps.toks);
-    try parse_scan_lex(s->path, buf, len, s->item_line, s->m, &ps);
+    try parse_scan_lex(s->path, s->item, len, s->item_line, s->m, &ps);
     if (s->kind == (u8)ITEM_TYPEDEF)
         try parse_typedef(&ps);
     else if (s->kind == (u8)ITEM_GLOBAL)
@@ -2711,22 +2721,61 @@ static void!error parse_scan_plain(Scan *s)!error
     return parse_scan_end(&ps);
 }
 
-/* `define`: parse the signature only and record the two byte ranges. */
+/* One completed `define` in push mode: the body is already in `s->item`, so it
+ * is parsed into a per-function arena and handed back through `s->pending`.
+ * The copy of the module's typedefs is what makes `%name` resolvable in the
+ * body parser (parse_recorded does the same for the file pass). */
+static void!error parse_push_fill(Scan *s, Function *f, IrModule *arena)!error
+{
+    u32 i = 0;
+    while (i < s->m->ntypedefs) {
+        try typedef_add(arena, s->m->typedefs[i]->name, s->m->typedefs[i]->ty);
+        i++;
+    }
+    u64 rel = (s->brace_off - s->item_off) + 1;
+    u64 len = s->brace_end - s->brace_off;   /* body bytes plus the closing `}` */
+    Parser ps = {0};
+    defer free(ps.toks);
+    try parse_scan_lex(s->path, s->item + rel, len, s->brace_line, arena, &ps);
+    try parse_body(&ps, f);
+    return parse_scan_end(&ps);
+}
+
+/* Split out because c6c 0.6.7 miscompiles a `catch` inside a fallible function
+ * that returns a pointer (see parse_read_one for the same shape). */
+static void!error parse_push_define_body(Scan *s, Function *f)!error
+{
+    IrModule *arena = (IrModule *)malloc(sizeof(IrModule));
+    if (arena == 0)
+        return err(OOM, "out of memory for a function arena");
+    memset(arena, 0, sizeof(IrModule));
+    parse_push_fill(s, f, arena) catch e {
+        parse_free_body(f);
+        release(arena);
+        free(arena);
+        return err(e.id, e.msg);
+    };
+    s->pending = f;
+    s->pending_arena = arena;
+    return 0;
+}
+
+/* `define`: parse the signature, then either record the body's byte range (the
+ * two-pass file path) or parse the body now (the push path, docs 6.4). */
 static void!error parse_scan_define(Scan *s)!error
 {
     if (s->brace_off == 0 || s->brace_end < s->brace_off)
         return err(SYNTAX, parse_diag_site(s->path, s->item_line, "define without a body"));
     u64 len = s->brace_off + 1 - s->item_off;
-    u8 *buf = 0;
-    try parse_read_span(s->path, s->item_off, len, s->item_line, &buf);
-    defer free(buf);
     Parser ps = {0};
     defer free(ps.toks);
-    try parse_scan_lex(s->path, buf, len, s->item_line, s->m, &ps);
+    try parse_scan_lex(s->path, s->item, len, s->item_line, s->m, &ps);
     Function *f = 0;
     try parse_func_head(&ps, &f);
     try parse_expect_punct(&ps, '{');
     try parse_scan_end(&ps);
+    if (s->push)
+        return parse_push_define_body(s, f);
     StreamFunc *rec = try parse_surface_slot();
     rec->sig = f;
     rec->name = f->name;
@@ -2751,11 +2800,61 @@ static void!error parse_scan_item(Scan *s)!error
     return parse_scan_plain(s);
 }
 
+/* Append the open item's bytes. false means the append failed; the caller
+ * turns that into the diagnostic because only it knows the line number. */
+static bool parse_item_put(Scan *s, const u8 *p, u64 n)
+{
+    if (n == 0)
+        return 1;
+    if (s->item_len + n > (u64)STREAM_FUNC_MAX)
+        return 0;
+    if (s->item_cap == 0 || s->item_len + n > s->item_cap) {
+        u64 cap = s->item_cap == 0 ? 4096 : s->item_cap;
+        while (cap < s->item_len + n)
+            cap = cap * 2;
+        u8 *np = (u8 *)realloc(s->item, (usize)cap);
+        if (np == 0)
+            return 0;
+        s->item = np;
+        s->item_cap = cap;
+    }
+    memcpy(s->item + s->item_len, p, (usize)n);
+    s->item_len = s->item_len + n;
+    return 1;
+}
+
 /* One physical line: cut it into top-level items using the lexer's rules --
  * `;` starts a comment, `"`/`c"..."` hides delimiters, and the bracket depth
- * says whether the item ends with the line. */
+ * says whether the item ends with the line. The item's own bytes are
+ * accumulated as they arrive, so a finished item can be parsed without a
+ * second read (docs 6.4). */
 static void!error parse_scan_line(Scan *s, u64 off, u8[:] line, u32 ln)!error
 {
+    /* `base` is the offset of the line's first byte in the coordinate space the
+     * item's offsets are recorded in: the file offset when the bytes come from a
+     * file (unchanged), the item's own index when they are pushed. For a
+     * continuation line the whole line is appended, so its first byte lands at
+     * the current item length; for the line an item starts on, the append
+     * starts at index `i` of the line, which is that item's index 0. */
+    u64 base = off;
+    if (s->push && s->in_item) {
+        /* The reader hands out lines without their '\n', and the item has to
+         * read back like the bytes the file-backed pass used to re-read: one
+         * newline between two lines, none after the last. */
+        if (!parse_item_put(s, (const u8 *)"\n", 1))
+            return err(OOM, "out of memory buffering one IR item");
+        base = s->item_len;
+    }
+    /* A continuation line of an open item belongs to it whole. At the start of
+     * a new item the append starts at the item's first non-space byte, which is
+     * exactly the span the file-backed pass used to re-read. */
+    if (s->in_item) {
+        if (!parse_item_put(s, line.data, line.len)) {
+            if (s->item_len + line.len > (u64)STREAM_FUNC_MAX)
+                return err(TOO_BIG, parse_diag_site(s->path, ln, "one IR item is larger than 512 MiB"));
+            return err(OOM, "out of memory buffering one IR item");
+        }
+    }
     u64 i = 0;
     while (i < line.len) {
         u8 c = line.data[i];
@@ -2777,11 +2876,19 @@ static void!error parse_scan_line(Scan *s, u64 off, u8[:] line, u32 ln)!error
                 continue;
             }
             s->in_item = 1;
-            s->item_off = off + i;
+            if (s->push)
+                base = 0 - (u64)i;   /* this byte is the item's index 0 */
+            s->item_off = base + i;
             s->item_line = ln;
             s->brace_off = 0;
             s->brace_end = 0;
             s->kind = parse_item_kind(line.data + i, line.len - i);
+            s->item_len = 0;
+            if (!parse_item_put(s, line.data + i, line.len - i)) {
+                if (line.len - i > (u64)STREAM_FUNC_MAX)
+                    return err(TOO_BIG, parse_diag_site(s->path, ln, "one IR item is larger than 512 MiB"));
+                return err(OOM, "out of memory buffering one IR item");
+            }
         }
         if (c == '"') {
             s->in_quote = 1;
@@ -2790,7 +2897,7 @@ static void!error parse_scan_line(Scan *s, u64 off, u8[:] line, u32 ln)!error
         }
         if (c == '<' || c == '[' || c == '{' || c == '(') {
             if (c == '{' && s->depth == 0 && s->brace_off == 0) {
-                s->brace_off = off + i;
+                s->brace_off = base + i;
                 s->brace_line = ln;
             }
             s->depth = s->depth + 1;
@@ -2802,7 +2909,7 @@ static void!error parse_scan_line(Scan *s, u64 off, u8[:] line, u32 ln)!error
                 return err(SYNTAX, parse_diag_site(s->path, ln, "unbalanced closing bracket"));
             s->depth = s->depth - 1;
             if (c == '}' && s->depth == 0 && s->brace_off != 0)
-                s->brace_end = off + i;
+                s->brace_end = base + i;
             i = i + 1;
             continue;
         }
@@ -2811,7 +2918,7 @@ static void!error parse_scan_line(Scan *s, u64 off, u8[:] line, u32 ln)!error
     if (s->in_quote)
         return err(SYNTAX, parse_diag_site(s->path, ln, "unterminated quoted string"));
     if (s->in_item && s->depth == 0) {
-        s->item_end = off + line.len;
+        s->item_end = base + line.len;
         try parse_scan_item(s);
         s->in_item = 0;
     }
@@ -2851,6 +2958,7 @@ static void!error parse_scan_go(IrModule *m, const char *copy)!error
     defer reader_close(&r);
     g_surface.size = reader_size(&r);
     Scan s = {0};
+    defer free(s.item);
     s.m = m;
     s.path = copy;
     while (1) {
@@ -3011,6 +3119,241 @@ void release_stream(IrModule *m)
 {
     if (m != 0 && g_surface.m == m)
         parse_surface_reset();
+}
+
+/* ---- push session: the same scanner, fed instead of read ------------------ */
+/* docs/c99-design.md 6.4 asks for one pass over the IR with the text handed to
+ * the parser as it is produced, instead of a file it re-reads. The scanner is
+ * the same one scan_surface() drives -- same line splitting, same single-item
+ * parsers, same diagnostics -- only the source of the bytes differs: the caller
+ * pushes chunks (parse_push_feed) and every completed `define` is parsed and
+ * handed back (parse_push_take) before the next byte is looked at.
+ *
+ * The session is a module-static for the same reason the surface session is
+ * (the entry points name the module, not a handle): one module is pushed at a
+ * time. release_push() drops it; a failed push leaves nothing behind.
+ *
+ * Memory: the bytes of the physical line being assembled plus the bytes of the
+ * item being assembled plus one parsed function body. Nothing here ever holds
+ * more than one definition, which is the whole point. */
+
+struct Push {
+    Scan s;      /* the item scanner; s.m and s.path are the session's */
+    u8 *in;      /* bytes fed but not yet cut into lines */
+    u64 in_len;
+    u64 in_cap;
+    u64 at;      /* consumed prefix of `in` */
+    u32 line_no; /* number of the next physical line */
+    bool eof;    /* parse_push_end() closed the input */
+    bool done;   /* the last item has been processed */
+    bool stalled; /* the drain ran out of complete lines and wants more bytes */
+};
+
+static Push g_push;
+
+static void parse_push_drop_pending(void)
+{
+    if (g_push.s.pending != 0)
+        parse_free_body(g_push.s.pending);
+    if (g_push.s.pending_arena != 0) {
+        release(g_push.s.pending_arena);
+        free(g_push.s.pending_arena);
+    }
+    g_push.s.pending = 0;
+    g_push.s.pending_arena = 0;
+}
+
+static void parse_push_reset(void)
+{
+    parse_push_drop_pending();
+    if (g_push.s.item != 0)
+        free(g_push.s.item);
+    if (g_push.in != 0)
+        free(g_push.in);
+    memset(&g_push, 0, sizeof(Push));
+}
+
+/* Room for `n` more fed bytes. */
+static bool parse_push_in_need(Push *q, u64 n)
+{
+    if (q->in_cap != 0 && q->in_len + n <= q->in_cap)
+        return 1;
+    u64 cap = q->in_cap == 0 ? 65536 : q->in_cap;
+    while (cap < q->in_len + n)
+        cap = cap * 2;
+    u8 *np = (u8 *)realloc(q->in, (usize)cap);
+    if (np == 0)
+        return 0;
+    q->in = np;
+    q->in_cap = cap;
+    return 1;
+}
+
+/* Run one physical line through the shared scanner. Push mode records no byte
+ * ranges, so the offset the file pass uses is 0. */
+static void!error parse_push_line(Push *q, u8[:] line)!error
+{
+    try parse_scan_line(&q->s, 0, line, q->line_no);
+    q->line_no = q->line_no + 1;
+    return 0;
+}
+
+/* Cut buffered lines through the scanner until the buffer no longer holds a
+ * whole line or a definition completes. `final` also processes the trailing
+ * byte sequence that has no newline after it (end of input). */
+static void!error parse_push_drain(bool final)!error
+{
+    g_push.stalled = 0;
+    while (g_push.s.pending == 0) {
+        u64 nl = g_push.at;
+        bool saw = 0;
+        while (nl < g_push.in_len) {
+            if (g_push.in[nl] == '\n') {
+                saw = 1;
+                break;
+            }
+            nl++;
+        }
+        u64 len = 0;
+        if (saw) {
+            len = nl - g_push.at;
+            if (len != 0 && g_push.in[nl - 1] == '\r')
+                len = len - 1;
+        } else if (final && g_push.at < g_push.in_len) {
+            len = g_push.in_len - g_push.at;
+            if (len != 0 && g_push.in[g_push.in_len - 1] == '\r')
+                len = len - 1;
+        } else {
+            if (g_push.in_len - g_push.at > (u64)READER_LINE_MAX)
+                return err(TOO_BIG, parse_diag_path_what(g_push.s.path,
+                                                "a physical line is longer than 256 MiB"));
+            g_push.stalled = 1;
+            break;
+        }
+        u8[:] line = {g_push.in + g_push.at, len};
+        try parse_push_line(&g_push, line);
+        g_push.at = saw ? nl + 1 : g_push.in_len;
+    }
+    return 0;
+}
+
+/* Feed the bytes, then process complete lines until either the input runs out
+ * or a definition completes (the caller takes and releases that body before
+ * feeding more, which is what keeps one body resident). */
+void!error parse_push_feed(IrModule *m, const u8 *p, u64 n)!error
+{
+    if (m == 0 || g_push.s.m != m)
+        return err(SYNTAX, "parse_push_feed: no push session was started for this module");
+    if (g_push.done)
+        return err(SYNTAX, "parse_push_feed: the input was already ended");
+    if (g_push.s.pending != 0)
+        return 0;   /* the caller still has a body to take */
+    if (n != 0 && p != 0) {
+        /* Drop the consumed prefix once per feed, so a chunk is not moved per
+         * line: the cursor only advances while draining. */
+        if (g_push.at != 0) {
+            u64 left = g_push.in_len - g_push.at;
+            if (left != 0)
+                memmove(g_push.in, g_push.in + g_push.at, (usize)left);
+            g_push.in_len = left;
+            g_push.at = 0;
+        }
+        if (!parse_push_in_need(&g_push, n))
+            return err(OOM, "out of memory buffering the pushed IR text");
+        memcpy(g_push.in + g_push.in_len, p, (usize)n);
+        g_push.in_len = g_push.in_len + n;
+    }
+    return parse_push_drain(0);
+}
+
+/* The body that just completed, or 0. The Function node is the one the module
+ * already holds (definition order); the body lives in its own arena until
+ * parse_push_release(). */
+Function *parse_push_take(IrModule *m)
+{
+    if (m == 0 || g_push.s.m != m || g_push.s.pending == 0)
+        return 0;
+    return g_push.s.pending;
+}
+
+/* Drop the body parse_push_take() answered and its arena. The signature node
+ * and its place in the module stay, exactly like release_function(). */
+void parse_push_release(IrModule *m)
+{
+    if (m == 0 || g_push.s.m != m)
+        return;
+    parse_push_drop_pending();
+}
+
+u32 parse_push_index(IrModule *m)
+{
+    if (m == 0 || g_push.s.m != m || m->nfuncs == 0)
+        return 0;
+    return m->nfuncs - 1;
+}
+
+/* True when the drain stopped for want of a complete line: the input has to be
+ * fed before more items can be produced. The caller uses this to decide whether
+ * to push more bytes or to go on cutting what it already pushed, which is what
+ * keeps the push buffer at one line instead of one module. */
+bool parse_push_needs_bytes(IrModule *m)
+{
+    if (m == 0 || g_push.s.m != m)
+        return 0;
+    return g_push.stalled;
+}
+
+bool parse_push_done(IrModule *m)
+{
+    if (m == 0 || g_push.s.m != m)
+        return 0;
+    return g_push.done;
+}
+
+/* End of input: process the trailing partial line and whichever item it
+ * completes. A definition can complete here, so the caller takes bodies and
+ * calls this again until parse_push_done() is true (it is idempotent). */
+void!error parse_push_end(IrModule *m)!error
+{
+    if (m == 0 || g_push.s.m != m)
+        return err(SYNTAX, "parse_push_end: no push session was started for this module");
+    if (g_push.done || g_push.s.pending != 0)
+        return 0;
+    g_push.eof = 1;
+    try parse_push_drain(1);
+    if (g_push.s.pending != 0)
+        return 0;
+    if (g_push.s.in_item) {
+        g_push.s.eof_off = 0;
+        try parse_scan_finish(&g_push.s);
+        g_push.s.in_item = 0;
+        if (g_push.s.pending != 0)
+            return 0;
+    }
+    g_push.done = 1;
+    return 0;
+}
+
+/* Start a session over `m`. Any session already running is dropped. */
+void!error parse_push_begin(IrModule *m, const char *path)!error
+{
+    if (m == 0)
+        return err(SYNTAX, "parse_push_begin needs a module");
+    parse_push_reset();
+    g_push.s.m = m;
+    g_push.s.path = path;
+    g_push.s.push = 1;
+    g_push.line_no = 1;
+    if (!parse_push_in_need(&g_push, 0))
+        return err(OOM, "out of memory for the pushed IR text");
+    return 0;
+}
+
+/* Drop the session (idempotent). Call it before ast.release(m). */
+void release_push(IrModule *m)
+{
+    if (m == 0 || g_push.s.m == m)
+        parse_push_reset();
 }
 
 /* ---- tests -------------------------------------------------------------- */

@@ -427,11 +427,24 @@ Function*!error read_function(IrModule *m, u32 index);    /* 第二遍：按位�
 void release_function(IrModule *m, Function *f);          /* 读完立刻还 */
 void release_stream(IrModule *m);                         /* 两遍之间/之后收尾 */
 
+/* c99/parse.c6：push 接口，事件与文件式读取完全相同（见下） */
+void!error parse_push_begin(IrModule *m, const char *path);
+void!error parse_push_feed(IrModule *m, const u8 *p, u64 n);  /* n=0: 只切行 */
+bool parse_push_needs_bytes(IrModule *m);   /* 缓冲里没有完整行了，喂字节 */
+Function *parse_push_take(IrModule *m);     /* 拿一个刚解析完的 define，没有则 0 */
+void parse_push_release(IrModule *m);       /* 发射完立刻还，峰值 = 一个函数体 */
+u32 parse_push_index(IrModule *m);
+bool parse_push_done(IrModule *m);
+void!error parse_push_end(IrModule *m);
+void release_push(IrModule *m);
+
 /* c99/emit.c6： */
 void!error translate_text(const char *ir, u64 len, const char *ir_path,
                           const char *out_path, EmitOpts *opt, EmitStats *stats);
 void!error translate_stream(const char *ir_path, const char *out_path,
                             EmitOpts *opt, EmitStats *stats);
+void!error translate_fused(const char *ir, u64 len, const char *ir_path,
+                           const char *out_path, EmitOpts *opt, EmitStats *stats);
 ```
 
 `translate_text()`（整模块 AST）保留给小程序、单元测试和默认路径（IR 不超过
@@ -454,6 +467,64 @@ void!error translate_stream(const char *ir_path, const char *out_path,
 IR：过去整模块路径直接报 `the IR text is larger than 32 MiB`，现在自动改走流式，
 产出 633 个文件 / 196 MiB C）。CLI 只有 lift 后的内存缓冲，走流式路径时驱动因此
 先把 IR 落到 `$TMPDIR/x64lang-c99-ir.<pid>.ll`，翻译过程中反复重开，返回前删除。
+这条 spool 现在是**旧路径**：进程内 lift 得到 IR 文本时走下面的融合路径，文本直接
+喂给解析器，`$TMPDIR` 里一个字节都不写（缓存命中/预提升的 `.ll` 仍走 spool +
+`translate_stream()`）。
+
+#### 融合的一遍路径（`translate_fused`）
+
+进程内 lift 已经把 IR 文本握在手里，再落盘再读回来只为"流式"是纯亏：写一遍
+900 MB、读两遍，还要 `$TMPDIR` 有那份空间。`translate_fused()` 让发射发生在 IR
+**生产过程中**——`parse_push_feed()` 把字节推进行式词法器，`parse_push_take()`
+交出一个刚完整的 `define`，`emit_function()` 立刻把它写成 C，`parse_push_release()`
+还掉 AST，然后才推下一批字节。输入侧因此只有"一行 + 一个函数体"常驻。
+
+两个约束决定了它的形状，都不是本后端的临时凑合：
+
+1. **分片计划必须等到最后一个 `define`**：每一刀都由"每个函数多少条指令"和
+   "它调用了谁"决定，而被调用者可能在文件后面才定义；`--c99-max-includes` 的
+   预算细化还可能把一片从中间切开。但函数体的 C 文本在此时**已经生成**了。
+   所以 body 边生成边追加进输出目录里的一个临时文件
+   （`<out>/x64c_bodies.<pid>.tmp`，放生成 C，不是 IR），计划定了以后再按计划
+   把它切成 `x64c_code_NNN.c` / `x64c_main.c`。内存 = 一个函数体；磁盘多占一份
+   生成 C（收尾删除）。这与两遍路径的取舍正好相反：那边用重复解析换掉这份磁盘。
+2. **`attributes #N = { "stackrealign" }` 写在所有 define 之后**，所以一个 body
+   在发射时还不知道自己要不要那个前缀。`emit_function()` 因此留一个洞
+   （`Emit.prefix_pending`/`prefix_off`，在 body 末尾写一个占位符长度），写盘时
+   按属性表决定是填 `X64C_STACKREALIGN ` 还是填空。
+
+计划之后的全部工作——facts、`plan_slices`/`plan_build`、data 分片、`x64c_types.h`、
+`x64c_globals.h`、`x64c_proto_*.h`、umbrella、Makefile——调用的**就是**另外两条
+路径的同一批写入函数，所以逐字节相同是结构性的：新路径唯一的新决定是"每个 body
+拷到哪个文件"，而那个决定来自同一份计划。
+
+状态（每函数记录、名字池、调用点 id、spool 句柄）是一个**通过指针逐层传下去的
+堆对象**，不是文件作用域 `static`：`src/main.c6` 用 `import x64.c99;` 把本模块
+文本内联进自己的翻译单元，而 `build.sh` 又单独编译 `src/x64/c99.c6`，所以这里的
+`static` 每个 TU 一份，被链接器解析到另一份拷贝的调用会读写**另一个对象**（实测：
+`fuse_intern()` 里的计数器和 `translate_fused()` 里读到的地址不同，`0x4569e8`
+vs `0x466a30`，于是段错误）。`docs/c99-design.md` §6.6 记的就是 c6c 的这条限制。
+每函数记录也用扁平的 `u32`/`u64` 列而不是结构体数组，理由同 `facts_finish()`。
+
+验证（同一输入、同一选项，融合树 vs 两遍树）：
+
+- `tests/c99/fixtures/*` 15 个夹具经 CLI（`--backend=c99` vs `--backend=c99
+  --c99-stream`）：树 `diff -r` 相同，单文件 `cmp` 相同，15/15。
+- 129 个 `.ll`（`tests/ir/*.ll` 16 个 + `build/*.ll` 113 个）在 5 组预算
+  （`1:1:0:64`、`3:1:32:64`、`5:2:64:64`、`2:1:16:64`、`16:4:0:0`）下树与单文件
+  全部相同；42.6 MB IR 的树也相同；错误路径逐字相同（`a call to an undeclared
+  symbol …` 的行号、include 预算提升消息、`expected 'type'`）。
+- `--c99-progress` 仍在 stderr 上按函数推进（分母是"目前见过的函数数"，
+  计划完成后不再变化）。
+- 内存：`tests/c99/big_guest.sh --sizes 400`（116.3 MiB IR、424 个函数、
+  308 万条指令）translate 45.7 s，`ulimit -v 4096` 探针 VmHWM **282 MiB**，
+  运行差分 OK；同一 IR 上两遍路径（`translate_stream`，即"今天"）与融合路径的
+  translator 峰值分别为 103,236 KB / 105,120 KB（30.5 MB IR）和
+  44,176 KB / 44,956 KB（10.2 MB IR），即融合路径高 **1.8%**，两者都远低于
+  整模块路径（同一规模 700 MiB 级，见下表）。多出来的部分是"到计划为止必须
+  记住的"每个调用点 id，与 guest 总大小同阶但系数极小。
+- 副作用检查：整个 15 夹具 + 129 输入的 CLI 运行前后 `ls $TMPDIR` 都是空的，
+  输出目录里也没有 `x64c_bodies.*.tmp` 残留。
 
 **实测（本机，`tests/c99/bench/gen_big_guest.py --functions 60`，18.8 MB IR、
 83 个函数）**：

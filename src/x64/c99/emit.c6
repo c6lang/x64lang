@@ -81,6 +81,11 @@ enum Limit {
     PATH_BYTES = 4096,
     INIT_PER_LINE = 8,
     BYTE_PER_LINE = 16,
+    /* How much IR text the fused path hands the push parser at a time. One
+     * chunk is resident in the parser on top of the line and item buffers, so
+     * it is small enough to not matter and large enough not to be a syscall
+     * per line. */
+    FUSE_CHUNK = 1024 * 1024,
 };
 
 struct EmitOpts {
@@ -104,6 +109,12 @@ struct Emit {
     u32 tmp;            /* next C temporary number (t1, t2, ...) */
     u32 indent;         /* indent depth, one level = two spaces */
     u32 line;           /* IR line being emitted, for hard errors */
+    /* Fused path only (docs 6.4): the `attributes #N` items can appear after
+     * the definitions that use them, so the body is emitted without the
+     * stackrealign prefix and its offset is recorded here instead. The tree
+     * writer inserts the prefix once the attributes are known. */
+    bool prefix_pending;
+    u64 prefix_off;
 };
 
 /* --stats needs the same numbers translate() slices by, without writing. */
@@ -190,6 +201,15 @@ static void progress_tick(void)
  * same frame as the rest of the progress state. (Doing it one frame deeper, in
  * emit_write_at(), does not work: c6c folds the g_progress_on gate to its
  * initialiser there and the bytes stay zero.) */
+/* The fused path learns the module's function count only as the input
+ * arrives; the denominator is then the count seen so far. */
+static void progress_total(u32 total)
+{
+    if (!g_progress_on)
+        return;
+    g_progress_total = total;
+}
+
 static void progress_bytes(u64 n)
 {
     if (!g_progress_on)
@@ -255,14 +275,18 @@ static void!error translate_stream_pass(IrModule *m, const char *ir_path,
 static bool!error emit_check_surface(Emit *e, IrModule *m);
 static bool!error emit_check_one_call_targets(IrModule *m, Function *f);
 
-/* translate_text() and translate_stream() are this module's only exports:
- * src/main.c6's --backend=c99 path calls one of them, and nothing outside the
- * backend calls anything else. translate_stream() is the two-pass path of
- * docs/c99-design.md 6.4 and reads the IR from `ir_path` (never from memory). */
+/* translate_text(), translate_stream() and translate_fused() are this module's
+ * only exports: src/main.c6's --backend=c99 path calls one of them, and nothing
+ * outside the backend calls anything else. translate_stream() is the two-pass
+ * path of docs/c99-design.md 6.4 and reads the IR from `ir_path` (never from
+ * memory); translate_fused() is the one-pass path that consumes the IR text the
+ * driver already holds (docs 6.4). */
 void!error translate_text(const char *ir, u64 len, const char *ir_path,
                           const char *out_path, EmitOpts *opt, EmitStats *stats);
 void!error translate_stream(const char *ir_path, const char *out_path,
                             EmitOpts *opt, EmitStats *stats);
+void!error translate_fused(const char *ir, u64 len, const char *ir_path,
+                           const char *out_path, EmitOpts *opt, EmitStats *stats);
 
 /* The five instruction groups (docs/c99-design.md 6.1): declared here because
  * emit_one() below is the dispatcher, defined in the sibling parts that
@@ -2251,8 +2275,13 @@ static bool!error emit_function(Emit *e, Function *f)
     };
     put_str(e, " */");
     put_nl(e);
-    if (emit_fn_wants_stackrealign(e->m, f))
+    if (e->prefix_pending) {
+        /* Fused path: the attribute group table is only final at the end of the
+         * input, so the writer inserts the prefix later at this offset. */
+        e->prefix_off = e->out->len;
+    } else if (emit_fn_wants_stackrealign(e->m, f)) {
         put_str(e, "X64C_STACKREALIGN ");
+    }
     put_str(e, c_type(e, f->ret));
     put_str(e, " ");
     put_str(e, c_name(f->name));
@@ -2744,43 +2773,19 @@ static bool!error facts_edges_push(EmitFacts *f, bool is_main, u32 v)
     return 0;
 }
 
-/* Fill one function's facts. `index` is its position in f->fns (is_main == 0)
- * or in f->mainfns. Calls are resolved to *positions* here, so nothing in the
- * plan ever points into a function body: the streaming path releases the body
- * as soon as this returns (docs 6.4). */
-static bool!error facts_one(EmitFactBuild *fb, u32 index, Function *fn, bool is_main)
+/* The tail every facts builder shares: sort and dedup the collected callee
+ * positions, append them to the edge array and store the columns. The fused
+ * path (translate_fused) resolves its callee names to the same positions and
+ * lands here too, which is what makes its plan identical to the other two. */
+static bool!error facts_finish(EmitFactBuild *fb, u32 index, u32 ops, u32 blocks,
+                               bool is_main, bool calls_main)
 {
     EmitFacts *f = fb->f;
-    u32 ops = emit_count_ops(fn);
-    u32 blocks = fn->nblocks;
     u32 from = 0;
     if (is_main)
         from = f->nmedge;
     else
         from = f->nedge;
-    fb->ntmp = 0;
-    bool calls_main = 0;
-    u32 b = 0;
-    while (b < fn->nblocks) {
-        Block *blk = fn->blocks[b];
-        b++;
-        u32 k = 0;
-        while (k < blk->ninsns) {
-            IrInsn *in = blk->insns[k];
-            k++;
-            if (in->op != OP_CALL || in->callee == 0
-                    || in->callee->kind != VAL_GLOBAL)
-                continue;
-            u32 pos = emit_find_fn(f->fns, f->idx, f->nfns, in->callee->name);
-            if (pos != NO_FN) {
-                try facts_tmp_push(fb, pos);
-                continue;
-            }
-            if (emit_find_fn(f->mainfns, f->midx, f->nmain,
-                             in->callee->name) != NO_FN)
-                calls_main = 1;
-        }
-    }
     facts_tmp_sort(fb);
     u32 j = 0;
     while (j < fb->ntmp) {
@@ -2809,12 +2814,48 @@ static bool!error facts_one(EmitFactBuild *fb, u32 index, Function *fn, bool is_
     return 0;
 }
 
+/* Fill one function's facts. `index` is its position in f->fns (is_main == 0)
+ * or in f->mainfns. Calls are resolved to *positions* here, so nothing in the
+ * plan ever points into a function body: the streaming path releases the body
+ * as soon as this returns (docs 6.4). */
+static bool!error facts_one(EmitFactBuild *fb, u32 index, Function *fn, bool is_main)
+{
+    EmitFacts *f = fb->f;
+    u32 ops = emit_count_ops(fn);
+    u32 blocks = fn->nblocks;
+    fb->ntmp = 0;
+    bool calls_main = 0;
+    u32 b = 0;
+    while (b < fn->nblocks) {
+        Block *blk = fn->blocks[b];
+        b++;
+        u32 k = 0;
+        while (k < blk->ninsns) {
+            IrInsn *in = blk->insns[k];
+            k++;
+            if (in->op != OP_CALL || in->callee == 0
+                    || in->callee->kind != VAL_GLOBAL)
+                continue;
+            u32 pos = emit_find_fn(f->fns, f->idx, f->nfns, in->callee->name);
+            if (pos != NO_FN) {
+                try facts_tmp_push(fb, pos);
+                continue;
+            }
+            if (emit_find_fn(f->mainfns, f->midx, f->nmain,
+                             in->callee->name) != NO_FN)
+                calls_main = 1;
+        }
+    }
+    return facts_finish(fb, index, ops, blocks, is_main, calls_main);
+}
+
 /* The whole-module path: every body is in the AST, so the same facts come out
  * of one linear walk. Processing in IR order makes the edge arrays identical
  * to the ones the streaming pass appends. */
 static bool!error facts_from_module(EmitFacts *f, IrModule *m)
 {
     try facts_setup(f, m);
+    
     EmitFactBuild fb = {0};
     fb.f = f;
     defer free(fb.tmp);
@@ -3929,77 +3970,86 @@ static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncod
 
 /* ---- translate ---------------------------------------------------------- */
 
-static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *out_path,
-                                        bool stream)
+/* Everything single-file mode writes before the first body: the prefix, the
+ * types, the prototypes and the globals. Shared by the whole-module writer and
+ * the fused one so the two are the same bytes by construction. */
+static void!error emit_single_head(Emit *e, IrModule *m, const char *out_path)!error
 {
     char dir[PATH_BYTES] = {0};
     emit_dir_of(out_path, dir, (u32)PATH_BYTES);
     try emit_make_dirs(dir);
     char rel[PATH_BYTES] = {0};
     bool found = emit_discover_support_rel(dir, rel, (u32)PATH_BYTES);
-    x64.ir.Buf b = {0};
-    try x64.ir.init(&b, 65536);
-    defer x64.ir.release(&b);
-    Emit e = {0};
-    e.out = &b;
-    e.m = m;
     /* The prefix content is the same header, but in single-file mode there is
      * no separate header: emit its guarded body without the include guard
      * wrapper by emitting the same pieces in order. */
-    put_str(&e, "/* SPDX-License-Identifier: MIT */");
-    put_nl(&e);
-    put_line(&e, "/* Single-file C99 output generated by x64lang --backend=c99. */");
-    put_line(&e, "#include <stdint.h>");
-    put_line(&e, "#include <string.h>");
-    put_line(&e, "#include <stdlib.h>");
-    put_line(&e, "#include <math.h>");
+    put_str(e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(e);
+    put_line(e, "/* Single-file C99 output generated by x64lang --backend=c99. */");
+    put_line(e, "#include <stdint.h>");
+    put_line(e, "#include <string.h>");
+    put_line(e, "#include <stdlib.h>");
+    put_line(e, "#include <math.h>");
     if (found) {
-        put_str(&e, "#include \"");
-        put_str(&e, rel);
-        put_line(&e, "/x64c_c99.h\"");
+        put_str(e, "#include \"");
+        put_str(e, rel);
+        put_line(e, "/x64c_c99.h\"");
     } else {
-        put_line(&e, "#include \"x64c_c99.h\"   /* pass -I <src/x64/c99/support> */");
+        put_line(e, "#include \"x64c_c99.h\"   /* pass -I <src/x64/c99/support> */");
     }
-    put_line(&e, "#if defined(__GNUC__)");
-    put_line(&e, "# define X64C_GNU_FALLBACK 1");
-    put_line(&e, "# define X64C_ALIGN(n) __attribute__((aligned(n)))");
-    put_line(&e, "# define X64C_UNUSED __attribute__((unused))");
-    put_line(&e, "# define X64C_STACKREALIGN __attribute__((force_align_arg_pointer))");
-    put_line(&e, "#else");
-    put_line(&e, "# define X64C_GNU_FALLBACK 0");
-    put_line(&e, "# define X64C_ALIGN(n)");
-    put_line(&e, "# define X64C_UNUSED");
-    put_line(&e, "# define X64C_STACKREALIGN");
-    put_line(&e, "#endif");
-    put_nl(&e);
-    emit_typedefs(&e, m);
-    put_nl(&e);
+    put_line(e, "#if defined(__GNUC__)");
+    put_line(e, "# define X64C_GNU_FALLBACK 1");
+    put_line(e, "# define X64C_ALIGN(n) __attribute__((aligned(n)))");
+    put_line(e, "# define X64C_UNUSED __attribute__((unused))");
+    put_line(e, "# define X64C_STACKREALIGN __attribute__((force_align_arg_pointer))");
+    put_line(e, "#else");
+    put_line(e, "# define X64C_GNU_FALLBACK 0");
+    put_line(e, "# define X64C_ALIGN(n)");
+    put_line(e, "# define X64C_UNUSED");
+    put_line(e, "# define X64C_STACKREALIGN");
+    put_line(e, "#endif");
+    put_nl(e);
+    emit_typedefs(e, m);
+    put_nl(e);
     /* Prototypes go before the globals: a data initializer may name a function
      * (a vtable slot), and C99 wants the declaration first. In this mode there
      * is exactly one translation unit, so the whole list costs nothing and the
      * "no full prototype header" rule of the sliced tree (docs 6.2) does not
      * apply. */
-    put_line(&e, "/* ---- function prototypes --------------------------------------- */");
-    emit_prototypes(&e, m);
-    put_nl(&e);
-    put_line(&e, "/* ---- globals --------------------------------------------------- */");
+    put_line(e, "/* ---- function prototypes --------------------------------------- */");
+    emit_prototypes(e, m);
+    put_nl(e);
+    put_line(e, "/* ---- globals --------------------------------------------------- */");
     u32 i = 0;
     while (i < m->nglobals) {
         Global *g = m->globals[i];
         i++;
         if (g->init == 0) {
             /* A declaration only: the definition comes from the runtime. */
-            put_str(&e, "extern ");
-            put_c_decl(&e, g->ty, c_name(g->name));
-            put_str(&e, ";");
-            put_nl(&e);
+            put_str(e, "extern ");
+            put_c_decl(e, g->ty, c_name(g->name));
+            put_str(e, ";");
+            put_nl(e);
             continue;
         }
-        try emit_global_def(&e, g);
+        try emit_global_def(e, g);
     }
-    put_nl(&e);
-    put_line(&e, "/* ---- function bodies ------------------------------------------- */");
-    i = 0;
+    put_nl(e);
+    put_line(e, "/* ---- function bodies ------------------------------------------- */");
+    return 0;
+}
+
+static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *out_path,
+                                        bool stream)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 65536);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    try emit_single_head(&e, m, out_path);
+    u32 i = 0;
     while (i < m->nfuncs) {
         Function *fn = m->funcs[i];
         if (stream)
@@ -4230,6 +4280,647 @@ void!error translate_stream(const char *ir_path, const char *out_path,
         *stats = st;
     return 0;
 }
+
+/* ---- the fused one-pass path (docs/c99-design.md 6.4) -------------------
+ *
+ * translate_fused() is the third way in, and the one the CLI takes when it
+ * lifted the program itself: instead of spooling the IR to a file and reading
+ * it back twice, the text is pushed into the parser in chunks and every
+ * completed function is emitted before the next byte is looked at.
+ *
+ * Two facts shape the implementation, and neither is an accident of this
+ * backend:
+ *
+ *  - The slice plan is a function of *every* function's instruction count and
+ *    calls, including calls to functions defined later in the input, and its
+ *    include-budget refinement can split a slice in the middle. So the plan
+ *    cannot be final before the last definition is read, while the body text is
+ *    already available. The bodies therefore go to one spill file as they are
+ *    produced (never the IR: this file holds generated C), and the tree is
+ *    assembled from it once the plan exists. Memory stays at one body; disk
+ *    holds the output twice for the length of the run, which is the price of
+ *    one pass and is what `diff -r` against the other two paths checks.
+ *
+ *  - `attributes #N = { "stackrealign" }` is a module-level item and the lifter
+ *    writes it after the definitions that name it. A body emitted before that
+ *    line cannot know whether it needs the prefix, so emit_function() leaves a
+ *    hole (Emit.prefix_pending) and the writer fills it in when the attributes
+ *    are known.
+ *
+ * Everything after the pass -- facts, plan, data slices, headers, prototypes,
+ * includes, Makefile -- is literally the same code as the other two paths, so
+ * byte identity is structural: the only new decision is where each staged body
+ * is copied, and that comes from the same plan.
+ *
+ * The state is one heap object reached through a pointer that is passed down
+ * every call, not a file-scope static: this module is textually included by
+ * src/main.c6 as well as compiled on its own, so a static here exists once per
+ * translation unit and a call that the linker resolves to the other copy would
+ * read a different object (docs/c99-design.md 6.6 on c6c's module support).
+ * The records are flat columns inside it for the reason facts_finish() gives.
+ */
+
+struct Fuse {
+    /* One record per module function, in definition order, indexed by the
+     * function's position in m->funcs -- which is exactly what the push session
+     * appends and what the plan uses. */
+    u32 *ops;         /* IR instructions, the column the planner slices on */
+    u32 *blocks;
+    u32 *efirst;      /* first callee id in ids */
+    u32 *ecount;
+    u64 *off;         /* where the staged body starts in the spill file */
+    u64 *len;
+    u64 *prefix;      /* where X64C_STACKREALIGN goes inside that body */
+    u32 nrec;
+    u32 cap_rec;
+
+    char **name;      /* interned call-target names (malloc'd copies) */
+    u32 nname;
+    u32 cap_name;
+    u32 *slot;        /* open addressing: name index + 1, 0 = empty */
+    u32 nslot;
+
+    u32 *ids;         /* every call site's callee id, in IR order */
+    u32 nids;
+    u32 cap_ids;
+
+    u32 *pend_id;     /* calls whose target was not declared yet */
+    u32 *pend_line;
+    u32 npend;
+    u32 cap_pend;
+
+    FILE *stage;      /* the generated C bodies */
+    u64 stage_len;
+    x64.ir.Buf body;  /* one emitted body at a time */
+};
+
+static void fuse_close(FILE **f)
+{
+    if (*f != 0) {
+        fclose(*f);
+        *f = 0;
+    }
+}
+
+/* A zeroed state object, or 0 when out of memory. */
+static Fuse *fuse_new(void)
+{
+    Fuse *fu = (Fuse *)calloc(1, sizeof(Fuse));
+    if (fu == 0)
+        return 0;
+    return fu;
+}
+
+static void fuse_free(Fuse *fu)
+{
+    if (fu == 0)
+        return;
+    u32 i = 0;
+    while (i < fu->nname) {
+        free(fu->name[i]);
+        i++;
+    }
+    free(fu->ops);
+    free(fu->blocks);
+    free(fu->efirst);
+    free(fu->ecount);
+    free(fu->off);
+    free(fu->len);
+    free(fu->prefix);
+    free(fu->name);
+    free(fu->slot);
+    free(fu->ids);
+    free(fu->pend_id);
+    free(fu->pend_line);
+    x64.ir.release(&fu->body);
+    free(fu);
+    return;
+}
+
+static u32 fuse_hash(const char *s)
+{
+    u32 h = 2166136261u;
+    u32 i = 0;
+    while (s[i] != 0) {
+        h = (h ^ (u32)(u8)s[i]) * 16777619u;
+        i++;
+    }
+    return h;
+}
+
+/* Rebuild the name table at `cap` slots (a power of two). */
+static bool fuse_rehash(Fuse *fu, u32 cap)
+{
+    u32 *np = (u32 *)calloc((usize)cap, 4);
+    if (np == 0)
+        return 0;
+    u32 i = 0;
+    while (i < fu->nname) {
+        u32 h = fuse_hash(fu->name[i]) & (cap - 1);
+        while (np[h] != 0)
+            h = (h + 1) & (cap - 1);
+        np[h] = i + 1;
+        i++;
+    }
+    free(fu->slot);
+    fu->slot = np;
+    fu->nslot = cap;
+    return 1;
+}
+
+/* The id of `s`, adding a copy of it to the pool the first time. */
+static u32 fuse_intern(Fuse *fu, const char *s)!error
+{
+    if (fu->nslot == 0 || (fu->nname + 1) * 2 >= fu->nslot) {
+        if (!fuse_rehash(fu, fu->nslot == 0 ? 256 : fu->nslot * 2))
+            return err(OOM, "out of memory interning the call target names");
+    }
+    u32 h = fuse_hash(s) & (fu->nslot - 1);
+    while (fu->slot[h] != 0) {
+        u32 id = fu->slot[h] - 1;
+        if (strcmp(fu->name[id], s) == 0)
+            return id;
+        h = (h + 1) & (fu->nslot - 1);
+    }
+    if (fu->nname == fu->cap_name) {
+        u32 cap = fu->cap_name == 0 ? 64 : fu->cap_name * 2;
+        char **np = (char **)realloc(fu->name, (usize)cap * sizeof(char *));
+        if (np == 0)
+            return err(OOM, "out of memory interning the call target names");
+        fu->name = np;
+        fu->cap_name = cap;
+    }
+    u64 n = strlen(s);
+    char *cp = (char *)malloc((usize)n + 1);
+    if (cp == 0)
+        return err(OOM, "out of memory interning the call target names");
+    memcpy(cp, s, (usize)n);
+    cp[n] = 0;
+    fu->name[fu->nname] = cp;
+    fu->slot[h] = fu->nname + 1;
+    fu->nname = fu->nname + 1;
+    return fu->nname - 1;
+}
+
+static bool!error fuse_id_push(Fuse *fu, u32 id)!error
+{
+    if (fu->nids == fu->cap_ids) {
+        u32 cap = fu->cap_ids == 0 ? 256 : fu->cap_ids * 2;
+        u32 *np = (u32 *)realloc(fu->ids, (usize)cap * 4);
+        if (np == 0)
+            return err(OOM, "out of memory recording the call targets");
+        fu->ids = np;
+        fu->cap_ids = cap;
+    }
+    fu->ids[fu->nids] = id;
+    fu->nids = fu->nids + 1;
+    return 0;
+}
+
+static bool!error fuse_pend_push(Fuse *fu, u32 id, u32 line)!error
+{
+    if (fu->npend == fu->cap_pend) {
+        u32 cap = fu->cap_pend == 0 ? 64 : fu->cap_pend * 2;
+        u32 *a = (u32 *)realloc(fu->pend_id, (usize)cap * 4);
+        u32 *b = (u32 *)realloc(fu->pend_line, (usize)cap * 4);
+        if (a == 0 || b == 0)
+            return err(OOM, "out of memory recording the call sites");
+        fu->pend_id = a;
+        fu->pend_line = b;
+        fu->cap_pend = cap;
+    }
+    fu->pend_id[fu->npend] = id;
+    fu->pend_line[fu->npend] = line;
+    fu->npend = fu->npend + 1;
+    return 0;
+}
+
+/* Append one function's record; the columns are indexed by the function's
+ * module position, so nothing here has to be sorted later. */
+static void!error fuse_rec_add(Fuse *fu, u32 ops, u32 blocks, u32 efirst, u32 ecount,
+                               u64 off, u64 len, u64 prefix)!error
+{
+    if (fu->nrec == fu->cap_rec) {
+        u32 cap = fu->cap_rec == 0 ? 64 : fu->cap_rec * 2;
+        u32 *a = (u32 *)realloc(fu->ops, (usize)cap * 4);
+        u32 *b = (u32 *)realloc(fu->blocks, (usize)cap * 4);
+        u32 *c = (u32 *)realloc(fu->efirst, (usize)cap * 4);
+        u32 *d = (u32 *)realloc(fu->ecount, (usize)cap * 4);
+        u64 *e = (u64 *)realloc(fu->off, (usize)cap * 8);
+        u64 *f = (u64 *)realloc(fu->len, (usize)cap * 8);
+        u64 *g = (u64 *)realloc(fu->prefix, (usize)cap * 8);
+        if (a == 0 || b == 0 || c == 0 || d == 0 || e == 0 || f == 0 || g == 0)
+            return err(OOM, "out of memory recording the translated functions");
+        fu->ops = a;
+        fu->blocks = b;
+        fu->efirst = c;
+        fu->ecount = d;
+        fu->off = e;
+        fu->len = f;
+        fu->prefix = g;
+        fu->cap_rec = cap;
+    }
+    fu->ops[fu->nrec] = ops;
+    fu->blocks[fu->nrec] = blocks;
+    fu->efirst[fu->nrec] = efirst;
+    fu->ecount[fu->nrec] = ecount;
+    fu->off[fu->nrec] = off;
+    fu->len[fu->nrec] = len;
+    fu->prefix[fu->nrec] = prefix;
+    fu->nrec = fu->nrec + 1;
+    return 0;
+}
+
+/* Emit one complete body into fu->body and append it to the spill file.
+ * `off`/`len` are the record's place in the file; `prefix` is the offset where
+ * a later stackrealign prefix goes. */
+static void!error fuse_emit_body(Fuse *fu, Emit *e, Function *fn, u64 *off, u64 *len,
+                                 u64 *prefix)!error
+{
+    x64.ir.Buf *save = e->out;
+    fu->body.len = 0;
+    if (fu->body.p != 0)
+        fu->body.p[0] = 0;
+    e->out = &fu->body;
+    e->prefix_pending = 1;
+    try emit_function(e, fn);
+    e->prefix_pending = 0;
+    e->out = save;
+    if (g_put_failed)
+        return err(OOM, "out of memory while emitting a function body");
+    *off = fu->stage_len;
+    *len = fu->body.len;
+    *prefix = e->prefix_off;
+    if (fu->body.len != 0
+            && fwrite(fu->body.p, 1, (usize)fu->body.len, fu->stage)
+                   != (usize)fu->body.len)
+        return err(IO, "cannot write the generated C body spill file");
+    fu->stage_len = fu->stage_len + fu->body.len;
+    return 0;
+}
+
+/* One definition, straight off the push session: validate it, record what the
+ * planner needs, emit it and release the body. */
+static void!error fuse_one(Fuse *fu, Emit *e, IrModule *m, Function *fn)!error
+{
+    try emit_check_function(e, fn);
+    u32 ops = emit_count_ops(fn);
+    u32 blocks = fn->nblocks;
+    u32 efirst = fu->nids;
+    u32 b = 0;
+    while (b < fn->nblocks) {
+        Block *blk = fn->blocks[b];
+        b++;
+        u32 k = 0;
+        while (k < blk->ninsns) {
+            IrInsn *in = blk->insns[k];
+            k++;
+            if (in->op != OP_CALL || in->callee == 0
+                    || in->callee->kind != VAL_GLOBAL)
+                continue;
+            const char *nm = in->callee->name;
+            u32 id = try fuse_intern(fu, nm);
+            try fuse_id_push(fu, id);
+            /* The target may be a definition that arrives later (the lifter
+             * emits functions in address order and calls point both ways), so
+             * only the names not known *yet* are recorded for the check after
+             * the pass; intrinsics never need a definition. */
+            if (emit_str_starts(nm, "llvm."))
+                continue;
+            if (!emit_module_has_symbol(m, nm))
+                try fuse_pend_push(fu, id, in->line);
+        }
+    }
+    u64 off = 0;
+    u64 len = 0;
+    u64 prefix = 0;
+    try fuse_emit_body(fu, e, fn, &off, &len, &prefix);
+    try fuse_rec_add(fu, ops, blocks, efirst, fu->nids - efirst, off, len, prefix);
+    return 0;
+}
+
+/* The deferred half of emit_check_one_call_targets(): a call whose name was not
+ * in the module when its caller was emitted may name a definition that came
+ * later. After the pass, everything the module will ever have is known. */
+static void!error fuse_check_targets(Fuse *fu, IrModule *m)!error
+{
+    u32 i = 0;
+    while (i < fu->npend) {
+        const char *nm = fu->name[fu->pend_id[i]];
+        if (!emit_module_has_symbol(m, nm))
+            return err(BAD_IR, emit_at_line(emit_with_name("a call to an undeclared symbol ", nm),
+                                            fu->pend_line[i]));
+        i++;
+    }
+    return 0;
+}
+
+/* The same facts facts_from_module()/translate_stream_pass() build, from the
+ * per-function records: the callee ids are resolved to positions now that the
+ * whole function table is known, then facts_finish() does the rest. */
+static void!error fuse_facts(Fuse *fu, EmitFacts *f, IrModule *m)!error
+{
+    try facts_setup(f, m);
+    EmitFactBuild fb = {0};
+    fb.f = f;
+    defer free(fb.tmp);
+    u32 kc = 0;
+    u32 km = 0;
+    u32 i = 0;
+    while (i < m->nfuncs) {
+        Function *fn = m->funcs[i];
+        bool is_main = emit_is_main_function(fn->name);
+        bool calls_main = 0;
+        fb.ntmp = 0;
+        u32 j = 0;
+        while (j < fu->ecount[i]) {
+            const char *nm = fu->name[fu->ids[fu->efirst[i] + j]];
+            u32 pos = emit_find_fn(f->fns, f->idx, f->nfns, nm);
+            if (pos != NO_FN) {
+                try facts_tmp_push(&fb, pos);
+            } else if (emit_find_fn(f->mainfns, f->midx, f->nmain, nm) != NO_FN) {
+                calls_main = 1;
+            }
+            j++;
+        }
+        if (is_main) {
+            try facts_finish(&fb, km, fu->ops[i], fu->blocks[i], 1, calls_main);
+            km++;
+        } else {
+            try facts_finish(&fb, kc, fu->ops[i], fu->blocks[i], 0, calls_main);
+            kc++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Copy one staged body into `e` (the slice buffer), filling in the stackrealign
+ * prefix when the attribute group table says so. */
+static void!error fuse_put_body(Fuse *fu, Emit *e, u32 index, bool stackrealign)!error
+{
+    u64 len = fu->len[index];
+    if (len == 0)
+        return 0;
+    u8 *buf = (u8 *)malloc((usize)len);
+    if (buf == 0)
+        return err(OOM, "out of memory reading back a generated function body");
+    defer free(buf);
+    if (fu->stage == 0)
+        return err(IO, "the generated C body file is not open for reading");
+    if (fseek(fu->stage, (long)fu->off[index], SEEK_SET) != 0)
+        return err(IO, "cannot seek in the generated C body spill file");
+    if (fread(buf, 1, (usize)len, fu->stage) != (usize)len)
+        return err(IO, "cannot read back a generated function body");
+    u64 p = fu->prefix[index];
+    if (p > len)
+        p = len;
+    try x64.ir.put_bytes(e->out, buf, p);
+    if (stackrealign)
+        try x64.ir.put(e->out, "X64C_STACKREALIGN ");
+    try x64.ir.put_bytes(e->out, buf + p, len - p);
+    return 0;
+}
+
+/* emit_write_code_file() for bodies that are staged instead of parsed. */
+static void!error fuse_write_code_file(Fuse *fu, IrModule *m, EmitFacts *f, EmitPlan *p,
+                                       u32 index, const char *dir)!error
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 16384);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_str(&e, "/* x64c_code_");
+    emit_pad3(&e, index);
+    put_str(&e, ".c - function bodies (code slice ");
+    put_u64(&e, (u64)index);
+    put_str(&e, "). */");
+    put_nl(&e);
+    emit_put_tu_includes(&e, p, index);
+    u32 i = p->cut[index];
+    while (i < p->cut[index + 1]) {
+        try fuse_put_body(fu, &e, f->src[i], emit_fn_wants_stackrealign(m, f->fns[i]));
+        i++;
+    }
+    char name[64] = {0};
+    snprintf(name, sizeof(name), "x64c_code_%03u.c", (unsigned)index);
+    progress_slice();
+    try emit_write_at(dir, name, &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* emit_write_main_file() for staged bodies. */
+static void!error fuse_write_main_file(Fuse *fu, IrModule *m, EmitFacts *f, EmitPlan *p,
+                                       const char *dir)!error
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 16384);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_line(&e, "/* x64c_main.c - _start and the runtime shim functions of the module. */");
+    emit_put_tu_includes(&e, p, p->ncode);
+    put_nl(&e);
+    u32 i = 0;
+    while (i < f->nmain) {
+        try fuse_put_body(fu, &e, f->msrc[i], emit_fn_wants_stackrealign(m, f->mainfns[i]));
+        i++;
+    }
+    progress_slice();
+    try emit_write_at(dir, "x64c_main.c", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* The sliced tree, assembled from the staged bodies. The headers, the data
+ * slices, the prototype files and the Makefile are the same writers the other
+ * two paths call, with the same plan. */
+static void!error fuse_write_tree(Fuse *fu, IrModule *m, EmitFacts *f, EmitPlan *p,
+                                  EmitOpts *o, const char *dir, const char *rel)!error
+{
+    bool have_main = f->nmain != 0;
+    try emit_write_types_file(m, dir, rel);
+    try emit_write_globals_files(m, dir);
+    u32 s = 0;
+    while (s < p->ncode) {
+        try emit_write_proto_file(f, p, s, 0, dir);
+        s++;
+    }
+    if (have_main)
+        try emit_write_proto_file(f, p, 0, 1, dir);
+    try emit_write_umbrella_file(p->ncode, have_main, dir);
+    u32 d = 0;
+    while (d < p->ndata) {
+        try emit_write_data_file(m, p, d, dir);
+        d++;
+    }
+    s = 0;
+    while (s < p->ncode) {
+        try fuse_write_code_file(fu, m, f, p, s, dir);
+        s++;
+    }
+    if (have_main)
+        try fuse_write_main_file(fu, m, f, p, dir);
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 4096);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    emit_makefile(&e, m, o, p->ndata, p->ncode, have_main, rel);
+    try emit_write_at(dir, "Makefile", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* Single-file output from the staged bodies, in module order. */
+static void!error fuse_write_single(Fuse *fu, IrModule *m, const char *out_path)!error
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 65536);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    try emit_single_head(&e, m, out_path);
+    u32 i = 0;
+    while (i < m->nfuncs) {
+        try fuse_put_body(fu, &e, i, emit_fn_wants_stackrealign(m, m->funcs[i]));
+        i++;
+    }
+    progress_slice();
+    try x64.ir.write_file(&b, out_path);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* One pass over the IR text: push bytes only when the parser runs out of whole
+ * lines, emit every body as it completes, then plan and assemble. See the
+ * section comment for why the bodies are staged. */
+void!error translate_fused(const char *ir, u64 len, const char *ir_path,
+                           const char *out_path, EmitOpts *opt, EmitStats *stats)
+{
+    if (ir == 0)
+        return err(BAD_IR, "translate_fused called with no IR text");
+    if (out_path == 0 || out_path[0] == 0)
+        return err(IO, "translate_fused called with no output path");
+    EmitOpts o = {0};
+    emit_normalize_opts(&o, opt);
+    g_put_failed = 0;
+    g_current_block = 0;
+    bool single = o.single_file || emit_str_ends(out_path, ".c");
+    char dir[PATH_BYTES] = {0};
+    if (single) {
+        emit_dir_of(out_path, dir, (u32)PATH_BYTES);
+    } else {
+        emit_copy_text(dir, (u32)PATH_BYTES, out_path);
+        u32 n = (u32)strlen(dir);
+        while (n > 1 && dir[n - 1] == '/') {
+            n--;
+            dir[n] = 0;
+        }
+    }
+    try emit_make_dirs(dir);
+    char rel[PATH_BYTES] = {0};
+    if (!emit_discover_support_rel(dir, rel, (u32)PATH_BYTES))
+        rel[0] = 0;
+    /* The bodies are staged in the output directory: same filesystem as the
+     * files they become, no dependency on $TMPDIR having room for a whole
+     * module, and nothing of it survives the run. */
+    char stage[PATH_BYTES] = {0};
+    int sn = snprintf(stage, sizeof(stage), "%s/x64c_bodies.%u.tmp", dir,
+                      (unsigned)getpid());
+    if (sn <= 0 || (usize)sn >= sizeof(stage))
+        return err(IO, "output path too long");
+    Fuse *fu = fuse_new();
+    if (fu == 0)
+        return err(OOM, "out of memory for the one-pass translator");
+    defer fuse_free(fu);
+    FILE *sf = fopen(stage, "wb");
+    if (sf == 0)
+        return err(IO, diag.with_text("cannot create the body spill file", stage));
+    defer remove(stage);
+    defer fuse_close(&sf);
+    fu->stage = sf;
+    IrModule m = {0};
+    defer release(&m);
+    defer x64.c99.parse.release_push(&m);
+    try x64.ir.init(&fu->body, 16384);
+    try x64.c99.parse.parse_push_begin(&m, ir_path);
+    Emit e = {0};
+    e.m = &m;
+    progress_start(0, &o);
+    u64 pos = 0;
+    for (;;) {
+        /* One complete body at a time: take it, emit it, release it. */
+        Function *fn = x64.c99.parse.parse_push_take(&m);
+        if (fn != 0) {
+            try fuse_one(fu, &e, &m, fn);
+            x64.c99.parse.parse_push_release(&m);
+            /* The module total is only final at the end; progress reports the
+             * functions emitted so far against the ones seen so far. */
+            progress_total(m.nfuncs);
+            progress_tick();
+            continue;
+        }
+        if (x64.c99.parse.parse_push_done(&m))
+            break;
+        if (pos >= len) {
+            /* No bytes left: process the trailing partial line and whatever it
+             * completes (parse_push_end is idempotent). */
+            try x64.c99.parse.parse_push_end(&m);
+        } else if (x64.c99.parse.parse_push_needs_bytes(&m)) {
+            u64 n = len - pos;
+            if (n > (u64)FUSE_CHUNK)
+                n = (u64)FUSE_CHUNK;
+            try x64.c99.parse.parse_push_feed(&m, (const u8 *)ir + pos, n);
+            pos = pos + n;
+        } else {
+            /* The buffer still holds whole lines: cut them before pushing more
+             * bytes. This is what keeps the parser's buffer at one line's worth
+             * of input instead of the rest of the module. */
+            try x64.c99.parse.parse_push_feed(&m, 0, 0);
+        }
+    }
+    if (g_put_failed)
+        return err(OOM, "out of memory while translating the module");
+    /* Every body is on disk, so the writer's handle can go and the file can be
+     * opened for reading. A stdio update stream that has only ever written
+     * answers reads with EOF here even after fflush+fseek, so the read side is
+     * its own handle rather than the same one. */
+    fuse_close(&sf);
+    fu->stage = fopen(stage, "rb");
+    if (fu->stage == 0)
+        return err(IO, diag.with_text("cannot read back the body spill file", stage));
+    defer fuse_close(&fu->stage);
+    try emit_check_surface(&e, &m);
+    try fuse_check_targets(fu, &m);
+    EmitFacts f = {0};
+    defer facts_release(&f);
+    EmitPlan p = {0};
+    defer plan_release(&p);
+    try fuse_facts(fu, &f, &m);
+    try plan_build(&f, &m, &o, &p);
+    EmitStats st = {0};
+    facts_stats(&f, &p, &m, &st);
+    if (single)
+        try fuse_write_single(fu, &m, out_path);
+    else
+        try fuse_write_tree(fu, &m, &f, &p, &o, dir, rel);
+    if (stats != 0)
+        *stats = st;
+    progress_finish();
+    return 0;
+}
+
 
 /* ---- tests --------------------------------------------------------------
  *
