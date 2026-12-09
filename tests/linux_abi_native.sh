@@ -29,6 +29,11 @@
 #     DFL round-trip, bad-window -EFAULT, bad size/signum -EINVAL, and a real
 #     guest handler refused -ENOSYS (no delivery trampoline exists yet);
 #   - rt_sigprocmask(14): block/read-back/unblock through the guest window.
+#   - eventfd2(290): a real fd that epoll(232/233) reports, drains to the
+#     written counter, then reads -EAGAIN nonblock; bad flags are -EINVAL;
+#   - futex(202): WAIT on a mismatched guest word is -EAGAIN, WAIT with a
+#     matching word + 1 ms timeout is -ETIMEDOUT, WAKE returns 0, an
+#     out-of-window uaddr/timeout is -EFAULT (the bridge gate, not a crash).
 #
 # usage: tests/linux_abi_native.sh [--cc <compiler>]
 # It needs only a host C compiler; neither build/x64lang nor node/clang.
@@ -212,6 +217,11 @@ static i64 sys(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
 #define NR_EXIT      60
 #define NR_RT_SIGACTION  13
 #define NR_RT_SIGPROCMASK 14
+#define NR_EPOLL_WAIT    232
+#define NR_EPOLL_CTL     233
+#define NR_EPOLL_CREATE1 291
+#define NR_EVENTFD2      290
+#define NR_FUTEX         202
 #define AT_FDCWD    (-100)
 
 #define TCGETS 0x5401
@@ -221,6 +231,13 @@ static i64 sys(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
 #define EBADF  9
 #define EINVAL 22
 #define EFAULT 14
+#define EAGAIN 11
+#define ETIMEDOUT 110
+#define EFD_NONBLOCK 04000
+#define EFD_CLOEXEC 02000000
+#define EPOLLIN 1
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
 #define SIGUSR1 10
 #define SIGUSR2 12
 #define SIGTERM 15
@@ -568,6 +585,108 @@ int main(int argc, char **argv)
               (long long)r, 0);
     }
 
+    /* ---- eventfd2(290) + epoll(232/233): the TUI waker that was -ENOSYS --
+     * The generated uya-agent reactor parks in epoll_wait and a writer task
+     * wakes it through an eventfd; with no 290 arm the waker fd never
+     * existed and keys were read by nobody (sub-014 audit).  Drive the real
+     * kernel: create the fd through the guest bridge, register it with
+     * epoll_ctl, write through the guest write path, and read the readiness
+     * back through epoll_wait -- the exact delivery path the dead waker
+     * broke.  struct epoll_event is packed 12 bytes {u32 events; u64 data}. */
+    {
+        i64 efd;
+        i64 epfd;
+        unsigned char *ev = g_mem + OFF_TERM;
+        unsigned long long *cnt = (unsigned long long *)(g_mem + OFF_BUF);
+        unsigned long long out = 0;
+        i64 one = 1;
+
+        efd = sys(NR_EVENTFD2, 0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0);
+        check("eventfd2(290) returns a real fd (the waker exists)",
+              efd >= 3, (long long)efd, 3);
+        epfd = sys(NR_EPOLL_CREATE1, EFD_CLOEXEC, 0, 0, 0, 0, 0);
+        check("epoll_create1(291) returns a real fd", epfd >= 3,
+              (long long)epfd, 3);
+        if (efd >= 0 && epfd >= 0) {
+            /* epoll_ctl(ADD): the 12-byte event is an input buffer. */
+            *(unsigned int *)ev = EPOLLIN;
+            *(unsigned long long *)(ev + 4) = 0x1122334455667788ULL;
+            /* note: packed layout {u32 @0, u64 @4} on x86-64 */
+            r = sys(NR_EPOLL_CTL, epfd, EPOLL_CTL_ADD, efd,
+                    guest_buf(OFF_TERM), 0, 0);
+            check("epoll_ctl(ADD eventfd) accepted", r == 0, (long long)r, 0);
+            /* write 1 through the guest write path (nr 1). */
+            *cnt = one;
+            r = sys(1 /* NR_WRITE */, efd, guest_buf(OFF_BUF), 8, 0, 0, 0);
+            check("write(1) to the eventfd", r == 8, (long long)r, 8);
+            /* epoll_wait(0 timeout): the woken reactor must see it. */
+            memset(ev, 0, 12);
+            r = sys(NR_EPOLL_WAIT, epfd, guest_buf(OFF_TERM), 1, 0, 0, 0);
+            valid = (r == 1) && (*(unsigned int *)ev & EPOLLIN) &&
+                    *(unsigned long long *)(ev + 4) == 0x1122334455667788ULL;
+            check("epoll_wait reports the eventfd readable (waker delivers)",
+                  valid, (long long)r, 1);
+            /* drain: read returns the counter, then -EAGAIN nonblock. */
+            r = sys(0 /* NR_READ */, efd, guest_buf(OFF_BUF), 8, 0, 0, 0);
+            out = *cnt;
+            valid = (r == 8) && (out == 1);
+            check("read(0) drains the eventfd counter", valid, (long long)r, 8);
+            r = sys(0 /* NR_READ */, efd, guest_buf(OFF_BUF), 8, 0, 0, 0);
+            check("read(0) on drained EFD_NONBLOCK is -EAGAIN", r == -EAGAIN,
+                  (long long)r, -EAGAIN);
+            /* DEL removes it; close frees both fds. */
+            r = sys(NR_EPOLL_CTL, epfd, EPOLL_CTL_DEL, efd, 0, 0, 0);
+            check("epoll_ctl(DEL) accepted", r == 0, (long long)r, 0);
+            r = sys(NR_CLOSE, efd, 0, 0, 0, 0, 0);
+            check("close(3) the eventfd", r == 0, (long long)r, 0);
+            r = sys(NR_CLOSE, epfd, 0, 0, 0, 0, 0);
+            check("close(3) the epoll fd", r == 0, (long long)r, 0);
+        }
+        r = sys(NR_EVENTFD2, 0, 01000000 /* bogus flag bit */, 0, 0, 0, 0);
+        check("eventfd2(290) bad flags is the kernel's -EINVAL", r == -EINVAL,
+              (long long)r, -EINVAL);
+    }
+
+    /* ---- futex(202): single-threaded deterministic WAIT/WAKE ------------
+     * No second thread exists in this guest, so the legs that can be
+     * asserted deterministically against the real kernel are: a WAIT whose
+     * expected value does not match the guest word returns -EAGAIN at once;
+     * a WAIT whose value matches with a 1 ms timeout returns -ETIMEDOUT;
+     * WAKE with nobody queued returns 0; and the bridge gate (out-of-window
+     * uaddr/timeout) answers -EFAULT instead of handing the kernel a wild
+     * guest address.  The word lives in the guest window (OFF_BUF) and the
+     * kernel must read/write that very word through x64_addr() -- a copy
+     * would detach the queue and the WAKE would miss.  FUTEX_WAIT=0,
+     * FUTEX_WAKE=1, FUTEX_WAIT_BITSET=9 (a4=timeout, a6=bitset). */
+    {
+        int *word = (int *)(g_mem + OFF_BUF);
+        long *ts = (long *)(g_mem + 8192 + OFF_BUF);
+
+        *word = 0;
+        r = sys(NR_FUTEX, guest_buf(OFF_BUF), 0 /* WAIT */, 1, 0, 0, 0);
+        check("futex(202) WAIT mismatched value is -EAGAIN", r == -EAGAIN,
+              (long long)r, -EAGAIN);
+        /* matching value + 1 ms timeout: nobody wakes a single thread. */
+        ts[0] = 0; ts[1] = 1000000;
+        r = sys(NR_FUTEX, guest_buf(OFF_BUF), 0 /* WAIT */, 0,
+                guest_buf(8192 + OFF_BUF), 0, 0);
+        check("futex(202) WAIT matching value times out -ETIMEDOUT",
+              r == -ETIMEDOUT, (long long)r, -ETIMEDOUT);
+        r = sys(NR_FUTEX, guest_buf(OFF_BUF), 1 /* WAKE */, 1, 0, 0, 0);
+        check("futex(202) WAKE with no waiter returns 0", r == 0,
+              (long long)r, 0);
+        r = sys(NR_FUTEX, guest_buf(OFF_BUF), 0 /* WAIT */, 0,
+                guest_buf(8192 + OFF_BUF), 0, -1);
+        check("futex(202) WAIT_BITSET matching value times out -ETIMEDOUT",
+              r == -ETIMEDOUT, (long long)r, -ETIMEDOUT);
+        r = sys(NR_FUTEX, (i64)0x1, 0 /* WAIT */, 1, 0, 0, 0);
+        check("futex(202) out-of-window uaddr is -EFAULT (no crash)",
+              r == -EFAULT, (long long)r, -EFAULT);
+        r = sys(NR_FUTEX, guest_buf(OFF_BUF), 0 /* WAIT */, 0, (i64)0x1, 0, 0);
+        check("futex(202) out-of-window timeout is -EFAULT (no crash)",
+              r == -EFAULT, (long long)r, -EFAULT);
+    }
+
     /* ---- an unknown number keeps the documented -ENOSYS ---------------- */
     r = sys(9999, 0, 0, 0, 0, 0, 0);
     check("an unknown syscall number still returns -ENOSYS", r == -ENOSYS,
@@ -611,7 +730,7 @@ else
 fi
 failn=$(grep -c '^FAIL ' "$WORK/run.log" 2>/dev/null || true)
 okn=$(grep -c '^ok ' "$WORK/run.log" 2>/dev/null || true)
-if [ "${failn:-0}" -eq 0 ] && [ "${okn:-0}" -ge 36 ]; then
+if [ "${failn:-0}" -eq 0 ] && [ "${okn:-0}" -ge 52 ]; then
     ok "all $okn assertions passed"
 else
     bad "the driver reported ${okn:-0} ok and ${failn:-0} FAIL assertion(s)"

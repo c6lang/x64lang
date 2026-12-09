@@ -1746,8 +1746,10 @@ Wasm 代码，没有从 guest 字节取指的通路，本模型只约束读/写�
 | 39 | `getpid` | — | wasm 恒为 1；native 为真实 pid |
 | 60 | `exit` | `status` | 调宿主退出，不返回；状态取低 8 位 |
 | 158 | `arch_prctl` | `code, addr` | 只支持 FS/GS 基址：`ARCH_SET_FS`/`ARCH_SET_GS` 写本 state 的基址，`ARCH_GET_FS`/`ARCH_GET_GS` 读出到 `addr` |
+| 202 | `futex` | `uaddr, op, val, timeout, uaddr2, val3` | Linux-ABI 前向（仅 linux provider）：`uaddr`/`uaddr2` 与 timeout `timespec` 先经 guest 窗口校验（越界 → `-EFAULT`），再以 `x64_addr()` 解析的宿主指针原样交给内核——native_linux 下 guest 窗口即宿主内存，futex 字就是 guest 自己的字；`op` 原样转发，内核回答 `-EAGAIN`/`-ETIMEDOUT`/`-EINVAL`。单线程模型下匹配的 `WAIT` 只能靠超时返回 |
 | 228 | `clock_gettime` | `clk, ts` | guest `timespec` 16 字节 `{i64 sec, i64 nsec}`；仅时钟 0/1 |
 | 231 | `exit_group` | `status` | 同 `exit` |
+| 290 | `eventfd2` | `initval, flags` | Linux-ABI 前向（仅 linux provider）：纯标量对直达内核，坏 flags 由内核回 `-EINVAL`；生成的 uya-agent 反应堆以此为 waker（sub-014 审计：此前无此臂，waker 为 `-ENOSYS`，按键永不唤醒 UI 任务） |
 
 其它编号返回 `-ENOSYS`（Linux 对“未实现”的正式回答），不伪造成功。
 
