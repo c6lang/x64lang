@@ -751,17 +751,75 @@ static void!error lf_emit_function(Prog *p, LiftMod *m, Func *f)
     return 0;
 }
 
-static void!error lf_emit_functions(Prog *p)
+/* Below this many lifted functions the parallel path is never taken: the
+ * thread setup costs more than the emission it parallelises, and small
+ * guests keep the exact serial loop. */
+#define LF_MIN_PARALLEL_FUNCS 64
+/* Hard bound on worker threads. The diag slot registry (x64.diag) has its
+ * own larger bound; the pool stays well below it so every worker owns a
+ * diagnostic slot. */
+#define LF_MAX_WORKERS 32
+
+/* One lifted function in the (module, address) emission order -- the order
+ * the serial loop walks and the order the worker slots are joined in. */
+struct LfFuncRef {
+    LiftMod *m;
+    Func *f;
+};
+
+/* Shared work queue for the parallel emitter. Workers pull the next index
+ * under `mu` (c6c's _Atomic++ is not atomic, probed) and stop pulling once
+ * `stop` is set by the first error; the deterministic error is then the
+ * recorded failure with the smallest index, copied out below. */
+struct LfEmitJob {
+    Prog *p;
+    LfFuncRef *refs;
+    u32 njobs;
+    ir.Buf *slots;      /* one output buffer per function, joined in order */
+    int *err_id;        /* per-function error id, 0 = ok */
+    char *err_msg_all;  /* njobs*768 bytes: error text copied at failure */
+    pthread_mutex_t mu;
+    u32 next;
+    int stop;
+};
+
+/* One worker's private lift state: a shallow Prog/Lifter clone (see
+ * lf_emit_functions_parallel) plus its own decode scratch. */
+struct LfWorker {
+    LfEmitJob *job;
+    Prog prog;
+    Lifter l;
+    Insn *insns;
+    bool *leaders;
+    Fixup *fixups;
+};
+
+static void!error lf_emit_one(Prog *p, LiftMod *m, Func *f)
+{
+    Lifter *l = p->l;
+    l->elf = m->elf;
+    l->mod = m->id;
+    l->funcs = m->funcs;
+    l->nfunc = m->nfunc;
+    l->fixups = p->fixups;
+    l->nfixup = l->insn_cap;
+    l->fr.tmp = 0;
+    try lf_decode_function(p, m, f);
+    try lf_fill_fixups(p, m, f, 0);
+    try lf_mark_leaders(p, m, f);
+    try lf_emit_function(p, m, f);
+    return 0;
+}
+
+/* The serial emitter: one function at a time into the program buffer, in
+ * (module id, function address) order. Kept byte-for-byte identical to the
+ * pre-parallel behaviour; the parallel path below reproduces the same bytes
+ * by joining per-function slots in the same order. */
+static void!error lf_emit_functions_serial(Prog *p)
 {
     u32 mid = 0;
     while (mid < p->nmod) {
         LiftMod *m = &p->mods[mid];
-        p->l->elf = m->elf;
-        p->l->mod = m->id;
-        p->l->funcs = m->funcs;
-        p->l->nfunc = m->nfunc;
-        p->l->fixups = p->fixups;
-        p->l->nfixup = p->l->insn_cap;
         u32 fi = 0;
         while (fi < m->nfunc) {
             /* A --lift-all CPU-feature skip has no lifted body: the pre-scan
@@ -771,15 +829,287 @@ static void!error lf_emit_functions(Prog *p)
                 fi++;
                 continue;
             }
-            try lf_decode_function(p, m, &m->funcs[fi]);
-            try lf_fill_fixups(p, m, &m->funcs[fi], 0);
-            try lf_mark_leaders(p, m, &m->funcs[fi]);
-            try lf_emit_function(p, m, &m->funcs[fi]);
+            try lf_emit_one(p, m, &m->funcs[fi]);
             fi++;
         }
         mid++;
     }
     return 0;
+}
+
+/* Worker entry: pull function indexes off the shared queue until it is
+ * drained or a sibling failed, emitting each into its own slot. `LfWorker`
+ * carries the cloned Prog the serial helpers read `p->l` through, so
+ * lf_emit_function and friends run unchanged on the worker's Lifter.
+ *
+ * The clone is made by lf_emit_functions_parallel before spawn: the
+ * Prog's frozen tables (mods, disp, blocks, exports, ifuncs, plt_aliases,
+ * skips, xblocks, lk) are shared read-only pointers -- every emit-path
+ * reader of them only reads -- while the fields a worker writes are its
+ * own: `l` (points at the worker Lifter), `rt_used` (already final: the
+ * trampolines are emitted before this pass and `lf_mark_runtime` ran in
+ * the serial prescan; the emit-phase writes in fixups.c6/plt.c6 only ever
+ * set the same bit prescan set), and the worker Lifter's decode scratch.
+ * `lf_setjmp_impl` may append to the worker Lifter's setjmp_impl table;
+ * the clone starts from the frozen prescan snapshot, so the append is a
+ * private dedup-cache fill that never escapes the worker. */
+static void *lf_emit_worker(void *arg)
+{
+    LfWorker *w = (LfWorker *)arg;
+    LfEmitJob *job = w->job;
+    Prog *p = &w->prog;
+    for (;;) {
+        pthread_mutex_lock(&job->mu);
+        if (job->stop || job->next >= job->njobs) {
+            pthread_mutex_unlock(&job->mu);
+            return 0;
+        }
+        u32 idx = job->next;
+        job->next++;
+        pthread_mutex_unlock(&job->mu);
+        LfFuncRef *ref = &job->refs[idx];
+        w->l.out = &job->slots[idx];
+        lf_emit_one(p, ref->m, ref->f) catch ex {
+            /* Copy the text out now: ex.msg points into this thread's
+             * diagnostic slot (x64.diag), which survives, but the slot
+             * record is the durable copy the join reads after pthread_join.
+             * The lowest-index failure wins at join time, so record every
+             * failure and let the main thread pick. */
+            job->err_id[idx] = ex.id;
+            const char *msg = ex.msg == 0 ? "lift failed" : ex.msg;
+            snprintf(job->err_msg_all + (usize)idx * 768, 768, "%s", msg);
+            pthread_mutex_lock(&job->mu);
+            job->stop = 1;
+            pthread_mutex_unlock(&job->mu);
+            return 0;
+        };
+    }
+}
+
+/* The parallel emitter (--lift-jobs N > 1): workers decode+emit functions
+ * into per-function slots, then the main thread appends the slots to the
+ * program buffer in the serial (module, address) order, so the output is
+ * byte-identical to lf_emit_functions_serial. Each worker owns a cloned
+ * Prog whose `l` is its own Lifter with private insns/leaders/fixups
+ * scratch; the clone starts from the main Lifter's frozen prescan state
+ * (setjmp_cont/setjmp_impl snapshots included -- lf_mark_leaders consults
+ * setjmp_cont but only ever extends the worker-private copy, and the
+ * dispatcher tables were already built from the serial prescan snapshot,
+ * so a worker's private extensions cannot change any emitted byte).
+ *
+ * Process-mode globals (x64.machine mmu modes, the lift mode flags,
+ * lf_tls_mode) were all set before this point and are read-only here;
+ * lf_emit_globals already ran. The Linker's import table is append-only
+ * during prescan (lk_import_add dedups by (mod, offset, type)), so by
+ * emit time every row a worker could add already exists and reloc_value
+ * only reads. Any failure falls back to the serial loop *before* any
+ * slot is joined, so a thread-create failure cannot lose output. */
+static void!error lf_emit_functions_parallel(Prog *p, u32 jobs)
+{
+    /* Collect the work list in serial order, skipping --lift-all skips. */
+    u32 njobs = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        u32 fi = 0;
+        while (fi < p->mods[mid].nfunc) {
+            if (!p->mods[mid].funcs[fi].skip)
+                njobs++;
+            fi++;
+        }
+        mid++;
+    }
+    if (njobs < (u32)LF_MIN_PARALLEL_FUNCS)
+        return lf_emit_functions_serial(p);
+    if (jobs > (u32)LF_MAX_WORKERS)
+        jobs = (u32)LF_MAX_WORKERS;
+    if (njobs < jobs)
+        jobs = njobs;
+    LfFuncRef *refs = calloc((usize)njobs, sizeof(LfFuncRef));
+    ir.Buf *slots = calloc((usize)njobs, sizeof(*slots));
+    int *err_id = calloc((usize)njobs, sizeof(int));
+    LfEmitJob *job = calloc(1, sizeof(LfEmitJob));
+    LfWorker *workers = calloc((usize)jobs, sizeof(LfWorker));
+    pthread_t *threads = calloc((usize)jobs, sizeof(pthread_t));
+    char *err_msg_all = calloc((usize)njobs, 768);
+    if (refs == 0 || slots == 0 || err_id == 0 || job == 0
+        || workers == 0 || threads == 0 || err_msg_all == 0) {
+        free(refs);
+        free(slots);
+        free(err_id);
+        free(err_msg_all);
+        free(job);
+        free(workers);
+        free(threads);
+        return lf_emit_functions_serial(p);
+    }
+    u32 at = 0;
+    mid = 0;
+    while (mid < p->nmod) {
+        u32 fi = 0;
+        while (fi < p->mods[mid].nfunc) {
+            if (!p->mods[mid].funcs[fi].skip) {
+                refs[at].m = &p->mods[mid];
+                refs[at].f = &p->mods[mid].funcs[fi];
+                at++;
+            }
+            fi++;
+        }
+        mid++;
+    }
+    job->p = p;
+    job->refs = refs;
+    job->njobs = njobs;
+    job->slots = slots;
+    job->err_id = err_id;
+    job->err_msg_all = err_msg_all;
+    pthread_mutex_init(&job->mu, 0);
+    /* Clone per-worker state from the frozen main Prog/Lifter. */
+    u32 wi = 0;
+    int ok = 1;
+    while (wi < jobs && ok) {
+        LfWorker *w = &workers[wi];
+        w->job = job;
+        w->prog = *p;
+        w->l = *p->l;
+        w->l.out = 0;
+        w->insns = calloc((usize)p->l->insn_cap, sizeof(Insn));
+        w->leaders = calloc((usize)p->l->insn_cap, sizeof(bool));
+        w->fixups = calloc((usize)p->l->insn_cap, sizeof(Fixup));
+        if (w->insns == 0 || w->leaders == 0 || w->fixups == 0)
+            ok = 0;
+        w->l.insns = w->insns;
+        w->l.leaders = w->leaders;
+        w->prog.l = &w->l;
+        w->prog.fixups = w->fixups;
+        wi++;
+    }
+    u32 spawned = 0;
+    if (ok) {
+        wi = 0;
+        while (wi < jobs) {
+            if (pthread_create(&threads[wi], 0, lf_emit_worker, &workers[wi]) != 0)
+                break;
+            spawned++;
+            wi++;
+        }
+        if (spawned == 0)
+            ok = 0;
+    }
+    if (ok) {
+        wi = 0;
+        while (wi < spawned) {
+            pthread_join(threads[wi], 0);
+            wi++;
+        }
+        /* Join in serial order; the lowest-index failure is the error. The
+         * message is copied into this thread's diag slot before the slot
+         * records are freed: err() keeps the pointer, and err_msg_all is
+         * owned by this frame. diag.plain writes into g_line (the main
+         * thread's slot), which the caller prints before anything else can
+         * overwrite it -- the same lifetime the serial path has. */
+        at = 0;
+        while (at < njobs) {
+            if (err_id[at] != 0) {
+                int id = err_id[at];
+                char msgbuf[768] = {0};
+                snprintf(msgbuf, sizeof(msgbuf), "%s",
+                         err_msg_all + (usize)at * 768);
+                diag.plain(msgbuf);
+                wi = 0;
+                while (wi < jobs) {
+                    if (workers[wi].insns != 0)
+                        free(workers[wi].insns);
+                    if (workers[wi].leaders != 0)
+                        free(workers[wi].leaders);
+                    if (workers[wi].fixups != 0)
+                        free(workers[wi].fixups);
+                    wi++;
+                }
+                u32 rel = 0;
+                while (rel < njobs) {
+                    ir.release(&slots[rel]);
+                    rel++;
+                }
+                pthread_mutex_destroy(&job->mu);
+                free(refs);
+                free(slots);
+                free(err_id);
+                free(err_msg_all);
+                free(job);
+                free(workers);
+                free(threads);
+                return err(id, diag.plain(msgbuf));
+            }
+            at++;
+        }
+        at = 0;
+        while (at < njobs) {
+            ir.put_bytes(p->l->out, (const u8 *)slots[at].p, slots[at].len);
+            at++;
+        }
+        at = 0;
+        while (at < njobs) {
+            ir.release(&slots[at]);
+            at++;
+        }
+        wi = 0;
+        while (wi < jobs) {
+            free(workers[wi].insns);
+            free(workers[wi].leaders);
+            free(workers[wi].fixups);
+            wi++;
+        }
+        pthread_mutex_destroy(&job->mu);
+        free(refs);
+        free(slots);
+        free(err_id);
+        free(err_msg_all);
+        free(job);
+        free(workers);
+        free(threads);
+        return 0;
+    }
+    /* Allocation or spawn failure before any slot was joined: free what was
+     * made, then run the serial loop so output is never lost. Threads that
+     * did spawn must be joined first -- they only write their own slots. */
+    if (spawned != 0) {
+        wi = 0;
+        while (wi < spawned) {
+            pthread_join(threads[wi], 0);
+            wi++;
+        }
+    }
+    wi = 0;
+    while (wi < jobs) {
+        if (workers[wi].insns != 0)
+            free(workers[wi].insns);
+        if (workers[wi].leaders != 0)
+            free(workers[wi].leaders);
+        if (workers[wi].fixups != 0)
+            free(workers[wi].fixups);
+        wi++;
+    }
+    at = 0;
+    while (at < njobs) {
+        ir.release(&slots[at]);
+        at++;
+    }
+    pthread_mutex_destroy(&job->mu);
+    free(refs);
+    free(slots);
+    free(err_id);
+    free(err_msg_all);
+    free(job);
+    free(workers);
+    free(threads);
+    return lf_emit_functions_serial(p);
+}
+
+static void!error lf_emit_functions(Prog *p, u32 jobs)
+{
+    if (jobs <= 1)
+        return lf_emit_functions_serial(p);
+    return lf_emit_functions_parallel(p, jobs);
 }
 
 /* ---- entry points -------------------------------------------------------- */
@@ -822,7 +1152,7 @@ static void!error lf_init_prog(Prog *p, Linker *lk, ir.Buf *out, Lifter *l,
 }
 
 void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
-                        bool lift_all, Stats *stats)
+                        bool lift_all, u32 lift_jobs, Stats *stats)
 {
     if (lk == 0 || out == 0)
         return err(x64.machine.PROGRAM,
@@ -918,7 +1248,7 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_emit_fini_module(p);
     try lf_emit_init_program(p, 0);
     try lf_emit_init_program(p, 1);
-    try lf_emit_functions(p);
+    try lf_emit_functions(p, lift_jobs);
     /* @_start is the process entry: it loads the image, applies relocations,
      * builds the Linux initial stack and runs the guest entry. A --module is
      * linked by the runtime loader instead, so it exports no entry. */
@@ -1099,7 +1429,7 @@ void!error lift(Elf *e, ir.Buf *out, const char *path, Stats *stats)
                    diag.plain("lift: the one-module wrapper got module id 0"));
     try x64.link.link_assign_bases(&lk);
     try x64.link.link_build_scope(&lk);
-    try lift_program(&lk, out, path, 0, stats);
+    try lift_program(&lk, out, path, 0, 1, stats);
     return 0;
 }
 
