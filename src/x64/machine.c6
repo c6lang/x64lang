@@ -1484,6 +1484,27 @@ bool mmu_outline_mode_enabled(void)
     return mmu_outline_mode;
 }
 
+/* --win-fast (sub-029 prototype): emit the @x64_win_find memo probe inline
+ * at every guest load instead of calling @x64_addr on every access. The
+ * probe is the memo check @x64_win_find already runs (sub-027): generation
+ * equality, the row fit rule, and the successor bound. A miss is exactly
+ * the @x64_addr call the probe replaced, so the helper stays the authority
+ * for addressing, diagnostics and the binary search. Stores are excluded:
+ * @x64_store_addr also runs the self-modifying-code check, which an inline
+ * probe would have to reproduce per site. Default off, so every existing
+ * artifact keeps its bytes. */
+static bool win_fast_mode;
+
+void set_win_fast_mode(bool enabled)
+{
+    win_fast_mode = enabled ? 1 : 0;
+}
+
+bool win_fast_mode_enabled(void)
+{
+    return win_fast_mode;
+}
+
 /* ---- soft-MMU window geometry (X2m) --------------------------------------
  *
  * In --soft-mmu mode a guest window is address space, not storage: the page
@@ -1898,6 +1919,73 @@ u32!error mmu_fast_ptr_dyn(Lifter *l, const char *addr_op,
     return mmu_fast_probe(l, addr_op, width_op, 0, 1, write);
 }
 
+/* --win-fast inline probe for one guest load of compile-time width >= 1:
+ * the @x64_win_find memo check (src/x64/lift/addr.c6), inlined. The hit
+ * block returns memo_ptr + (addr - memo_base); the miss block is the
+ * @x64_addr call itself, diagnostics included. The accept rule is the
+ * helper's, term for term -- width <= size, addr - base <= size - width
+ * (unsigned, wrap intended), addr below the successor row's base (or no
+ * successor), and the table generation unchanged since the memo was
+ * filled -- so a hit returns exactly what the helper's memo hit returns,
+ * and everything else takes the call. The guest is single-threaded, so no
+ * writer can invalidate the memo between the probe and the load. */
+u32!error win_fast_ptr(Lifter *l, u32 addr, u64 width)
+{
+    char a[40] = {0};
+    char w[40] = {0};
+    snprintf(a, sizeof(a), "%s", ir.ref_tmp(addr));
+    snprintf(w, sizeof(w), "%s", ir.ref_u64(width));
+    u32 gen = tnew(l);
+    try line(l, f"  {ir.ref_tmp(gen)} = load i64, ptr @x64_win_gen, align 8");
+    u32 fill = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fill)} = load i64, ptr @x64_win_memo_gen, align 8");
+    u32 gok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(gok)} = icmp eq i64 {ir.ref_tmp(fill)}, {ir.ref_tmp(gen)}");
+    u32 mbase = tnew(l);
+    try line(l, f"  {ir.ref_tmp(mbase)} = load i64, ptr @x64_win_memo_base, align 8");
+    u32 msize = tnew(l);
+    try line(l, f"  {ir.ref_tmp(msize)} = load i64, ptr @x64_win_memo_size, align 8");
+    u32 mnext = tnew(l);
+    try line(l, f"  {ir.ref_tmp(mnext)} = load i64, ptr @x64_win_memo_next, align 8");
+    u32 off = tnew(l);
+    try line(l, f"  {ir.ref_tmp(off)} = sub i64 {a}, {ir.ref_tmp(mbase)}");
+    u32 wok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(wok)} = icmp ule i64 {w}, {ir.ref_tmp(msize)}");
+    u32 lim = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lim)} = sub i64 {ir.ref_tmp(msize)}, {w}");
+    u32 offok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(offok)} = icmp ule i64 {ir.ref_tmp(off)}, {ir.ref_tmp(lim)}");
+    u32 fit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(fit)} = and i1 {ir.ref_tmp(wok)}, {ir.ref_tmp(offok)}");
+    u32 nonext = tnew(l);
+    try line(l, f"  {ir.ref_tmp(nonext)} = icmp eq i64 {ir.ref_tmp(mnext)}, -1");
+    u32 below = tnew(l);
+    try line(l, f"  {ir.ref_tmp(below)} = icmp ult i64 {a}, {ir.ref_tmp(mnext)}");
+    u32 inrange = tnew(l);
+    try line(l, f"  {ir.ref_tmp(inrange)} = or i1 {ir.ref_tmp(nonext)}, {ir.ref_tmp(below)}");
+    u32 vall = tnew(l);
+    try line(l, f"  {ir.ref_tmp(vall)} = and i1 {ir.ref_tmp(gok)}, {ir.ref_tmp(fit)}");
+    u32 valid = tnew(l);
+    try line(l, f"  {ir.ref_tmp(valid)} = and i1 {ir.ref_tmp(vall)}, {ir.ref_tmp(inrange)}");
+    u32 id = tnew(l);
+    try line(l, f"  br i1 {ir.ref_tmp(valid)}, label %x64wf{id}, label %x64ws{id}");
+    try line(l, f"x64wf{id}:");
+    u32 mptr = tnew(l);
+    try line(l, f"  {ir.ref_tmp(mptr)} = load ptr, ptr @x64_win_memo_ptr, align 8");
+    u32 host = tnew(l);
+    try line(l, f"  {ir.ref_tmp(host)} = getelementptr i8, ptr {ir.ref_tmp(mptr)}, i64 {ir.ref_tmp(off)}");
+    try line(l, f"  br label %x64wj{id}");
+    try line(l, f"x64ws{id}:");
+    u32 slow = tnew(l);
+    try line(l, f"  {ir.ref_tmp(slow)} = call ptr @x64_addr(i64 {a}, i64 {w})");
+    try line(l, f"  br label %x64wj{id}");
+    try line(l, f"x64wj{id}:");
+    u32 res = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(res)} = phi ptr [ {ir.ref_tmp(host)}, %x64wf{id} ],");
+    try line(l, f" [ {ir.ref_tmp(slow)}, %x64ws{id} ]");
+    return res;
+}
+
 /* Guest address -> host pointer through @x64_addr at a real access width.
  * Validation needs the width as well as the base address: a 4-byte access at
  * window_size - 1 is valid while an 8-byte access there is not. */
@@ -1909,6 +1997,15 @@ u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
      * width, so it is the only site that has to know the mode. */
     if (mmu_fast_mode && !mmu_outline_mode && width <= (u64)MMU_INLINE_MAX)
         return mmu_fast_ptr(l, addr, width, 0);
+    /* --win-fast: the inline window-memo probe replaces the @x64_addr call
+     * on a memo hit; a miss is the same call, so semantics are unchanged.
+     * The permission check below stays exactly where it was. Width 0 never
+     * probes: its accept rule (width > 0) is false by construction. */
+    if (win_fast_mode && !mmu_fast_mode && width != 0) {
+        u32 t = try win_fast_ptr(l, addr, width);
+        try emit_perm_read(l, addr, width);
+        return t;
+    }
     u32 t = tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_addr(i64 {ir.ref_tmp(addr)},");
     try line(l, f" i64 {ir.ref_u64(width)})");
@@ -2663,6 +2760,46 @@ test "错误码段与 dispatcher/SMC 辅助契约" {
         return err(11, "the helper must return the fresh tmp number");
     if (!store_ok)
         return err(12, "the store helper must emit the frozen @x64_store_addr line");
+    return 0;
+}
+
+/* --win-fast: with the flag off, checked_ptr is the plain @x64_addr call
+ * (the default artifacts keep their bytes); with it on, a load carries the
+ * inline memo probe, the @x64_addr fallback on the miss edge, the phi join,
+ * and still the permission check after the join. */
+test "win-fast 内联窗口探针只在启用时出现" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 8192) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    u32 t0 = x64.machine.checked_ptr(&l, 1, 8) catch ex {
+        x64.ir.release(&b);
+        return err(2, "checked_ptr must not fail on a live buffer");
+    };
+    bool plain = strstr(b.p, "call ptr @x64_addr(i64 %t1, i64 8)") != 0
+              && strstr(b.p, "x64_win_memo") == 0;
+    b.len = 0;
+    b.p[0] = 0;
+    x64.machine.set_win_fast_mode(1);
+    u32 t1 = x64.machine.checked_ptr(&l, 5, 8) catch ex {
+        x64.machine.set_win_fast_mode(0);
+        x64.ir.release(&b);
+        return err(3, "checked_ptr must not fail on a live buffer");
+    };
+    x64.machine.set_win_fast_mode(0);
+    bool probe = strstr(b.p, "@x64_win_memo_base") != 0
+              && strstr(b.p, "call ptr @x64_addr") != 0
+              && strstr(b.p, "= phi ptr") != 0
+              && strstr(b.p, "@__x64_perm_read") != 0;
+    x64.ir.release(&b);
+    if (!plain)
+        return err(4, "the default checked_ptr must stay the plain @x64_addr call");
+    if (!probe)
+        return err(5, "--win-fast must emit the memo probe, the fallback call and the perm check");
+    if (t0 == 0 || t1 == 0)
+        return err(6, "checked_ptr must return a tmp");
     return 0;
 }
 
