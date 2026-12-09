@@ -32,7 +32,12 @@ CLANG=${CLANG:-clang}
 
 BUILD=build/c99-support
 SRC="tests/c99/support_test.c src/x64/c99/support/x64c_c99.c"
-CFLAGS="-std=c99 -pedantic -Wall -Wextra -Werror -O2"
+# -DX64C_PROCESS=0: header section 17 is the product's ELF entry and its
+# x64_init_stack().  It references the lifted module (x64_addr, the stack
+# window), the runtime (x64c_runtime_init_stack, the stack capture) and @_start,
+# none of which exist in a self test that links the support layer alone, so the
+# self test compiles it out.  The product path is covered by tests/c99/run.sh.
+CFLAGS="-std=c99 -pedantic -Wall -Wextra -Werror -O2 -DX64C_PROCESS=0"
 EXPECTED_OK=
 
 FAILED=0

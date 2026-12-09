@@ -601,4 +601,64 @@ x64c_pair x64c_cmpxchg_u64(void *p, x64c_u64 cmp, x64c_u64 new_value);
 
 void x64c_fence_seq_cst(void);
 
+/* ---- 17. the product's process entry ----------------------------------- */
+/* A C99 product is a real process, so its ELF entry cannot be the lifted
+ * @_start: the kernel's initial stack (argc/argv/envp/auxv) only exists at
+ * that first instruction, and the lifted @_start is a plain C function whose
+ * prologue has already moved %rsp away from it.  The link therefore uses
+ *
+ *   -Wl,-e,x64c_native_entry
+ *
+ * and x64c_native_entry captures the untouched initial %rsp, hands the same
+ * pointer to the runtime's own capture, and then calls the lifted @_start
+ * (signature uint64_t _start(void), docs/c99-design.md 5), turning a return
+ * into exit_group.
+ *
+ * @_start then asks for the guest's initial stack (x64_init_stack,
+ * docs/m3-design.md 2.2).  The runtime's builder is frozen: it pins
+ * argv[0] = "x64lang" and an empty environment, which is the hermetic M3 native
+ * reference of docs/m3-design.md 2.7 that the differential fixtures rely on.  A
+ * product has to see the command line and environment its caller gave it, so
+ * this section supplies that:
+ *
+ *   - scripts/c99.sh compiles the runtime with
+ *       -Dx64_init_stack=x64c_runtime_init_stack
+ *     which keeps the frozen builder callable under its own name, and
+ *
+ *   - this layer defines x64_init_stack(): it calls the runtime's builder and
+ *     then rewrites the block it produced (docs/m3-design.md 2.3) with the real
+ *     program path, the real argv[0] and the real environment strings.
+ *
+ * Nothing in the runtime is patched, inlined over or symbol-interposed: the
+ * generated module's call to x64_init_stack is an ordinary cross-translation
+ * unit reference, so this definition is the one it binds to on every compiler
+ * and at every optimisation level.
+ *
+ * The rewrite respects the frozen limits of that layout (docs/m3-design.md
+ * 2.3): argc and envc <= 256, one string <= 8192 bytes, all strings <= 49152
+ * bytes.  The runtime diagnoses its (real) argc side itself; an environment too
+ * large for the stack window leaves the reference stack in place rather than
+ * corrupting it.
+ *
+ * X64C_PROCESS compiles this whole section and is on by default.  Only a build
+ * that links the support layer on its own -- tests/c99/support.sh, which has
+ * neither a module nor a runtime -- passes -DX64C_PROCESS=0.
+ *
+ * On a host where the initial stack cannot be captured (not x86-64, or not a
+ * GNU compiler) the shim still exists, but it only calls @_start: the product
+ * links and runs with the documented reference process image. */
+#if !defined(X64C_PROCESS)
+#define X64C_PROCESS 1
+#endif
+
+#if X64C_PROCESS
+/* The ELF entry: capture %rsp, call @_start, exit_group(its return). */
+void x64c_native_entry(void);
+
+/* Hand the untouched Linux initial stack to the environment patch above.
+ * Called by x64c_native_entry; exposed so a custom entry wrapper can do the
+ * same. */
+void x64c_capture_stack(void *sp);
+#endif /* X64C_PROCESS */
+
 #endif /* X64C_C99_H */

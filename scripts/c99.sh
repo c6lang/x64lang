@@ -57,8 +57,8 @@
 # --cc <cc>    host compiler (overrides $CC; default: cc)
 #
 # Link strategy (docs/c99-design.md §6.3): use lld when it is installed, keep
-# libc/libgcc but skip the C start files (-nostartfiles -Wl,-e,_start because
-# the generated module defines the real _start), never enable LTO (-fno-lto),
+# libc/libgcc but skip the C start files (-nostartfiles because the generated
+# module defines the lifted @_start itself), never enable LTO (-fno-lto),
 # leave -g alone (no -g is added by this script, -g0 is the default), and when
 # there are more than 500 code slices first merge every 64 of them with
 # `cc -r -nostdlib` so the final link never has to merge a huge symbol table.
@@ -68,10 +68,36 @@
 #   make -C <output>.d> -jN CC=... CFLAGS=...   # slices, incremental
 #     fallback when make is absent:
 #   (cd <output>.d> && find . -name '*.c' | sort | xargs -P N -n1 cc ... -c)
-#   cc ... -c wasm/x64_runtime.c -o <output>.d/x64_runtime.o
+#   cc ... -Dx64_init_stack=x64c_runtime_init_stack -c wasm/x64_runtime.c \
+#      -o <output>.d/x64_runtime.o
 #   cc ... -c src/x64/c99/support/x64c_c99.c -o <output>.d/x64c_c99_support.o
 #   [cc -r ... x64c_group_NNN.o]   (only when code slices > 500)
-#   cc <all .o> -nostartfiles -no-pie -fno-lto -Wl,-e,_start -o <output>
+#   cc <all .o> -nostartfiles -no-pie -fno-lto \
+#      -Wl,-e,x64c_native_entry -o <output>
+#
+# The entry is the support layer's x64c_native_entry, not the lifted _start:
+# only the first instruction of the process can see the kernel's initial stack
+# (argc/argv/envp), and the lifted @_start is an ordinary C function whose
+# prologue has already moved away from it (docs/c99-design.md §5).  The shim
+# captures it, hands the same pointer to the runtime's own capture, and calls
+# @_start, which builds the guest's own initial stack (runtime x64_init_stack)
+# -- so a product sees its real command line and environment.
+#
+# The runtime's x64_init_stack() is the frozen M3 builder: it pins
+# argv[0] = "x64lang" and an empty environment (the hermetic native *reference*
+# shape of docs/m3-design.md §2.7 that the differential fixtures rely on).  A
+# product must not inherit that shape, and the support layer therefore defines
+# its own x64_init_stack() (src/x64/c99/support/x64c_c99.c §17) which calls the
+# runtime's builder and rewrites the block it produced.  To keep the frozen
+# builder callable the runtime is compiled with
+#
+#   -Dx64_init_stack=x64c_runtime_init_stack
+#
+# This is a plain cross-translation-unit rename, not symbol interposition: the
+# generated module's call to x64_init_stack is an ordinary external reference,
+# so the support layer's definition is the one it binds to on every compiler and
+# at every optimisation level.  No link-order or duplicate-symbol trick is
+# needed; x64c_c99_support.o is linked in alphabetical order with the rest.
 #
 # Every command is printed before it runs, so a transcript can be replayed.
 # Exit codes: 0 built; 1 input/tool/lift/cc/link failure; 2 usage (including a
@@ -593,6 +619,12 @@ if [ -n "$USER_CFLAGS" ]; then
 fi
 CFLAGS="$CFLAGS -fno-lto"
 
+# The runtime's x64_init_stack() is the frozen M3 builder, and the support layer
+# calls it and then adds the real process image (see the link strategy above),
+# so it has to keep a name of its own in this product.  Nothing else is renamed,
+# and the native x64lang binary and the wasm builds are untouched.
+RUNTIME_CFLAGS="$CFLAGS -Dx64_init_stack=x64c_runtime_init_stack"
+
 # --- 2. compile the runtime, the support layer and the slices ---------------
 [ -f "$RUNTIME" ] || die "missing $RUNTIME: broken checkout"
 if [ ! -f "$SUPPORT" ]; then
@@ -605,8 +637,9 @@ compile_bg() {
     src=$1
     obj=$2
     log=$3
-    show_cmd "$CC" $CFLAGS -c "$src" -o "$obj"
-    "$CC" $CFLAGS -c "$src" -o "$obj" >"$log" 2>&1 &
+    extra=${4:-}
+    show_cmd "$CC" $CFLAGS $extra -c "$src" -o "$obj"
+    "$CC" $CFLAGS $extra -c "$src" -o "$obj" >"$log" 2>&1 &
     BG_PIDS="$BG_PIDS $!"
     BG_LOGS="$BG_LOGS $log"
 }
@@ -632,7 +665,8 @@ wait_bg() {
 
 # The runtime and the support layer are independent of every slice, so they
 # start immediately and overlap with the slice compilation.
-compile_bg "$RUNTIME" "$TREE/x64_runtime.o" "$LOGDIR/x64_runtime.log"
+compile_bg "$RUNTIME" "$TREE/x64_runtime.o" "$LOGDIR/x64_runtime.log" \
+    "$RUNTIME_CFLAGS"
 compile_bg "$SUPPORT" "$TREE/x64c_c99_support.o" "$LOGDIR/x64c_c99_support.log"
 if [ "$DO_TIME" -eq 1 ]; then
     T_CC_START=$(now_ns)
@@ -735,24 +769,31 @@ fi
 
 if [ "$TWO_LEVEL" -eq 1 ]; then
     # Group objects replace the individual code objects in the final link;
-    # data, main, runtime and support objects stay as they are.
+    # data, main and runtime objects stay as they are.
     final_objs=$(find "$TREE" -name '*.o' ! -name 'x64c_code_*.o' -print | sort)
 else
     final_objs=$(find "$TREE" -name '*.o' -print | sort)
 fi
 [ -n "$final_objs" ] || die "no object files under $TREE after compiling"
-# -nostartfiles: the generated module defines the real _start; glibc's
-# Scrt1.o defines a second one and would both collide with it and demand a
+# The support object defines the product's ELF entry (x64c_native_entry) and the
+# x64_init_stack() the generated module binds to; every other definition is
+# unique, so the link is an ordinary one and the order does not matter.
+[ -f "$TREE/x64c_c99_support.o" ] \
+    || die "missing $TREE/x64c_c99_support.o: it carries the process entry"
+# -nostartfiles: the generated module defines the lifted @_start; glibc's
+# Scrt1.o defines its own entry and would both collide with it and demand a
 # main(). -no-pie: the slices are position-dependent machine-code transplant
 # objects, exactly like the -no-pie native reference in tests/run.sh.
 # -fno-lto: never let an inherited -flto turn the final link into LTO.
 # shellcheck disable=SC2086
 set -- $final_objs
-show_cmd "$CC" "$@" -nostartfiles -no-pie -fno-lto $LINK_FLAG -Wl,-e,_start -o "$OUTPUT"
-if ! "$CC" "$@" -nostartfiles -no-pie -fno-lto $LINK_FLAG -Wl,-e,_start -o "$OUTPUT" \
+show_cmd "$CC" "$@" -nostartfiles -no-pie -fno-lto $LINK_FLAG \
+    -Wl,-e,x64c_native_entry -o "$OUTPUT"
+if ! "$CC" "$@" -nostartfiles -no-pie -fno-lto $LINK_FLAG \
+        -Wl,-e,x64c_native_entry -o "$OUTPUT" \
         >"$LOGDIR/link.log" 2>&1; then
     cat "$LOGDIR/link.log" >&2
-    die "link failed: $CC <objects> -nostartfiles -no-pie -fno-lto -Wl,-e,_start -o $OUTPUT"
+    die "link failed: $CC <objects> -nostartfiles -no-pie -fno-lto -Wl,-e,x64c_native_entry -o $OUTPUT"
 fi
 if [ "$DO_TIME" -eq 1 ]; then
     T_LINK_NS=$(( $(now_ns) - T_LINK_START ))

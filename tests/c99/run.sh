@@ -42,6 +42,14 @@
 # the failure kind (pipeline unavailable / translate+compile / usage / no
 # executable / runtime mismatch / reference build) instead of just failing.
 #
+# The process image leg (--proc, and part of every differential run) is the one
+# check that a product really is a process: tests/fixtures/procimage.c reports
+# the argc, argv and environment it was started with, and both the native
+# reference and the C99 product are run under `env -i` with the same two
+# arguments and the same two variables.  Every other fixture ignores argv, so a
+# guest that never saw the real command line would still pass them; this leg
+# compares stdout byte-for-byte and cannot.
+#
 # There is no skip path: a missing C99 backend, a failed fixture build or a
 # failed differential is FAIL. While the translator is not implemented,
 # scripts/c99.sh exits 3 and the last line is "FAIL: c99 backend", which is the
@@ -111,6 +119,7 @@ CORE_ONLY=0
 SLICE_ONLY=0
 RUN_ELF=0
 ELF_ONLY=0
+PROC_ONLY=0
 RUN_DIFF=1
 RUN_SLICE=1
 OKS=0
@@ -288,11 +297,12 @@ trap on_exit EXIT HUP INT TERM
 
 usage() {
     cat >&2 <<'USAGE'
-usage: tests/c99/run.sh [--all | --core | --elf] [--slice-invariance]
+usage: tests/c99/run.sh [--all | --core | --elf | --proc] [--slice-invariance]
                         [--only <fixture>] [--cc <cc>] [--keep]
 
   --core              run the default 15-fixture core set, differential leg only
-                      (the L40 gate; the default fixture set is already core)
+                      plus the process-image leg (the L40 gate; the default
+                      fixture set is already core)
   --slice-invariance  run only the three-way slice-invariance leg (default vs
                       --max-ops 1 vs the native reference; the L42 gate)
   --elf               run only the ELF feature-coverage leg (TLS, init/fini,
@@ -300,6 +310,11 @@ usage: tests/c99/run.sh [--all | --core | --elf] [--slice-invariance]
                       string/memory, function pointers); it is never part of the
                       default or --core run and ends with
                       "elf coverage: N passed, M failed (of K)"
+  --proc              run only the process-image leg: tests/fixtures/procimage.c
+                      reports the argc/argv/environment it was started with, and
+                      the native reference and the C99 product must agree
+                      byte-for-byte under `env -i` (it also runs with the default
+                      set, --core and --all)
   --all               run every fixture derived from tests/run.sh build_fixture
                       lines (both legs), then the ELF coverage leg
   --only NAME         run the one fixture whose build_fixture output is NAME
@@ -333,6 +348,16 @@ while [ $# -gt 0 ]; do
         # untouched, so the default and --core reports are byte-identical.
         ELF_ONLY=1
         RUN_ELF=1
+        ALL=0
+        CORE_ONLY=0
+        shift
+        ;;
+    --proc)
+        # The process image leg only: no fixture set and no slice work, so the
+        # default/--core/--all reports are untouched by this flag.
+        PROC_ONLY=1
+        ELF_ONLY=0
+        RUN_ELF=0
         ALL=0
         CORE_ONLY=0
         shift
@@ -594,6 +619,84 @@ elf_build_dso() {
     # shellcheck disable=SC2086
     lock "$GCC" $ELF_M2_DSO_FLAGS "tests/fixtures/m2/$elf_sosrc" \
         -Wl,-soname,"$elf_so" -o "$ELFREF/$elf_so" >"$ELFLOG/$elf_so.gcc.log" 2>&1
+}
+
+# ===========================================================================
+# The process image leg (--proc, and part of every differential run).
+#
+# A product is a real process, so its guest has to start with the caller's argc,
+# argv and environment (docs/c99-design.md §5, docs/m3-design.md §2.3).  Nothing
+# else in this harness says anything about that: the other fixtures ignore argv
+# and the environment is whatever the caller had, so a product that started its
+# guest with the hermetic reference image (argc = 1, argv = ["x64lang"], no
+# environment) would look perfect.  This leg is the one that cannot pass that
+# way:
+#
+#   1. build tests/fixtures/procimage.c natively and run it under `env -i` with
+#      two arguments and two variables (`env -i` so that the environment count
+#      does not depend on the caller);
+#   2. build the same ELF with scripts/c99.sh and run it exactly the same way;
+#   3. require byte-identical stdout and the same exit status.
+#
+# The fixture prints argc, argv[1], argv[2], the environment count and the first
+# environment string, so a lost argument, a wrong argc, or an invented,
+# reordered or missing environment all fail on the cmp.
+proc_leg() {
+    say "process image: argc/argv/environment of the native reference vs scripts/c99.sh"
+    pw=$WORK/proc
+    p_env="X64C_ARGV_PROBE=probe-value X64C_ARGV_PROBE2=two"
+    p_args="alpha beta"
+    rm -rf "$pw"
+    mkdir -p "$pw/artifacts" "$pw/logs"
+    p_ref=$pw/procimage
+    p_gcc_log=$pw/logs/gcc.log
+    # shellcheck disable=SC2086
+    if ! lock "$GCC" $FIXTURE_FLAGS tests/fixtures/procimage.c -o "$p_ref" \
+            >"$p_gcc_log" 2>&1; then
+        bad "process image: cannot build the native reference: $(elf_log_line "$p_gcc_log")"
+        return 0
+    fi
+    p_ref_rc=0
+    # shellcheck disable=SC2086
+    lock env -i $p_env "$p_ref" $p_args >"$pw/ref.out" 2>"$pw/ref.err" \
+        || p_ref_rc=$?
+    if [ "$p_ref_rc" -ne 0 ]; then
+        bad "process image: the native reference exits $p_ref_rc: $(elf_log_line "$pw/ref.err")"
+        return 0
+    fi
+    if [ ! -s "$pw/ref.out" ]; then
+        bad "process image: the native reference printed nothing (the fixture report is the oracle)"
+        return 0
+    fi
+    p_art=$pw/artifacts/procimage
+    p_build_log=$pw/logs/c99.log
+    p_build_rc=0
+    elf_c99_build "$p_ref" "$p_art" "$p_build_log" || p_build_rc=$?
+    if [ "$p_build_rc" -eq 3 ]; then
+        bad "process image: the C99 pipeline is unavailable: $(elf_log_line "$p_build_log")"
+        return 0
+    elif [ "$p_build_rc" -ne 0 ]; then
+        bad "process image: scripts/c99.sh failed (exit $p_build_rc): $(elf_log_line "$p_build_log")"
+        return 0
+    fi
+    if [ ! -x "$p_art" ]; then
+        bad "process image: scripts/c99.sh produced no executable at $p_art"
+        return 0
+    fi
+    p_c99_rc=0
+    # shellcheck disable=SC2086
+    lock env -i $p_env "$p_art" $p_args >"$pw/c99.out" 2>"$pw/c99.err" \
+        || p_c99_rc=$?
+    if [ "$p_c99_rc" -ne "$p_ref_rc" ]; then
+        bad "process image: exit status $p_c99_rc, native reference $p_ref_rc: $(elf_log_line "$pw/c99.err")"
+        return 0
+    fi
+    if ! cmp -s "$pw/ref.out" "$pw/c99.out"; then
+        bad "process image: stdout differs from the native reference"
+        diff -u "$pw/ref.out" "$pw/c99.out" | sed -n '1,20p'
+        return 0
+    fi
+    ok "process image: argc/argv/environment reach the guest ($(tr '\n' ' ' <"$pw/c99.out" | sed -e 's/ $//'))"
 }
 
 # The ELF coverage leg. Every case prints exactly one `ok: <name> (<category>)`
@@ -912,6 +1015,13 @@ if [ "$ELF_ONLY" -eq 1 ]; then
     elf_finish
 fi
 
+# --proc is a mode of its own as well: the process image leg only.  It needs no
+# derived fixture and no slice work, and it ends in the shared verdict.
+if [ "$PROC_ONLY" -eq 1 ]; then
+    proc_leg
+    finish
+fi
+
 : >"$WORK/selected.tsv"
 if [ "$ALL" -eq 1 ]; then
     cp "$WORK/all.tsv" "$WORK/selected.tsv"
@@ -1117,6 +1227,13 @@ done <"$WORK/selected.tsv"
 if [ "$C99_OFF" -eq 1 ]; then
     printf 'note: %s of %s fixture(s) were not translated because the C99 pipeline is unavailable\n' \
         "$((NSEL - ATTEMPTED + 1))" "$NSEL"
+fi
+
+# The process image leg belongs to the differential run: it is the only check
+# that a product starts its guest with the real process image (see proc_leg).  A
+# single-fixture repro (--only) stays exactly that one fixture.
+if [ "$RUN_DIFF" -eq 1 ] && [ -z "$ONLY" ]; then
+    proc_leg
 fi
 
 # --all also covers the ELF areas (task: --all = core + slice-invariance + elf).

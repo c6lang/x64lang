@@ -477,6 +477,99 @@ test "转换 zext/sext/trunc 的 i128 分支" {
     return 0;
 }
 
+test "转换 i2/i4 位宽：先按源宽度屏蔽再扩展或截断" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *i2 = try ty_int(&m, 2);
+    Ty *i4 = try ty_int(&m, 4);
+    Ty *i32 = try ty_int(&m, 32);
+    Ty *i64 = try ty_int(&m, 64);
+    Ty *i128 = try ty_int(&m, 128);
+    Val *a = try val_ssa(&m, "a");
+    Val *b = try val_ssa(&m, "b");
+    const char *res[1] = {"t1"};
+    /* zext from a mask width must mask the source first: the C container of an
+     * i4 holds the movmsk bit pattern, and only bits 3..0 are the IR value. */
+    IrInsn *in = try insn_new(&m, OP_ZEXT);
+    try insn_set_results(&m, in, res, 1);
+    in->ty = i4;
+    in->ty2 = i64;
+    in->nops = 1;
+    in->ops[0] = a;
+    try int_expect_int_text(&m, in, "t1 = (uint64_t)((uint64_t)a & 15ull);\n");
+    IrInsn *z2 = try insn_new(&m, OP_ZEXT);
+    try insn_set_results(&m, z2, res, 1);
+    z2->ty = i2;
+    z2->ty2 = i32;
+    z2->nops = 1;
+    z2->ops[0] = a;
+    try int_expect_int_text(&m, z2, "t1 = (uint32_t)((uint64_t)a & 3ull);\n");
+    /* sext from bit 3 of an i4 is a negative number: (v ^ 8) - 8. */
+    IrInsn *sx = try insn_new(&m, OP_SEXT);
+    try insn_set_results(&m, sx, res, 1);
+    sx->ty = i4;
+    sx->ty2 = i64;
+    sx->nops = 1;
+    sx->ops[0] = a;
+    try int_expect_int_text(&m, sx,
+                        "t1 = (uint64_t)(int64_t)((((uint64_t)a & 15ull) ^ 8ull) - 8ull);\n");
+    /* trunc keeps only the destination-width bits of the C container. */
+    IrInsn *tn = try insn_new(&m, OP_TRUNC);
+    try insn_set_results(&m, tn, res, 1);
+    tn->ty = i64;
+    tn->ty2 = i4;
+    tn->nops = 1;
+    tn->ops[0] = a;
+    try int_expect_int_text(&m, tn, "t1 = (uint8_t)((uint64_t)a & 15ull);\n");
+    IrInsn *t2 = try insn_new(&m, OP_TRUNC);
+    try insn_set_results(&m, t2, res, 1);
+    t2->ty = i32;
+    t2->ty2 = i2;
+    t2->nops = 1;
+    t2->ops[0] = a;
+    try int_expect_int_text(&m, t2, "t1 = (uint8_t)((uint64_t)a & 3ull);\n");
+    /* i128 targets compose the support layer's u64 entry points instead of
+     * asking for x64c_u128_zext4/x64c_u128_sext4, which do not exist. */
+    IrInsn *zw = try insn_new(&m, OP_ZEXT);
+    try insn_set_results(&m, zw, res, 1);
+    zw->ty = i4;
+    zw->ty2 = i128;
+    zw->nops = 1;
+    zw->ops[0] = a;
+    try int_expect_int_text(&m, zw, "t1 = x64c_u128_zext64(((uint64_t)a & 15ull));\n");
+    IrInsn *sw = try insn_new(&m, OP_SEXT);
+    try insn_set_results(&m, sw, res, 1);
+    sw->ty = i4;
+    sw->ty2 = i128;
+    sw->nops = 1;
+    sw->ops[0] = a;
+    try int_expect_int_text(&m, sw,
+                        "t1 = x64c_u128_sext64((uint64_t)(int64_t)((((uint64_t)a & 15ull) "
+                        "^ 8ull) - 8ull));\n");
+    IrInsn *tw = try insn_new(&m, OP_TRUNC);
+    try insn_set_results(&m, tw, res, 1);
+    tw->ty = i128;
+    tw->ty2 = i2;
+    tw->nops = 1;
+    tw->ops[0] = a;
+    try int_expect_int_text(&m, tw, "t1 = (uint8_t)(x64c_u128_lo(a) & 3ull);\n");
+    /* A narrow width is owned by the arithmetic and compare emitters too, not
+     * just by the conversions: the whole group must claim i4/i2. */
+    try int_expect_int_text(&m, try int_test_binop(&m, OP_ADD, i4, a, b),
+                        "t1 = (uint8_t)((((uint64_t)a & 15ull) + "
+                        "((uint64_t)b & 15ull)));\n");
+    IrInsn *cmp = try insn_new(&m, OP_ICMP);
+    try insn_set_results(&m, cmp, res, 1);
+    cmp->ty = i4;
+    cmp->pred = ICMP_EQ;
+    cmp->nops = 2;
+    cmp->ops[0] = a;
+    cmp->ops[1] = b;
+    try int_expect_int_text(&m, cmp,
+                        "t1 = (uint8_t)(((uint64_t)a & 15ull) == ((uint64_t)b & 15ull));\n");
+    return 0;
+}
+
 test "整数常量按 i128 形式打印" {
     IrModule m = {0};
     defer release(&m);
@@ -545,17 +638,30 @@ static bool int_ty_is_ptr(Ty *t)
     return r != 0 && r->kind == TY_PTR;
 }
 
-/* Integer width of `t`, or false for anything this group does not own. */
+/* Integer width of `t`, or false for anything this group does not own.
+ *
+ * Every width the IR can name is owned, not just 1/8/16/32/64/128: the lifter
+ * produces i4/i2 from `bitcast <N x i1> to iN` (the movmsk mask path), and an
+ * i4 value must flow through compare, arithmetic and the conversions exactly
+ * like an i32. A value of a non-container width lives in the next larger C
+ * type (c_type), and every consumer masks it to `bits` first, so the C value is
+ * always the IR value. Widths above 64 are only spellable as i128. */
 static bool int_bits_of(Ty *t, u8 *bits)
 {
     Ty *r = ty_resolve(t);
     if (r == 0 || r->kind != TY_INT)
         return 0;
-    if (r->bits != 1 && r->bits != 8 && r->bits != 16 && r->bits != 32
-            && r->bits != 64 && r->bits != 128)
+    if (r->bits == 0 || (r->bits > 64 && r->bits != 128))
         return 0;
     *bits = r->bits;
     return 1;
+}
+
+/* True when the width fills its C container completely, so the value needs no
+ * mask: 8/16/32/64 map onto uint8_t/uint16_t/uint32_t/uint64_t one-to-one. */
+static bool int_width_is_container(u8 bits)
+{
+    return bits == 8 || bits == 16 || bits == 32 || bits == 64;
 }
 
 /* Copy a c_name()/c_tmp() ring slot into a local buffer; the ring may be
@@ -1117,7 +1223,35 @@ static bool!error int_emit_select(Emit *e, IrInsn *in)
     return 1;
 }
 
-/* ---- conversions -------------------------------------------------------- */
+/* ---- conversions --------------------------------------------------------
+ *
+ * zext/sext/trunc own every integer width, not just the container widths:
+ * i2/i4 reach here from `bitcast <N x i1> to iN` (the movmsk mask path). The
+ * C value of a non-container width is masked to its own width before it is
+ * extended, and sign extension uses the (v ^ sign) - sign identity, so neither
+ * the extension nor the truncation depends on the garbage in the unused bits of
+ * the C container. The support layer only spells the container widths for
+ * i128, so a narrow source is extended through the u64 entry point. */
+
+static void int_put_zext_val(Emit *e, u8 sb, Ty *ty, Val *v)
+{
+    if (int_width_is_container(sb) || sb == 1)
+        put_const_as(e, ty, v);
+    else
+        int_put_width_val(e, sb, ty, v);
+}
+
+/* Sink of a sign extension to a 64-bit value: (int64_t)((v ^ sign) - sign). */
+static void int_put_sext_scalar(Emit *e, u8 sb, Ty *ty, Val *v)
+{
+    put_str(e, "(int64_t)((");
+    int_put_width_val(e, sb, ty, v);
+    put_str(e, " ^ ");
+    int_put_sign_ull(e, sb);
+    put_str(e, ") - ");
+    int_put_sign_ull(e, sb);
+    put_str(e, ")");
+}
 
 static bool!error int_emit_zext(Emit *e, IrInsn *in)
 {
@@ -1137,18 +1271,24 @@ static bool!error int_emit_zext(Emit *e, IrInsn *in)
             put_str(e, "x64c_u128_make(");
             int_put_width_val(e, 1, in->ty, in->ops[0]);
             put_str(e, ", 0ull);");
-        } else {
+        } else if (int_width_is_container(sb)) {
             put_str(e, "x64c_u128_zext");
             put_u64(e, (u64)sb);
             put_str(e, "(");
             put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ");");
+        } else {
+            /* No x64c_u128_zext<w> for a width the support layer does not
+             * name: the source is < 64 bits, so zero-extend it as a u64. */
+            put_str(e, "x64c_u128_zext64(");
+            int_put_width_val(e, sb, in->ty, in->ops[0]);
             put_str(e, ");");
         }
     } else {
         put_str(e, "(");
         put_str(e, c_type(e, in->ty2));
         put_str(e, ")");
-        put_const_as(e, in->ty, in->ops[0]);
+        int_put_zext_val(e, sb, in->ty, in->ops[0]);
         put_str(e, ";");
     }
     put_line(e, "");
@@ -1173,11 +1313,17 @@ static bool!error int_emit_sext(Emit *e, IrInsn *in)
             put_str(e, "(");
             int_put_width_val(e, 1, in->ty, in->ops[0]);
             put_str(e, " ? x64c_u128_make(~0ull, ~0ull) : x64c_u128_make(0ull, 0ull));");
-        } else {
+        } else if (int_width_is_container(sb)) {
             put_str(e, "x64c_u128_sext");
             put_u64(e, (u64)sb);
             put_str(e, "(");
             put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ");");
+        } else {
+            /* The scalar spelling already leaves bit 63 equal to the sign, so
+             * sext64 (bit 63 -> all 128 bits) is the whole answer. */
+            put_str(e, "x64c_u128_sext64((uint64_t)");
+            int_put_sext_scalar(e, sb, in->ty, in->ops[0]);
             put_str(e, ");");
         }
     } else if (sb == 1) {
@@ -1189,13 +1335,9 @@ static bool!error int_emit_sext(Emit *e, IrInsn *in)
     } else {
         put_str(e, "(");
         put_str(e, c_type(e, in->ty2));
-        put_str(e, ")(int64_t)((");
-        int_put_width_val(e, sb, in->ty, in->ops[0]);
-        put_str(e, " ^ ");
-        int_put_sign_ull(e, sb);
-        put_str(e, ") - ");
-        int_put_sign_ull(e, sb);
-        put_str(e, ");");
+        put_str(e, ")");
+        int_put_sext_scalar(e, sb, in->ty, in->ops[0]);
+        put_str(e, ";");
     }
     put_line(e, "");
     return 1;
@@ -1219,18 +1361,31 @@ static bool!error int_emit_trunc(Emit *e, IrInsn *in)
             put_str(e, "(uint8_t)(x64c_u128_lo(");
             put_const_as(e, in->ty, in->ops[0]);
             put_str(e, ") & 1ull);");
-        } else {
+        } else if (int_width_is_container(db)) {
             put_str(e, "x64c_u128_trunc");
             put_u64(e, (u64)db);
             put_str(e, "(");
             put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ");");
+        } else {
+            /* No x64c_u128_trunc<w> below a container width: take the low half
+             * and mask it to the IR width in the C container. */
+            put_str(e, "(");
+            put_str(e, c_type(e, in->ty2));
+            put_str(e, ")(x64c_u128_lo(");
+            put_const_as(e, in->ty, in->ops[0]);
+            put_str(e, ") & ");
+            int_put_mask_ull(e, db);
             put_str(e, ");");
         }
     } else {
         put_str(e, "(");
         put_str(e, c_type(e, in->ty2));
         put_str(e, ")");
-        put_const_as(e, in->ty, in->ops[0]);
+        if (int_width_is_container(db))
+            put_const_as(e, in->ty, in->ops[0]);
+        else
+            int_put_width_val(e, db, in->ty, in->ops[0]);
         put_str(e, ";");
     }
     put_line(e, "");

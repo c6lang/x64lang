@@ -3835,11 +3835,20 @@ static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncod
     put_line(e, ".c.o:");
     put_line(e, "\t$(CC) $(CFLAGS) -c $< -o $@");
     put_nl(e);
-    put_line(e, "# -nostartfiles: the generated module defines _start itself; libc and");
-    put_line(e, "# libgcc stay linked because memcpy/__divti3 come from them.");
+    put_line(e, "# -nostartfiles: the generated module defines the lifted _start itself;");
+    put_line(e, "# libc and libgcc stay linked because memcpy/__divti3 come from them.");
+    put_line(e, "# The entry is the support layer's x64c_native_entry, not _start: only the");
+    put_line(e, "# first instruction of the process sees the kernel's initial stack, and the");
+    put_line(e, "# shim captures argc/argv/envp there before calling the lifted _start");
+    put_line(e, "# (docs/c99-design.md 5). LINK_EXTRA carries the support object and");
+    put_line(e, "# x64_runtime.o, and the runtime is compiled with");
+    put_line(e, "# -Dx64_init_stack=x64c_runtime_init_stack so the support layer can call");
+    put_line(e, "# its frozen builder and then add the real process image");
+    put_line(e, "# (src/x64/c99/support/x64c_c99.c 17). No symbol is defined twice, so");
+    put_line(e, "# the link needs neither an object order nor --allow-multiple-definition.");
     put_line(e, "link: $(OBJS)");
     put_line(e, "\t$(CC) $(CFLAGS) $(OBJS) $(LINK_EXTRA) -nostartfiles -no-pie \\");
-    put_line(e, "\t    -fno-lto -Wl,-e,_start -o $(APP)");
+    put_line(e, "\t    -fno-lto -Wl,-e,x64c_native_entry -o $(APP)");
     put_nl(e);
     put_line(e, ".PHONY: all link");
 }
@@ -4555,7 +4564,8 @@ test "translate 目录模式写出分片头/data/code/main/Makefile" {
     try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "OBJS += x64c_code_001.o", 32);
     try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "OBJS += x64c_main.o", 28);
     try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "-nostartfiles", 29);
-    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "-Wl,-e,_start", 30);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile",
+                 "-Wl,-e,x64c_native_entry", 30);
     try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "-std=c99", 31);
     release(&m);
     return 0;

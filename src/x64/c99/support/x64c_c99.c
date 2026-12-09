@@ -1561,3 +1561,292 @@ void x64c_fence_seq_cst(void)
     __asm__ __volatile__("" ::: "memory"); /* compiler barrier only */
 #endif
 }
+
+/* ---- 17. the product's process entry (header section 17) ---------------- */
+
+#if X64C_PROCESS /* header section 17: off for support-only builds */
+
+/* The lifted module supplies the same three symbols the runtime declares:
+ * the guest address -> host pointer translation and the stack window. */
+extern unsigned char *x64_addr(unsigned long long addr, unsigned long long width);
+extern unsigned long long x64_stack_base;
+extern unsigned long long x64_stack_size;
+
+/* The runtime's own initial-stack builder (docs/m3-design.md 2.3), renamed by
+ * scripts/c99.sh (-Dx64_init_stack=x64c_runtime_init_stack) so that this file
+ * can call it and then add the two things it cannot express.  The runtime
+ * builds the hermetic reference process image on purpose -- argv[0] is the
+ * literal "x64lang" (docs/m3-design.md 2.7) and the environment is empty,
+ * because `x64lang --core` has to be reproducible -- while a product is a real
+ * process, so it gets the real program path and the real environment. */
+extern unsigned long long x64c_runtime_init_stack(void);
+
+/* The Linux initial stack exactly as the kernel leaves it at the ELF entry:
+ *
+ *   [argc][argv[0] .. argv[argc-1]][NULL][env[0] .. env[envc-1]][NULL][auxv]
+ *
+ * Every word is a host pointer into the block the kernel built for this
+ * process, so it stays valid for the whole process lifetime; only the first
+ * instruction can see it, which is why the entry shim captures it. */
+static const x64c_u64 *x64c__initial_sp;
+
+/* A malformed block must not walk off the stack.  The kernel's own layout is
+ * far below this, and the runtime's real (much smaller) budget is diagnosed
+ * there instead of being truncated here. */
+#define X64C__PROC_SCAN_MAX 65536u
+
+/* The width of one initial-stack word and of every pointer in it. */
+#define X64C__PROC_WORD 8u
+
+/* The auxv is ten tag/value pairs plus the AT_NULL pair (docs/m3-design.md
+ * 2.3), i.e. X64C__PROC_ATAUXV words; AT_EXECFN (31) is the one entry that
+ * names argv[0]. */
+#define X64C__PROC_ATEXECFN 31u
+#define X64C__PROC_ATAUXV (2u * 11u)
+
+/* The runtime's argv budget (X64_ARGV_MAX in wasm/x64_runtime.c), which it
+ * enforces before building the block; the patch below buffers the argv pointers
+ * it reads, so it has to own the same bound. */
+#define X64C__PROC_ARGV_MAX 256u
+
+void x64c_capture_stack(void *sp)
+{
+    x64c__initial_sp = (const x64c_u64 *)sp;
+}
+
+static x64c_u64 x64c__proc_strlen(const char *s)
+{
+    x64c_u64 n = 0;
+
+    while (s[n] != '\0')
+        n++;
+    return n;
+}
+
+/* env[0] follows argc, the argv pointers and argv's NULL terminator. */
+static const char *x64c__proc_env(x64c_u64 index)
+{
+    x64c_u64 argc = x64c__initial_sp[0];
+
+    return (const char *)x64c__initial_sp[1 + argc + 1 + index];
+}
+
+static x64c_u64 x64c__proc_envc(void)
+{
+    x64c_u64 envc = 0;
+
+    while (envc < (x64c_u64)X64C__PROC_SCAN_MAX && x64c__proc_env(envc) != 0)
+        envc++;
+    return envc;
+}
+
+/* Guest memory access for the patch below.  Every access goes through
+ * x64_addr(), so an address outside the mapped windows is a diagnosed trap and
+ * never a wild write.  The words are stored little-endian, like the guest. */
+static x64c_u64 x64c__proc_get(x64c_u64 addr)
+{
+    const unsigned char *p =
+        (const unsigned char *)x64_addr((unsigned long long)addr,
+                                       (unsigned long long)X64C__PROC_WORD);
+    x64c_u64 v = 0;
+    unsigned i;
+
+    for (i = 0; i < X64C__PROC_WORD; i++)
+        v |= (x64c_u64)p[i] << (8u * i);
+    return v;
+}
+
+static void x64c__proc_put(x64c_u64 addr, x64c_u64 v)
+{
+    unsigned char *p =
+        (unsigned char *)x64_addr((unsigned long long)addr,
+                                  (unsigned long long)X64C__PROC_WORD);
+    unsigned i;
+
+    for (i = 0; i < X64C__PROC_WORD; i++)
+        p[i] = (unsigned char)((v >> (8u * i)) & 0xffu);
+}
+
+/* Copy a host string into the guest, NUL included. */
+static void x64c__proc_putstr(x64c_u64 addr, const char *s, x64c_u64 len)
+{
+    unsigned char *p = (unsigned char *)x64_addr((unsigned long long)addr,
+                                                 (unsigned long long)(len + 1));
+    x64c_u64 i;
+
+    for (i = 0; i < len; i++)
+        p[i] = (unsigned char)s[i];
+    p[len] = 0;
+}
+
+/* Rebuild the runtime's initial stack with the real program path and the real
+ * environment.  The runtime produced (docs/m3-design.md 2.3, envc = 0):
+ *
+ *   rsp + 0                  argc
+ *   rsp + 8                  argv[0 .. argc-1]
+ *   rsp + 8 + 8*argc         NULL
+ *   rsp + 16 + 8*argc        NULL          <- the envp terminator
+ *   rsp + 24 + 8*argc        auxv, 11 pairs, ending exactly at rsp + block
+ *   rsp + block .. stack top the strings, argv[0] lowest
+ *
+ * This function lays that block out lower down the stack with the environment
+ * inserted between the two NULLs, and repoints argv[0] (and AT_EXECFN) at the
+ * real program path.  The argv strings themselves are not moved, so every
+ * pointer in them keeps its value and only the block is rewritten.  It returns
+ * the new %rsp, or the runtime's own when there is nothing to add. */
+static x64c_u64 x64c__proc_with_env(x64c_u64 rsp)
+{
+    x64c_u64 old_argv[X64C__PROC_ARGV_MAX];
+    x64c_u64 old_auxv[X64C__PROC_ATAUXV];
+    x64c_u64 argc = x64c__proc_get(rsp);
+    const char *argv0 = (const char *)x64c__initial_sp[1];
+    x64c_u64 envc = x64c__proc_envc();
+    x64c_u64 argv0_len;
+    x64c_u64 strings;      /* new string bytes, the real argv[0] included */
+    x64c_u64 old_sp;       /* bottom of the runtime's argv strings */
+    x64c_u64 block;        /* new pointer block */
+    x64c_u64 cur;
+    x64c_u64 new_rsp;
+    x64c_u64 old_auxv_addr;
+    x64c_u64 new_auxv_addr;
+    x64c_u64 i;
+
+    /* The runtime already refused argc > X64_ARGV_MAX before it built anything
+     * (docs/m3-design.md 2.3); this is only the defensive side of that budget,
+     * and it leaves the reference stack in place rather than guessing. */
+    if (argc == 0 || argc > (x64c_u64)X64C__PROC_ARGV_MAX)
+        return rsp;
+    /* Read the whole runtime block before writing a single byte: the new block
+     * is laid out lower down the stack and therefore overlaps the old one, so
+     * no write may happen while a value is still unread. */
+    i = 0;
+    while (i < argc) {
+        old_argv[i] = x64c__proc_get(rsp + X64C__PROC_WORD
+                                     + X64C__PROC_WORD * i);
+        i++;
+    }
+    old_auxv_addr = rsp + 24 + X64C__PROC_WORD * argc;
+    i = 0;
+    while (i < (x64c_u64)X64C__PROC_ATAUXV) {
+        old_auxv[i] = x64c__proc_get(old_auxv_addr + X64C__PROC_WORD * i);
+        i++;
+    }
+    argv0_len = x64c__proc_strlen(argv0) + 1;
+    strings = argv0_len;
+    i = 0;
+    while (i < envc) {
+        strings += x64c__proc_strlen(x64c__proc_env(i)) + 1;
+        i++;
+    }
+    /* [argc][argv..][NULL][env..][NULL][auxv]: three words around the two
+     * pointer arrays plus the whole auxv, in words of X64C__PROC_WORD. */
+    block = (argc + envc + 3 + X64C__PROC_ATAUXV) * X64C__PROC_WORD;
+    /* The runtime pushes argv[0] last and therefore lowest. */
+    old_sp = old_argv[0];
+    if (old_sp < x64_stack_base + 4096 + strings + block)
+        return rsp;        /* would not fit in the stack window */
+    cur = old_sp - strings;
+    new_rsp = (cur - block) & ~(x64c_u64)15;
+
+    x64c__proc_put(new_rsp, argc);
+    /* argv[0] is the real program path, which sits at the bottom of the new
+     * string area; argv[1..] keep the pointers the runtime computed. */
+    x64c__proc_put(new_rsp + X64C__PROC_WORD, cur);
+    i = 1;
+    while (i < argc) {
+        x64c__proc_put(new_rsp + X64C__PROC_WORD + X64C__PROC_WORD * i,
+                       old_argv[i]);
+        i++;
+    }
+    x64c__proc_put(new_rsp + X64C__PROC_WORD + X64C__PROC_WORD * argc, 0);
+
+    new_auxv_addr = new_rsp + 24 + X64C__PROC_WORD * argc
+                    + X64C__PROC_WORD * envc;
+    i = 0;
+    while (i < (x64c_u64)X64C__PROC_ATAUXV) {
+        x64c__proc_put(new_auxv_addr + X64C__PROC_WORD * i, old_auxv[i]);
+        i++;
+    }
+    /* AT_EXECFN is the auxv entry that names argv[0]: it follows it. */
+    i = 0;
+    while (i < (x64c_u64)X64C__PROC_ATAUXV) {
+        if (old_auxv[i] == (x64c_u64)X64C__PROC_ATEXECFN)
+            x64c__proc_put(new_auxv_addr + X64C__PROC_WORD * (i + 1), cur);
+        i += 2;
+    }
+
+    /* Strings: the real argv[0] at the bottom, then env[0 .. envc-1].  They end
+     * exactly where the runtime's argv strings begin, so nothing above moves and
+     * no pointer into them changes. */
+    x64c__proc_putstr(cur, argv0, argv0_len - 1);
+    cur += argv0_len;
+    i = 0;
+    while (i < envc) {
+        const char *e = x64c__proc_env(i);
+        x64c_u64 len = x64c__proc_strlen(e);
+
+        x64c__proc_putstr(cur, e, len);
+        x64c__proc_put(new_rsp + 16 + X64C__PROC_WORD * argc
+                       + X64C__PROC_WORD * i, cur);
+        cur += len + 1;
+        i++;
+    }
+    x64c__proc_put(new_rsp + 16 + X64C__PROC_WORD * argc
+                   + X64C__PROC_WORD * envc, 0);
+    return new_rsp;
+}
+
+/* The lifted @_start calls this by name before x64_init_program(); both the
+ * runtime and this file are linked into the same product, and this definition
+ * is what the generated module binds to (the runtime's copy carries the
+ * x64c_runtime_init_stack name). */
+unsigned long long x64_init_stack(void)
+{
+    unsigned long long rsp = x64c_runtime_init_stack();
+
+    if (x64c__initial_sp == 0)
+        return rsp;        /* no capture: the runtime's reference image */
+    return x64c__proc_with_env((x64c_u64)rsp);
+}
+
+#if defined(__GNUC__) && defined(__x86_64__)
+/* The runtime's capture of the same pointer (it is inside the runtime's own
+ * x86-64 block, so it exists exactly where this shim does); ours records the
+ * environment, the runtime's makes its argc and argv the real ones. */
+extern void x64_native_capture_stack(void *sp);
+
+/* The lifted @_start (docs/c99-design.md 5): the generated module defines it
+ * with exactly this signature, and this shim calls it by name. */
+extern uint64_t _start(void);
+
+/* The kernel enters with %rsp 16-byte aligned and pointing at argc, while the
+ * C ABI wants 8 mod 16 at a function boundary: the shim must not "correct"
+ * %rsp -- the three `call`s below put it right for their callees, and each one
+ * returns with %rsp unchanged.  A return from @_start becomes exit_group (the
+ * guest's own exit path), and ud2 guards the syscall that cannot return.  This
+ * is the only place the real process image is reachable (header section 17). */
+__attribute__((naked, noreturn)) void x64c_native_entry(void)
+{
+    __asm__ volatile ("mov %rsp, %rdi\n\t"
+                      "call x64c_capture_stack\n\t"
+                      "mov %rsp, %rdi\n\t"
+                      "call x64_native_capture_stack\n\t"
+                      "call _start\n\t"
+                      "mov %eax, %edi\n\t"
+                      "mov $231, %eax\n\t"
+                      "syscall\n\t"
+                      "ud2\n\t");
+}
+#else
+/* Not an x86-64 GNU host: there is no initial stack to capture in this shape.
+ * The product still links and runs; the guest sees the documented reference
+ * process image (header section 17). */
+__attribute__((noreturn)) void x64c_native_entry(void)
+{
+    void _exit(int);
+
+    _exit((int)_start());
+}
+#endif
+
+#endif /* X64C_PROCESS */
