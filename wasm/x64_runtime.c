@@ -2730,10 +2730,10 @@ static X64PagePerm *x64_page_slot(u64 page)
  * protected" exactly, but every guest load/store pays a hash probe even
  * when the answer is the window default RW -- and after the startup
  * RELRO mprotects set g_prot_any, that probe runs on all ~258k perm call
- * sites in a generated tree. A 4096-entry direct-mapped cache of recent
+ * sites in a generated tree. A 65536-entry direct-mapped cache of recent
  * answers makes the common case two loads and a compare:
  *
- *   slot = ((page >> 12) ^ (page >> 22)) & 4095   (page-number low bits)
+ *   slot = ((page >> 12) ^ (page >> 22)) & 65535   (page-number low bits)
  *   hit  <=> slot.gen == g_tlb_gen && slot.page == page
  *
  * Soundness: the cache is exact, not approximate. A slot is only filled
@@ -2744,8 +2744,18 @@ static X64PagePerm *x64_page_slot(u64 page)
  * in the same call. A page can only ever occupy its home slot, so no
  * stale answer can survive a permission change. The generation number
  * keeps the zero-initialised cache cold (gen 0 never matches the live
- * generation 1), so a fresh process needs no TLB flush. */
-#define X64_TLB_ENTRIES 4096U
+ * generation 1), so a fresh process needs no TLB flush.
+ *
+ * sub-027: 4096 -> 65536 entries (16 B/entry = 1 MiB static). The /proc-scan
+ * idle working set touches many megabytes of heap/stack/file buffers, so a
+ * 4096-entry direct map thrashes (sub-026: x64_perm_allows ~31% of tick).
+ * The two permanent windows span 4 MiB heap + 8 MiB stack + image/rt/TLS --
+ * under 65536 pages in total -- so with this size distinct permanent pages
+ * collide only through the xor fold, and the common scan reuses slots
+ * instead of evicting them. Soundness is unchanged: the entry count only
+ * widens the mask, every writer still rewrites the page's (new) home slot
+ * in the same call, and a miss still refills from the exact hash answer. */
+#define X64_TLB_ENTRIES 65536U
 #define X64_TLB_MASK (X64_TLB_ENTRIES - 1U)
 
 typedef struct X64PermTlb {
