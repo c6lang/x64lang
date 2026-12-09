@@ -7,6 +7,12 @@ void!error x87_mem_conv(Lifter *l, Insn *ins);
 void!error x87_arith_mem(Lifter *l, Insn *ins);
 void!error x87_arith_reg(Lifter *l, Insn *ins);
 void!error x87_int_mem(Lifter *l, Insn *ins);
+/* Forward declarations for the fxsave/fxrstor half-helpers defined below
+ * (the XSAVE-family bodies sit before them). */
+void!error x87_fxsave_at_sse(Lifter *l, Insn *ins, u32 addr);
+void!error x87_fxrstor_x87(Lifter *l, Insn *ins, u32 addr, u32 w0);
+void!error x87_fxrstor_at(Lifter *l, Insn *ins, u32 addr, i64 sel);
+
 
 /* ---- x87 lowering ---------------------------------------------------------
  *
@@ -595,10 +601,8 @@ static void!error x87_fldenv(Lifter *l, Insn *ins)
  * model's 0x0000ffff: no ldmxcsr can make the guest's mask wider than the four
  * defined MXCSR bits the model implements, so the image carries the same mask
  * the surveyed host reports. */
-static void!error x87_fxsave(Lifter *l, Insn *ins)
+static void!error x87_fxsave_at_x87(Lifter *l, Insn *ins, u32 addr)
 {
-    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
-    try sse_align16(l, ins, addr);
     X87Cur x = {0};
     try x87_cur(l, &x);
     u32 cw = try x64.machine.x87_cw(l);
@@ -630,10 +634,6 @@ static void!error x87_fxsave(Lifter *l, Insn *ins)
     try x87_st_at(l, addr, 0, 8, w1);
     try x87_st_const(l, addr, 8, 8, 0);
     try x87_st_const(l, addr, 16, 8, 0);
-    /* mxcsr in bytes 24..27 (the live word), mxcsr_mask 0xffff in 28..31. */
-    u32 mx = try x64.machine.mxcsr_get(l);
-    try x87_st_at(l, addr, 24, 4, mx);
-    try x87_st_const(l, addr, 28, 4, 0xffff);
     i = 0;
     while (i < 8) {
         u32 p = try x64.machine.x87_phys(l, x.top, i);
@@ -641,12 +641,175 @@ static void!error x87_fxsave(Lifter *l, Insn *ins)
         try x87_st128_at(l, addr, 32 + (i64)(16 * i), v);
         i++;
     }
-    i = 0;
+}
+
+static void!error x87_fxsave_at(Lifter *l, Insn *ins, u32 addr)
+{
+    try x87_fxsave_at_x87(l, ins, addr);
+    try x87_fxsave_at_sse(l, ins, addr);
+}
+
+/* The SSE half of an fxsave-shaped image: MXCSR in bytes 24..27 (the live
+ * word), mxcsr_mask 0xffff in 28..31, XMM(0..15) at 160 + 16i. Shared by
+ * fxsave (unconditional) and the XSAVE-family save (gated on mask bit 1). */
+static void!error x87_fxsave_at_sse(Lifter *l, Insn *ins, u32 addr)
+{
+    u32 mx = try x64.machine.mxcsr_get(l);
+    try x87_st_at(l, addr, 24, 4, mx);
+    try x87_st_const(l, addr, 28, 4, 0xffff);
+    u64 i = 0;
     while (i < 16) {
         u32 v = try x64.machine.load_xmm(l, (u8)i);
         try x87_st128_at(l, addr, 160 + (i64)(16 * i), v);
         i++;
     }
+}
+
+static void!error x87_fxsave(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    try sse_align16(l, ins, addr);
+    try x87_fxsave_at(l, ins, addr);
+}
+
+/* The XSAVE family, m576 (0f ae /4,/5,/6 and 0f c7 /3,/4,/5). The layout is
+ * the hardware one, probed byte for byte on the host (docs/semantics.md
+ * 2.12.2): the 512-byte legacy FXSAVE image at offset 0, written/stored
+ * exactly like fxsave, with the 64-byte XSTATE header at offset 512. In this
+ * model XCR0 = x87|SSE = 3, so the header's XSTATE_BV is the only word the
+ * save side touches -- and only its low byte: the hardware merges the saved
+ * components' bits into the existing byte (probed: a 0xff-primed header keeps
+ * 0xff..0xff except the merged low byte, a 0x00-primed one gains exactly the
+ * saved bits in byte 0). XCOMP_BV and the reserved tail are never written.
+ * The area must be 64-byte aligned (probed: +16/+8/+63 fault, +64 works) and
+ * the trap is the same reason-6 as the packed SSE forms. EDX:EAX is the
+ * guest's component mask: the effective selection is
+ * (EDX:EAX) & XCR0 & ~0 = mask & 3, because no bit above the two modelled
+ * components exists in this model (probed: EAX=0xffffffff saves both, EDX=
+ * 0xffffffff with EAX=2 saves only SSE). Per-component gating applies to
+ * both directions: a cleared component is neither written nor read (probed:
+ * EAX=2 leaves the x87 words at their primed bytes but writes MXCSR/XMM and
+ * stamps BV bit 1; a restore from a BV claiming only x87 leaves XMM alone).
+ * The restore side ANDs the header's BV with the mask again, so an image
+ * saved with a wider mask restores only what the guest asks for here.
+ *
+ * xsavec/xsaves/xrstors: the host this was probed on does not advertise them
+ * (CPUID D1 bit 1 clear) and executing them SIGILLs there, so the fixture
+ * cannot run them natively; the model lowers all six forms to the same
+ * semantics because the model's own CPUID defines no extended components at
+ * all, and a guest that branches as glibc's resolver does takes the xsave
+ * path anyway. The difference between the six on hardware (compaction,
+ * supervision) is unobservable in a two-component model. */
+static void!error x87_xsave(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 bad = try x64.machine.misaligned64(l, addr);
+    try trap_if(l, bad, ins->addr, (i64)SSE_TRAP_ALIGN);
+    /* 576-byte area validation: the whole-header touch below (checked_ptr
+     * at offset 512, width 8) plus the legacy field accesses validate the
+     * area the same way fxsave's 512-byte world does -- the accesses are
+     * the validation, there is no separate size probe. */
+    u32 eax = try x64.machine.load_reg(l, (u8)RAX, 4);
+    u32 edx = try x64.machine.load_reg(l, (u8)RDX, 4);
+    u32 m = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(m)} = shl i64 {r_tmp(edx)}, 32");
+    u32 mask = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(mask)} = or i64 {r_tmp(m)}, {r_tmp(eax)}");
+    u32 sel0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sel0)} = and i64 {r_tmp(mask)}, 3");
+    /* Save the legacy image gated per component: reuse the fxsave body
+     * under a branch on each selection bit, so a masked-off component's
+     * bytes keep their previous contents exactly as hardware leaves them. */
+    u32 id1 = x64.machine.tnew(l);
+    u32 b1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(b1)} = and i64 {r_tmp(sel0)}, 1");
+    u32 hit1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(hit1)} = icmp ne i64 {r_tmp(b1)}, 0");
+    try ir.put(l->out, f"  br i1 {r_tmp(hit1)}, label %x64ok{r_u64(id1)},");
+    try x64.machine.line(l, f" label %x64skip{r_u64(id1)}");
+    try x64.machine.line(l, f"x64ok{r_u64(id1)}:");
+    try x87_fxsave_at_x87(l, ins, addr);
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id1)}");
+    try x64.machine.line(l, f"x64skip{r_u64(id1)}:");
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id1)}");
+    try x64.machine.line(l, f"x64done{r_u64(id1)}:");
+    /* SSE half: MXCSR word + mask + XMM registers. */
+    u32 id2 = x64.machine.tnew(l);
+    u32 b2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(b2)} = and i64 {r_tmp(sel0)}, 2");
+    u32 hit2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(hit2)} = icmp ne i64 {r_tmp(b2)}, 0");
+    try ir.put(l->out, f"  br i1 {r_tmp(hit2)}, label %x64ok{r_u64(id2)},");
+    try x64.machine.line(l, f" label %x64skip{r_u64(id2)}");
+    try x64.machine.line(l, f"x64ok{r_u64(id2)}:");
+    try x87_fxsave_at_sse(l, ins, addr);
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id2)}");
+    try x64.machine.line(l, f"x64skip{r_u64(id2)}:");
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id2)}");
+    try x64.machine.line(l, f"x64done{r_u64(id2)}:");
+    /* Header: merge the selection into the low byte of XSTATE_BV at +512.
+     * The read validates the header touch; the store is the byte merge. */
+    u32 oldbv = try x87_ld_at(l, addr, 512, 8);
+    u32 merged = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(merged)} = or i64 {r_tmp(oldbv)}, {r_tmp(sel0)}");
+    try x87_st_at(l, addr, 512, 8, merged);
+}
+
+static void!error x87_xrstor(Lifter *l, Insn *ins)
+{
+    u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
+    u32 bad = try x64.machine.misaligned64(l, addr);
+    try trap_if(l, bad, ins->addr, (i64)SSE_TRAP_ALIGN);
+    u32 eax = try x64.machine.load_reg(l, (u8)RAX, 4);
+    u32 edx = try x64.machine.load_reg(l, (u8)RDX, 4);
+    u32 m = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(m)} = shl i64 {r_tmp(edx)}, 32");
+    u32 mask = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(mask)} = or i64 {r_tmp(m)}, {r_tmp(eax)}");
+    u32 bv = try x87_ld_at(l, addr, 512, 8);
+    u32 both = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(both)} = and i64 {r_tmp(bv)}, {r_tmp(mask)}");
+    u32 sel = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sel)} = and i64 {r_tmp(both)}, 3");
+    /* Restore the x87 half (words + payloads) when bit 0 of the effective
+     * selection is set. */
+    u32 id1 = x64.machine.tnew(l);
+    u32 b1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(b1)} = and i64 {r_tmp(sel)}, 1");
+    u32 hit1 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(hit1)} = icmp ne i64 {r_tmp(b1)}, 0");
+    try ir.put(l->out, f"  br i1 {r_tmp(hit1)}, label %x64ok{r_u64(id1)},");
+    try x64.machine.line(l, f" label %x64skip{r_u64(id1)}");
+    try x64.machine.line(l, f"x64ok{r_u64(id1)}:");
+    u32 w0 = try x87_ld_at(l, addr, 0, 8);
+    try x87_fxrstor_x87(l, ins, addr, w0);
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id1)}");
+    try x64.machine.line(l, f"x64skip{r_u64(id1)}:");
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id1)}");
+    try x64.machine.line(l, f"x64done{r_u64(id1)}:");
+    /* Restore the SSE half (MXCSR + XMM) when bit 1 is set. */
+    u32 id2 = x64.machine.tnew(l);
+    u32 b2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(b2)} = and i64 {r_tmp(sel)}, 2");
+    u32 hit2 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(hit2)} = icmp ne i64 {r_tmp(b2)}, 0");
+    try ir.put(l->out, f"  br i1 {r_tmp(hit2)}, label %x64ok{r_u64(id2)},");
+    try x64.machine.line(l, f" label %x64skip{r_u64(id2)}");
+    try x64.machine.line(l, f"x64ok{r_u64(id2)}:");
+    u32 mx = try x87_ld_at(l, addr, 24, 4);
+    try x64.machine.mxcsr_set(l, mx);
+    u64 i = 0;
+    while (i < 16) {
+        u32 v = try x87_ld128_at(l, addr, 160 + (i64)(16 * i));
+        try x64.machine.store_xmm(l, (u8)i, v);
+        i++;
+    }
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id2)}");
+    try x64.machine.line(l, f"x64skip{r_u64(id2)}:");
+    try x64.machine.line(l, f"  br label %x64done{r_u64(id2)}");
+    try x64.machine.line(l, f"x64done{r_u64(id2)}:");
+    /* Effective selection 0 restores nothing and reads only the header,
+     * which still validates the area (probed: BV=0 leaves cw and XMM). */
 }
 
 /* 0f ae /1  fxrstor m512: restore cw, sw (which carries TOP), tw, the eight
@@ -664,12 +827,15 @@ static void!error x87_fxrstor(Lifter *l, Insn *ins)
 {
     u32 addr = try x64.machine.mem_addr_seg(l, ins, &ins->dst);
     try sse_align16(l, ins, addr);
-    /* The two words whose architectural reset value is not zero are read
-     * before the payloads so a faulting area is diagnosed at the same width
-     * an ldmxcsr would use. */
-    u32 mx = try x87_ld_at(l, addr, 24, 4);
-    try x64.machine.mxcsr_set(l, mx);
-    u32 w0 = try x87_ld_at(l, addr, 0, 8);
+    try x87_fxrstor_at(l, ins, addr, 3);
+}
+
+/* The x87 half of an fxrstor-shaped restore, from the word already read
+ * at offsets 0..7 (cw/sw/abridged-tw packed). Shared by fxrstor and the
+ * XSAVE-family restore. */
+static void!error x87_fxrstor_x87(Lifter *l, Insn *ins, u32 addr,
+                                  u32 w0)
+{
     u32 cwk = x64.machine.tnew(l);
     try x64.machine.line(l, f"  {r_tmp(cwk)} = and i64 {r_tmp(w0)}, {(int)X87_CW_KEEP}");
     u32 cw = x64.machine.tnew(l);
@@ -718,11 +884,32 @@ static void!error x87_fxrstor(Lifter *l, Insn *ins)
         i++;
     }
     try x64.machine.x87_set_tw(l, tw);
-    i = 0;
-    while (i < 16) {
-        u32 v = try x87_ld128_at(l, addr, 160 + (i64)(16 * i));
-        try x64.machine.store_xmm(l, (u8)i, v);
-        i++;
+}
+
+static void!error x87_fxrstor_at(Lifter *l, Insn *ins, u32 addr, i64 sel)
+{
+    /* `sel` gates the two halves of the image at compile time: bit 0 = the
+     * x87 words and payloads, bit 1 = MXCSR and XMM (fxrstor uses 3). A
+     * cleared half is not even read, so a component the guest masked off
+     * cannot fault. The XSAVE-family restore needs the same gating on a
+     * *guest* mask value, so it cannot call this helper; it repeats the two
+     * gated halves inline with IR branches (x87_xrstor below) and shares
+     * only the x87 half-body. Probed gating: docs/semantics.md 2.12.2. */
+    if ((sel & 2) != 0) {
+        u32 mx = try x87_ld_at(l, addr, 24, 4);
+        try x64.machine.mxcsr_set(l, mx);
+    }
+    if ((sel & 1) != 0) {
+        u32 w0 = try x87_ld_at(l, addr, 0, 8);
+        try x87_fxrstor_x87(l, ins, addr, w0);
+    }
+    if ((sel & 2) != 0) {
+        u64 i = 0;
+        while (i < 16) {
+            u32 v = try x87_ld128_at(l, addr, 160 + (i64)(16 * i));
+            try x64.machine.store_xmm(l, (u8)i, v);
+            i++;
+        }
     }
 }
 
@@ -1093,6 +1280,16 @@ void!error emit_x87(Lifter *l, Insn *ins)
         return 0;
     case X87_FXRSTOR:
         try x87_fxrstor(l, ins);
+        return 0;
+    case X87_XSAVE:
+    case X87_XSAVEOPT:
+    case X87_XSAVEC:
+    case X87_XSAVES:
+        try x87_xsave(l, ins);
+        return 0;
+    case X87_XRSTOR:
+    case X87_XRSTORS:
+        try x87_xrstor(l, ins);
         return 0;
     default:
         return err(x64.machine.CFG,

@@ -1514,7 +1514,7 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
                           "this subset)";
                 else if (ammod != 3 && amreg <= 3)
                     why = "unsupported f3 prefix before fxsave/fxrstor/"
-                          "ldmxcsr/stmxcsr";
+                          "ldmxcsr/stmxcsr/xsave/xrstor";
                 else if (ammod != 3 && amreg == 6)
                     why = "unsupported f3 0f ae /6 (clrssbsy, not in this subset)";
                 return err(PREFIX, diag.at_insn(why, vaddr, consumed(&c)));
@@ -1883,45 +1883,75 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
                 try read_rm(&c, rex, 4, &out->dst, &areg);
                 goto finish;
             }
-            /* Mod=3 /0../4 and the memory forms /4 xsave, /5 xrstor,
-             * /6 xsaveopt and /7 clflush stay unsupported: they save or
-             * restore extended state this model does not carry, or invalidate
-             * a cache line the model has no cache for.
-             *
-             * XSAVE skip, documented (census _dl_runtime_resolve_xsave
-             * 0f ae 64 24 40 and _dl_runtime_resolve_xsavec 0f c7 64 24 40):
-             * XSAVE/XSAVEC/XRSTOR/XSAVES/XSAVEOPT are refused rather than
-             * lowered with a fabricated area. A faithful lowering needs the
-             * host XSAVE buffer layout (XCR0-selected components, XSTATE
-             * header with XBM/XSS, alignment) and the guest's x87/SSE/AVX-512
-             * state in exactly that layout; the model carries x87/SSE state
-             * in %x64.state's own slots (member 5 vector file, members 6-9
-             * x87) and synthesizing the hardware layout would be a wrong
-             * success, which is worse than the named skip this refusal
-             * produces (lf_skip_feature names it "XSAVE"). The 0f c7
-             * /3../5 forms (xrstors/xsavec/xsaves) are refused the same way
-             * by the c6/c7 arm's non-zero-/digit error and classified
-             * "XSAVE" by the survey. */
+            if (amod != 3 && adigit >= 4 && adigit <= 6) {
+                /* xsave/xrstor/xsaveopt m576: the legacy fxsave image at
+                 * offset 0 plus the 64-byte XSTATE header at offset 512.
+                 * Same memory-operand handling, chunk width and 66 refusal
+                 * as fxsave/fxrstor above; the register forms stay #UD
+                 * below (mod=3 /5 is lfence, handled above). */
+                u8 areg = 0;
+                if (prefix66)
+                    return err(PREFIX, diag.at_insn("66 before 0f ae "
+                                                    "xsave/xrstor/xsaveopt is "
+                                                    "not in this subset", vaddr,
+                                                    consumed(&c)));
+                out->mnem = M_X87;
+                out->x87_op = adigit == 4 ? X87_XSAVE
+                          : adigit == 5 ? X87_XRSTOR : X87_XSAVEOPT;
+                try read_rm(&c, rex, 16, &out->dst, &areg);
+                goto finish;
+            }
+            /* Mod=3 /0../4 and the /7 clflush memory form stay unsupported:
+             * clflush invalidates a cache line the model has no cache for.
+             * (The XSAVE family m576 forms decode above and in the 0f c7
+             * arm below; lf_skip_feature no longer names them a skip.) */
             try cur_byte(&c);
             if (amod == 3)
                 return err(OPCODE, diag.at_insn(
                     "0f ae /0../4 with ModRM.mod = 3 is #UD: "
                     "fxsave/fxrstor/ldmxcsr/stmxcsr/xsave take a "
                     "memory operand only", vaddr, consumed(&c)));
-            if (adigit == 4)
-                return err(OPCODE, diag.at_insn("xsave (0f ae /4) is not in "
-                                                "this subset", vaddr,
-                                                consumed(&c)));
-            if (adigit == 5)
-                return err(OPCODE, diag.at_insn("xrstor (0f ae /5) is not in "
-                                                "this subset", vaddr,
-                                                consumed(&c)));
-            if (adigit == 6)
-                return err(OPCODE, diag.at_insn("xsaveopt (0f ae /6) is not in "
-                                                "this subset", vaddr,
-                                                consumed(&c)));
             return err(OPCODE, diag.at_insn("clflush (0f ae /7) is not in this "
                                             "subset", vaddr, consumed(&c)));
+        }
+        if (op2 == 0xc7) {
+            /* 0f c7 group: xrstors (/3), xsavec (/4) and xsaves (/5) with a
+             * memory operand are the XSAVE-family half on this map; the
+             * register forms are other instructions (rdrand /6 reg, rdseed
+             * /7 reg) or #UD and stay refused by name below. Same operand
+             * handling and chunk width as the 0f ae forms. */
+            u8 modrm = try cur_peek(&c);
+            u8 amod = (u8)(modrm >> 6);
+            u8 adigit = (u8)((modrm >> 3) & 7);
+            if (amod != 3 && adigit >= 3 && adigit <= 5) {
+                u8 areg = 0;
+                if (prefix66)
+                    return err(PREFIX, diag.at_insn("66 before xrstors/"
+                                                    "xsavec/xsaves is not in "
+                                                    "this subset", vaddr,
+                                                    consumed(&c)));
+                out->mnem = M_X87;
+                out->x87_op = adigit == 3 ? X87_XRSTORS
+                          : adigit == 4 ? X87_XSAVEC : X87_XSAVES;
+                try read_rm(&c, rex, 16, &out->dst, &areg);
+                goto finish;
+            }
+            try cur_byte(&c);
+            if (amod == 3 && adigit == 6)
+                return err(OPCODE, diag.at_insn(
+                    "rdrand (0f c7 /6) is not in this subset", vaddr,
+                    consumed(&c)));
+            if (amod == 3 && adigit == 7)
+                return err(OPCODE, diag.at_insn(
+                    "rdseed (0f c7 /7) is not in this subset", vaddr,
+                    consumed(&c)));
+            if (amod == 3)
+                return err(OPCODE, diag.at_insn(
+                    "0f c7 /0../5 with ModRM.mod = 3 is #UD: "
+                    "xrstors/xsavec/xsaves take a memory operand only",
+                    vaddr, consumed(&c)));
+            return err(OPCODE, diag.at_insn(
+                "unsupported 0f c7 group form", vaddr, consumed(&c)));
         }
         if (op2 == 0xaf) {
             /* imul r, r/m: the two-operand form; AUX stays K_NONE. */

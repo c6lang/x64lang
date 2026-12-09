@@ -144,6 +144,12 @@ enum WX87Op {
     WX87_M32_MEM = 29,
     WX87_FCMOV_IF = 30,
     WX87_FCMOV_IFNOT = 31,
+    WX87_XSAVE = 32,
+    WX87_XRSTOR = 33,
+    WX87_XSAVEOPT = 34,
+    WX87_XRSTORS = 35,
+    WX87_XSAVEC = 36,
+    WX87_XSAVES = 37,
 };
 
 enum WMnem {
@@ -5687,6 +5693,22 @@ static void!error wl_align16_tmp(WModule *m, WLower *l)
     return w_op_end(m);
 }
 
+/* Trap when the guest address in WL_TMP is not 64-byte aligned: the XSAVE
+ * family's 576-byte area requires it (probed: +16/+8/+63 fault, +64 works),
+ * and the fault is the same reason-6 #GP as the 16-byte forms. Same shape as
+ * wl_align16_tmp, decided before any byte is touched. */
+static void!error wl_align64_tmp(WModule *m, WLower *l)
+{
+    try w_op_local_get(m, (u32)WL_TMP);
+    try w_op_i64_const(m, 63);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_trap(m, l, (u32)WT_ALIGN);
+    return w_op_end(m);
+}
+
 /* Push the guest address of an SSE memory operand into WL_TMP, translated to a
  * host offset. `aligned` adds the legacy #GP(0) check -- reason 6, the runtime's
  * own "misaligned SSE memory operand" -- which the aligned forms (movaps,
@@ -7053,6 +7075,9 @@ enum X87Mem {
  * one caller: every other access in this file is 1, 2, 4, 8 or 16 bytes). */
 enum X87Image {
     XM_IMAGE = 512,
+    /* The XSAVE-family area: the fxsave image plus the 64-byte XSTATE header
+     * at offset 512. One window probe of 576 bytes, like fxsave's 512. */
+    XM_IMAGE_X = 576,
 };
 
 /* The class of a payload. The values are private to this file; nothing
@@ -9348,12 +9373,29 @@ static void!error xw_ld32_off(WModule *m, u32 t, u64 off)
     return xw_s(m, t);
 }
 
+/* Forward declarations for the fxsave/fxrstor half-helpers (their bodies
+ * sit below the wrappers that call them). */
+static void!error xw_fxsave_x87(WModule *m, WLower *l, WInsn *ins);
+static void!error xw_fxsave_sse(WModule *m, WLower *l, WInsn *ins);
+static void!error xw_fxrstor_x87(WModule *m, WLower *l, WInsn *ins);
+static void!error xw_fxrstor_sse(WModule *m, WLower *l, WInsn *ins);
+static void!error xw_fxrstor_at(WModule *m, WLower *l, WInsn *ins, i64 sel);
+
 /* 0f ae /0  fxsave m512. WL_TMP carries the translated image address. */
 static void!error xw_fxsave(WModule *m, WLower *l, WInsn *ins)
 {
     try xw_mem_addr(m, l, ins);
     try wl_align16_tmp(m, l);
     try wl_xlate_tmp(m, l, (u32)XM_IMAGE);
+    try xw_fxsave_x87(m, l, ins);
+    return xw_fxsave_sse(m, l, ins);
+}
+
+/* The x87 half of an fxsave image: the packed words at 0..23 and the eight
+ * ST slots. Shared by fxsave (unconditional) and the XSAVE family (gated on
+ * mask bit 0). WL_TMP already holds the translated area when this runs. */
+static void!error xw_fxsave_x87(WModule *m, WLower *l, WInsn *ins)
+{
     /* The first eight bytes are one store: cw@0, sw@2, the abridged tag word@4
      * and three zero bytes -- byte 5 is the reserved byte after the tag word
      * and bytes 6..7 are FOP, which names the last x87 instruction's opcode and
@@ -9388,13 +9430,6 @@ static void!error xw_fxsave(WModule *m, WLower *l, WInsn *ins)
     try xw_zero(m, WL_X0);
     try xw_st_off(m, WL_X0, 8, 8);
     try xw_st_off(m, WL_X0, 16, 8);
-    /* mxcsr@24 = the live word; mxcsr_mask@28 = the model's 0x0000ffff. */
-    try w_op_global_get(m, (u32)WG_MXCSR);
-    try xw_s(m, WL_X0);
-    try xw_st32_off(m, WL_X0, 24);
-    try xw_k(m, 0xffff);
-    try xw_s(m, WL_X0);
-    try xw_st32_off(m, WL_X0, 28);
     /* ST(i) at 32 + 16i in *logical* order: slot i is ST(i), which the XF_PHYS
      * helper resolves through the live TOP. The six bytes past the ten-byte
      * payload are zeroed first, so the whole slot is written even though the
@@ -9410,8 +9445,23 @@ static void!error xw_fxsave(WModule *m, WLower *l, WInsn *ins)
         try xw_st_off(m, WL_X2, 32 + 16 * i + 8, 2);
         i++;
     }
+    return 0;
+}
+
+/* The SSE half of an fxsave image: MXCSR at 24, mask at 28, XMM at 160.
+ * Shared by fxsave (unconditional) and the XSAVE family (gated on bit 1). */
+static void!error xw_fxsave_sse(WModule *m, WLower *l, WInsn *ins)
+{
+    /* mxcsr@24 = the live word; mxcsr_mask@28 = the model's 0x0000ffff. */
+    try w_op_global_get(m, (u32)WG_MXCSR);
+    try xw_s(m, WL_X0);
+    try xw_st32_off(m, WL_X0, 24);
+    try xw_k(m, 0xffff);
+    try xw_s(m, WL_X0);
+    try xw_st32_off(m, WL_X0, 28);
     /* XMM(0..15) at 160 + 16i from the live register file (the v128 locals the
      * SSE lowering owns, spilled to the XMM block only across a call). */
+    u32 i = 0;
     i = 0;
     while (i < 16) {
         try wl_push_tmp(m);
@@ -9422,22 +9472,96 @@ static void!error xw_fxsave(WModule *m, WLower *l, WInsn *ins)
     return 0;
 }
 
-/* 0f ae /1  fxrstor m512. The inverse of xw_fxsave, in the order the
- * architecture implies: mxcsr and the two control words first (so the new TOP is
- * in place before a single payload is placed), then the eight logical slots into
- * (new TOP + i) & 7, then the sixteen XMM registers. */
-static void!error xw_fxrstor(WModule *m, WLower *l, WInsn *ins)
+
+/* The XSAVE family, m576 (0f ae /4,/5,/6 and 0f c7 /3,/4,/5): the hardware
+ * layout probed byte for byte on the host (docs/semantics.md 2.12.2) -- the
+ * 512-byte legacy image at offset 0 gated per component on EDX:EAX & 3
+ * (XCR0 = x87|SSE in this model, so no extended component exists), then the
+ * XSTATE_BV merge at offset 512: the selection is OR-merged into the existing
+ * low byte and the rest of the header is never written. The area must be
+ * 64-byte aligned (reason 6) and is one 576-byte window probe. The restore
+ * side ANDs the header's BV with the mask again. xsavec/xsaves/xrstors lower
+ * identically: the difference (compaction, supervision) is unobservable in a
+ * two-component model, and the host that refuses them natively advertises
+ * neither, so no guest path depends on the distinction. */
+static void!error xw_xsave_mask(WModule *m, u32 dst)
+{
+    /* dst = (EDX:EAX) & 3, EDX:EAX read as 32-bit halves like the hardware. */
+    try wl_get_gpr(m, (u8)WK_RDX);
+    try w_op_i64_const(m, 0xffffffff);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 32);
+    try w_op(m, WOP_I64_SHL);
+    try wl_get_gpr(m, (u8)WK_RAX);
+    try w_op_i64_const(m, 0xffffffff);
+    try w_op(m, WOP_I64_AND);
+    try w_op(m, WOP_I64_OR);
+    try w_op_i64_const(m, 3);
+    try w_op(m, WOP_I64_AND);
+    return xw_s(m, dst);
+}
+
+static void!error xw_bit_if(WModule *m, u32 sel, i64 bit)
+{
+    /* if (sel & bit) { ... } -- the condition for w_op_if is left on the
+     * caller's stack discipline: push i1 = (sel & bit) != 0. */
+    try xw_i(m, sel);
+    try w_op_i64_const(m, bit);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    return w_op_if(m, (u8)WT_VOID);
+}
+
+static void!error xw_xsave(WModule *m, WLower *l, WInsn *ins)
 {
     try xw_mem_addr(m, l, ins);
-    try wl_align16_tmp(m, l);
-    try wl_xlate_tmp(m, l, (u32)XM_IMAGE);
-    /* mxcsr@24 goes into the live word exactly as ldmxcsr would load it --
-     * unmasked, so fxsave -> fxrstor is the identity on MXCSR, and the FXSAVE
-     * image and ldmxcsr/stmxcsr agree by construction rather than by a shared
-     * constant. */
-    try xw_ld32_off(m, WL_X0, 24);
-    try xw_i(m, WL_X0);
-    try w_op_global_set(m, (u32)WG_MXCSR);
+    try wl_align64_tmp(m, l);
+    try wl_xlate_tmp(m, l, (u32)XM_IMAGE_X);
+    try xw_xsave_mask(m, WL_SSE);
+    try xw_bit_if(m, WL_SSE, 1);
+    try xw_fxsave_x87(m, l, ins);
+    try w_op_end(m);
+    try xw_bit_if(m, WL_SSE, 2);
+    try xw_fxsave_sse(m, l, ins);
+    try w_op_end(m);
+    /* Header: merge the selection into the low byte of XSTATE_BV at +512. */
+    try xw_ld_off(m, WL_X0, 512, 8, 0);
+    try xw_bin(m, WOP_I64_OR, WL_X0, WL_X0, WL_SSE);
+    return xw_st_off(m, WL_X0, 512, 8);
+}
+
+static void!error xw_xrstor(WModule *m, WLower *l, WInsn *ins)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_align64_tmp(m, l);
+    try wl_xlate_tmp(m, l, (u32)XM_IMAGE_X);
+    try xw_xsave_mask(m, WL_IDX);
+    /* sel = BV & mask & 3, parked in WL_IDX (BV read at +512). WL_IDX is the
+     * one scratch the fxsave/fxrstor halves never touch -- they own
+     * WL_SSE/WL_SSE2 (tag-of scratch) and WL_TMP3 -- so the selection
+     * survives the first gated half into the second branch test. (Parking it
+     * in WL_SSE made mxrestore read back the pre-restore MXCSR word: the x87
+     * half's tag expansion overwrote the selection with a tag scratch value
+     * whose bit 1 happened to be clear.) */
+    try xw_ld_off(m, WL_X0, 512, 8, 0);
+    try xw_bin(m, WOP_I64_AND, WL_X0, WL_X0, WL_IDX);
+    try xw_bink(m, WOP_I64_AND, WL_X0, WL_X0, 3);
+    try xw_mov(m, WL_IDX, WL_X0);
+    try xw_bit_if(m, WL_IDX, 1);
+    try xw_fxrstor_x87(m, l, ins);
+    try w_op_end(m);
+    try xw_bit_if(m, WL_IDX, 2);
+    try xw_fxrstor_sse(m, l, ins);
+    return w_op_end(m);
+}
+
+/* The x87 restore half: control words, abridged-tag expansion and the eight
+ * logical slots into (new TOP + i) & 7. Shared by fxrstor (unconditional) and
+ * the XSAVE-family restore (gated on effective-selection bit 0). WL_TMP already
+ * holds the translated area; the new TOP is installed before any payload. */
+static void!error xw_fxrstor_x87(WModule *m, WLower *l, WInsn *ins)
+{
     /* cw@0 masked like fldcw (bit 6 forced, reserved bits dropped) and sw@2
      * masked like fldenv (the low fifteen bits). */
     try xw_ld_off(m, WL_X0, 0, 2, 0);
@@ -9474,6 +9598,22 @@ static void!error xw_fxrstor(WModule *m, WLower *l, WInsn *ins)
         i++;
     }
     try xw_stc(m, (u64)XM_TW, WL_X3);
+    return 0;
+}
+
+/* The SSE restore half: MXCSR at 24 into the live word exactly as ldmxcsr
+ * would load it (unmasked, so fxsave -> fxrstor is the identity on MXCSR),
+ * then the sixteen XMM registers. Shared by fxrstor (unconditional) and the
+ * XSAVE-family restore (gated on bit 1). */
+static void!error xw_fxrstor_sse(WModule *m, WLower *l, WInsn *ins)
+{
+    /* mxcsr@24 goes into the live word exactly as ldmxcsr would load it --
+     * unmasked, so fxsave -> fxrstor is the identity on MXCSR, and the FXSAVE
+     * image and ldmxcsr/stmxcsr agree by construction rather than by a shared
+     * constant. */
+    try xw_ld32_off(m, WL_X0, 24);
+    try xw_i(m, WL_X0);
+    try w_op_global_set(m, (u32)WG_MXCSR);
     i = 0;
     while (i < 16) {
         try wl_push_tmp(m);
@@ -9482,6 +9622,30 @@ static void!error xw_fxrstor(WModule *m, WLower *l, WInsn *ins)
         i++;
     }
     return 0;
+}
+
+/* fxrstor's two halves under a compile-time gate (fxrstor passes 3). The
+ * XSAVE-family restore gates the same halves on a *guest* value under runtime
+ * ifs instead (xw_xrstor above). */
+static void!error xw_fxrstor_at(WModule *m, WLower *l, WInsn *ins, i64 sel)
+{
+    if ((sel & 2) != 0)
+        try xw_fxrstor_sse(m, l, ins);
+    if ((sel & 1) != 0)
+        try xw_fxrstor_x87(m, l, ins);
+    return 0;
+}
+
+/* 0f ae /1  fxrstor m512. The inverse of xw_fxsave, in the order the
+ * architecture implies: mxcsr and the two control words first (so the new TOP is
+ * in place before a single payload is placed), then the eight logical slots into
+ * (new TOP + i) & 7, then the sixteen XMM registers. */
+static void!error xw_fxrstor(WModule *m, WLower *l, WInsn *ins)
+{
+    try xw_mem_addr(m, l, ins);
+    try wl_align16_tmp(m, l);
+    try wl_xlate_tmp(m, l, (u32)XM_IMAGE);
+    return xw_fxrstor_at(m, l, ins, 3);
 }
 
 /* The x87 lowering. Every form either computes exactly in the model
@@ -9899,6 +10063,14 @@ static void!error wl_x87(WModule *m, WLower *l, WInsn *ins)
         return xw_fxsave(m, l, ins);
     case (u32)WX87_FXRSTOR:
         return xw_fxrstor(m, l, ins);
+    case (u32)WX87_XSAVE:
+    case (u32)WX87_XSAVEOPT:
+    case (u32)WX87_XSAVEC:
+    case (u32)WX87_XSAVES:
+        return xw_xsave(m, l, ins);
+    case (u32)WX87_XRSTOR:
+    case (u32)WX87_XRSTORS:
+        return xw_xrstor(m, l, ins);
     }
     return err(UNSUPPORTED, wl_unsupported(ins));
 }

@@ -987,15 +987,14 @@ static int expect_0fae_named(u8[:] code, u64 addr, int want_id)
     return 1;
 }
 
-test "0f ae 组：/4 /7 的访存形式与 mod=3 /0../4 仍按名字拒绝" {
+test "0f ae 组：/7 的访存形式与 mod=3 /0../4 仍按名字拒绝" {
     /* The members this subset does not implement stay named refusals instead of
-     * becoming a silently different instruction: /4 xsave and /7 clflush are
-     * extended state and a cache opcode the model does not carry (OPCODE, naming
-     * the group and the bytes), the register forms of /0../4 are #UD on hardware,
-     * and 0x66 selects the SSE forms of the group (also #UD there), so all of
-     * them are refused by name. */
-    u8 bytes[35] = {
-        0x0f, 0xae, 0x20, 0x00, 0x00,       /* /4 memory: xsave (%rax) */
+     * becoming a silently different instruction: /7 clflush is a cache opcode
+     * the model does not carry (OPCODE, naming the group and the bytes), the
+     * register forms of /0../4 are #UD on hardware, and 0x66 selects the SSE
+     * forms of the group (also #UD there), so all of them are refused by name.
+     * (/4 xsave is implemented now -- see the acceptance test below.) */
+    u8 bytes[30] = {
         0x0f, 0xae, 0x38, 0x00, 0x00,       /* /7 memory: clflush (%rax) */
         0x0f, 0xae, 0xd1, 0x00, 0x00,       /* mod=3 /2: no register ldmxcsr */
         0x0f, 0xae, 0xd9, 0x00, 0x00,       /* mod=3 /3: no register stmxcsr */
@@ -1003,13 +1002,12 @@ test "0f ae 组：/4 /7 的访存形式与 mod=3 /0../4 仍按名字拒绝" {
         0x66, 0x0f, 0xae, 0xf0, 0x00,       /* 66 + mfence is #UD */
         0x66, 0x0f, 0xae, 0x14, 0x24,       /* 66 + ldmxcsr is #UD */
     };
-    u8 lens[7] = {3, 3, 3, 3, 3, 4, 5};
-    int ids[7] = {(int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
+    u8 lens[6] = {3, 3, 3, 3, 4, 5};
+    int ids[6] = {(int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
                   (int)x64.decode.OPCODE, (int)x64.decode.OPCODE,
-                  (int)x64.decode.OPCODE, (int)x64.decode.PREFIX,
-                  (int)x64.decode.PREFIX};
+                  (int)x64.decode.PREFIX, (int)x64.decode.PREFIX};
     u32 i = 0;
-    while (i < 7) {
+    while (i < 6) {
         u8[:] v = {bytes + i * 5, lens[i]};
         if (expect_0fae_named(v, 0x401000, ids[i]) != 0)
             return err(1 + (int)i, "an unimplemented 0f ae form must be refused by name");
@@ -1105,43 +1103,27 @@ test "0f ae 组：/0 /1 /2 /3 的访存拼写（SIB/disp8/RIP 相对/REX/段前�
         return err(110, "%gs:stmxcsr 0x2c(%rsp) keeps the segment override");
 }
 
-test "0f ae 组：/4../7 各自按名字拒绝，mod=3 的 /0../4 是 #UD" {
-    /* Four extended-state/cache members, four names: a survey of a whole image
-     * must be able to tell xsave from xrstor from xsaveopt from clflush, which
-     * one "unsupported 0f ae form" could not. Each refusal still carries the
-     * address and the bytes. */
-    u8 xs[3] = {0x0f, 0xae, 0x20};      /* xsave (%rax) */
-    u8[:] v1 = {xs, 3};
-    if (expect_0fae_named(v1, 0x401000, (int)x64.decode.OPCODE) != 0)
-        return err(10, "xsave is a named OPCODE refusal");
-    Insn i1 = {0};
-    decode(v1, 0, 0x401000, &i1) catch ex {
-        if (ex.msg == 0 || strstr(ex.msg, "xsave") == 0)
-            return err(11, "the refusal names xsave");
-        goto xsave_ok;
-    };
-    return err(12, "xsave must not decode");
-xsave_ok:
-    u8 xr[3] = {0x0f, 0xae, 0x28};      /* xrstor (%rax) */
-    u8[:] v2 = {xr, 3};
-    Insn i2 = {0};
-    decode(v2, 0, 0x401000, &i2) catch ex {
-        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "xrstor") == 0)
-            return err(20, "the refusal names xrstor");
-        goto xrstor_ok;
-    };
-    return err(21, "xrstor must not decode");
-xrstor_ok:
-    u8 xo[3] = {0x0f, 0xae, 0x30};      /* xsaveopt (%rax) */
-    u8[:] v3 = {xo, 3};
-    Insn i3 = {0};
-    decode(v3, 0, 0x401000, &i3) catch ex {
-        if (ex.id != (int)x64.decode.OPCODE || strstr(ex.msg, "xsaveopt") == 0)
-            return err(30, "the refusal names xsaveopt");
-        goto xsaveopt_ok;
-    };
-    return err(31, "xsaveopt must not decode");
-xsaveopt_ok:
+test "0f ae 组：/4../6 是 xsave/xrstor/xsaveopt，/7 仍按名字拒绝" {
+    /* The XSAVE family's 0f ae half decodes like fxsave (M_X87, 16-byte chunk
+     * width) under its own x87_op; clflush stays a named OPCODE refusal. Each
+     * register form of /0../4 is #UD below. */
+    u8 xs[5] = {0x0f, 0xae, 0x64, 0x24, 0x40};   /* xsave 0x40(%rsp) */
+    u8[:] v1 = {xs, 5};
+    if (fxsave_case(v1, (int)x64.decode.M_X87, 0, 16, 5, 10) != 0)
+        return err(10, "xsave 0x40(%rsp) is 0f ae /4 with an m576 operand");
+    u8 xr[5] = {0x0f, 0xae, 0x6c, 0x24, 0x40};   /* xrstor 0x40(%rsp) */
+    u8[:] v2 = {xr, 5};
+    if (fxsave_case(v2, (int)x64.decode.M_X87, 0, 16, 5, 20) != 0)
+        return err(20, "xrstor 0x40(%rsp) is 0f ae /5");
+    u8 xo[5] = {0x0f, 0xae, 0x74, 0x24, 0x40};   /* xsaveopt 0x40(%rsp) */
+    u8[:] v3 = {xo, 5};
+    if (fxsave_case(v3, (int)x64.decode.M_X87, 0, 16, 5, 30) != 0)
+        return err(30, "xsaveopt 0x40(%rsp) is 0f ae /6");
+    /* 66 before xsave is a PREFIX refusal, like fxsave. */
+    u8 x66[6] = {0x66, 0x0f, 0xae, 0x64, 0x24, 0x40};
+    u8[:] v66 = {x66, 6};
+    if (expect_0fae_named(v66, 0x401000, (int)x64.decode.PREFIX) != 0)
+        return err(35, "66 before xsave must be refused by name");
     u8 cl[3] = {0x0f, 0xae, 0x38};      /* clflush (%rax) */
     u8[:] v4 = {cl, 3};
     Insn i4 = {0};

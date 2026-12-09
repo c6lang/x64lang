@@ -2705,20 +2705,15 @@ static void!error lf_seed_exports(Prog *p, LiftMod *m, bool lift_all)
  *     the AVX/AVX-512 prefixes (LES/LDS/BOUND are invalid there).
  *   - the 0f ae group: the SSE/SSE2 fence and extended-state encodings. This
  *     model implements the three fences (0f ae e8/f0/f8 and the whole mod=3
- *     /5../7 row), fxsave/fxrstor and ldmxcsr/stmxcsr; the remaining memory
- *     extended-state forms (/4 xsave, /5 xrstor, /6 xsaveopt) are the XSAVE
- *     skip. clflush (/7) is a cache opcode and stays a hard error, as do the
- *     register forms of /0../4. The supported fences are not a skip: a
- *     function that fails on one is a hard error, because the decoder claims
- *     that encoding. The group is not one class -- only the genuinely
- *     unimplemented members are listed here.
- *   - the 0f c7 group: memory /3 xrstors, /4 xsavec and /5 xsaves are the
- *     other half of the XSAVE CPU feature. The register forms /6 and /7 are
- *     rdrand/rdseed and stay hard errors (the fixed CPUID model advertises
- *     neither), and the unused memory digits are not a CPU-feature class.
- *     Extended-state save/restore is what uya-agent's startup resolver
- *     variants use, and its __memmove_sse2_unaligned_erms opens with sfence,
- *     which is now lifted instead of skipped.
+ *     /5../7 row), fxsave/fxrstor, ldmxcsr/stmxcsr and the XSAVE family
+ *     (/4 xsave, /5 xrstor, /6 xsaveopt; legacy image + XSTATE header,
+ *     XCR0=3 subset). clflush (/7) is a cache opcode and stays a hard error,
+ *     as do the register forms of /0../4. A failure on a supported member is
+ *     a hard error, because the decoder claims that encoding.
+ *   - the 0f c7 group: memory /3 xrstors, /4 xsavec and /5 xsaves are
+ *     implemented. The register forms /6 and /7 are rdrand/rdseed and stay
+ *     hard errors (the fixed CPUID model advertises neither), and the unused
+ *     memory digits are not a CPU-feature class.
  *   - unprefixed 0f c6: shufps xmm, xmm/m128, imm8. The decoder implements the
  *     66-prefixed form (shufpd) but not this one, and musl's conjf is compiled
  *     to it, so a whole-image survey of any musl libc stops there. It is a
@@ -2831,20 +2826,12 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
      * extensions this front end models a subset of. A 0f 0b (ud2), 0f 05
      * (syscall) or 0f 31 (rdtsc) never lands here: those decode. */
     if (b1 == 0xae) {
-        /* The decoder coalesces the whole mod=3 /5../7 fence row into
-         * lfence/mfence/sfence and implements the memory fxsave/fxrstor
-         * (/0,/1) and ldmxcsr/stmxcsr (/2,/3) forms, so a failure there is a
-         * decoder bug or an unsupported prefix/encoding -- keep it a hard
-         * error rather than hiding it behind a CPU-feature skip. The only
-         * unimplemented members are the memory extended-state forms /4 xsave,
-         * /5 xrstor and /6 xsaveopt; /7 is clflush (a cache opcode, not
-         * extended state) and stays a hard error too. */
-        if (op + 2 >= code.len)
-            return 0;
-        u8 modrm = code[op + 2];
-        u8 digit = (u8)((modrm >> 3) & 7);
-        if ((modrm >> 6) != 3 && digit >= 4 && digit <= 6)
-            return "XSAVE";
+        /* The decoder implements the whole modelled 0f ae group: the fences,
+         * fxsave/fxrstor and ldmxcsr/stmxcsr, and the XSAVE family /4 xsave,
+         * /5 xrstor, /6 xsaveopt (legacy image + XSTATE header, XCR0=3
+         * subset). A failure here is a prefix/encoding refusal (66/F3, the
+         * register forms, clflush /7), so it stays a hard error, never a
+         * CPU-feature skip. */
         return 0;
     }
     /* The 0f 38 map: the only members glibc's string code uses are the movbe
@@ -2866,15 +2853,9 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
         return "SSE SHUFPS";
     }
     if (b1 == 0xc7) {
-        /* 0f c7 memory /3 xrstors, /4 xsavec and /5 xsaves are the XSAVE
-         * group; the register forms /6 and /7 are rdrand/rdseed and stay
-         * hard errors (the fixed CPUID model advertises neither). */
-        if (op + 2 >= code.len)
-            return 0;
-        u8 modrm = code[op + 2];
-        u8 digit = (u8)((modrm >> 3) & 7);
-        if ((modrm >> 6) != 3 && digit >= 3 && digit <= 5)
-            return "XSAVE";
+        /* 0f c7 memory /3 xrstors, /4 xsavec, /5 xsaves are implemented
+         * (legacy image + XSTATE header, XCR0=3 subset); the register forms
+         * /6,/7 are rdrand/rdseed and stay hard errors. Never a skip. */
         return 0;
     }
     /* The 0f 3a map, i.e. the forms with an immediate byte: palignr (a
