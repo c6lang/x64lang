@@ -433,6 +433,13 @@ build_fixture x87gap.c x87gap_call_fp -DX87GAP_CALL_FP=1
 build_fixture x87gap.c x87gap_entry -DX87GAP_ENTRY=1
 build_fixture x87lock.c x87lock
 build_fixture x87arith.c x87arith
+# xsavedirect: the XSAVE family on the direct path (and, via the auto-corpus,
+# in the IR roundtrip). xsavec/xsaves/xrstors are not executed there -- this
+# host does not advertise them (SIGILL natively); the decode tests cover the
+# bytes and the model lowers all six identically. xsavedirect_align is the
+# 64-byte alignment trap (native 139, lifted reason 6).
+build_fixture xsavedirect.c xsavedirect
+build_fixture xsavedirect.c xsavedirect_align -DXS_ALIGN
 # addr67: the 0x67 address-size prefix -- the 32-bit base forms (mov (%eax),%rax,
 # its store, a disp8, a 16-bit immediate store) and the string family with
 # ESI/EDI/ECX, every case carrying a poison value above bit 31 of the base so an
@@ -5716,6 +5723,10 @@ d6_case x87fist "$FIXTURES/x87fist"
 # kept -- and that fucomi equals +0 and fistp gives 0, which is what the
 # unnormal zero (exponent 29 from 0 * 1e9) broke.
 d6_case x87zero "$FIXTURES/x87zero"
+# xsavedirect: xsave/xrstor/xsaveopt -- the legacy image, the XSTATE_BV merge
+# at +512, and the per-component gating on EDX:EAX. Byte-compared against the
+# native run by d6_case (see the fixture header).
+d6_case xsavedirect "$FIXTURES/xsavedirect"
 # The SSE/SSE2 families: integer packed ops and shuffles, packed and scalar FP,
 # the packed conversions, the MXCSR rounding modes, and the sign masks.
 d6_case sse "$FIXTURES/sse"
@@ -5869,6 +5880,9 @@ d6_trap idivovf8 "$FIXTURES/idivovf8" 136 2 "divide error"
 # xgetbv with a selector other than 0 is #GP(0): SIGSEGV (139) natively, reason 5
 # through the direct module, and no state is read.
 d6_trap xgetbv_gp "$FIXTURES/xgetbv_gp" 139 5 "privileged instruction"
+# A 64-byte-misaligned XSAVE area is #GP(0): SIGSEGV (139) natively, reason 6
+# (the packed-SSE alignment trap) through the direct module.
+d6_trap xsavedirect_align "$FIXTURES/xsavedirect_align" 139 6 "misaligned SSE memory operand"
 # A taken `jmp 0` has no callee: SIGSEGV natively (139), reason 4 here.
 d6_trap nulljmp_live "$FIXTURES/nulljmp_live" 139 4 "unknown control-flow target"
 # An indirect jump through a null pointer: the target names no lifted entry, so

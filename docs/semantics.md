@@ -79,9 +79,9 @@
   范围内**的未支持指令仍然是带地址 + 字节的硬错误。唯一例外是 `--lift-all`
   的 CPU-feature 跳过，以及可达提升里**仅**由地址具体化（`lea`/立即数）或
   IFUNC 解析器产生的候选函数：种子函数如果只因为解码器尚未实现的 CPU 特性编码
-  （VEX/EVEX/AVX 前缀 `c4`/`c5`/`62`、SSE 的 `0f ae` 组里尚未实现的扩展
-  状态/缓存形式、`0f 38`/`0f 3a` SIMD 映射、`0f c7` 组的
-  xsavec/xsaves/xrstors 等）解不出来，就把
+  （VEX/EVEX/AVX 前缀 `c4`/`c5`/`62`、SSE 的 `0f ae` 组里尚未实现的
+  扩展状态/缓存形式——目前只剩 `clflush`，XSAVE 家族六条已实现见 §2.12.2——
+  `0f 38`/`0f 3a` SIMD 映射等）解不出来，就把
   (模块、符号、地址、首个未支持字节) 记进 IR 头的 `; skipped ...` 行
   （按模块、地址排序，stderr 同时打印，`--stats` 追加 `skipped=N`）并把它
   排除出模块：不进 dispatcher、不计数、不解码。其它任何错误（真正的非法
@@ -369,8 +369,10 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
   的减法得到）。`fence seq_cst` 由 `mfence`/`lfence`/`sfence` 产生
   （§2.12.2）。
 - **`--lift-all` 与 0f ae 组的其它形式**：`lfence`/`mfence`/`sfence` 已实现
-  （§2.12.2）；`clflush`/`xsave*`/`xrstor*` 等扩展状态与缓存形式仍不在子集
-  里，提升期是带地址与字节的硬错误；只有 `--lift-all` 的整程序调查模式会把
+  （§2.12.2），XSAVE 家族六条（`xsave`/`xrstor`/`xsaveopt` 与
+  `xrstors`/`xsavec`/`xsaves`）也已实现（§2.12.2）；只剩 `clflush` 这类
+  缓存形式不在子集里，提升期是带地址与字节的硬错误；只有 `--lift-all` 的
+  整程序调查模式会把
   **只**因为这个原因解不出来的种子函数记成 skipped（IR 头的 `; skipped ...`
   行、stderr、`--stats skipped=N`），排除出模块，并在调用它的地方发射
   dispatcher 的 reason 4 trap（§1）。分类只看 ModRM 行与 `/digit`：mod=3 的
@@ -705,6 +707,7 @@ CF-only 提交与 `atomicrmw` 形状。
 | `df e0` | `fnstsw %ax` | 状态字进 AX，RAX 高 48 位不动 |
 | `0f ae /0` | `fxsave m512` | 见下（要求 16 字节对齐，否则 reason 6） |
 | `0f ae /1` | `fxrstor m512` | 见下 |
+| `0f ae /4`..`/6`、`0f c7 /3`..`/5` | `xsave`/`xrstor`/`xsaveopt`/`xrstors`/`xsavec`/`xsaves m576` | 见 §2.12.2（64 字节对齐；`EDX:EAX` 门控；头部只并入 XSTATE_BV 低字节） |
 | `9b` | `fwait` | no-op（没有待决异常可等）；所以 `9b d9 /7` 就是 `fwait`+`fstcw` |
 
 **解码级形式（"trap if run"）**：下表的形式解码、命名，但下降成
@@ -787,7 +790,8 @@ sNaN 上置 IE。所以模型里 `fcomi` = `fucomi` 多或进一个 qNaN-IE 项�
   `0x0000ffff`；
 - `ST(i)` 在 `32+16i`，按**逻辑**顺序（槽 i 就是 ST(i)），载荷后 6 字节写 0；
 - `XMM(i)` 在 `160+16i`，来自模型自己的 XMM 状态；
-- 416–511 字节**不动**：那段是 XSAVE 扩展状态，写 0 就是编造；
+- 416–511 字节**不动**：那段是 XSAVE 扩展状态（头部在 +512，§2.12.2），
+  `fxsave` 写 0 就是编造；
 - `fxrstor` 装 cw/sw/缩写标记字/mxcsr 与 16 个 XMM，载荷按逻辑顺序放回
   `(新 TOP + i) & 7`，缩写标记字展开成 2 位码：空 → 11，占用 → **该寄存器
   载荷的分类**（实测：零载荷回来是 01、denormal 回来是 10，不是一律 00；
@@ -856,6 +860,7 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
 - **`fxsave`/`fxrstor` 保持一致**：`fxsave` 的 mxcsr@24 写**在线**的成员 10
   （不再是常量 `0x1f80`），mxcsr_mask@28 仍是 `0x0000ffff`；`fxrstor` 把
   mxcsr@24 原样装回成员 10，所以 fxsave→fxrstor 对 MXCSR 也是恒等。
+  XSAVE 家族的 SSE 半是同一份映像的同一部分（§2.12.2），区别只在门控与对齐。
 - **测试**：`src/x64/decode/x87.c6` 钉住 /2 与 /3、m32、SIB/disp8/RIP 相对、
   FS/GS/`0x67`、REX.W/REX.R/REX.B，以及寄存器形式与 `0x66` 的拒绝；
   `src/x64/lower/tests.c6` 钉住"只搬成员 10 的 32 位字、只走
@@ -899,12 +904,37 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
   leader、也不会改后继，reason-4/dispatcher 的账与没有 fence 的同形函数完全
   相同。
 - **同组其它形式**：`/0`/`/1` 的访存形式是 fxsave/fxrstor（§2.12.3），
-  `/2`/`/3` 的访存形式是 ldmxcsr/stmxcsr（§2.12.1）；`/4../7` 的访存形式
-  （xsave/xrstor/xsaveopt/clflush）和 `/0../4` 的 mod=3 形式**各自按名字**
-  拒绝（`xsave (0f ae /4) is not in this subset` … `clflush (0f ae /7) is not
-  in this subset`，mod=3 报 `#UD`），不会被当成 fence 或 CPU-feature skip。
-  在这一片之前这四种共用一个 `unsupported 0f ae form`，整程序 survey 时无法
-  分辨撞上的是哪一种。
+  `/2`/`/3` 的访存形式是 ldmxcsr/stmxcsr（§2.12.1），`/4`/`/5`/`/6` 的访存
+  形式是 xsave/xrstor/xsaveopt（下）；`/7` 的访存形式（clflush）和
+  `/0../4` 的 mod=3 形式**各自按名字**拒绝（`clflush (0f ae /7) is not in
+  this subset`，mod=3 报 `#UD`），不会被当成 fence 或 CPU-feature skip。
+- **XSAVE 家族（`0f ae /4,/5,/6` 与 `0f c7 /3,/4,/5`）**：`xsave`/
+  `xrstor`/`xsaveopt`、`xrstors`/`xsavec`/`xsaves`，六条在模型里**同语义
+  下降**。布局是在宿主上逐字节探得的硬件布局（不是设计文档初版的
+  “头部在前”——那在硬件上是错的）：512 字节的旧 FXSAVE 映像在偏移 0，
+  与 `fxsave` 逐字段相同；64 字节 XSTATE 头部在 **+512**，其中只有
+  XSTATE_BV 的低字节被写——保存时把入选分量位**或并入已有字节**（探得：
+  `0xff` 预填的头部除低字节外逐字节不变，`0x00` 预填的恰好得到该选择），
+  XCOMP_BV 与保留尾巴（520..575）永不写；576 之后一字节不动。区域必须
+  **64 字节对齐**（探得 `+16/+8/+63` fault、`+64` 可用；`#GP(0)` → 同
+  一条 reason 6）。`EDX:EAX` 是分量掩码，有效选择为 `mask & 3`（模型
+  XCR0 = ×87|SSE = 3，本无更高分量；探得 `EAX=0xffffffff` 保存两者、
+  `EDX=0xffffffff, EAX=2` 只保存 SSE）——**逐分量门控**：保存时被掩掉的
+  分量一个字节都不写（`EAX=2` 时 ×87 词与其载荷保留预填字节），恢复时
+  先读 BV 再与掩码 **AND**（BV=3、EAX=0x10 时什么都不恢复，探得），
+  被掩掉的分量**连读都不读**。恢复端读到 XCR0 之外的 BV 位或 XCOMP/保留
+  位在硬件上是 `#GP`（探得），模型按 `BV & mask & 3` 处理并忽略其余——
+  这是有意写明的偏差：编一个 reason 5 的 `#GP` 只会在区域合法的客户机
+  （如 glibc 的解析器，它先清零头部槽位再保存）身上误报，而模型 CPUID
+  自己就不声明扩展分量，被恢复的选中位也至多两个。六条同语义的理由：
+  `xsavec`/`xsaves`/`xrstors` 在探得宿主上 CPUID 不声明、执行即 `#SIGILL`
+  （没有 native 原形可抄），且它们与 `xsave`/`xsaveopt` 的差别（压缩/
+  监督）在只有两个分量的模型里不可观察；guest 走 glibc 解析器分支时
+  取的也是 `xsave` 路径。校验：576 字节一次窗口校验（direct）/ 逐字段
+  访问即校验（IR），与 fxsave 的 512 字节同法。发现端不再把访存形式归
+  为 “XSAVE” skip（uya-agent 的两个解析器函数由此从 skip 变成提升）。
+  测试：`tests/fixtures/xsavedirect.c`（native 原形；`xsavec` 等三条不
+  执行，只由解码测试钉字节）。
 - **`--lift-all` 的分类按行收窄**：只有真正未实现的扩展状态/缓存形式才进
   `lf_skip_feature`；fence 行解码失败是硬错误，因此 uya-agent 的
   `__memmove_sse2_unaligned_erms`（首条 `sfence`）不再被跳过。
@@ -938,8 +968,10 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
 - **16 字节对齐是硬要求**：两条指令的地址 `& 15 != 0` 直接发 reason 6
   （`misaligned SSE memory operand`），不静默降级成非对齐访问。reason 6 的
   文字说 SSE 是因为这张表比 x87 映像组更早（§8 冻结），地址与理由都是精确的。
-  `tests/fixtures/fxsavedirect.c` 的 `-DFXS_ALIGN` 一遍：原生 SIGSEGV（139）、
-  提升程序 132。
+  `tests/fixtures/fxsavedirect.c` 的 `-DFXS_ALIGN` 一遍（注：该夹具目前没有
+  `build_fixture`/`d6_case` 注册，只经 `tests/ir/all.sh` 的自动语料进入
+  roundtrip 检查，端到端对齐腿由 `xsavedirect_align` 补上）：原生
+  SIGSEGV（139）、提升程序 132。
 - **MXCSR 与 `ldmxcsr`/`stmxcsr` 是同一个字**：direct 的 MXCSR 是一个 wasm
   全局（`WG_MXCSR`，起动 `0x1f80`），`ldmxcsr` 原样存、`stmxcsr` 原样还、
   `fxsave` 写@24、`fxrstor` 从@24 装，四条路径同一个字，所以"镜像里的
@@ -972,7 +1004,10 @@ IE/DE/SF、`fldcw` 掩码、`fnstenv`/`fldenv`、`fwait`、`fxsave` 镜像与 `f
   `0f 31`（`rdtsc`）——`fxsave` 不再是被拒的那一条。端到端是
   `tests/fixtures/fxsavedirect.c`：31 条记录（镜像逐字段、save→clobber→
   restore 的整机状态、MXCSR 四条路径、FZ/DAZ 搬运、RC 被遵守），native 与
-  direct 的 stdout 逐字节相同，`tests/run.sh` 的 `d6_case` 与一条对齐腿。
+  direct 的 stdout 逐字节相同（注册状态见上一条）。XSAVE 的对应腿是
+  `tests/fixtures/xsavedirect.c`（`d6_case xsavedirect` +
+  `d6_trap xsavedirect_align`）：同一份映像加头部并入、逐分量门控记录，
+  并经自动语料进入 `tests/ir/all.sh`。
 
 ### 2.13 `xorps` / `xorpd`（`0f 57`、`66 0f 57`）
 
@@ -1204,8 +1239,8 @@ trap。区别只有逻辑运算本身：`and i128` 而不是 `xor i128`。`f2 0f
   计数是寄存器，`/5` 的访存形式在硬件上是 `#UD`，解码器按名字与已消费字节
   拒绝，不发明一次 load。`0x67` 没有访存操作数可改，被消费并记录。
 - **`/4` 不是 `incsspd`**：F3 前缀下 `0f ae /4` 是 `ptwrite`（没有 F3 时同一
-  数码是访存形式的 `xsave`），所以 `/4` 必须保持拒绝，不能被别名成 32 位
-  形式。其余 `/digit` 同样**精确拒绝**：F3 下 `/0../3` 的 `mod = 3` 是
+  数码是访存形式的 `xsave`），所以 F3 的 `/4` 必须保持拒绝，不能被别名成
+  32 位形式（无 F3 时 `/4` 已在 §2.12.2 解码为 xsave）。其余 `/digit` 同样**精确拒绝**：F3 下 `/0../3` 的 `mod = 3` 是
   `fsgsbase` 组、`/0../3` 的访存形式是 fxsave/fxrstor/ldmxcsr/stmxcsr 的
   F3 拼写（不在子集内，前缀不被静默丢弃）、`/6` 的访存形式是
   `clrssbsy`、`/6`/`/7` 的 `mod = 3` 不是编码，全部都带客址与已消费字节

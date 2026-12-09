@@ -318,18 +318,48 @@ test "0f ae /2 /3 是 ldmxcsr/stmxcsr，只收 32 位内存操作数" {
     if (expect_decode_error(v13, 0x403206, (int)x64.decode.PREFIX,
                             "0x0000000000403206", "66") != 0)
         return err(130, "66 前缀在 ldmxcsr 上必须被拒绝");
-    /* The rest of the group stays out: /4 is xsave, /6 xsaveopt, /7 clflush
-     * (66 /6 would be clwb and 66 /5 xrstor). */
-    u8 g4[4] = {0x0f, 0xae, 0x24, 0x24};             /* 0f ae /4 (%rsp) */
-    u8[:] v14 = {g4, 4};
-    if (expect_decode_error(v14, 0x403209, (int)x64.decode.OPCODE,
-                            "0x0000000000403209", "0f ae 24") != 0)
-        return err(140, "0f ae /4（xsave）必须拒绝");
+    /* /4 xsave decodes (m576); /7 clflush stays out. */
+    u8 g4[5] = {0x0f, 0xae, 0x64, 0x24, 0x40};       /* xsave 0x40(%rsp) */
+    u8[:] v14 = {g4, 5};
+    if (x87_case(v14, (int)x64.decode.X87_XSAVE, 255, 16, 140) != 0)
+        return err(140, "0f ae /4 是 xsave");
+    u8 g5[5] = {0x0f, 0xae, 0x6c, 0x24, 0x40};       /* xrstor 0x40(%rsp) */
+    u8[:] v15b = {g5, 5};
+    if (x87_case(v15b, (int)x64.decode.X87_XRSTOR, 255, 16, 150) != 0)
+        return err(150, "0f ae /5 是 xrstor");
+    u8 g6[5] = {0x0f, 0xae, 0x74, 0x24, 0x40};       /* xsaveopt 0x40(%rsp) */
+    u8[:] v16b = {g6, 5};
+    if (x87_case(v16b, (int)x64.decode.X87_XSAVEOPT, 255, 16, 160) != 0)
+        return err(160, "0f ae /6 是 xsaveopt");
+    /* The 0f c7 half: xrstors /3, xsavec /4, xsaves /5. */
+    u8 c3[5] = {0x0f, 0xc7, 0x5c, 0x24, 0x40};       /* xrstors 0x40(%rsp) */
+    u8[:] v17b = {c3, 5};
+    if (x87_case(v17b, (int)x64.decode.X87_XRSTORS, 255, 16, 170) != 0)
+        return err(170, "0f c7 /3 是 xrstors");
+    u8 c4[5] = {0x0f, 0xc7, 0x64, 0x24, 0x40};       /* xsavec 0x40(%rsp) */
+    u8[:] v18b = {c4, 5};
+    if (x87_case(v18b, (int)x64.decode.X87_XSAVEC, 255, 16, 180) != 0)
+        return err(180, "0f c7 /4 是 xsavec");
+    u8 c5[5] = {0x0f, 0xc7, 0x6c, 0x24, 0x40};       /* xsaves 0x40(%rsp) */
+    u8[:] v19b = {c5, 5};
+    if (x87_case(v19b, (int)x64.decode.X87_XSAVES, 255, 16, 190) != 0)
+        return err(190, "0f c7 /5 是 xsaves");
+    /* Register forms and 66-prefix forms are refused by name. */
+    u8 cr[3] = {0x0f, 0xc7, 0xe0};                  /* mod=3 /4: #UD */
+    u8[:] v20b = {cr, 3};
+    if (expect_decode_error(v20b, 0x40320e, (int)x64.decode.OPCODE,
+                            "0x000000000040320e", "0f c7") != 0)
+        return err(200, "0f c7 mod=3 /4（xsavec 的寄存器形）必须拒绝");
+    u8 c66[6] = {0x66, 0x0f, 0xc7, 0x64, 0x24, 0x40};
+    u8[:] v21b = {c66, 6};
+    if (expect_decode_error(v21b, 0x403211, (int)x64.decode.PREFIX,
+                            "0x0000000000403211", "66") != 0)
+        return err(210, "66 前缀在 xsavec 上必须被拒绝");
     u8 g7[4] = {0x0f, 0xae, 0x3c, 0x24};             /* 0f ae /7 (%rsp) */
     u8[:] v15 = {g7, 4};
     if (expect_decode_error(v15, 0x40320d, (int)x64.decode.OPCODE,
                             "0x000000000040320d", "0f ae 3c") != 0)
-        return err(150, "0f ae /7（clflush）必须拒绝");
+        return err(220, "0f ae /7（clflush）必须拒绝");
 }
 
 test "fwait 是独立指令，于是 9b 前缀形式等于两条指令" {
