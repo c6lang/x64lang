@@ -553,3 +553,91 @@ test "EVEX vpcmp with predicate 7 (true) emits clean xor-true lines" {
     if (rc != 0)
         return err(320 + rc, "vpcmp imm 7 must emit 2 clean xor-true lines");
 }
+
+/* Count %tN uses with no earlier `%tN =` definition (mirrors sse_buf_undef
+ * in sse_forms.c6, kept local so vex_forms stays self-contained). */
+static int vex_buf_undef(char *p, u64 len)
+{
+    u8 seen[65536] = {0};
+    int bad = 0;
+    u64 s = 0;
+    while (s < len) {
+        u64 e = s;
+        while (e < len && p[e] != '\n')
+            e++;
+        u64 di = s;
+        while (di < e && (p[di] == ' ' || p[di] == '\t'))
+            di++;
+        u64 def_at = len + 1;
+        u32 def_num = 0;
+        if (di + 1 < e && p[di] == '%' && p[di + 1] == 't') {
+            u64 j = di + 2;
+            u32 n = 0;
+            bool any = 0;
+            while (j < e && p[j] >= '0' && p[j] <= '9') {
+                n = n * 10 + (u32)(p[j] - '0');
+                any = 1;
+                j++;
+            }
+            u64 k2 = j;
+            while (k2 < e && p[k2] == ' ')
+                k2++;
+            if (any && k2 < e && p[k2] == '=' && (k2 + 1 >= e || p[k2 + 1] == ' ')) {
+                def_at = di;
+                def_num = n;
+            }
+        }
+        u64 i = s;
+        while (i < e) {
+            if (p[i] == '%' && i + 1 < e && p[i + 1] == 't' && i != def_at) {
+                u64 j = i + 2;
+                u32 n = 0;
+                bool any = 0;
+                while (j < e && p[j] >= '0' && p[j] <= '9') {
+                    n = n * 10 + (u32)(p[j] - '0');
+                    any = 1;
+                    j++;
+                }
+                if (any && (n == 0 || n >= 65536 || seen[n] == 0))
+                    bad++;
+                i = j;
+            } else
+                i++;
+        }
+        if (def_at != len + 1 && def_num < 65536)
+            seen[def_num] = 1;
+        s = e + 1;
+    }
+    return bad;
+}
+
+test "EVEX vpcmpeqb to k emits defined icmp eq hits" {
+    /* 62 f1 75 08 74 d1 = vpcmpeqb %xmm1,%xmm1,%k2 (assembler-verified):
+     * EVEX map=0F opcode 74 pp=66, destination is k2, so vex_cmp_to_k
+     * runs the SS_PCMPEQB branch. That branch reserved hit2 but emitted
+     * no icmp, leaving the kmask and/select consumers reading an
+     * undefined temp. Require clean bytes, `= icmp eq i64` hits, and
+     * zero undefined temps. */
+    u8 d[6] = {0x62, 0xf1, 0x75, 0x08, 0x74, 0xd1};
+    u8[:] dv = {d, 6};
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(dv, &ins, &l, &b, 16384) != 0)
+        return err(330, "vpcmpeqb to k must decode");
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return err(331, "vpcmpeqb to k must lower");
+    };
+    bool clean = vex_buf_clean(&b);
+    int icmp_eq = count_of(b.p, "= icmp eq i64");
+    int undef = vex_buf_undef(b.p, b.len);
+    x64.ir.release(&b);
+    if (!clean)
+        return err(332, "vpcmpeqb to k IR must be byte-clean");
+    if (icmp_eq < 1)
+        return err(333, "vpcmpeqb to k must emit icmp eq into the k-mask hit temp");
+    if (undef != 0)
+        return err(334, "vpcmpeqb to k must reference no undefined temp");
+    return 0;
+}
