@@ -51,12 +51,15 @@
 # runtime, and leaves guest-visible semantics identical. The inline path stays
 # the default.
 #
-# --linux-abi is the opt-in wasm32 variant of docs/x64lang-c6os-contract.md:
-# it only appends -DX64_LINUX_ABI=1 to the wasm32 compile bucket, which turns
-# the ten env.__x64_host_* imports into the single canonical `linux.syscall`
-# import. The default build never sees the macro and keeps its ten imports
-# byte-for-byte; the native reference is refused because it already uses the
-# host OS.
+# Provider selection (wasm/x64_abi_provider.h, docs/abi-providers.md): every
+# leg names exactly one provider explicitly. --linux-abi selects
+# X64_ABI_PROVIDER_C6OS_WASM (2) for wasm32, which turns the ten
+# env.__x64_host_* imports into the single canonical `linux.syscall` import;
+# -DX64_LINUX_ABI=1 is kept alongside it for compatibility (the header derives
+# the provider from the legacy flag alone and rejects inconsistent pairs).
+# The default wasm32 leg and --native select X64_ABI_PROVIDER_LEGACY_ENV (1)
+# and never see X64_LINUX_ABI; --native is refused with --linux-abi because
+# it already uses the host OS.
 #
 # This script never rebuilds the compiler: run ./build.sh first. Override the
 # toolchain with CLANG=/path/to/clang.
@@ -330,8 +333,15 @@ if [ "$LINUX_ABI" -eq 1 ] && [ "$NATIVE" -eq 1 ]; then
     echo "build-wasm.sh: --linux-abi cannot be combined with --native" >&2
     exit 2
 fi
+# Explicit provider per artifact (docs/abi-providers.md): c6os_wasm (2) for
+# --linux-abi, legacy_env (1) otherwise (default wasm32 and --native). The
+# legacy -DX64_LINUX_ABI=1 spelling is retained next to provider 2 so older
+# tooling keeps working; the header rejects any mismatched pair.
 if [ "$LINUX_ABI" -eq 1 ]; then
+    add_cc -DX64_ABI_PROVIDER=2
     add_cc -DX64_LINUX_ABI=1
+else
+    add_cc -DX64_ABI_PROVIDER=1
 fi
 if [ "$SOFT_MMU" -eq 1 ]; then
     add_cc -DX64_SOFT_MMU=1

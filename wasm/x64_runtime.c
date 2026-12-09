@@ -70,9 +70,12 @@
  * compile-time #error, never x86 asm on a machine that cannot execute it.
  * wasm32 is unaffected: there the services remain imports.
  *
- * X64_LINUX_ABI (scripts/build-wasm.sh --linux-abi, and every native C99
- * product built by scripts/c99.sh) changes the host contract to exactly one
- * entry,
+ * The host contract is selected by exactly one build-time provider
+ * (wasm/x64_abi_provider.h, docs/abi-providers.md; legacy -DX64_LINUX_ABI
+ * still derives it): legacy_env keeps the ten env services above, while the
+ * two linux providers (c6os_wasm via scripts/build-wasm.sh --linux-abi, and
+ * native_linux for every native C99 product built by scripts/c99.sh) change
+ * the host contract to exactly one entry,
  *
  *   linux.syscall(nr: i64, a1..a6: i64) -> i64
  *
@@ -87,10 +90,12 @@
  * cases, and unknown numbers keep returning -ENOSYS. brk, mmap, mprotect,
  * munmap, arch_prctl and the writev loop stay local because the sandbox owns
  * the address layout; mprotect is the local software page-permission state
- * machine. Without X64_LINUX_ABI the default build is untouched: it still
- * imports its ten services from module "env" (wasm32), and the native
+ * machine. The legacy_env provider leaves the default build untouched: it
+ * still imports its ten services from module "env" (wasm32), and the native
  * reference keeps its few raw host syscalls.
  */
+
+#include "x64_abi_provider.h"
 
 typedef unsigned long long u64;
 typedef long long i64;
@@ -432,7 +437,7 @@ static void store_u32_le(unsigned char *p, u64 v)
  * wasm32 imports them from "env"; native implements them with `syscall`.
  * ------------------------------------------------------------------------ */
 
-#if defined(__wasm__) && !defined(X64_LINUX_ABI)
+#if X64_PROVIDER_IS_LEGACY_ENV && defined(__wasm__)
 
 #define X64_HOST_IMPORT(name) \
     __attribute__((import_module("env"), import_name(#name)))
@@ -501,7 +506,7 @@ extern int __x64_host_net_getsockopt(int fd, int level, int optname,
     ((is_env) ? __x64_host_env((index), (dst), (cap)) \
               : __x64_host_arg((index), (dst), (cap)))
 
-#elif defined(__wasm__) /* X64_LINUX_ABI: the whole host interface is one import */
+#elif X64_PROVIDER_IS_C6OS_WASM /* the whole host interface is one import */
 
 /* A host that speaks the x86-64 Linux syscall convention natively: the number
  * in the first argument, the six registers after it, the result in the return
@@ -718,21 +723,15 @@ static long raw_syscall(long nr, long a1, long a2, long a3)
 }
 #endif
 
-#ifdef X64_LINUX_ABI
-/* X64_LINUX_ABI on a native build (the C99 product): the same one-entry host
- * bridge the wasm32 variant imports, except that here the "host" is the kernel
- * this product runs on, so the syscall instruction is the whole translation.
+#if X64_PROVIDER_IS_NATIVE_LINUX
+/* native_linux (the C99 product): the same one-entry host bridge the wasm32
+ * c6os_wasm variant imports, except that here the "host" is the kernel this
+ * product runs on, so the syscall instruction is the whole translation.
  * Nothing is emulated in the middle, so every number __x64_syscall() forwards
  * reaches the real kernel and an unimplemented one comes back as the kernel's
- * own -ENOSYS instead of a locally fabricated answer.
- *
- * The lifted product carries x86-64 machine code, so it only runs on x86-64;
- * the guest numbers below are x86-64 numbers and are the host's numbers on
- * that one architecture.  Any other native target is a compile-time error
- * rather than a silently wrong syscall. */
-#if !defined(__x86_64__)
-#error "X64_LINUX_ABI on a native build forwards x86-64 numbers and needs an x86-64 host"
-#endif
+ * own -ENOSYS instead of a locally fabricated answer.  The x86-64-only target
+ * requirement (the guest numbers forwarded here are x86-64 host numbers) is
+ * enforced once in wasm/x64_abi_provider.h. */
 
 /* x64_addr() already returned a host pointer for a guest address (the C99
  * product shares one address space with the lifted code), so the wasm
@@ -1437,7 +1436,7 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
      * process interface can still exercise argument-selected code paths. */
     argc = X64_LINUX_ARGC;
     envc = 0;
-#elif defined(X64_LINUX_ABI) && defined(__wasm__)
+#elif X64_PROVIDER_IS_C6OS_WASM
     /* No process interface to ask in this variant: the stack is always
      * argc = 1, argv = ["x64lang"], envp empty — the native reference's shape
      * (docs/m3-design.md §2.7), so the guest cannot tell the two apart.
