@@ -115,13 +115,25 @@ enum Const {
     REF_SLOT = 40,
 };
 
-static char g_ref[REF_RING][REF_SLOT];
-static u32 g_ref_next = 0;
+/* Per-thread rings (see x64.diag's slot registry): the lift's worker threads
+ * format ref fragments concurrently, and one shared ring would hand another
+ * thread's fragment to this thread's line. Slot 0 is the main thread's, so
+ * the serial path is byte-identical. */
+static char g_ref_all[64][REF_RING][REF_SLOT];
+static u32 g_ref_next_all[64] = {0};
+#define g_ref (g_ref_all[diag.diag_slot_index()])
+#define g_ref_next (g_ref_next_all[diag.diag_slot_index()])
 
 static char *ref_slot(void)
 {
-    char *p = g_ref[g_ref_next];
-    g_ref_next = (g_ref_next + 1) % (u32)REF_RING;
+    /* The slot index is resolved once per call. The g_ref/g_ref_next macros
+     * each expand to a diag_slot_index() call guarded by the registry mutex;
+     * with each thread owning exactly one slot the answers agree, but
+     * evaluating twice is still two lock rounds (and two chances to observe
+     * a registration race) for no benefit. */
+    u32 slot = (u32)diag.diag_slot_index();
+    char *p = g_ref_all[slot][g_ref_next_all[slot]];
+    g_ref_next_all[slot] = (g_ref_next_all[slot] + 1) % (u32)REF_RING;
     p[0] = 0;
     return p;
 }
