@@ -2723,9 +2723,110 @@ static X64PagePerm *x64_page_slot(u64 page)
     return tomb;
 }
 
+/* Permission lookup cache (sub-021): a small direct-mapped TLB in front
+ * of the sparse hash table below.
+ *
+ * The hash table (g_page_perm, open addressing) answers "which pages are
+ * protected" exactly, but every guest load/store pays a hash probe even
+ * when the answer is the window default RW -- and after the startup
+ * RELRO mprotects set g_prot_any, that probe runs on all ~258k perm call
+ * sites in a generated tree. A 4096-entry direct-mapped cache of recent
+ * answers makes the common case two loads and a compare:
+ *
+ *   slot = ((page >> 12) ^ (page >> 22)) & 4095   (page-number low bits)
+ *   hit  <=> slot.gen == g_tlb_gen && slot.page == page
+ *
+ * Soundness: the cache is exact, not approximate. A slot is only filled
+ * with the slow path's answer for that page (hash entry prot, or the RW
+ * window default on a hash miss), and the only writers that can change a
+ * page's answer -- x64_page_put (mprotect insert) and x64_page_del
+ * (mprotect undo / munmap / mmap reuse) -- rewrite the page's home slot
+ * in the same call. A page can only ever occupy its home slot, so no
+ * stale answer can survive a permission change. The generation number
+ * keeps the zero-initialised cache cold (gen 0 never matches the live
+ * generation 1), so a fresh process needs no TLB flush. */
+#define X64_TLB_ENTRIES 4096U
+#define X64_TLB_MASK (X64_TLB_ENTRIES - 1U)
+
+typedef struct X64PermTlb {
+    u64 page;   /* page-aligned guest address */
+    u32 gen;    /* fill generation; 0 = cold */
+    u8 prot;    /* X64_PERM_READ | X64_PERM_WRITE rows from the hash table */
+    u8 pad[3];
+} X64PermTlb;
+
+static X64PermTlb g_perm_tlb[X64_TLB_ENTRIES];
+static u32 g_tlb_gen = 1;
+
+static inline u32 x64_tlb_slot(u64 page)
+{
+    return (u32)(((page >> X64_PAGE_SHIFT) ^ (page >> 22)) & X64_TLB_MASK);
+}
+
+/* The class of one page for the entry counters. Only called from the entry
+ * writers, where a page is already known to be inside some window. */
+static inline int x64_page_in_mmap_window(u64 page)
+{
+    return page >= x64_mmap_base && page - x64_mmap_base < x64_mmap_size;
+}
+
+/* Direct-indexed permission bytes for the mmap window (sub-021 fast path).
+ *
+ * The sparse hash table (g_page_perm, open addressing over page>>12) is the
+ * right shape for the permanent windows, whose address range is large and
+ * sparsely protected. It is the wrong shape for the mmap window: 16 MiB =
+ * 4096 pages, and every guest access to a heap/stack/image page that misses
+ * the hash still pays the 1024-slot linear map scan to learn the window
+ * default. The window is small enough to index directly, so its permission
+ * state lives in one byte per page:
+ *
+ *   0xFF  no entry: the page takes its window default (the live mapping's
+ *         prot, or PROT_NONE when no live mapping covers the page);
+ *   0/1/3 an override from mprotect, in X64_PERM_READ|X64_PERM_WRITE bits.
+ *
+ * Invariants (the only writers are x64_page_put/x64_page_del below):
+ *   - sys_mmap writes the mapping's prot into every byte of the fresh
+ *     range (no 0xFF survives inside a live mapping, so a stale override
+ *     can never leak into a reused slot);
+ *   - sys_munmap restores 0xFF over the released range;
+ *   - x64_page_set_range writes want!=def overrides and restores 0xFF when
+ *     want==def, exactly as it puts/deleted hash entries before;
+ *   - the byte is meaningful only together with its page's live/dead
+ *     state, which the map-slot table owns.
+ * x64_page_perm_for consults the byte only for pages inside the mmap
+ * window, so permanent-window pages -- the idle hot path -- never touch
+ * this array at all. */
+#define X64_PERM_NO_ENTRY 0xFFU
+static unsigned char g_mmap_perm[4096];
+
+/* One live mapping slot's page count, for the bump-allocator walk in
+ * x64_mmap_perm_seed. Indexed by X64_MAP_* slot. */
+static u32 g_mmap_pages_by_slot[X64_MAX_MAPS];
+
+/* Page index of a guest page inside the mmap window, or -1 outside it.
+ * The window is 16 MiB (4096 pages) by construction in every layout the
+ * lifter emits; x64_mmap_size is still consulted so a hand-written module
+ * with a smaller window keeps its tail out of bounds. */
+static inline int x64_mmap_page_index(u64 page)
+{
+    u64 off;
+
+    if (page < x64_mmap_base)
+        return -1;
+    off = page - x64_mmap_base;
+    if (off >= x64_mmap_size)
+        return -1;
+    off >>= X64_PAGE_SHIFT;
+    if (off >= sizeof(g_mmap_perm))
+        return -1;
+    return (int)off;
+}
+
 static int x64_page_put(u64 page, u8 prot)
 {
     X64PagePerm *e = x64_page_slot(page);
+    int idx;
+
     if (e == 0)
         return -1;
     if (e->state != 1) {
@@ -2734,15 +2835,41 @@ static int x64_page_put(u64 page, u8 prot)
         g_page_perm_used++;
     }
     e->prot = prot;
+    idx = x64_mmap_page_index(page);
+    if (idx >= 0)
+        g_mmap_perm[idx] = prot;
+    else {
+        /* Permanent-window page: keep its TLB home slot in step so the
+         * next lookup hits the new answer, never a stale one. */
+        X64PermTlb *t = &g_perm_tlb[x64_tlb_slot(page)];
+
+        t->page = page;
+        t->prot = prot;
+        t->gen = g_tlb_gen;
+    }
     return 0;
 }
 
 static void x64_page_del(u64 page)
 {
     X64PagePerm *e = x64_page_find(page);
-    if (e != 0) {
-        e->state = 2;
-        g_page_perm_used--;
+    int idx;
+
+    if (e == 0)
+        return;
+    e->state = 2;
+    g_page_perm_used--;
+    idx = x64_mmap_page_index(page);
+    if (idx >= 0)
+        g_mmap_perm[idx] = X64_PERM_NO_ENTRY;
+    else {
+        /* The page falls back to its permanent-window default RW; keep
+         * the home slot in step so the next lookup is a hit, not a miss. */
+        X64PermTlb *t = &g_perm_tlb[x64_tlb_slot(page)];
+
+        t->page = page;
+        t->prot = X64_PERM_READ | X64_PERM_WRITE;
+        t->gen = g_tlb_gen;
     }
 }
 
@@ -2796,17 +2923,48 @@ static int x64_perm_range_known(u64 addr, u64 len)
 
 static u8 x64_page_perm_for(u64 page)
 {
-    X64PagePerm *e = x64_page_find(page);
+    X64PagePerm *e;
     int slot;
-    if (e != 0)
-        return e->prot;
-    if (page >= x64_mmap_base && page - x64_mmap_base < x64_mmap_size) {
+
+    if (x64_page_in_mmap_window(page)) {
+        int idx = x64_mmap_page_index(page);
+
+        /* The direct byte is authoritative for its page: sys_mmap seeds it
+         * with the mapping prot, mprotect overrides it, munmap restores
+         * X64_PERM_NO_ENTRY. 0xFF therefore means "fall through to the
+         * map-slot default below", which is the pre-existing answer for a
+         * page with no entry. */
+        if (idx >= 0 && g_mmap_perm[idx] != X64_PERM_NO_ENTRY)
+            return g_mmap_perm[idx];
+        e = x64_page_find(page);
+        if (e != 0)
+            return e->prot;
         slot = x64_map_slot_for(page, 1);
         if (slot >= 0)
             return x64_prot_to_perm(X64_MAP_PROT[slot]);
         return 0; /* inside the mmap window but not a live mapping */
     }
-    return X64_PERM_READ | X64_PERM_WRITE;
+    /* Permanent-window page: the TLB home slot answers in two loads.
+     * A miss refills from the exact hash lookup below (entry prot, or the
+     * RW window default), so the cache can only ever hold answers the
+     * slow path already gave. */
+    {
+        X64PermTlb *t = &g_perm_tlb[x64_tlb_slot(page)];
+
+        if (t->gen == g_tlb_gen && t->page == page)
+            return t->prot;
+        e = x64_page_find(page);
+        if (e != 0) {
+            t->page = page;
+            t->prot = e->prot;
+            t->gen = g_tlb_gen;
+            return e->prot;
+        }
+        t->page = page;
+        t->prot = X64_PERM_READ | X64_PERM_WRITE;
+        t->gen = g_tlb_gen;
+        return X64_PERM_READ | X64_PERM_WRITE;
+    }
 }
 
 static inline int x64_perm_allows(u64 addr, u64 width, int write)
@@ -2825,6 +2983,20 @@ static inline int x64_perm_allows(u64 addr, u64 width, int write)
     if (addr > ~0ULL - (width - 1))
         return 1;
     page = addr & ~(u64)X64_PAGE_MASK;
+    /* Single-page fast path: a TLB hit answers without the per-page loop.
+     * Only permanent-window pages are ever filled (x64_page_put/del and
+     * the tail of x64_page_perm_for), and a hit requires the exact page
+     * key, so an mmap-window page can never hit here -- it falls through
+     * to the direct-byte branch in x64_page_perm_for below. */
+    if (page == ((addr + width - 1) & ~(u64)X64_PAGE_MASK)) {
+        X64PermTlb *t = &g_perm_tlb[x64_tlb_slot(page)];
+
+        if (t->gen == g_tlb_gen && t->page == page) {
+            if (write)
+                return (t->prot & X64_PERM_WRITE) != 0;
+            return (t->prot & X64_PERM_READ) != 0;
+        }
+    }
     last = (addr + width - 1) & ~(u64)X64_PAGE_MASK;
     for (;;) {
         u8 prot = x64_page_perm_for(page);
@@ -2988,6 +3160,25 @@ static i64 sys_mmap(i64 hint, i64 len, i64 prot, i64 flags, i64 fd, i64 off)
     X64_MAP_ADDR[slot] = base;
     X64_MAP_LEN[slot] = rounded;
     X64_MAP_PROT[slot] = (u64)prot & X64_PROT_MASK;
+    /* Seed the direct perm bytes with this mapping's prot so later
+     * accesses in the window answer from the byte alone. The bump
+     * allocator never reuses an address, so no stale override can survive
+     * into the fresh range; seeding also replaces the clear_range below
+     * for these bytes (hash tombstones may still be dropped there). */
+    {
+        u64 first = base & ~(u64)X64_PAGE_MASK;
+        u64 npages = rounded >> X64_PAGE_SHIFT;
+        u64 pi;
+        u8 perm = x64_prot_to_perm((u64)prot & X64_PROT_MASK);
+
+        g_mmap_pages_by_slot[slot] = (u32)npages;
+        for (pi = 0; pi < npages; pi++) {
+            int idx = x64_mmap_page_index(first + (pi << X64_PAGE_SHIFT));
+
+            if (idx >= 0)
+                g_mmap_perm[idx] = perm;
+        }
+    }
     g_prot_any = 1;
     /* The mmap window needs the table even for a plain RW mapping: an address
      * in that window with no live mapping is PROT_NONE, so the lookup cannot
@@ -3024,6 +3215,25 @@ static i64 sys_munmap(i64 addr, i64 len)
 #endif
             X64_MAP_LEN[i] = 0; /* the address range stays burned */
             X64_MAP_PROT[i] = 0;
+            {
+                u64 npages = g_mmap_pages_by_slot[i];
+                u64 pi;
+
+                /* g_mmap_pages_by_slot was recorded at sys_mmap; fall back
+                 * to the length argument when a tombstoned slot reused an
+                 * address the counter never saw (cannot happen with the
+                 * bump allocator, but the length form is always safe). */
+                if (npages == 0)
+                    npages = (u64)len >> X64_PAGE_SHIFT;
+                for (pi = 0; pi < npages; pi++) {
+                    int idx = x64_mmap_page_index(
+                        (u64)addr + (pi << X64_PAGE_SHIFT));
+
+                    if (idx >= 0)
+                        g_mmap_perm[idx] = X64_PERM_NO_ENTRY;
+                }
+                g_mmap_pages_by_slot[i] = 0;
+            }
             g_prot_any = 1;
             x64_page_clear_range((u64)addr, (u64)len);
             return 0;
