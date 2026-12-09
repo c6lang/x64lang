@@ -602,3 +602,224 @@ test "新增 SSE 转换下降: 截断/舍入后取整，超范围给 0x80000000"
         return err(rc, "cvtdq2pd 只读低 64 位并 sitofp 到 <2 x double>");
     return 0;
 }
+
+/* ---- pcmpistri/pcmpistrm IR hygiene ---------------------------------------
+ *
+ * sse_pcmpstr once emitted `  %tN = and i1 %tM,` with no terminating
+ * machine.line tail, so the next instruction landed on the following line
+ * and its first operand was a fresh, never-defined temp: a truncated line
+ * plus an undefined %t. The lift still exited 0; only a scan of the emitted
+ * buffer catches it. Three properties of a single-instruction buffer:
+ * byte-clean text, no line ending ',' followed by a new instruction, and
+ * every %tN use defined by an earlier %tN = line in the same buffer. */
+static bool sse_buf_clean(ir.Buf *b)
+{
+    u64 i = 0;
+    while (i < b->len) {
+        u8 c = (u8)b->p[i];
+        if (c >= 0x80)
+            return 0;
+        if (c < 0x20 && c != (u8)'\n' && c != (u8)'\t')
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Is the line [s,e) the start of a new instruction (`%tN =`, store, br,
+ * call), as opposed to a wrapped continuation tail (" i32 %tN, ...")? A
+ * continuation operand line starting with a bare %tN carries no '=' after
+ * the digits, so it does not count either. */
+static bool sse_line_starts_insn(char *p, u64 s, u64 e)
+{
+    u64 i = s;
+    while (i < e && (p[i] == ' ' || p[i] == '\t'))
+        i++;
+    if (i >= e)
+        return 0;
+    if (p[i] == '%' && i + 1 < e && p[i + 1] == 't') {
+        u64 j = i + 2;
+        if (j >= e || p[j] < '0' || p[j] > '9')
+            return 0;
+        while (j < e && p[j] >= '0' && p[j] <= '9')
+            j++;
+        while (j < e && p[j] == ' ')
+            j++;
+        return j < e && p[j] == '=';
+    }
+    if (i + 5 <= e && p[i] == 's' && p[i + 1] == 't' && p[i + 2] == 'o'
+        && p[i + 3] == 'r' && p[i + 4] == 'e' && (i + 5 == e || p[i + 5] == ' '))
+        return 1;
+    if (i + 2 <= e && p[i] == 'b' && p[i + 1] == 'r' && (i + 2 == e || p[i + 2] == ' '))
+        return 1;
+    if (i + 4 <= e && p[i] == 'c' && p[i + 1] == 'a' && p[i + 2] == 'l'
+        && p[i + 3] == 'l' && (i + 4 == e || p[i + 4] == ' '))
+        return 1;
+    return 0;
+}
+
+/* Count truncated lines: a line ending in ',' whose next line starts a new
+ * instruction instead of continuing this one. */
+static int sse_buf_trunc(char *p, u64 len)
+{
+    int bad = 0;
+    u64 s = 0;
+    bool prev_comma = 0;
+    while (s < len) {
+        u64 e = s;
+        while (e < len && p[e] != '\n')
+            e++;
+        if (prev_comma && sse_line_starts_insn(p, s, e))
+            bad++;
+        prev_comma = e > s && p[e - 1] == ',';
+        s = e + 1;
+    }
+    return bad;
+}
+
+/* Count %tN uses with no earlier `%tN =` definition in the buffer. A
+ * single-instruction buffer has no phi back-edges, so line order is the
+ * definition order; the LHS token of a definition line is not a use. */
+static int sse_buf_undef(char *p, u64 len)
+{
+    u8 seen[65536] = {0};
+    int bad = 0;
+    u64 s = 0;
+    while (s < len) {
+        u64 e = s;
+        while (e < len && p[e] != '\n')
+            e++;
+        u64 di = s;
+        while (di < e && (p[di] == ' ' || p[di] == '\t'))
+            di++;
+        u64 def_at = len + 1;
+        u32 def_num = 0;
+        if (di + 1 < e && p[di] == '%' && p[di + 1] == 't') {
+            u64 j = di + 2;
+            u32 n = 0;
+            bool any = 0;
+            while (j < e && p[j] >= '0' && p[j] <= '9') {
+                n = n * 10 + (u32)(p[j] - '0');
+                any = 1;
+                j++;
+            }
+            u64 k2 = j;
+            while (k2 < e && p[k2] == ' ')
+                k2++;
+            if (any && k2 < e && p[k2] == '=' && (k2 + 1 >= e || p[k2 + 1] == ' ')) {
+                def_at = di;
+                def_num = n;
+            }
+        }
+        u64 i = s;
+        while (i < e) {
+            if (p[i] == '%' && i + 1 < e && p[i + 1] == 't' && i != def_at) {
+                u64 j = i + 2;
+                u32 n = 0;
+                bool any = 0;
+                while (j < e && p[j] >= '0' && p[j] <= '9') {
+                    n = n * 10 + (u32)(p[j] - '0');
+                    any = 1;
+                    j++;
+                }
+                if (any && (n == 0 || n >= 65536 || seen[n] == 0))
+                    bad++;
+                i = j;
+            } else
+                i++;
+        }
+        if (def_at != len + 1 && def_num < 65536)
+            seen[def_num] = 1;
+        s = e + 1;
+    }
+    return bad;
+}
+
+/* Lower `code` the way lf_emit_function would (it seeds fr.rip_p/fr.flg_p
+ * with getelementptrs before any guest instruction, so a fresh Lifter's
+ * fr.flg_p == 0 in flags_commit is a harness artifact, not the lowering);
+ * 0 only when the buffer is byte-clean, has no truncated lines and
+ * references no undefined temp. rc: 1 setup, 2 seed/lower, 3 dirty,
+ * 4 trunc, 5 undef. */
+static int sse_hygiene_case(u8[:] code)
+{
+    Insn ins = {0};
+    Lifter l = {0};
+    ir.Buf b = {0};
+    if (lower_setup_cap(code, &ins, &l, &b, 262144) != 0)
+        return 1;
+    l.fr.rip_p = x64.machine.tnew(&l);
+    ir.put(l.out, f"  {ir.ref_tmp(l.fr.rip_p)} = getelementptr %x64.state,") catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    x64.machine.line(&l, " ptr %st, i32 0, i32 1") catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    l.fr.flg_p = x64.machine.tnew(&l);
+    ir.put(l.out, f"  {ir.ref_tmp(l.fr.flg_p)} = getelementptr %x64.state,") catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    x64.machine.line(&l, " ptr %st, i32 0, i32 2") catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    x64.lower.emit_insn(&l, &ins) catch ex {
+        x64.ir.release(&b);
+        return 2;
+    };
+    bool clean = sse_buf_clean(&b);
+    int trunc = sse_buf_trunc(b.p, b.len);
+    int undef = sse_buf_undef(b.p, b.len);
+    x64.ir.release(&b);
+    if (!clean)
+        return 3;
+    if (trunc != 0)
+        return 4;
+    if (undef != 0)
+        return 5;
+    return 0;
+}
+
+test "pcmpistri 的 IR 字节干净、无截断行、无未定义临时量" {
+    /* 66 0f 3a 63 c2 12 = pcmpistri $0x12,%xmm2,%xmm0 (reg form) */
+    u8 d[6] = {0x66, 0x0f, 0x3a, 0x63, 0xc2, 0x12};
+    u8[:] dv = {d, 6};
+    int rc = sse_hygiene_case(dv);
+    if (rc != 0)
+        return err(700 + rc, "pcmpistri 的 IR 必须字节干净、无以逗号截断的行、无未定义 %t 临时量");
+    /* The PCMPSTRI tail stores the index to EAX through a size-4
+     * store_reg, whose reg_write_value masks with 4294967295. The old
+     * swapped call `store_reg(l, 0, idx64, 4)` put the temp number in
+     * the size slot and constant 4 in the value slot, so this mask on
+     * the index temp was absent (and %t4/%t0 garbage appeared instead
+     * in the full lift). Assert the mask text deterministically. */
+    rc = sse_case(dv, "= and i64 %t", "4294967295", "= trunc i128 %t", 740);
+    if (rc != 0)
+        return err(rc, "pcmpistri 必须以 size-4 写 EAX (and i64 %tidx, 4294967295)");
+    /* 66 0f 3a 63 04 16 1a = pcmpistri $0x1a,(%rsi,%rdx,1),%xmm0 (census bytes) */
+    u8 e[7] = {0x66, 0x0f, 0x3a, 0x63, 0x04, 0x16, 0x1a};
+    u8[:] ev = {e, 7};
+    rc = sse_hygiene_case(ev);
+    if (rc != 0)
+        return err(710 + rc, "pcmpistri 内存形式的 IR 必须同样干净");
+    return 0;
+}
+
+test "pcmpistrm 的 IR 字节干净、无截断行、无未定义临时量" {
+    /* 66 0f 3a 62 c2 1a = pcmpistrm $0x1a,%xmm2,%xmm0 (reg form) */
+    u8 d[6] = {0x66, 0x0f, 0x3a, 0x62, 0xc2, 0x1a};
+    u8[:] dv = {d, 6};
+    int rc = sse_hygiene_case(dv);
+    if (rc != 0)
+        return err(720 + rc, "pcmpistrm 的 IR 必须字节干净、无以逗号截断的行、无未定义 %t 临时量");
+    /* 66 0f 3a 62 c2 01 = pcmpistrm $0x01,%xmm2,%xmm0 (equal-any range form) */
+    u8 e[6] = {0x66, 0x0f, 0x3a, 0x62, 0xc2, 0x01};
+    u8[:] ev = {e, 6};
+    rc = sse_hygiene_case(ev);
+    if (rc != 0)
+        return err(730 + rc, "pcmpistrm 的 IR 必须同样干净");
+    return 0;
+}
