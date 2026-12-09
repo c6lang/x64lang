@@ -716,6 +716,23 @@ enum Mnem {
     M_SHLX = 117,
     M_SHRX = 118,
     M_SARX = 119,
+    /* EVEX (AVX-512) additions, appended for the same reason as every block
+     * above. M_VEX carries the EVEX forms too (same sse_op reuse); the new
+     * scalars are k-mask moves and the legacy gaps:
+     *   M_KMOV       dst = k reg (ModRM.reg, file=2), src = GPR/mem (load)
+     *                or the reverse (store); aux.size = element bytes 1/2/4/8.
+     *   M_MOVBE_LD   dst = GPR (ModRM.reg), src = K_MEM; both size 2/4/8.
+     *   M_MOVBE_ST   dst = K_MEM, src = GPR; both size 2/4/8.
+     *   M_PALIGNR    dst/src = XMM pair (like M_SSE), aux = K_IMM imm8.
+     *   M_PCMPSTR*   dst/src = XMM pair (like M_SSE), aux = K_IMM imm8 mode;
+     *                M_PCMPSTRI writes EAX, M_PCMPSTRM writes the dst XMM. */
+    M_KMOV = 120,
+    M_MOVBE_LD = 121,
+    M_MOVBE_ST = 122,
+    M_PALIGNR = 123,
+    M_PCMPSTRI = 124,
+    M_PCMPSTRM = 125,
+    M_KTEST = 126,       /* kortest/ktest k,k: aux.imm 0 = OR, 1 = AND. */
 };
 
 /* The SSE/SSE2 instructions this decoder models. The list is exactly what the
@@ -959,6 +976,23 @@ enum SseOp {
     SS_VBROADCASTSS = 131, /* VEX.66.0F38 18 /r  vbroadcastss xmm|ymm, xmm/m32 */
     SS_VZEROUPPER = 132,   /* VEX.128.0F 77     vzeroupper */
     SS_VZEROALL = 133,     /* VEX.256.0F 77     vzeroall */
+    SS_VPBROADCASTW = 134, /* EVEX.66.0F38 7B   vpbroadcastw r32/m16 */
+    SS_VPBROADCASTQ = 135, /* EVEX.66.0F38 79/7D vpbroadcastq r64/m64 */
+    SS_PALIGNR = 136,       /* 66 0f 3a 0f /r ib  palignr xmm, xmm/m128, ib */
+    SS_PCMPSTRI = 137,      /* 66 0f 3a 63 /r ib  pcmpistri xmm, xmm/m128, ib */
+    SS_PCMPSTRM = 138,      /* 66 0f 3a 62 /r ib  pcmpistrm xmm, xmm/m128, ib */
+    SS_MOVNTPS_ST = 139,   /* 0f 2b /r        movntps m128, xmm (aligned); 66: movntpd */
+    SS_VPTESTNMB = 140,   /* EVEX.0F38 26 pp=F2 vptestnmb k, r/m (ANDN) */
+    SS_VPTESTMB = 141,    /* EVEX.0F38 26 pp=66 vptestmb k, r/m (AND) */
+    SS_VPTESTM = 142,     /* EVEX.0F38 26 pp=00 vptestm k, r/m (OR) */
+    SS_VPCMPUB = 143,     /* EVEX.0F3A 3E ib<2:0>=000 vpcmpub k, r/m */
+    SS_VPCMPB = 144,      /* EVEX.0F3A 3E ib=001 */
+    SS_VPCMPD = 145,      /* EVEX.0F3A 3E ib=010 und 011 */
+    SS_VPCMPQ = 146,      /* EVEX.0F3A 3E ib>=100 */
+    SS_VPCMPUD = 147,     /* EVEX.0F3A 3F vpcmpud k, r/m */
+    SS_TERNLOG = 149,      /* EVEX.0F3A 25 vpternlogd/q, aux.imm = truth byte */
+    SS_KLOGIC = 150,      /* VEX 0F 41/42/44/45/46/47/4A/4B k-logic, aux.imm = op */
+    SS_KTEST = 151,       /* VEX 0F 98 kortest / 99 ktest, aux.imm = 0/1 */
 };
 
 /* `Insn.vreg` value for a form that does not use VEX.vvvv (2-operand
@@ -1142,10 +1176,17 @@ struct Insn {
                     * is the second source / shift count (see the mnemonics
                     * above). decode() sets it to VEX_NO_VREG for every other
                     * mnemonic, so a consumer never reads a stale number. */
-    u8 vlen;       /* M_VEX: 16 for VEX.128, 32 for VEX.256. 0 for every other
-                    * mnemonic. A register operand stays 16 bytes wide
-                    * regardless: the upper half of a ymm is the state slot
-                    * reg + x64.machine.YMMH_BASE. */
+    u8 vlen;       /* M_VEX: 16 for VEX.128, 32 for VEX.256, 64 for EVEX.512.
+                    * 0 for every other mnemonic. A register operand stays 16
+                    * bytes wide regardless: lane N of vector register R is
+                    * state slot x64.machine.vec_slot(R, N). */
+    u8 kmask;      /* M_VEX EVEX only: writemask register aaa (0 = none).
+                    * decode() zeroes it for every other encoding. */
+    u8 kzero;      /* M_VEX EVEX only: z bit (zeroing vs merging). */
+    u8 kbcast;     /* M_VEX EVEX only: b bit (embedded broadcast). */
+    u8 evex;       /* M_VEX only: 1 when the 0x62 EVEX prefix was used. */
+    u8 evex;       /* M_VEX only: 1 when the 0x62 EVEX prefix was used. */
+    u8 kelem;      /* M_VEX EVEX only: masking element width in bytes. */
     Operand dst;
     Operand src;
     Operand aux;   /* third operand (M_IMUL3 immediate, M_SSE imm8); K_NONE

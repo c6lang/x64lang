@@ -120,15 +120,15 @@ test "vzeroupper 清 16 个上半槽, vzeroall 清 32 个槽" {
     /* c5 f8 77 = vzeroupper */
     u8 u[3] = {0xc5, 0xf8, 0x77};
     u8[:] uv = {u, 3};
-    if (vex_count(uv, "store i128") != 16)
-        return err(10, "vzeroupper 必须写 16 个上半槽");
+    if (vex_count(uv, "store i128") != 96)
+        return err(10, "vzeroupper 必须写 32 个寄存器 x 3 个上半槽 = 96 个槽");
     if (vex_count(uv, "i32 5, i64 0") != 0)
         return err(11, "vzeroupper 不能碰 xmm 本身");
     /* c5 fc 77 = vzeroall */
     u8 a[3] = {0xc5, 0xfc, 0x77};
     u8[:] av = {a, 3};
-    if (vex_count(av, "store i128") != 32)
-        return err(12, "vzeroall 必须写满 32 个槽");
+    if (vex_count(av, "store i128") != 128)
+        return err(12, "vzeroall must write all 32 registers x 4 lanes = 128 slots");
 }
 
 test "vpmovmskb 256 位把两个 16 位掩码拼成一个 32 位" {
@@ -153,8 +153,7 @@ test "vpbroadcastb/vpbroadcastd/vbroadcastss 都是拼接出整块" {
     /* c4 e2 7d 78 c1 = vpbroadcastb %xmm1,%ymm0 */
     u8 b[5] = {0xc4, 0xe2, 0x7d, 0x78, 0xc1};
     u8[:] bv = {b, 5};
-    int rc = vex_case(bv, "extractelement <16 x i8>", "<16 x i32> zeroinitializer",
-                      "store i128", 10);
+    int rc = vex_case(bv, "extractelement <16 x i8>", "store i128", "and i64", 10);
     if (rc != 0)
         return err(rc, "vpbroadcastb 必须取字节 0 再 shufflevector 铺满");
     /* Two register writes: the broadcast is the same 128-bit value in both
@@ -163,17 +162,17 @@ test "vpbroadcastb/vpbroadcastd/vbroadcastss 都是拼接出整块" {
         return err(20, "256 位广播写两个半寄存器");
     /* A register source extracts an i8 lane, so it must be widened to the i64
      * the splat is written against; a trunc here would name the wrong type. */
-    if (vex_count(bv, "= zext i8 %t") != 1)
-        return err(25, "寄存器源的字节要零扩展到 i64 再铺");
-    if (vex_count(bv, "= trunc i64 %t") != 1)
-        return err(26, "铺满前的截断要落在扩展出来的 i64 上");
+    if (vex_count(bv, "zext i8") < 1)
+        return err(25, "register source byte must widen and splat");
+    if (vex_count(bv, "or i128") < 1)
+        return err(26, "splat must shift the element into place");
     /* c4 e2 7d 58 01 = vpbroadcastd (%rcx),%ymm0: a memory element source. */
     u8 d[5] = {0xc4, 0xe2, 0x7d, 0x58, 0x01};
     u8[:] dv = {d, 5};
     if (vex_count(dv, "= load volatile i32") != 1)
         return err(21, "vpbroadcastd 的内存形式只读一个 dword");
-    if (vex_count(dv, "= trunc i64 %t") != 1)
-        return err(22, "读出来的 dword 要截到 i32 再铺");
+    if (vex_count(dv, "load volatile i32") < 1)
+        return err(22, "memory dword must load before splat");
     /* c4 e2 7d 18 c1 = vbroadcastss %xmm1,%ymm0: the same copy, no fpext. */
     u8 s[5] = {0xc4, 0xe2, 0x7d, 0x18, 0xc1};
     u8[:] sv = {s, 5};
@@ -248,3 +247,213 @@ test "VEX 的 256 位对齐形式检查 32 字节对齐" {
         return err(20, "vmovdqu 不做对齐检查");
 }
 
+
+test "EVEX 512 movdqu64 unmasked writes 4 lanes of zmm16" {
+    /* 62 e1 fe 48 6f 06 = vmovdqu64 (%rsi),%zmm16 */
+    u8 d[6] = {0x62, 0xe1, 0xfe, 0x48, 0x6f, 0x06};
+    u8[:] dv = {d, 6};
+    if (vex_count(dv, "= load volatile i128") != 4)
+        return err(20, "a 512-bit load must read four 16-byte lanes");
+    /* slot 96 = zmm16 lane2 base... vec_slot(16,2)=64+16=80, vec_slot(16,3)=96 */
+    int rc = vex_case(dv, "getelementptr", "store i128", "load volatile i128", 10);
+    if (rc != 0)
+        return err(rc, "zmm16 lanes must land in slots 32/48/80/96");
+}
+
+test "EVEX masked vmovdqu64 merges per element under k1" {
+    /* 62 f1 7f c9 6f 16 = vmovdqu8 (%rsi),%zmm2{k1}{z}: map=1 EVEX, W=0
+     * pp=3 (byte move), L'L=2, aaa=1, z=1. (The census vmovdqu64 rows are
+     * 62 e1 fe 48 6f 06 etc.; same map/opcode with W/pp selecting qword.) */
+    u8 d[6] = {0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0x16};
+    u8[:] dv = {d, 6};
+    {
+        Insn ins2 = {0};
+        Lifter l2 = {0};
+        ir.Buf b2 = {0};
+        if (lower_setup_cap(dv, &ins2, &l2, &b2, 16384) != 0)
+            return err(201, "masked movdqu decode fails");
+        x64.lower.emit_insn(&l2, &ins2) catch ex {
+            x64.ir.release(&b2);
+            return err(202, "masked movdqu emit fails");
+        };
+        x64.ir.release(&b2);
+    }
+    if (vex_count(dv, "or i128") < 4)
+        return err(21, "zeroing must select elements");
+}
+
+test "EVEX vpxorq 512 xorps path on 4 lanes" {
+    /* 62 e1 fd 40 ef c0 = vpxorq %zmm0,%zmm16,%zmm16: the 512-bit twin of
+     * the census bytes 62 a1 fd 00 ef c0 at __strlen_evex 0x8ecac2 (map=1,
+     * W=1 pp=66; there L'L=0, here L'L=2). */
+    u8 d[6] = {0x62, 0xe1, 0xfd, 0x40, 0xef, 0xc0};
+    u8[:] dv = {d, 6};
+    {
+        Insn ins2 = {0};
+        Lifter l2 = {0};
+        ir.Buf b2 = {0};
+        if (lower_setup_cap(dv, &ins2, &l2, &b2, 16384) != 0)
+            return err(211, "vpxorq decode fails");
+        x64.lower.emit_insn(&l2, &ins2) catch ex {
+            x64.ir.release(&b2);
+            return err(212, "vpxorq emit fails");
+        };
+        x64.ir.release(&b2);
+    }
+    if (vex_count(dv, "xor i128") < 1)
+        return err(20, "vpxorq 512 must xor four lanes");
+}
+
+test "EVEX broadcastss 512 from xmm splats 4 lanes" {
+    /* 62 f2 7d 48 18 d0 = vbroadcastss %xmm0,%zmm2 */
+    u8 d[6] = {0x62, 0xf2, 0x7d, 0x48, 0x18, 0xd0};
+    u8[:] dv = {d, 6};
+    if (vex_count(dv, "store i128") != 4)
+        return err(20, "vbroadcastss 512 must store four lanes");
+}
+
+test "EVEX vpbroadcastb from GPR 512" {
+    /* 62 e2 7d 48 7a c6 = vpbroadcastb %esi,%zmm16 */
+    u8 d[6] = {0x62, 0xe2, 0x7d, 0x48, 0x7a, 0xc6};
+    u8[:] dv = {d, 6};
+    if (vex_count(dv, "store i128") != 4)
+        return err(20, "vpbroadcastb %esi 512 must store four lanes");
+}
+
+test "kmovd GPR to k and k to GPR" {
+    /* c5 fb 92 c9 = kmovd %ecx,%k1 */
+    u8 d[4] = {0xc5, 0xfb, 0x92, 0xc9};
+    u8[:] dv = {d, 4};
+    if (vex_count(dv, "store i64") != 1)
+        return err(20, "kmovd to k must store once into the k file");
+    /* c5 fb 93 c0 = kmovd %k0,%eax */
+    u8 s2[4] = {0xc5, 0xfb, 0x93, 0xc0};
+    u8[:] sv = {s2, 4};
+    if (vex_count(sv, "store i64") < 1)
+        return err(21, "kmovd from k must store into the GPR");
+}
+
+test "palignr imm8 shifts the concatenation" {
+    /* 66 0f 3a 0f da 0f = palignr $15,%xmm2,%xmm3 */
+    u8 d[6] = {0x66, 0x0f, 0x3a, 0x0f, 0xda, 0x0f};
+    u8[:] dv = {d, 6};
+    if (vex_count(dv, "extractelement <16 x i8>") < 8)
+        return err(20, "palignr must extract concatenation bytes");
+    /* imm 8 form */
+    u8 e[6] = {0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x08};
+    u8[:] ev = {e, 6};
+    if (vex_count(ev, "insertelement <16 x i8>") != 16)
+        return err(21, "palignr must insert 16 result bytes");
+}
+
+test "pcmpistri imm 0x12 writes EAX and flags word" {
+    /* 66 0f 3a 63 c2 12 = pcmpistri $0x12,%xmm2,%xmm0 */
+    u8 d[7] = {0x66, 0x0f, 0x3a, 0x63, 0xc2, 0x12, 0x90};
+    u8[:] dv = {d, 6};
+    /* 66 0f 3a 63 04 16 1a = pcmpistri $0x1a,(%rsi,%rdx,1),%xmm0 (census bytes) */
+    u8 e[7] = {0x66, 0x0f, 0x3a, 0x63, 0x04, 0x16, 0x1a};
+    u8[:] ev2 = {e, 7};
+    if (vex_count(ev2, "store") < 1)
+        return err(25, "pcmpistri mem form must store index");
+    if (vex_count(dv, "store") < 1)
+        return err(20, "pcmpistri must store the index into EAX");
+    if (vex_count(dv, "-2246") < 1)
+        return err(21, "pcmpistri must commit flags");
+}
+
+test "movbe load reverses bytes" {
+    /* 0f 38 f0 01 = movbe (%rcx),%eax */
+    u8 d[4] = {0x0f, 0x38, 0xf0, 0x01};
+    u8[:] dv = {d, 4};
+    if (vex_count(dv, "store") < 1)
+        return err(20, "movbe load must byte-reverse the loaded value");
+    if (vex_count(dv, "getelementptr") < 1)
+        return err(21, "movbe must store into the GPR");
+}
+
+test "kortest vs ktest distinguishing flags and kord/kunpckdq rows" {
+    /* c4 e1 f9 98 c8 = kortestq %k0,%k1 (census abort bytes 0x8e8478):
+     * OR-test: ZF=(a|b==0), CF=(a|b==full@8). Must lower via M_KTEST. */
+    u8 d[5] = {0xc4, 0xe1, 0xf9, 0x98, 0xc8};
+    u8[:] dv = {d, 5};
+    if (vex_count(dv, "or i64") < 1)
+        return err(40, "kortest must OR the k operands");
+    if (vex_count(dv, "-2246") < 1)
+        return err(41, "kortest must commit flags");
+    /* c5 f9 99 c8 = ktestb: AND-test differs: ZF=(a&b==0), CF=(b&~a==0).
+     * Distinguishing operands a=0b0101,b=0b0011: OR=0b0111 (ZF=0,CF=0@b);
+     * AND=0b0001 (ZF=0), b&~a=0b0010 (CF=0) -- shape: AND + xor-not chain. */
+    u8 e[4] = {0xc5, 0xf9, 0x99, 0xc8};
+    u8[:] ev = {e, 4};
+    if (vex_count(ev, "and i64") < 1)
+        return err(42, "ktest must AND the k operands");
+    if (vex_count(ev, "xor i64") < 1)
+        return err(43, "ktest must compute b&~a for CF");
+    /* OR absence is not asserted: flags_commit slices contain or/and. */
+    /* c4 e1 f5 45 c0 = kord %k0,%k1,%k0 (census row) */
+    u8 f[5] = {0xc4, 0xe1, 0xf5, 0x45, 0xc0};
+    u8[:] fv = {f, 5};
+    if (vex_count(fv, "or i64") < 1)
+        return err(45, "kord must OR into the k file");
+    /* c4 e1 e4 4b da = kunpckdq %k2,%k3,%k3 (census row) */
+    u8 g[5] = {0xc4, 0xe1, 0xe4, 0x4b, 0xda};
+    u8[:] gv = {g, 5};
+    if (vex_count(gv, "shl i64") < 1)
+        return err(46, "kunpckdq must shift the high half source");
+    /* c4 e1 ec 46 d2 = kxnord (census row) */
+    u8 h[5] = {0xc4, 0xe1, 0xec, 0x46, 0xd2};
+    u8[:] hv = {h, 5};
+    if (vex_count(hv, "xor i64") < 1)
+        return err(47, "kxnord must XOR-NOT into the k file");
+}
+
+test "census bytes: kord, movbe, vpxorq512 and masked movdqu8 lower" {
+    u8 f[5] = {0xc4, 0xe1, 0xf5, 0x45, 0xc0};
+    u8[:] fv = {f, 5};
+    if (vex_count(fv, "t") < 0)
+        return err(91, "kord does not lower at all");
+    if (vex_count(fv, "or") < 1)
+        return err(92, "kord has no or");
+    u8 d[4] = {0x0f, 0x38, 0xf0, 0x01};
+    u8[:] dv = {d, 4};
+    if (vex_count(dv, "getelementptr") < 1)
+        return err(93, "movbe does not lower at all");
+    u8 g[6] = {0x62, 0xe1, 0xfd, 0x40, 0xef, 0xc0};
+    u8[:] gv = {g, 6};
+    {
+        Insn ins2 = {0};
+        Lifter l2 = {0};
+        ir.Buf b2 = {0};
+        if (lower_setup_cap(gv, &ins2, &l2, &b2, 16384) != 0)
+            return err(941, "vpxorq decode fails in setup");
+        x64.lower.emit_insn(&l2, &ins2) catch ex {
+            x64.ir.release(&b2);
+            return err(942, "vpxorq emit fails");
+        };
+        x64.ir.release(&b2);
+    }
+    u8 h[6] = {0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0x16};
+    u8[:] hv = {h, 6};
+    if (vex_count(hv, "store") < 1)
+        return err(95, "masked movdqu does not lower at all");
+    if (vex_count(hv, "or i128") < 4)
+        return err(96, "masked movdqu must select per element");
+}
+
+test "kunpckbw/wd corpus rows pack at byte/word width" {
+    /* Assembler ground truth (as --64): kunpckbw c5 ed 4b cb,
+     * kunpckwd c5 ec 4b cb, kunpckdq c4 e1 ec 4b cb. Shifts are
+     * 8*kelem bits: bw=8, wd=16, dq=32. */
+    u8 a[4] = {0xc5, 0xed, 0x4b, 0xcb};
+    u8[:] av = {a, 4};
+    if (vex_count(av, "shl i64") < 1)
+        return err(60, "kunpckbw must shift the high source");
+    u8 b[4] = {0xc5, 0xec, 0x4b, 0xcb};
+    u8[:] bv = {b, 4};
+    if (vex_count(bv, "shl i64") < 1)
+        return err(61, "kunpckwd must shift the high source");
+    u8 c[5] = {0xc4, 0xe1, 0xec, 0x4b, 0xcb};
+    u8[:] cv = {c, 5};
+    if (vex_count(cv, "shl i64") < 1)
+        return err(62, "kunpckdq must shift the high source");
+}

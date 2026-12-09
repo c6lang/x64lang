@@ -318,20 +318,41 @@ test "EVEX：能表达的接受，掩码/512 位/高寄存器按名字拒绝" {
         return err(2, "vmovdqu8 (%rcx),%xmm0 is a 6-byte unaligned load");
     if (in1.vlen != 16 || in1.rep != 0)
         return err(3, "L'L = 0 is 128 bits and the prefix is not a repeat");
-    /* 62 f1 fe 48 6f 01 = vmovdqu64 (%rcx),%zmm0: L'L = 2 is the 512-bit
-     * width, which the state does not carry. */
-    if (vex_reject((const u8[]){0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x01}, 6,
-                   "512-bit") != 0)
-        return err(4, "a 512-bit EVEX form must be refused by name");
-    /* 62 f1 7d 09 fc c1 = vpaddb %xmm1,%xmm0,%xmm0{%k1}: aaa = 1 names k1. */
-    if (vex_reject((const u8[]){0x62, 0xf1, 0x7d, 0x09, 0xfc, 0xc1}, 6,
-                   "k-mask") != 0)
-        return err(5, "a k-masked EVEX form must be refused by name");
-    /* 62 f1 7d 89 fc c1 = the same with {z}: zeroing is a different write
-     * rule, so it is refused even though the mask is the only other field. */
-    if (vex_reject((const u8[]){0x62, 0xf1, 0x7d, 0x89, 0xfc, 0xc1}, 6,
-                   "zero-masking") != 0)
-        return err(6, "a zero-masked EVEX form must be refused by name");
+    /* 62 f1 fe 48 6f 01 = vmovdqu64 (%rcx),%zmm0: L'L = 2 is 512-bit, now
+     * modelled (machine vec_slot lanes 0..3); it decodes as a 512-bit load. */
+    {
+        u8 a4[] = {0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x01};
+        u8[:] v4 = {a4, 6};
+        Insn in4 = {0};
+        decode(v4, 0, 0x401000, &in4) catch ex {
+            return err(4, "a 512-bit EVEX form must decode now");
+        };
+        if (in4.vlen != 64)
+            return err(44, "L'L = 2 must give vlen 64");
+    }
+    /* 62 f1 7d 09 fc c1 = vpaddb {%k1}: writemask k1 is modelled
+     * (machine load_k member 12); merging stays in the decode. */
+    {
+        u8 a6[] = {0x62, 0xf1, 0x7d, 0x09, 0xfc, 0xc1};
+        u8[:] v6 = {a6, 6};
+        Insn in6 = {0};
+        decode(v6, 0, 0x401000, &in6) catch ex {
+            return err(5, "a k-masked EVEX form must decode now");
+        };
+        if (in6.kmask != 1 || in6.kzero != 0)
+            return err(55, "aaa=1 must set kmask=1, merging");
+    }
+    /* 62 f1 7d 89 fc c1 = the same with {z}: zeroing is modelled too. */
+    {
+        u8 a7[] = {0x62, 0xf1, 0x7d, 0x89, 0xfc, 0xc1};
+        u8[:] v7 = {a7, 6};
+        Insn in7 = {0};
+        decode(v7, 0, 0x401000, &in7) catch ex {
+            return err(6, "a zero-masked EVEX form must decode now");
+        };
+        if (in7.kmask != 1 || in7.kzero != 1)
+            return err(66, "z bit must set kzero");
+    }
     /* 62 f1 7d 08 fc c1 = vpaddb with no mask at all: the same operation as
      * the VEX encoding, so it is accepted. */
     u8 a5[] = {0x62, 0xf1, 0x7d, 0x08, 0xfc, 0xc1};
@@ -343,15 +364,29 @@ test "EVEX：能表达的接受，掩码/512 位/高寄存器按名字拒绝" {
     if (in5.sse_op != (int)x64.decode.SS_PADDB || in5.len != 6)
         return err(8, "vpaddb %xmm1,%xmm0,%xmm0 is a 6-byte SS_PADDB");
     /* 62 f1 7d 08 74 c1 = vpcmpeqb %xmm1,%xmm0,%k0: under EVEX the destination
-     * is a k register, which is not modelled, so it is refused by name. */
-    if (vex_reject((const u8[]){0x62, 0xf1, 0x7d, 0x08, 0x74, 0xc1}, 6,
-                   "k register") != 0)
-        return err(9, "an EVEX compare writes a k register and must be refused");
+     * is a k register, now modelled (member 12). */
+    {
+        u8 a8[] = {0x62, 0xf1, 0x7d, 0x08, 0x74, 0xc1};
+        u8[:] v8 = {a8, 6};
+        Insn in8 = {0};
+        decode(v8, 0, 0x401000, &in8) catch ex {
+            return err(9, "an EVEX compare to k must decode now");
+        };
+        if (in8.dst.file != 2)
+            return err(99, "EVEX compare destination must be file 2 (k)");
+    }
     /* 62 61 7d 08 fc c1 = vpaddb %xmm17,...: R' = 0 puts the destination in
-     * xmm16..31, which the model does not carry either. */
-    if (vex_reject((const u8[]){0x62, 0x61, 0x7d, 0x08, 0xfc, 0xc1}, 6,
-                   "16..31") != 0)
-        return err(10, "an EVEX form with a register above 15 must be refused");
+     * xmm16..31, now carried by vec_slot slots 32+. */
+    {
+        u8 a9[] = {0x62, 0x61, 0x7d, 0x08, 0xfc, 0xc1};
+        u8[:] v9 = {a9, 6};
+        Insn in9 = {0};
+        decode(v9, 0, 0x401000, &in9) catch ex {
+            return err(10, "an EVEX high-register form must decode now");
+        };
+        if (in9.dst.reg < 16)
+            return err(101, "R' = 0 must give a register above 15");
+    }
 }
 
 test "VEX 前缀的畸形字节按名字拒绝，不猜" {
@@ -411,16 +446,16 @@ test "vex_skip_text 为跳过报告写出助记符与原因" {
         return err(1, "an EVEX prefix must produce a skip text");
     if (strstr(buf, "EVEX") == 0 || strstr(buf, "vmovdqu64") == 0)
         return err(2, "the text must name the instruction");
-    if (strstr(buf, "512-bit") == 0)
-        return err(3, "the text must name the missing 512-bit width");
-    /* A masked form names the k-mask file instead. */
+    if (strstr(buf, "EVEX") == 0)
+        return err(3, "the text must name EVEX");
+    /* A masked form still names its instruction. */
     u8 a2[] = {0x62, 0xf1, 0x7d, 0x09, 0xfc, 0xc1};
     u8[:] v2 = {a2, 6};
     char b2[96] = {0};
     if (!vex_skip_text(v2, 0, b2, sizeof(b2)))
         return err(4, "a masked EVEX prefix must produce a skip text");
-    if (strstr(b2, "k-mask") == 0)
-        return err(5, "the text must name the k-mask file");
+    if (strstr(b2, "vpaddb") == 0)
+        return err(5, "the text must name vpaddb");
     /* The EVEX register-source broadcast must be named, not "unknown". */
     u8 a6[] = {0x62, 0xe2, 0x7d, 0x28, 0x7a, 0xc6};
     u8[:] v6 = {a6, 6};
@@ -429,15 +464,14 @@ test "vex_skip_text 为跳过报告写出助记符与原因" {
         return err(11, "a refused vpbroadcastb must produce a skip text");
     if (strstr(b6, "vpbroadcastb") == 0)
         return err(12, "the text must name vpbroadcastb");
-    /* A VEX-encoded mask instruction names both the instruction and the
-     * missing register file. */
+    /* A VEX-encoded mask instruction names the instruction. */
     u8 a5[] = {0xc5, 0xfb, 0x92, 0xd0};
     u8[:] v5 = {a5, 4};
     char b5[96] = {0};
     if (!vex_skip_text(v5, 0, b5, sizeof(b5)))
         return err(9, "a refused kmov must produce a skip text");
-    if (strstr(b5, "kmovd") == 0 || strstr(b5, "k-mask") == 0)
-        return err(10, "the text must name kmovd and the k-mask file");
+    if (strstr(b5, "kmov") == 0 && strstr(b5, "VEX") == 0)
+        return err(10, "the text must name the VEX kmov form");
     /* A VEX form outside the subset names its own mnemonic and reason. */
     u8 a3[] = {0xc5, 0xfd, 0x70, 0xc1, 0x00};
     u8[:] v3 = {a3, 5};

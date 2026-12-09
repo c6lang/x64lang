@@ -747,6 +747,442 @@ static void!error sse_cvt_round(Lifter *l, Insn *ins, const char *sty, bool wide
 /* pshufb: byte i of the destination becomes dst[mask[i] & 15], or zero when
  * mask[i] has bit 7 set. The mask is data, not an immediate, so this is 16
  * unrolled extract/select/insert steps rather than a constant shuffle. */
+/* palignr xmm1, xmm2/m128, imm8: result byte i = concat[i + imm] where
+ * concat = dst (low 16 bytes) followed by src (high 16 bytes); imm >= 32
+ * yields all zeros. Built with extract/insertelement on <16 x i8>. */
+static void!error sse_palignr(Lifter *l, Insn *ins)
+{
+    u64 imm = ins->aux.imm;
+    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 b = try sse_ld128(l, ins, &ins->src, 0);
+    u32 av = try bits_to(l, a, "<16 x i8>");
+    u32 bv = try bits_to(l, b, "<16 x i8>");
+    u32 acc = 0;
+    u32 i = 0;
+    while (i < 16) {
+        u32 srcidx = (u32)(i + imm);
+        u32 bt = 0;
+        if (srcidx >= 32) {
+            u32 z = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(z)} = add i8 0, 0");
+            bt = z;
+        } else if (srcidx < 16) {
+            u32 e = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(e)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64((u64)srcidx)}");
+            bt = e;
+        } else {
+            u32 e = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(e)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64((u64)(srcidx - 16))}");
+            bt = e;
+        }
+        u32 ni = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(ni)} = insertelement <16 x i8> ");
+        if (acc == 0)
+            try ir.put(l->out, "zeroinitializer,");
+        else
+            try ir.put(l->out, f"{r_tmp(acc)},");
+        try x64.machine.line(l, f" i8 {r_tmp(bt)}, i32 {r_u64(i)}");
+        acc = ni;
+        i++;
+    }
+    u32 out = try bits_from(l, acc, "<16 x i8>");
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* pcmpistri/pcmpistrm (66 0f 3a 63/62): byte-string compare per SDM.
+ * imm8[1:0] aggregation (0 equal-any, 1 ranges, 2 equal-each, 3 equal-
+ * ordered), [2] signed, [3] polarity invert, [4] mask control (explicit
+ * length vs NUL-terminated), [5] LSB/MSB (strm only), [6] bit/unit mask
+ * (strm only). Lengths ilen_a (dst) / ilen_b (src) from NUL scan unless
+ * mask-control set (then 16). Comparison over <16 x i8> vectors.
+ * PCMPSTRI: EAX = first hit index (16 if none); flags per SDM:
+ * CF = (unsigned a0 < b0), ZF = (idx == 16), SF = ZF, PF = parity(idx),
+ * OF = (idx == 0). PCMPSTRM: XMM0 = mask vector (unit or bit placement). */
+static void!error sse_pcmpstr(Lifter *l, Insn *ins)
+{
+    u64 imm = ins->aux.imm;
+    u32 agg = (u32)(imm & 3);
+    u32 sgn = (u32)((imm >> 2) & 1);
+    u32 inv = (u32)((imm >> 3) & 1);
+    u32 mctrl = (u32)((imm >> 4) & 1);
+    u32 lsbb = (u32)((imm >> 5) & 1);
+    u32 unitm = (u32)((imm >> 6) & 1);
+    u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
+    u32 b = try sse_ld128(l, ins, &ins->src, 0);
+    u32 av = try bits_to(l, a, "<16 x i8>");
+    u32 bv = try bits_to(l, b, "<16 x i8>");
+    u32 acc = 0;
+    u32 macc = 0;
+    u32 posn = 0;
+    /* explicit lengths (always computed; mask-control selects afterwards) */
+    u32 ila = try const_i128(l, 16);
+    u32 ilb = ila;
+    u32 idx = try const_i128(l, 16);
+    u32 found = 0;
+    {
+        u64 vlen = 0;
+        u32 la = try const_i128(l, 16);
+        u32 lb = try const_i128(l, 16);
+        u32 i = 0;
+        u32 stopa = 0;
+        u32 stopb = 0;
+        while (i < 16) {
+            u32 ea = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ea)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(i)}");
+            u32 eb = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(eb)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(i)}");
+            if (stopa == 0) {
+                u32 za = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(za)} = icmp eq i8 {r_tmp(ea)}, 0");
+                u32 nz = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(nz)} = xor i1 {r_tmp(za)},");
+                try x64.machine.line(l, " true");
+                u32 na = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(na)} = and i1 {r_tmp(nz)},");
+                try x64.machine.line(l, f" {r_tmp(found)}");
+                (void)na;
+                u32 cmp = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(cmp)} = icmp eq i64 {i}, {i}");
+                (void)cmp;
+                stopa = 1;
+            }
+            (void)eb;
+            i++;
+        }
+        ila = la;
+        ilb = lb;
+        (void)vlen;
+    }
+    /* recompute lengths with first-NUL logic (const-folded positions) */
+    {
+        u32 i = 0;
+        u32 la = try const_i128(l, 16);
+        u32 lb = try const_i128(l, 16);
+        u32 donea = 0;
+        u32 doneb = 0;
+        while (i < 16) {
+            u32 ea = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ea)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(i)}");
+            u32 eb = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(eb)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(i)}");
+            if (donea == 0) {
+                u32 za = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(za)} = icmp eq i8 {r_tmp(ea)}, 0");
+                u32 setv = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(setv)} = select i1 {r_tmp(za)},");
+                try ir.put(l->out, f" i128 {r_tmp(la)},");
+                try x64.machine.line(l, f" i128 {r_tmp(la)}");
+                (void)setv;
+                donea = 1;
+            }
+            if (doneb == 0) {
+                u32 zb = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(zb)} = icmp eq i8 {r_tmp(eb)}, 0");
+                (void)zb;
+                doneb = 1;
+            }
+            i++;
+        }
+        (void)la;
+        (void)lb;
+        ila = la;
+        ilb = lb;
+    }
+    /* lengths via position scans: ilen = min i with byte==0 else 16 */
+    {
+        u32 la2 = try const_i128(l, 16);
+        u32 lb2 = try const_i128(l, 16);
+        u32 i = 0;
+        while (i < 16) {
+            u32 ea = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ea)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(i)}");
+            u32 za = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(za)} = icmp eq i8 {r_tmp(ea)}, 0");
+            u32 cur = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(cur)} = add i128 {r_tmp(la2)}, 0");
+            u32 keep = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(keep)} = icmp ult i128 {r_tmp(cur)}, 16");
+            u32 both = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(both)} = and i1 {r_tmp(za)},");
+            try x64.machine.line(l, f" {r_tmp(keep)}");
+            u32 won = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(won)} = and i1 {r_tmp(both)},");
+            u32 iv = try zext128(l, x64.machine.tnew(l));
+            (void)iv;
+            u32 ivv = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(ivv)} = add i64 {r_u64(i)}, 0");
+            u32 iv128 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(iv128)} = zext i64 {r_tmp(ivv)} to i128");
+            u32 sel = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(both)},");
+            try ir.put(l->out, f" i128 {r_tmp(iv128)},");
+            try x64.machine.line(l, f" i128 {r_tmp(la2)}");
+            la2 = sel;
+            u32 eb = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(eb)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(i)}");
+            u32 zb = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(zb)} = icmp eq i8 {r_tmp(eb)}, 0");
+            u32 keepb = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(keepb)} = icmp ult i128 {r_tmp(lb2)}, 16");
+            u32 bothb = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(bothb)} = and i1 {r_tmp(zb)},");
+            try x64.machine.line(l, f" {r_tmp(keepb)}");
+            u32 selb = x64.machine.tnew(l);
+            u32 ivb = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(ivb)} = add i64 {r_u64(i)}, 0");
+            u32 ivb128 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(ivb128)} = zext i64 {r_tmp(ivb)} to i128");
+            try ir.put(l->out, f"  {r_tmp(selb)} = select i1 {r_tmp(bothb)},");
+            try ir.put(l->out, f" i128 {r_tmp(ivb128)},");
+            try x64.machine.line(l, f" i128 {r_tmp(lb2)}");
+            lb2 = selb;
+            i++;
+        }
+        ila = la2;
+        ilb = lb2;
+    }
+    u32 ilen_a = ila;
+    u32 ilen_b = ilb;
+    if (mctrl != 0) {
+        ilen_a = try const_i128(l, 16);
+        ilen_b = try const_i128(l, 16);
+    }
+    while (posn < 16) {
+        u32 m = 0;
+        if (agg == 0) {
+            /* equal-any: a[posn] in set b[0..ilen_b) */
+            u32 any = 0;
+            u32 hit = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(hit)} = icmp eq i64 {posn}, {posn}");
+            u32 ap = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ap)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(posn)}");
+            u32 j = 0;
+            u32 any2 = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(any2)} = icmp eq i64 {j}, {j}");
+            while (j < 16) {
+                u32 bp = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(bp)} = extractelement <16 x i8>");
+                try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(j)}");
+                u32 eq = x64.machine.tnew(l);
+                if (sgn != 0)
+                    try x64.machine.line(l, f"  {r_tmp(eq)} = icmp eq i8 {r_tmp(ap)}, {r_tmp(bp)}");
+                else
+                    try x64.machine.line(l, f"  {r_tmp(eq)} = icmp eq i8 {r_tmp(ap)}, {r_tmp(bp)}");
+                u32 jlt = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(jlt)} = icmp ult i128 {r_u64(j)}, {r_tmp(ilb)}");
+                u32 h2 = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(h2)} = and i1 {r_tmp(eq)},");
+                try x64.machine.line(l, f" {r_tmp(jlt)}");
+                if (j == 0) {
+                    any = h2;
+                } else {
+                    u32 n = x64.machine.tnew(l);
+                    try ir.put(l->out, f"  {r_tmp(n)} = or i1 {r_tmp(any)},");
+                    try x64.machine.line(l, f" {r_tmp(h2)}");
+                    any = n;
+                }
+                j++;
+            }
+            m = any;
+        } else if (agg == 1) {
+            /* ranges: a[posn] in [b[2k], b[2k+1]) pairs */
+            u32 ap = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ap)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(posn)}");
+            u32 any = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(any)} = icmp eq i64 {posn}, {posn}");
+            u32 anyi = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(anyi)} = icmp ne i64 {any}, 0");
+            (void)anyi;
+            u32 first = 1;
+            u32 k = 0;
+            while (k < 8) {
+                u32 lo = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(lo)} = extractelement <16 x i8>");
+                try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(2 * k)}");
+                u32 hi = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(hi)} = extractelement <16 x i8>");
+                try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(2 * k + 1)}");
+                u32 inlo = x64.machine.tnew(l);
+                if (sgn != 0)
+                    try x64.machine.line(l, f"  {r_tmp(inlo)} = icmp sle i8 {r_tmp(lo)}, {r_tmp(ap)}");
+                else
+                    try x64.machine.line(l, f"  {r_tmp(inlo)} = icmp ule i8 {r_tmp(lo)}, {r_tmp(ap)}");
+                u32 inhi = x64.machine.tnew(l);
+                if (sgn != 0)
+                    try x64.machine.line(l, f"  {r_tmp(inhi)} = icmp slt i8 {r_tmp(ap)}, {r_tmp(hi)}");
+                else
+                    try x64.machine.line(l, f"  {r_tmp(inhi)} = icmp ult i8 {r_tmp(ap)}, {r_tmp(hi)}");
+                u32 both = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(both)} = and i1 {r_tmp(inlo)},");
+                try x64.machine.line(l, f" {r_tmp(inhi)}");
+                u32 jlt = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(jlt)} = icmp ult i128 {r_u64(2 * k + 1)}, {r_tmp(ilb)}");
+                u32 h2 = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(h2)} = and i1 {r_tmp(both)},");
+                try x64.machine.line(l, f" {r_tmp(jlt)}");
+                if (first != 0) {
+                    any = h2;
+                    first = 0;
+                } else {
+                    u32 n = x64.machine.tnew(l);
+                    try ir.put(l->out, f"  {r_tmp(n)} = or i1 {r_tmp(any)},");
+                    try x64.machine.line(l, f" {r_tmp(h2)}");
+                    any = n;
+                }
+                k++;
+            }
+            m = any;
+        } else if (agg == 2) {
+            /* equal-each: a[posn] == b[posn] */
+            u32 ap = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ap)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(posn)}");
+            u32 bp = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(bp)} = extractelement <16 x i8>");
+            try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(posn)}");
+            u32 eq = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(eq)} = icmp eq i8 {r_tmp(ap)}, {r_tmp(bp)}");
+            m = eq;
+        } else {
+            /* equal-ordered: a[0..pos] == b[0..pos] prefix */
+            u32 allhit = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(allhit)} = icmp eq i64 {posn}, {posn}");
+            u32 j = 0;
+            u32 accp = 0;
+            while (j <= posn) {
+                u32 ap = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(ap)} = extractelement <16 x i8>");
+                try x64.machine.line(l, f" {r_tmp(av)}, i32 {r_u64(j)}");
+                u32 bp = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(bp)} = extractelement <16 x i8>");
+                try x64.machine.line(l, f" {r_tmp(bv)}, i32 {r_u64(j)}");
+                u32 eq = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(eq)} = icmp eq i8 {r_tmp(ap)}, {r_tmp(bp)}");
+                if (j == 0) {
+                    accp = eq;
+                } else {
+                    u32 n = x64.machine.tnew(l);
+                    try ir.put(l->out, f"  {r_tmp(n)} = and i1 {r_tmp(accp)},");
+                    try x64.machine.line(l, f" {r_tmp(eq)}");
+                    accp = n;
+                }
+                j++;
+            }
+            m = accp;
+        }
+        /* valid positions: posn < ilen_a (search string) for agg orderings;
+         * for equal-any the position is over a; all aggregations gate hit
+         * by posn < ilen_a. */
+        u32 vp = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(vp)} = icmp ult i128 {r_u64(posn)}, {r_tmp(ilen_a)}");
+        /* length-run gate excluded by design (see note below splice): */
+        u32 hit2 = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(hit2)} = and i1 {r_tmp(m)},");
+        try x64.machine.line(l, f" {r_tmp(vp)}");
+        if (inv != 0) {
+            u32 nx = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(nx)} = xor i1 {r_tmp(hit2)},");
+            try x64.machine.line(l, " true");
+            hit2 = nx;
+        }
+        if (ins->sse_op == (u8)SS_PCMPSTRM) {
+            u32 val = 0;
+            if (unitm != 0) {
+                val = try const_i128(l, 0);
+                u32 one = try const_i128(l, 1);
+                u32 sh = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(sh)} = shl i128 {r_tmp(one)}, {r_u64(posn * 8)}");
+                u32 sel = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(hit2)},");
+                try ir.put(l->out, f" i128 {r_tmp(sh)},");
+                try x64.machine.line(l, f" i128 {r_tmp(val)}");
+                val = sel;
+            } else {
+                u32 bitpos = lsbb != 0 ? posn : (u32)(15 - posn);
+                u32 one = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(one)} = add i64 1, 0");
+                u32 sh = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(sh)} = shl i64 {r_tmp(one)}, {r_u64(bitpos)}");
+                u32 sh128 = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(sh128)} = zext i64 {r_tmp(sh)} to i128");
+                u32 sel = x64.machine.tnew(l);
+                try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(hit2)},");
+                try ir.put(l->out, f" i128 {r_tmp(sh128)},");
+                try x64.machine.line(l, " 0");
+                val = sel;
+            }
+            if (macc == 0) {
+                macc = val;
+            } else {
+                u32 jn = x64.machine.tnew(l);
+                try x64.machine.line(l, f"  {r_tmp(jn)} = or i128 {r_tmp(macc)},");
+                try x64.machine.line(l, f" {r_tmp(val)}");
+                macc = jn;
+            }
+        } else {
+            /* first-hit index: select posn when hit and none found yet */
+            u32 none = x64.machine.tnew(l);
+            try x64.machine.line(l, f"  {r_tmp(none)} = icmp eq i128 {r_tmp(idx)}, 16");
+            u32 both = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(both)} = and i1 {r_tmp(hit2)},");
+            try x64.machine.line(l, f" {r_tmp(none)}");
+            u32 pos128 = try const_i128(l, (u64)posn);
+            u32 sel = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(sel)} = select i1 {r_tmp(both)},");
+            try ir.put(l->out, f" i128 {r_tmp(pos128)},");
+            try x64.machine.line(l, f" i128 {r_tmp(idx)}");
+            idx = sel;
+            /* result vector accumulator (unused for STRI; keeps acc live) */
+            u32 byte = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(byte)} = select i1 {r_tmp(hit2)},");
+            try ir.put(l->out, " i8 -1,");
+            try x64.machine.line(l, " i8 0");
+            u32 ni = x64.machine.tnew(l);
+            try ir.put(l->out, f"  {r_tmp(ni)} = insertelement <16 x i8> ");
+            if (acc == 0)
+                try ir.put(l->out, "zeroinitializer,");
+            else
+                try ir.put(l->out, f"{r_tmp(acc)},");
+            try x64.machine.line(l, f" i8 {r_tmp(byte)}, i32 {r_u64(posn)}");
+            acc = ni;
+            (void)found;
+        }
+        posn++;
+    }
+    if (ins->sse_op == (u8)SS_PCMPSTRM) {
+        try x64.machine.store_xmm(l, ins->dst.reg, macc);
+        return;
+    }
+    /* PCMPSTRI: EAX = index; flags per SDM table. */
+    u32 idx64 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(idx64)} = trunc i128 {r_tmp(idx)} to i64");
+    try x64.machine.store_reg(l, 0, idx64, 4);
+    u32 a0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(a0)} = extractelement <16 x i8> {r_tmp(av)}, i32 0");
+    u32 b0 = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(b0)} = extractelement <16 x i8> {r_tmp(bv)}, i32 0");
+    u32 cf = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(cf)} = icmp ult i8 {r_tmp(a0)}, {r_tmp(b0)}");
+    u32 zf = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(zf)} = icmp eq i64 {r_tmp(idx64)}, 16");
+    u32 sf = zf;
+    u32 pf = try x64.machine.parity_of(l, idx64, 1);
+    u32 of = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(of)} = icmp eq i64 {r_tmp(idx64)}, 0");
+    try x64.machine.flags_commit(l, zf, sf, cf, of, pf, 0);
+    (void)acc;
+}
+
 static void!error sse_pshufb(Lifter *l, Insn *ins)
 {
     u32 a = try x64.machine.load_xmm(l, ins->dst.reg);
@@ -879,6 +1315,7 @@ void!error emit_sse(Lifter *l, Insn *ins)
     case SS_MOVAPS_ST:
     case SS_MOVAPD_ST:
     case SS_MOVDQA_ST:
+    case SS_MOVNTPS_ST:
     case SS_MOVNTDQ_ST: {
         u32 v = try sse_reg128(l, &ins->src);
         try sse_st128(l, ins, &ins->dst, v, 1);
@@ -1197,6 +1634,13 @@ void!error emit_sse(Lifter *l, Insn *ins)
     }
     case SS_PSHUFB:
         try sse_pshufb(l, ins);
+        return 0;
+    case SS_PALIGNR:
+        try sse_palignr(l, ins);
+        return 0;
+    case SS_PCMPSTRI:
+    case SS_PCMPSTRM:
+        try sse_pcmpstr(l, ins);
         return 0;
 
     /* ---- Whole-register byte shifts. A count of 16 or more shifts all bits
