@@ -1,0 +1,451 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# tests/linux_abi_native.sh — self-check for the native X64_LINUX_ABI bridge.
+#
+# wasm/x64_runtime.c has one host interface: `__x64_linux_syscall`.  On wasm32
+# it is the `linux.syscall` import that scripts/build-wasm.sh --linux-abi
+# selects.  On the native C99 product the same entry is implemented in the
+# runtime with a raw six-argument syscall, so every number in the Linux-ABI
+# allowlist reaches the kernel of the machine the product runs on.  Without it
+# a native product answers -ENOSYS to every guest open/mkdir/ioctl/... and is
+# not a process at all (the C99 uya-agent TUI degraded exactly this way).
+#
+# This script builds a mock lifted module (the same ABI the lifter emits:
+# _start-adjacent code, x64_addr() over one guest window, x64_check_range(),
+# the eight layout globals, the %x64.state segment accessors) and drives the
+# real runtime natively with -DX64_LINUX_ABI.  It asserts *real kernel
+# effects*, not just return values:
+#
+#   - mkdirat(258) with AT_FDCWD creates a directory;
+#   - mkdirat(258) with a real dirfd creates one relative to that fd, and a
+#     bogus dirfd is the kernel's -EBADF (so the fd is not ignored);
+#   - mkdir(83) still creates a directory and delegates to the same code;
+#   - open(2)/read(0)/close(3) round-trip real file bytes, and a missing path
+#     is -ENOENT while an unknown number stays -ENOSYS;
+#   - getrandom(318) fills the caller's buffer and two calls differ;
+#   - ioctl(16) on /dev/null with TCGETS is the kernel's -ENOTTY, not -ENOSYS,
+#     which is the difference between a forwarded number and the old table.
+#
+# usage: tests/linux_abi_native.sh [--cc <compiler>]
+# It needs only a host C compiler; neither build/x64lang nor node/clang.
+# Last line: PASS: native linux-abi runtime.
+set -u
+
+ROOT=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
+CC=${CC:-cc}
+WORK="$ROOT/build/linux-abi-native"
+FAILED=0
+OKS=0
+
+while [ $# -gt 0 ]; do
+    case $1 in
+    --cc)
+        [ $# -ge 2 ] || { echo "linux_abi_native.sh: --cc needs a compiler" >&2; exit 2; }
+        CC=$2
+        shift 2
+        ;;
+    -h|--help)
+        sed -n '2,40p' "$0"
+        exit 0
+        ;;
+    *)
+        echo "linux_abi_native.sh: unknown argument: $1" >&2
+        exit 2
+        ;;
+    esac
+done
+
+say() { printf '\n== %s\n' "$*"; }
+ok() { OKS=$((OKS + 1)); printf 'ok: %s\n' "$*"; }
+bad() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
+
+finish() {
+    echo
+    if [ "$FAILED" -ne 0 ]; then
+        echo "FAIL: native linux-abi runtime"
+        exit 1
+    fi
+    echo "PASS: native linux-abi runtime ($OKS ok lines)"
+    exit 0
+}
+
+command -v "$CC" >/dev/null 2>&1 || {
+    echo "linux_abi_native.sh: missing host compiler: $CC" >&2
+    exit 1
+}
+[ -f "$ROOT/wasm/x64_runtime.c" ] || {
+    echo "linux_abi_native.sh: missing $ROOT/wasm/x64_runtime.c" >&2
+    exit 1
+}
+
+rm -rf "$WORK"
+mkdir -p "$WORK"
+
+# ---------------------------------------------------------------------------
+# The mock lifted module and its driver.  It defines exactly the ABI the real
+# generated module defines; the case list is the X64_LINUX_ABI allowlist above.
+# ---------------------------------------------------------------------------
+cat > "$WORK/driver.c" <<'DRIVER_C_EOF'
+/* SPDX-License-Identifier: MIT */
+/* driver.c — mock lifted module + real-kernel assertions for the native
+ * X64_LINUX_ABI bridge of wasm/x64_runtime.c (tests/linux_abi_native.sh). */
+
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef unsigned long long u64;
+typedef long long i64;
+
+/* One 64 KiB guest window, the same shape tests/wasm_runtime.sh uses. */
+#define GUEST_BASE 0x40000000ULL
+#define GUEST_SIZE 65536ULL
+#define OFF_PATH   0
+#define OFF_PATH2  8192
+#define OFF_PATH3  16384
+#define OFF_BUF    24576
+#define OFF_TERM   32768
+
+static unsigned char g_mem[GUEST_SIZE];
+
+/* Layout globals the runtime reads; it never repeats these numbers. */
+u64 x64_image_base = 0x400000ULL;
+u64 x64_image_size = 0x1000ULL;
+u64 x64_stack_base = 0x40000000ULL;
+u64 x64_stack_size = 65536ULL;
+u64 x64_heap_base = 0x4000000ULL;
+u64 x64_heap_size = 0x400000ULL;
+u64 x64_mmap_base = 0x5000000ULL;
+u64 x64_mmap_size = 0x1000000ULL;
+
+extern i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+                         i64 a5, i64 a6);
+extern void __x64_bad_addr(i64 addr, i64 width);
+
+/* The lifted %x64.state is { [16 x i64], rip, rflags, fs_base, gs_base }. */
+static u64 g_state[20];
+
+i64 x64_state_seg_base(void *st, i64 which)
+{
+    u64 *p = (u64 *)st;
+    return (i64)p[which == 1 ? 18 : 19];
+}
+
+void x64_state_set_seg_base(void *st, i64 which, i64 base)
+{
+    u64 *p = (u64 *)st;
+    p[which == 1 ? 18 : 19] = (u64)base;
+}
+
+i64 x64_probe(i64 addr, i64 width)
+{
+    u64 a = (u64)addr;
+    u64 w = (u64)width;
+
+    if (w != 0 && w <= GUEST_SIZE) {
+        u64 off = a - GUEST_BASE;
+        if (a >= GUEST_BASE && off <= GUEST_SIZE - w)
+            return 1;
+    }
+    return 0;
+}
+
+void *x64_addr(i64 addr, i64 width)
+{
+    u64 a = (u64)addr;
+    u64 w = (u64)width;
+
+    if (w <= GUEST_SIZE) {
+        u64 off = a - GUEST_BASE;
+        if (a >= GUEST_BASE && off <= GUEST_SIZE - w)
+            return (void *)(g_mem + off);
+    }
+    __x64_bad_addr(addr, width);
+    __builtin_trap();
+    return (void *)0;
+}
+
+void x64_check_range(i64 addr, i64 len)
+{
+    u64 a = (u64)addr;
+    u64 n = (u64)len;
+
+    if (n == 0)
+        return;
+    if (n <= GUEST_SIZE) {
+        u64 off = a - GUEST_BASE;
+        if (a >= GUEST_BASE && off <= GUEST_SIZE - n)
+            return;
+    }
+    __x64_bad_addr(addr, len);
+    __builtin_trap();
+}
+
+static i64 sys(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
+{
+    return __x64_syscall(g_state, nr, a1, a2, a3, a4, a5, a6);
+}
+
+/* x86-64 Linux numbers, as glibc issues them. */
+#define NR_READ       0
+#define NR_OPEN       2
+#define NR_CLOSE      3
+#define NR_IOCTL     16
+#define NR_MKDIR     83
+#define NR_MKDIRAT  258
+#define NR_GETRANDOM 318
+#define NR_SETRLIMIT 160
+#define NR_PRLIMIT64 302
+#define NR_FORK      57
+#define NR_WAIT4     61
+#define NR_EXECVE    59
+#define NR_EXIT      60
+#define AT_FDCWD    (-100)
+
+#define TCGETS 0x5401
+#define ENOSYS 38
+#define ENOTTY 25
+#define ENOENT 2
+#define EBADF  9
+
+static int g_ok;
+static int g_fail;
+
+static void check(const char *what, int cond, long long got, long long want)
+{
+    if (cond) {
+        g_ok++;
+        printf("ok %s\n", what);
+    } else {
+        g_fail++;
+        printf("FAIL %s (got %lld, want %lld)\n", what, got, want);
+    }
+}
+
+/* Copy a host path into the guest window and return its guest address. */
+static i64 guest_path(u64 off, const char *s)
+{
+    size_t n = strlen(s) + 1;
+
+    if (off + n > GUEST_SIZE) {
+        fprintf(stderr, "driver: path does not fit the guest window\n");
+        exit(2);
+    }
+    memcpy(g_mem + off, s, n);
+    return (i64)(GUEST_BASE + off);
+}
+
+static i64 guest_buf(u64 off)
+{
+    return (i64)(GUEST_BASE + off);
+}
+
+int main(int argc, char **argv)
+{
+    const char *dir = argc > 1 ? argv[1] : ".";
+    char p[4096];
+    struct stat st;
+    i64 fd;
+    i64 dirfd;
+    i64 r;
+    int valid;
+    unsigned char rnd1[16];
+    unsigned char rnd2[16];
+
+    /* ---- mkdirat(258) with AT_FDCWD ----------------------------------- */
+    snprintf(p, sizeof p, "%s/made-by-mkdirat", dir);
+    r = sys(NR_MKDIRAT, AT_FDCWD, guest_path(OFF_PATH, p), 0755, 0, 0, 0);
+    valid = (r == 0) && (stat(p, &st) == 0) && S_ISDIR(st.st_mode);
+    check("mkdirat(AT_FDCWD) created a real directory", valid, (long long)r, 0);
+
+    r = sys(NR_MKDIRAT, AT_FDCWD, guest_path(OFF_PATH, p), 0755, 0, 0, 0);
+    check("mkdirat(AT_FDCWD) twice is the kernel's -EEXIST, not -ENOSYS",
+          r == -17, (long long)r, -17);
+
+    /* ---- mkdirat(258) with a real dirfd -------------------------------- */
+    dirfd = open(dir, O_RDONLY);
+    if (dirfd < 0) {
+        fprintf(stderr, "driver: cannot open %s\n", dir);
+        return 2;
+    }
+    r = sys(NR_MKDIRAT, dirfd, guest_path(OFF_PATH, "made-by-dirfd"), 0700, 0,
+            0, 0);
+    snprintf(p, sizeof p, "%s/made-by-dirfd", dir);
+    valid = (r == 0) && (stat(p, &st) == 0) && S_ISDIR(st.st_mode);
+    check("mkdirat(dirfd) created a directory relative to the real fd", valid,
+          (long long)r, 0);
+
+    r = sys(NR_MKDIRAT, 424242, guest_path(OFF_PATH, "bad-fd"), 0755, 0, 0, 0);
+    check("mkdirat(bogus dirfd) is -EBADF from the kernel (fd is forwarded)",
+          r == -EBADF, (long long)r, -EBADF);
+
+    /* ---- mkdir(83) still works and shares the code path ---------------- */
+    snprintf(p, sizeof p, "%s/made-by-mkdir", dir);
+    r = sys(NR_MKDIR, guest_path(OFF_PATH, p), 0755, 0, 0, 0, 0);
+    valid = (r == 0) && (stat(p, &st) == 0) && S_ISDIR(st.st_mode);
+    check("mkdir(83) still creates a real directory", valid, (long long)r, 0);
+
+    /* ---- open/read/close round-trip real bytes ------------------------ */
+    snprintf(p, sizeof p, "%s/read-me", dir);
+    {
+        int wfd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (wfd < 0 || write(wfd, "hello", 5) != 5 || close(wfd) != 0) {
+            fprintf(stderr, "driver: cannot prepare %s\n", p);
+            return 2;
+        }
+    }
+    fd = sys(NR_OPEN, guest_path(OFF_PATH, p), O_RDONLY, 0, 0, 0, 0);
+    check("open(2) returns a real fd", fd >= 0, (long long)fd, 0);
+    if (fd >= 0) {
+        r = sys(NR_READ, fd, guest_buf(OFF_BUF), 5, 0, 0, 0);
+        valid = (r == 5) && (memcmp(g_mem + OFF_BUF, "hello", 5) == 0);
+        check("read(0) returns the file's bytes", valid, (long long)r, 5);
+        r = sys(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+        check("close(3) closes it", r == 0, (long long)r, 0);
+    }
+
+    r = sys(NR_OPEN, guest_path(OFF_PATH, "/nonexistent/x64lang-probe"),
+            O_RDONLY, 0, 0, 0, 0);
+    check("open(2) on a missing path is the kernel's -ENOENT", r == -ENOENT,
+          (long long)r, -ENOENT);
+
+    /* ---- getrandom(318) ------------------------------------------------ */
+    memset(rnd1, 0, sizeof rnd1);
+    memset(rnd2, 0, sizeof rnd2);
+    memcpy(g_mem + OFF_BUF, rnd1, sizeof rnd1);
+    r = sys(NR_GETRANDOM, guest_buf(OFF_BUF), 16, 0, 0, 0, 0);
+    memcpy(rnd1, g_mem + OFF_BUF, sizeof rnd1);
+    check("getrandom(318) fills 16 bytes", r == 16, (long long)r, 16);
+    memcpy(g_mem + OFF_BUF, rnd2, sizeof rnd2);
+    r = sys(NR_GETRANDOM, guest_buf(OFF_BUF), 16, 0, 0, 0, 0);
+    memcpy(rnd2, g_mem + OFF_BUF, sizeof rnd2);
+    check("two getrandom(318) calls return different bytes",
+          memcmp(rnd1, rnd2, sizeof rnd1) != 0, 0, 1);
+
+    /* ---- ioctl(16): a forwarded number, not the table's -ENOSYS ------- */
+    fd = open("/dev/null", O_RDONLY);
+    if (fd >= 0) {
+        r = sys(NR_IOCTL, fd, TCGETS, guest_buf(OFF_TERM), 0, 0, 0);
+        check("ioctl(/dev/null, TCGETS) is the kernel's -ENOTTY", r == -ENOTTY,
+              (long long)r, -ENOTTY);
+        sys(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+    }
+
+    /* ---- setrlimit(160) / prlimit64(302) ------------------------------ */
+    {
+        /* struct rlimit { rlim_cur, rlim_max }; write it into the guest
+         * window, then ask the kernel to apply it and to read it back. */
+        u64 *rl = (u64 *)(g_mem + OFF_BUF);
+
+        rl[0] = 64 * 1024 * 1024;
+        rl[1] = 64 * 1024 * 1024;
+        r = sys(NR_SETRLIMIT, 3 /* RLIMIT_STACK */, guest_buf(OFF_BUF), 0, 0,
+                0, 0);
+        check("setrlimit(160) is accepted by the kernel", r == 0,
+              (long long)r, 0);
+        rl[0] = 0;
+        rl[1] = 0;
+        r = sys(NR_PRLIMIT64, 0, 3 /* RLIMIT_STACK */, 0, guest_buf(OFF_BUF),
+                0, 0);
+        valid = (r == 0) && (rl[0] == 64 * 1024 * 1024);
+        check("prlimit64(302) reads the limit back", valid, (long long)r, 0);
+    }
+
+    /* ---- fork(57) / wait4(61) / execve(59) ------------------------------ */
+    {
+        /* A real child: fork through the guest syscall, have the child
+         * execve /bin/true (which exits 0), and reap it with wait4.  The
+         * status word and the rusage struct both land in the guest window. */
+        i64 pid = sys(NR_FORK, 0, 0, 0, 0, 0, 0);
+        int *statusp = (int *)(g_mem + OFF_TERM);
+        u64 *vec;
+        i64 w;
+
+        check("fork(57) returns a child pid", pid > 0, (long long)pid, 1);
+        if (pid == 0) {
+            /* child: execve("/bin/true", {"/bin/true", NULL}, {}).  The
+             * guest addresses here are only valid inside the one window this
+             * driver fakes; the runtime walks them through x64_addr() and
+             * rebuilds the vectors in host memory, so the child must pass the
+             * guest pointer, never the host pointer the window aliases. */
+            char *path = (char *)(g_mem + OFF_PATH);
+            char *arg0 = (char *)(g_mem + OFF_PATH2);
+            char **argvv = (char **)(g_mem + OFF_BUF);
+            char **envv = (char **)(g_mem + OFF_PATH3);
+            /* the vector entries are guest addresses, not host ones */
+
+            strcpy(path, "/bin/true");
+            strcpy(arg0, "/bin/true");
+            argvv[0] = (char *)(uintptr_t)(GUEST_BASE + OFF_PATH2);
+            argvv[1] = NULL;
+            envv[0] = NULL;
+            sys(NR_EXECVE, GUEST_BASE + OFF_PATH,
+                GUEST_BASE + OFF_BUF, GUEST_BASE + OFF_PATH3, 0, 0, 0);
+            /* execve failed: die through the same guest exit path. */
+            sys(NR_EXIT, 42, 0, 0, 0, 0, 0);
+            _exit(42);
+        }
+        if (pid > 0) {
+            *statusp = -1;
+            memset(g_mem + OFF_BUF, 0, 144);
+            w = sys(NR_WAIT4, pid, guest_buf(OFF_TERM), 0,
+                    guest_buf(OFF_BUF), 0, 0);
+            valid = (w == pid) && (*statusp == 0);
+            check("wait4(61) reaps the execve'd child with status 0", valid,
+                  (long long)w, (long long)pid);
+        }
+    }
+
+    /* ---- an unknown number keeps the documented -ENOSYS ---------------- */
+    r = sys(9999, 0, 0, 0, 0, 0, 0);
+    check("an unknown syscall number still returns -ENOSYS", r == -ENOSYS,
+          (long long)r, -ENOSYS);
+
+    close((int)dirfd);
+    printf("linux-abi native driver: %d ok, %d failed\n", g_ok, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
+DRIVER_C_EOF
+
+# ---------------------------------------------------------------------------
+# Build and run.  The runtime is compiled exactly as scripts/c99.sh compiles it
+# for a product: the native build plus -DX64_LINUX_ABI.  The driver supplies
+# the lifted module's address model and calls __x64_syscall directly.
+# ---------------------------------------------------------------------------
+say "build the native linux-abi runtime against a mock lifted module"
+CFLAGS="-std=c99 -O2 -fno-strict-aliasing -Wall -Wextra -g0 -fno-lto"
+if ! $CC $CFLAGS -DX64_LINUX_ABI -o "$WORK/driver" \
+        "$WORK/driver.c" "$ROOT/wasm/x64_runtime.c" >"$WORK/link.log" 2>&1; then
+    cat "$WORK/link.log"
+    bad "the native linux-abi link failed"
+    finish
+fi
+ok "linked build/linux-abi-native/driver with -DX64_LINUX_ABI"
+
+say "real kernel effects through __x64_syscall"
+SCRATCH="$WORK/scratch"
+mkdir -p "$SCRATCH"
+case_code=0
+"$WORK/driver" "$SCRATCH" >"$WORK/run.log" 2>"$WORK/run.err" || case_code=$?
+cat "$WORK/run.log"
+if [ -s "$WORK/run.err" ]; then
+    cat "$WORK/run.err" >&2
+fi
+if [ "$case_code" -eq 0 ]; then
+    ok "the driver exited 0"
+else
+    bad "the driver exited $case_code"
+fi
+failn=$(grep -c '^FAIL ' "$WORK/run.log" 2>/dev/null || true)
+okn=$(grep -c '^ok ' "$WORK/run.log" 2>/dev/null || true)
+if [ "${failn:-0}" -eq 0 ] && [ "${okn:-0}" -ge 17 ]; then
+    ok "all $okn assertions passed"
+else
+    bad "the driver reported ${okn:-0} ok and ${failn:-0} FAIL assertion(s)"
+fi
+
+finish

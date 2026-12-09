@@ -70,22 +70,26 @@
  * compile-time #error, never x86 asm on a machine that cannot execute it.
  * wasm32 is unaffected: there the services remain imports.
  *
- * X64_LINUX_ABI (scripts/build-wasm.sh --linux-abi) is an opt-in wasm32 build
- * variant with a different host contract: exactly one import,
+ * X64_LINUX_ABI (scripts/build-wasm.sh --linux-abi, and every native C99
+ * product built by scripts/c99.sh) changes the host contract to exactly one
+ * entry,
  *
  *   linux.syscall(nr: i64, a1..a6: i64) -> i64
  *
- * carrying x86-64 Linux numbers and -errno results, with pointer arguments as
- * wasm linear-memory offsets instead of host pointers. The guest's address
- * model is unchanged, so x64_check_range()/x64_addr() still run before any
- * offset crosses the bridge. The number set that this runtime forwards is an
+ * carrying x86-64 Linux numbers and -errno results. On wasm32 it is an import
+ * and pointer arguments are wasm linear-memory offsets; on the native product
+ * it is a raw six-argument syscall and the offsets are host pointers, because
+ * x64_addr() already resolved the guest address. The guest's address model is
+ * unchanged either way, so x64_check_range()/x64_addr() still run before any
+ * pointer crosses the bridge. The number set that this runtime forwards is an
  * explicit allowlist (no catch-all): read/write/close/getpid/clock_gettime and
  * exit are re-pointed, the pointer-bearing file/terminal calls get per-number
  * cases, and unknown numbers keep returning -ENOSYS. brk, mmap, mprotect,
  * munmap, arch_prctl and the writev loop stay local because the sandbox owns
  * the address layout; mprotect is the local software page-permission state
- * machine. The default build is untouched: it still imports its ten services
- * from module "env".
+ * machine. Without X64_LINUX_ABI the default build is untouched: it still
+ * imports its ten services from module "env" (wasm32), and the native
+ * reference keeps its few raw host syscalls.
  */
 
 typedef unsigned long long u64;
@@ -250,6 +254,8 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_POLL           7
 #define X64_NR_PPOLL        271
 #define X64_NR_MKDIR         83
+#define X64_NR_MKDIRAT      258
+#define X64_NR_GETRANDOM    318
 #define X64_NR_UTIMENSAT    280
 #define X64_NR_LSEEK          8
 #define X64_NR_MMAP           9
@@ -346,6 +352,8 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_RENAMEAT2    316
 #define X64_NR_STATX        332
 #define X64_NR_FACCESSAT2   439
+#define X64_NR_SETRLIMIT    160
+#define X64_NR_PRLIMIT64    302
 
 /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
 #define X64_ARCH_SET_GS 0x1001
@@ -707,6 +715,61 @@ static long raw_syscall(long nr, long a1, long a2, long a3)
     return a0;
 }
 #endif
+
+#ifdef X64_LINUX_ABI
+/* X64_LINUX_ABI on a native build (the C99 product): the same one-entry host
+ * bridge the wasm32 variant imports, except that here the "host" is the kernel
+ * this product runs on, so the syscall instruction is the whole translation.
+ * Nothing is emulated in the middle, so every number __x64_syscall() forwards
+ * reaches the real kernel and an unimplemented one comes back as the kernel's
+ * own -ENOSYS instead of a locally fabricated answer.
+ *
+ * The lifted product carries x86-64 machine code, so it only runs on x86-64;
+ * the guest numbers below are x86-64 numbers and are the host's numbers on
+ * that one architecture.  Any other native target is a compile-time error
+ * rather than a silently wrong syscall. */
+#if !defined(__x86_64__)
+#error "X64_LINUX_ABI on a native build forwards x86-64 numbers and needs an x86-64 host"
+#endif
+
+/* x64_addr() already returned a host pointer for a guest address (the C99
+ * product shares one address space with the lifted code), so the wasm
+ * linear-memory offset is the pointer itself.  The runtime's own buffers take
+ * the same identity path: diag_write() passes them straight in. */
+static i64 linux_offset(const void *p)
+{
+    return (i64)(long)p;
+}
+
+/* Six arguments: Linux x86-64 takes the fourth in %r10 and the fifth/sixth in
+ * %r8/%r9, not on the stack.  Same convention as the three-argument helper
+ * above, only wider. */
+static long raw_syscall6(long nr, long a1, long a2, long a3, long a4, long a5,
+                         long a6)
+{
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    register long r9 __asm__("r9") = a6;
+
+    __asm__ volatile ("syscall"
+                      : "=a"(ret)
+                      : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10),
+                        "r"(r8), "r"(r9)
+                      : "rcx", "r11", "memory");
+    return ret;
+}
+
+/* The one host entry the Linux-ABI forward cases call.  On wasm32 this is the
+ * `linux.syscall` import; natively it is raw_syscall6, so the arm bodies (and
+ * therefore the guest-visible behaviour of every forwarded number) are the
+ * same code in both builds. */
+i64 __x64_linux_syscall(i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6)
+{
+    return (i64)raw_syscall6((long)nr, (long)a1, (long)a2, (long)a3, (long)a4,
+                             (long)a5, (long)a6);
+}
+#endif /* X64_LINUX_ABI */
 
 int __x64_host_fd_write(int fd, void *ptr, int len)
 {
@@ -1372,10 +1435,13 @@ X64_ENTRY_API unsigned long long x64_init_stack(void)
      * process interface can still exercise argument-selected code paths. */
     argc = X64_LINUX_ARGC;
     envc = 0;
-#elif defined(X64_LINUX_ABI)
+#elif defined(X64_LINUX_ABI) && defined(__wasm__)
     /* No process interface to ask in this variant: the stack is always
      * argc = 1, argv = ["x64lang"], envp empty — the native reference's shape
-     * (docs/m3-design.md §2.7), so the guest cannot tell the two apart. */
+     * (docs/m3-design.md §2.7), so the guest cannot tell the two apart.
+     * The native C99 product keeps the #else arm below: it has a real process
+     * image (argv and environment), and the support layer's entry shim
+     * captured it, so its guest must see the real command line. */
     argc = 1;
     envc = 0;
 #else
@@ -3048,8 +3114,9 @@ X64_ENTRY_API i64 __x64_rdtsc(void)
 #ifdef X64_LINUX_ABI
     {
         /* Same one-import clock path as sys_clock_gettime(): a local 16-byte
-         * timespec, handed over as its wasm linear-memory offset. */
-        i64 ts[2];
+         * timespec, handed over as its linear-memory offset (which is the
+         * same pointer on a native build). */
+        i64 ts[2] = {0, 0};
 
         if (__x64_linux_syscall(X64_NR_CLOCK_GETTIME, X64_CLOCK_MONOTONIC,
                                 linux_offset(&ts[0]), 0, 0, 0, 0) != 0) {
@@ -3305,6 +3372,9 @@ static i64 sys_getsockopt(i64 fd, i64 level, i64 optname, i64 optval,
 #define X64_SOCKADDR_IN  16   /* sizeof(struct sockaddr_in) */
 #define X64_SOCKADDR_MAX 128  /* kernel sockaddr_storage-ish ceiling */
 #define X64_OPT_MAX      256  /* sockopt values are at most a timeval (16) */
+#define X64_RLIMIT_SIZE  16   /* struct rlimit = two rlim_t */
+#define X64_RUSAGE_SIZE  144  /* struct rusage, <sys/resource.h> on x86-64 */
+#define X64_AT_FDCWD     (-100) /* AT_FDCWD, <fcntl.h> */
 
 /* Length of a NUL-terminated guest path. Each byte goes through x64_addr(),
  * so a string that runs off its guest window is the same diagnosed trap as a
@@ -3676,13 +3746,185 @@ static i64 sys_ppoll(i64 fds, i64 nfds, i64 tsp, i64 sigmask)
                                timeout, 0, 0, 0);
 }
 
-static i64 sys_mkdir_path(i64 path, i64 mode)
+/* mkdirat(2): glibc's mkdir(3) issues this number on x86-64 — the path is
+ * relative to AT_FDCWD — and openat-style callers pass a real dirfd, so both
+ * forms have to reach the kernel as mkdirat with the dirfd intact.  The path is
+ * validated by sys_path_offset() before any byte of it crosses the bridge. */
+static i64 sys_mkdirat(i64 dirfd, i64 path, i64 mode)
 {
     i64 p = sys_path_offset(path);
 
     if (p < 0)
         return p;
-    return __x64_linux_syscall(X64_NR_MKDIR, p, mode, 0, 0, 0, 0);
+    return __x64_linux_syscall(X64_NR_MKDIRAT, dirfd, p, mode, 0, 0, 0);
+}
+
+/* mkdir(2) is mkdirat(AT_FDCWD, path, mode); one implementation keeps the two
+ * forms from drifting apart. */
+static i64 sys_mkdir_path(i64 path, i64 mode)
+{
+    return sys_mkdirat((i64)X64_AT_FDCWD, path, mode);
+}
+
+/* getrandom(2): glibc's getentropy()/arc4random() and a program's own seed
+ * fetch all end here.  The buffer is an output buffer, so a COW page is copied
+ * before the kernel stores the bytes into it; the flags word crosses untouched
+ * because an unknown flag is the kernel's -EINVAL. */
+static i64 sys_getrandom(i64 buf, i64 buflen, i64 flags)
+{
+    if (buflen < 0)
+        return X64_EINVAL;
+    if (buflen == 0)
+        return 0;
+    if (buf == 0)
+        return X64_EFAULT;
+    x64_check_range(buf, buflen);
+    if (!x64_out_ok((u64)buf, (u64)buflen))
+        return X64_EFAULT;
+    return __x64_linux_syscall(X64_NR_GETRANDOM,
+                               linux_offset(x64_out_ptr(buf, buflen)), buflen,
+                               flags, 0, 0, 0);
+}
+
+/* setrlimit(2)/prlimit64(2): the resource limits of the process the product
+ * really is.  struct rlimit is two 64-bit words on x86-64, the same layout the
+ * guest uses, so the call shape is the kernel's.  prlimit64's old-limit buffer
+ * is an output buffer (COW-copied before the kernel stores into it); either
+ * limit pointer may be NULL, exactly as the kernel allows.  A resource number
+ * the kernel rejects is the kernel's -EINVAL, never a local guess. */
+static i64 sys_setrlimit(i64 resource, i64 rlim)
+{
+    if (rlim == 0)
+        return X64_EFAULT;
+    x64_check_range(rlim, X64_RLIMIT_SIZE);
+    return __x64_linux_syscall(X64_NR_SETRLIMIT, resource,
+                               linux_offset(x64_addr(rlim, X64_RLIMIT_SIZE)),
+                               0, 0, 0, 0);
+}
+
+static i64 sys_prlimit64(i64 pid, i64 resource, i64 newlim, i64 oldlim)
+{
+    i64 n = 0;
+    i64 o = 0;
+
+    if (newlim != 0) {
+        x64_check_range(newlim, X64_RLIMIT_SIZE);
+        n = linux_offset(x64_addr(newlim, X64_RLIMIT_SIZE));
+    }
+    if (oldlim != 0) {
+        x64_check_range(oldlim, X64_RLIMIT_SIZE);
+        if (!x64_out_ok((u64)oldlim, X64_RLIMIT_SIZE))
+            return X64_EFAULT;
+        o = linux_offset(x64_out_ptr(oldlim, X64_RLIMIT_SIZE));
+    }
+    return __x64_linux_syscall(X64_NR_PRLIMIT64, pid, resource, n, o, 0, 0);
+}
+
+/* fork(2)/clone(2)/clone3(2)/vfork(2) and wait4(2): the native product *is*
+ * the process the guest thinks it is, so these are forwarded to the kernel
+ * rather than refused.  A lazy store through the lifted `syscall` instruction
+ * reaches this switch with --enable-fork off: without these arms every fork
+ * was -ENOSYS and a program that forks a child (bwrap/git probes, helpers)
+ * spun forever waiting for a pid that would never exist.  Only the fork
+ * shape is forwarded: CLONE_VM/threads, namespaces and pidfds keep the
+ * honest -ENOSYS of sys_clone3() below, because this address space is the
+ * process's own and a thread would need a second one.  wait4's rusage is
+ * forwarded too now, checked like every other out buffer. */
+static i64 sys_wait4_fwd(i64 pid, i64 status, i64 options, i64 rusage)
+{
+    i64 st = 0;
+    i64 ru = 0;
+
+    if (status != 0) {
+        x64_check_range(status, 4);
+        if (!x64_out_ok((u64)status, 4))
+            return X64_EFAULT;
+        st = linux_offset(x64_out_ptr(status, 4));
+    }
+    if (rusage != 0) {
+        x64_check_range(rusage, X64_RUSAGE_SIZE);
+        if (!x64_out_ok((u64)rusage, X64_RUSAGE_SIZE))
+            return X64_EFAULT;
+        ru = linux_offset(x64_out_ptr(rusage, X64_RUSAGE_SIZE));
+    }
+    return __x64_linux_syscall(X64_NR_WAIT4, pid, st, options, ru, 0, 0);
+}
+
+/* execve(2): the argv/envp vectors live in guest memory, whose addresses are
+ * not host addresses even on a native build (the guest windows are mapped
+ * elsewhere), so the vectors are walked and rebuilt exactly as the
+ * X64_ENABLE_FORK marshalling above does: each string is copied into the
+ * static buffer and a vector of host pointers to the copies is handed to the
+ * kernel.  Forwarding the guest vector address itself made the kernel read
+ * the vector as host memory and answer -EFAULT with garbage argv.  A
+ * successful execve never returns; a bad path comes back as the kernel's own
+ * errno, and an over-long argument list is -E2BIG, as on Linux. */
+#define X64_EXEC_FWD_BUF 32768
+#define X64_EXEC_FWD_VEC 512
+static unsigned char g_exec_fwd_buf[X64_EXEC_FWD_BUF];
+static char *g_exec_fwd_argv[X64_EXEC_FWD_VEC + 1];
+static char *g_exec_fwd_envp[X64_EXEC_FWD_VEC + 1];
+
+static i64 exec_fwd_vec(i64 vec, char **out, u32 *used, i64 *count_out)
+{
+    i64 count = 0;
+
+    if (vec == 0) {
+        out[0] = (char *)0;
+        *count_out = 0;
+        return 0;
+    }
+    while (count < X64_EXEC_FWD_VEC) {
+        i64 p;
+        i64 n;
+        const unsigned char *src;
+        u32 i;
+
+        x64_check_range(vec + count * 8, 8);
+        p = (i64)load_u64_le((const unsigned char *)x64_addr(vec + count * 8, 8));
+        if (p == 0)
+            break;
+        n = sys_path_len(p);
+        if (n < 0)
+            return n;
+        x64_check_range(p, n + 1);
+        if (*used > (u32)X64_EXEC_FWD_BUF - (u32)n - 1u)
+            return X64_E2BIG;
+        src = (const unsigned char *)x64_addr(p, n + 1);
+        for (i = 0; i <= (u32)n; i++)
+            g_exec_fwd_buf[*used + i] = src[i];
+        out[count] = (char *)g_exec_fwd_buf + *used;
+        *used += (u32)n + 1u;
+        count++;
+    }
+    if (count == X64_EXEC_FWD_VEC)
+        return X64_E2BIG;
+    out[count] = (char *)0;
+    *count_out = count;
+    return 0;
+}
+
+static i64 sys_execve_fwd(i64 path, i64 argv, i64 envp)
+{
+    i64 p = sys_path_offset(path);
+    u32 used = 0;
+    i64 argc = 0;
+    i64 envc = 0;
+    i64 rc;
+
+    if (p < 0)
+        return p;
+    rc = exec_fwd_vec(argv, g_exec_fwd_argv, &used, &argc);
+    if (rc != 0)
+        return rc;
+    rc = exec_fwd_vec(envp, g_exec_fwd_envp, &used, &envc);
+    if (rc != 0)
+        return rc;
+    (void)argc;
+    (void)envc;
+    return __x64_linux_syscall(X64_NR_EXECVE, p,
+                               linux_offset(g_exec_fwd_argv),
+                               linux_offset(g_exec_fwd_envp), 0, 0, 0);
 }
 
 /* utimensat(2)/futimens(3): path is NULL for futimens(fd, times). */
@@ -3711,7 +3953,6 @@ static i64 sys_utimensat(i64 dirfd, i64 path, i64 times, i64 flags)
  * so a COW page is copied before the host stores into it.  A number the host
  * does not answer comes back as the host's own -ENOSYS: this block never
  * fabricates a success. */
-#define X64_AT_FDCWD     (-100) /* AT_FDCWD, <fcntl.h> */
 #define X64_UTS_SIZE      390   /* six 65-byte fields, <sys/utsname.h> */
 #define X64_TIMEVAL_SIZE   16   /* { i64 tv_sec, i64 tv_usec } */
 #define X64_TIMEVAL2_SIZE  32   /* struct timeval[2] (utimes/futimesat) */
@@ -4420,6 +4661,22 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return sys_ppoll(a1, a2, a3, a4);
     case X64_NR_MKDIR:
         return sys_mkdir_path(a1, a2);
+    /* mkdirat(258) is what glibc's mkdir(3) actually issues on x86-64, and
+     * what an openat-style caller uses for a real dirfd.  Missing it made a
+     * guest's session directory fail with -ENOSYS on a product whose only
+     * "kernel" is this table. */
+    case X64_NR_MKDIRAT:
+        return sys_mkdirat(a1, a2, a3);
+    /* getrandom(318): the kernel service behind getentropy()/arc4random() and
+     * a program's own seed fetch. */
+    case X64_NR_GETRANDOM:
+        return sys_getrandom(a1, a2, a3);
+    /* The two resource-limit numbers a Rust/Go program's startup issues: the
+     * native product's own process is the one whose limits are meant. */
+    case X64_NR_SETRLIMIT:
+        return sys_setrlimit(a1, a2);
+    case X64_NR_PRLIMIT64:
+        return sys_prlimit64(a1, a2, a3, a4);
     case X64_NR_UTIMENSAT:
         return sys_utimensat(a1, a2, a3, a4);
     /* X4g: the link/metadata/priority numbers BusyBox applets 89/92/93/94/84/
@@ -4521,6 +4778,28 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return sys_execve(a1, a2, a3);
     case X64_NR_WAIT4:
         return sys_wait4(a1, a2, a3, a4);
+#else
+    /* Native C99 product (see sys_wait4_fwd): the product is a real process,
+     * so fork/clone/wait4/execve are forwarded to its kernel.  The fork
+     * shapes are filtered exactly as sys_clone3() filters them under
+     * X64_ENABLE_FORK; CLONE_VM/namespace/pidfd requests stay -ENOSYS. */
+    case X64_NR_CLONE:
+        if ((a1 & 0xffLL) != 0 && (a1 & 0xffLL) != 0x11LL)
+            return X64_ENOSYS; /* exit signal is not SIGCHLD */
+        if ((a1 & ~0xffLL) != 0 || a2 != 0)
+            return X64_ENOSYS; /* threads/namespaces need a child stack */
+        return __x64_linux_syscall(X64_NR_FORK, 0, 0, 0, 0, 0, 0);
+    case X64_NR_FORK:
+    case X64_NR_VFORK:
+#if defined(__x86_64__)
+        return __x64_linux_syscall(X64_NR_FORK, 0, 0, 0, 0, 0, 0);
+#else
+        return X64_ENOSYS; /* the native bridge forwards x86-64 numbers only */
+#endif
+    case X64_NR_EXECVE:
+        return sys_execve_fwd(a1, a2, a3);
+    case X64_NR_WAIT4:
+        return sys_wait4_fwd(a1, a2, a3, a4);
 #endif /* X64_ENABLE_FORK */
 #endif
 #ifdef X64_LINUX_ABI
