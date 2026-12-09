@@ -356,11 +356,18 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_PIPE2        293
 /* epoll(7). The three numbers rtloop's event loop is built on; the native
  * reference of uya-agent issues these and nothing else from the family
- * (eventfd, timerfd, memfd, sched_getaffinity and prctl are all 0 in the
- * strace), so the epoll surface a lifted agent needs is exactly this triple. */
+ * (timerfd, memfd, sched_getaffinity and prctl are all 0 in the strace),
+ * so the epoll surface a lifted agent needs is exactly this triple.  The
+ * reactor's waker is an eventfd2(290) though (sub-014 audit of the
+ * generated agent's TUI: stdin/epoll forward fine, but the waker fd came
+ * back -ENOSYS and typed keys never woke the UI task), so 290 forwards
+ * with the family, and futex(202) beside it: the same guest runtime's
+ * lock-free queues park on it. */
 #define X64_NR_EPOLL_WAIT   232
 #define X64_NR_EPOLL_CTL    233
 #define X64_NR_EPOLL_CREATE1 291
+#define X64_NR_EVENTFD      290 /* eventfd2(2); 289 (eventfd) is unused by glibc */
+#define X64_NR_FUTEX        202
 /* struct epoll_event is __attribute__((packed)): u32 events + u64 data, 12
  * bytes, which is what the kernel copies in and out. */
 #define X64_EPOLL_EVENT_SIZE 12
@@ -3776,6 +3783,98 @@ static i64 sys_epoll_wait(i64 epfd, i64 events, i64 maxevents, i64 timeout)
                                maxevents, timeout, 0, 0);
 }
 
+#define X64_FUTEX_CMD_MASK      (-388LL) /* ~(128|256): PRIVATE|CLOCK_REALTIME */
+#define X64_FUTEX_BITSET_ANY    (-1LL)
+#define X64_FUTEX_SIZE          4        /* the futex word is a 32-bit int */
+#define X64_FUTEX_WAIT_BITSET   9
+#define X64_FUTEX_WAKE_BITSET   10
+#define X64_FUTEX_CLOCK_REALTIME 256
+
+/* futex(2): uaddr (and uaddr2, for REQUEUE/CMP_REQUEUE/WAKE_OP) is a guest
+ * pointer to a 32-bit word the KERNEL dereferences in place -- the word is
+ * not copied in/out like a pollfd array, it is the synchronisation object
+ * itself, so translating it to a scratch buffer would detach the guest's
+ * word from the kernel's queue and every WAIT/WAKE pair would silently
+ * miss.  The only faithful forwarding is to hand the kernel the very host
+ * pointer x64_addr() resolves in the native_linux provider (a wasm linear
+ * offset on c6os_wasm, same convention as every other arm), which is safe
+ * there because the product shares one address space with the lifted code
+ * and the guest window is identity-mapped host memory: the kernel reads
+ * and writes the guest's own word, exactly as a native futex would.
+ * Validation is copied from the nearest arms with a guest pointer the
+ * guest itself owns: x64_probe() (window test, -> -EFAULT) +
+ * x64_check_range() + x64_out_ok() write probe, then the same
+ * linux_offset(x64_addr()) / linux_offset(x64_out_ptr()) translation --
+ * uaddr through the write resolver because the kernel compares-and-sleeps
+ * on it through the COW-safe path, uaddr2 the same way.  The timeout
+ * timespec (4th argument, WAIT/WAIT_BITSET and the PI ops) is an input
+ * buffer like epoll_ctl's event: probe + check + perm read; a bad
+ * timespec the guest passes is -EINVAL from the kernel, and an
+ * out-of-window one is -EFAULT here, not a trap.  The operand `op` is
+ * forwarded raw (PRIVATE/CLOCK_REALTIME bits intact): the kernel answers
+ * -EINVAL for a bad op with the kernel's own errno, never a local guess.
+ * No CLONE_VM is involved: this product is single-threaded, and a WAIT
+ * that matches simply sleeps until its timeout (-ETIMEDOUT), which is
+ * what a single-threaded guest's lock-free queue observes natively. */
+static i64 sys_futex(i64 uaddr, i64 op, i64 val, i64 timeout, i64 uaddr2,
+                     i64 val3)
+{
+    i64 cmd = op & X64_FUTEX_CMD_MASK;
+    i64 t = 0;
+    i64 u2 = 0;
+    i64 u;
+
+    if (uaddr == 0)
+        return X64_EFAULT;
+    if (x64_probe(uaddr, X64_FUTEX_SIZE) == 0)
+        return X64_EFAULT;
+    x64_check_range(uaddr, X64_FUTEX_SIZE);
+    if (!x64_out_ok((u64)uaddr, X64_FUTEX_SIZE))
+        return X64_EFAULT;
+    u = linux_offset(x64_out_ptr(uaddr, X64_FUTEX_SIZE));
+
+    /* The timeout is read by the kernel for exactly the commands that
+     * document it; for the others the 4th argument is a count/bitset and
+     * is forwarded untouched (REQUEUE's nr_wake, PI ops' timeout slot is
+     * the 4th argument too and reads a timespec -- a NULL there is the
+     * kernel's own -EFAULT/-EINVAL answer either way). */
+    if ((cmd == 0 /* FUTEX_WAIT */ || cmd == X64_FUTEX_WAIT_BITSET ||
+         cmd == 6 /* FUTEX_LOCK_PI */ || cmd == 11 /* FUTEX_WAIT_REQUEUE_PI */ ||
+         cmd == 13 /* FUTEX_LOCK_PI2 */) &&
+        timeout != 0) {
+        if (x64_probe(timeout, X64_TIMESPEC_SIZE) == 0)
+            return X64_EFAULT;
+        x64_check_range(timeout, X64_TIMESPEC_SIZE);
+        if (!x64_perm_allows((u64)timeout, X64_TIMESPEC_SIZE, 0))
+            return X64_EFAULT;
+        t = linux_offset(x64_addr(timeout, X64_TIMESPEC_SIZE));
+    } else {
+        t = timeout;
+    }
+
+    /* uaddr2 is consulted only by REQUEUE-family commands; a NULL there
+     * is passed through untouched so the kernel answers (REQUEUE accepts
+     * NULL, CMP_REQUEUE does not).  A non-NULL one is translated like
+     * uaddr: x64_out_ptr, because WAKE_OP stores through it. */
+    if (uaddr2 != 0 &&
+        (cmd == 3 /* FUTEX_REQUEUE */ || cmd == 4 /* FUTEX_CMP_REQUEUE */ ||
+         cmd == 5 /* FUTEX_WAKE_OP */)) {
+        if (x64_probe(uaddr2, X64_FUTEX_SIZE) == 0)
+            return X64_EFAULT;
+        x64_check_range(uaddr2, X64_FUTEX_SIZE);
+        if (!x64_out_ok((u64)uaddr2, X64_FUTEX_SIZE))
+            return X64_EFAULT;
+        u2 = linux_offset(x64_out_ptr(uaddr2, X64_FUTEX_SIZE));
+    } else {
+        u2 = uaddr2;
+    }
+
+    /* WAIT_BITSET with an empty bitset is the kernel's -EINVAL; it reads
+     * val3, so a zero val3 forwards as-is and the kernel refuses it.
+     * FUTEX_WAIT ignores val3 entirely.  No local fabrication. */
+    return __x64_linux_syscall(X64_NR_FUTEX, u, op, val, t, u2, val3);
+}
+
 /* ppoll(2): BusyBox's read_key()/safe_poll() use ppoll, not poll, so the
  * interactive top key path needs it.  The timespec is an input, the pollfd
  * array is an in/out structure (translated like poll); sigmask is ignored
@@ -4971,6 +5070,14 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
         return sys_epoll_ctl(a1, a2, a3, a4);
     case X64_NR_EPOLL_WAIT:
         return sys_epoll_wait(a1, a2, a3, a4);
+    /* eventfd2(290): a pure scalar pair (initval, flags), the epoll_create1
+     * shape.  The kernel owns the flags answer (-EINVAL for a bad flag) and
+     * the fd; a dead waker here is exactly the sub-014 TUI failure, where
+     * the reactor's eventfd came back -ENOSYS and keys never woke the UI. */
+    case X64_NR_EVENTFD:
+        return __x64_linux_syscall(X64_NR_EVENTFD, a1, a2, 0, 0, 0, 0);
+    case X64_NR_FUTEX:
+        return sys_futex(a1, a2, a3, a4, a5, a6);
     case X64_NR_NANOSLEEP:
         return sys_nanosleep(a1, a2);
     case X64_NR_FCNTL:
