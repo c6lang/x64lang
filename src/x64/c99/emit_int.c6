@@ -394,7 +394,7 @@ test "select 标量/i128 与向量归属" {
     in->ops[0] = c;
     in->ops[1] = a;
     in->ops[2] = b;
-    try int_expect_int_text(&m, in, "t1 = (c ? a : b);\n");
+    try int_expect_int_text(&m, in, "t1 = (c ? (uint64_t)(a) : (uint64_t)(b));\n");
     IrInsn *w = try insn_new(&m, OP_SELECT);
     try insn_set_results(&m, w, res, 1);
     w->ty = i128;
@@ -403,7 +403,7 @@ test "select 标量/i128 与向量归属" {
     w->ops[0] = c;
     w->ops[1] = a;
     w->ops[2] = b;
-    try int_expect_int_text(&m, w, "t1 = (c ? a : b);\n");
+    try int_expect_int_text(&m, w, "t1 = (c ? (x64c_u128)(a) : (x64c_u128)(b));\n");
     Ty *v = try ty_vec(&m, 4, try ty_int(&m, 32));
     IrInsn *vec = try insn_new(&m, OP_SELECT);
     try insn_set_results(&m, vec, res, 1);
@@ -1212,13 +1212,34 @@ static bool!error int_emit_select(Emit *e, IrInsn *in)
     if (in->nops < 3 || in->ops[0] == 0 || in->ops[1] == 0 || in->ops[2] == 0)
         return err(3, emit_error("select needs a condition and two values", in->line));
     int_put_result_head(e, in);
+    /* Cast each arm to the result type: a negative narrow constant arrives
+     * as -(N ull) (64-bit), and the uncast ?: would convert it to the narrow
+     * result type on assignment (-Wconstant-conversion in clang). Pointer
+     * arms keep the bare form. An i128 arm cast is the identity on the
+     * struct value (same type), so it is kept for uniformity. */
+    bool cast_arms = int_ty_is_int(in->ty);
     put_str(e, "(");
     put_const_as(e, in->ty2, in->ops[0]);
     put_str(e, " ? ");
+    if (cast_arms) {
+        put_str(e, "(");
+        put_str(e, c_type(e, in->ty));
+        put_str(e, ")(");
+    }
     put_const_as(e, in->ty, in->ops[1]);
-    put_str(e, " : ");
+    if (cast_arms)
+        put_str(e, ") : (");
+    else
+        put_str(e, " : ");
+    if (cast_arms) {
+        put_str(e, c_type(e, in->ty));
+        put_str(e, ")(");
+    }
     put_const_as(e, in->ty, in->ops[2]);
-    put_str(e, ");");
+    if (cast_arms)
+        put_str(e, "));");
+    else
+        put_str(e, ");");
     put_line(e, "");
     return 1;
 }
