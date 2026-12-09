@@ -11,6 +11,8 @@
 module x64.diag;
 
 #include <string.h>
+#include <stdint.h>
+#include <pthread.h>
 
 import x64.types;
 
@@ -19,7 +21,91 @@ enum Error {
     OVERFLOW = 1,
 };
 
-static char g_line[320];
+/* ---- per-thread diagnostic slots -----------------------------------------
+ *
+ * `err(id, msg)` carries only a pointer, so every diagnostic is formatted
+ * into a shared buffer and the CLI copies it out immediately. That was safe
+ * for a single-threaded driver, but the lifter's function emission now runs
+ * on worker threads (--lift-jobs), whose error lines would overwrite each
+ * other's. The buffer is therefore a small set of per-thread slots keyed by
+ * pthread_self() in a mutex-guarded registry: c6c's __thread corrupts every
+ * other global in the program and pthread_getspecific never returns what
+ * pthread_setspecific stored (probed 2026-12, see the lift worker code), so
+ * neither TLS spelling is usable here. The registry is plain data guarded by
+ * one mutex and the probe runs under it. The first version kept an unlocked
+ * per-thread hint (owner/slot fields hashed from pthread_self()), and it was
+ * wrong twice over: glibc hands consecutive worker thread stacks a constant
+ * stride, so every worker's hint hashed to the same bucket and the three hint
+ * fields were rewritten by all threads continuously -- a thread could observe
+ * another thread's owner with its own slot (torn read) and two threads then
+ * shared one slot, which interleaved their ref_* rings and diag lines. The
+ * probe is therefore fully inside the mutex; with at most 64 owners it costs
+ * at most a short linear scan, and workers call it once per formatted line,
+ * not per byte. Slot 0 is the main thread's, claimed lazily on first use, and
+ * the serial path never leaves slot 0, so serial output is unchanged. The
+ * slot count (64) is repeated as a literal at the declaring sites because a
+ * qualified enum name is not a constant expression in c6c. A
+ * thread that cannot claim a slot (more threads than slots) shares slot 0:
+ * its diagnostics still format, they just lose the isolation -- the lift
+ * worker pool is bounded well below DIAG_SLOTS.
+ *
+ * The slot count is part of the ABI of the DIAG_LINE macro below: every
+ * module that formats into a g_line-sized buffer declares it through that
+ * macro, so the array bound and the slot count can never disagree. Threads
+ * are registered by pthread_self() but never unregistered: a worker that
+ * exits leaves its slot claimed, which is fine for one lift per process and
+ * bounded by DIAG_SLOTS threads per process overall. */
+enum DiagConst {
+    DIAG_SLOTS = 64,
+    DIAG_LINE_LEN = 320,
+};
+
+static pthread_t g_owners[DIAG_SLOTS];
+static u32 g_nowners = 0;
+static pthread_mutex_t g_registry_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* The calling thread's slot index. Every read and write of the registry
+ * happens under g_registry_mu: a lock-free cache keyed by pthread_self()
+ * hash is unsound here (see the slot comment above), and with at most
+ * DIAG_SLOTS owners the locked scan is a handful of pointer compares. */
+int diag_slot_index(void)
+{
+    pthread_t me = pthread_self();
+    pthread_mutex_lock(&g_registry_mu);
+    int s = -1;
+    u32 i = 0;
+    while (i < g_nowners) {
+        if (g_owners[i] == me) {
+            s = (int)i;
+            break;
+        }
+        i++;
+    }
+    if (s < 0 && g_nowners < (u32)DIAG_SLOTS) {
+        s = (int)g_nowners;
+        g_owners[g_nowners] = me;
+        g_nowners++;
+    }
+    if (s < 0)
+        s = 0;
+    pthread_mutex_unlock(&g_registry_mu);
+    return s;
+}
+
+static char g_lines[DIAG_SLOTS][DIAG_LINE_LEN];
+
+/* One thread's diagnostic line. Modules declare their own buffer with this
+ * macro so `sizeof(g_line)` and every `sizeof(g_msg)` at the snprintf sites
+ * keep the per-thread array bound; the macro expands to an array lvalue, so
+ * `g_line` in an expression is this thread's own line. */
+#define DIAG_LINE(name) \
+    static char name[DIAG_SLOTS][DIAG_LINE_LEN] = {0}; \
+    static char *diag_line_##name(void) \
+    { \
+        return name[diag_slot_index()]; \
+    }
+
+#define g_line (g_lines[diag_slot_index()])
 
 static u32 put(char *buf, u32 at, const char *s)
 {

@@ -99,6 +99,12 @@ struct Cli {
      * (1500 instructions per slice, no explicit -j), never "unlimited". */
     u64 c99_max_ops;
     u64 c99_jobs;
+    /* --lift-jobs <n>: worker threads for the function-emission pass of the
+     * lift (decode+fixup+leaders+emit per function, joined in serial order,
+     * so the IR is byte-identical at any count). 1 (the default) is the
+     * plain serial loop; values above 1 only take effect once the program
+     * has at least LF_MIN_PARALLEL_FUNCS lifted functions. */
+    u64 lift_jobs;
     /* --c99-max-includes: the per-TU budget on x64c_proto_*.h headers
      * (docs/c99-design.md 6.2 rule 9). Zero means the default (start at 64),
      * never "unlimited": an explicit value is a hard budget, while the default
@@ -149,7 +155,7 @@ static void usage(void)
     printf("               [--lib <path>]... [--lib-path <dir>]... [--lift-all]\n");
     printf("               [--dump-ir] [--stats] [--dump-symbols]\n");
     printf("               [--cache-dir <dir>] [--no-cache] [--argv a,b,c]\n");
-    printf("               [--c99-max-ops <n>] [--c99-jobs <n>]\n");
+    printf("               [--lift-jobs <n>] [--c99-max-ops <n>] [--c99-jobs <n>]\n");
     printf("               [--c99-max-includes <n>] [--c99-stream] [--c99-progress]\n");
     printf("               [--c99-target=<native|c6os>]\n");
     printf("\n");
@@ -187,6 +193,10 @@ static void usage(void)
     printf("  --c99-max-ops <n>  with --backend=c99: split a code slice after n IR\n");
     printf("                   instructions (default 1500); slices never split a\n");
     printf("                   function, so a slice may exceed n by one function\n");
+    printf("  --lift-jobs <n>    lift worker threads for the function-emission\n");
+    printf("                   pass (default 1: serial). The output is byte-identical\n");
+    printf("                   at any count; below 64 lifted functions the serial loop\n");
+    printf("                   runs regardless\n");
     printf("  --c99-jobs <n>     with --backend=c99: the -j hint recorded for the\n");
     printf("                   generated Makefile (default: no explicit -j)\n");
     printf("  --c99-max-includes <n>  with --backend=c99: the budget on how many\n");
@@ -565,6 +575,7 @@ static int parse_args(int argc, char **argv, Cli *c)
      * for the old pipeline by name (README.md, "Default backend: direct
      * wasm32"). */
     c->backend = BACKEND_DIRECT;
+    c->lift_jobs = 1;
     int i = 1;
     while (i < argc) {
         const char *arg = argv[i];
@@ -685,6 +696,19 @@ static int parse_args(int argc, char **argv, Cli *c)
         if (strcmp(arg, "--lift-all") == 0) {
             c->lift_all = 1;
             i++;
+            continue;
+        }
+        if (strcmp(arg, "--lift-jobs") == 0) {
+            int rc = need_arg(argc, i, "--lift-jobs", "a positive worker count");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->lift_jobs) != 0 || c->lift_jobs == 0) {
+                fprintf(stderr,
+                        "x64lang: --lift-jobs needs a positive worker count, got '%s'\n",
+                        argv[i + 1]);
+                return 2;
+            }
+            i += 2;
             continue;
         }
         if (strcmp(arg, "--module") == 0) {
@@ -2085,7 +2109,8 @@ static int run(Cli *c)
     } else {
         x64.lift.set_soft_mmu(c->soft_mmu);
         x64.lift.set_mmu_outline(c->mmu_outline);
-        x64.lift.lift_program(&lk, &buf, c->input, c->lift_all, &st) catch ex {
+        x64.lift.lift_program(&lk, &buf, c->input, c->lift_all,
+                              c->lift_jobs, &st) catch ex {
             return fail_input(c->input, "cannot lift", ex.msg);
         };
         ir_text = buf.p;
