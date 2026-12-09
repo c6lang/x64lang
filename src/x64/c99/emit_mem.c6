@@ -1,0 +1,839 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/emit_mem.c6 - C99 memory instruction group. */
+/* x64.c99.emit_mem: LLVM IR load/store/alloca/getelementptr/llvm.memcpy.
+ *
+ * Guest memory is a byte-addressed window (docs/c99-design.md 4.3): every
+ * pointer is `uint8_t *` and every access goes through memcpy, so an
+ * unaligned `load`/`store` is not C undefined behaviour. A volatile access
+ * keeps a `volatile uint8_t *` view of the guest address, so the copy cannot
+ * be dropped or reordered with respect to other volatile accesses.
+ *
+ * getelementptr is a byte-offset computation. The first index scales by the
+ * source element type, an array/vector index by its element size, and a
+ * struct index is a constant field offset from ty_field_offset(). `inbounds`
+ * changes nothing in C, where pointer arithmetic carries no provenance this
+ * backend can use.
+ *
+ * `llvm.memcpy.p0.p0.i64` is claimed here (it is the only call this group
+ * lowers); every other call returns 0 so emit_cf.c6 can emit it.
+ */
+module x64.c99;
+
+
+
+/* ---- frozen helpers from emit.c6 ---- */
+
+
+static bool!error emit_mem_insn(Emit *e, IrInsn *in);
+
+/* ---- small helpers ------------------------------------------------------ */
+
+static bool mem_ty_is_vector(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r != 0 && r->kind == TY_VEC;
+}
+
+static bool mem_ty_is_int(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    return r != 0 && r->kind == TY_INT;
+}
+
+static bool mem_int_bits_of(Ty *t, u8 *bits)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0 || r->kind != TY_INT)
+        return 0;
+    /* Any width the IR can name: a GEP index of a mask width (i2/i4 from
+     * `bitcast <N x i1> to iN`) sign-extends like every other index, and the
+     * masking/sign helpers below are width-generic. Above 64 only i128 exists,
+     * and mem_put_gep_index refuses it by name. */
+    if (r->bits == 0 || (r->bits > 64 && r->bits != 128))
+        return 0;
+    *bits = r->bits;
+    return 1;
+}
+
+static void mem_copy_local(char *d, u32 cap, const char *s)
+{
+    u32 i = 0;
+    while (s != 0 && s[i] != 0 && i + 1 < cap) {
+        d[i] = s[i];
+        i++;
+    }
+    d[i] = 0;
+}
+
+static void mem_put_mask_ull(Emit *e, u8 bits)
+{
+    if (bits >= 64) {
+        put_str(e, "~0ull");
+        return;
+    }
+    u64 m = ((u64)1 << bits) - 1;
+    put_u64(e, m);
+    put_str(e, "ull");
+}
+
+static void mem_put_sign_ull(Emit *e, u8 bits)
+{
+    u64 s = (u64)1 << (bits - 1);
+    put_u64(e, s);
+    put_str(e, "ull");
+}
+
+static bool mem_starts_with(const char *s, const char *prefix)
+{
+    u64 n = strlen(prefix);
+    return strncmp(s, prefix, (usize)n) == 0;
+}
+
+static Ty *mem_find_global_ty(Emit *e, const char *name)
+{
+    if (e->m == 0)
+        return 0;
+    u32 i = 0;
+    while (i < e->m->nglobals) {
+        Global *g = e->m->globals[i];
+        if (g->name != 0 && strcmp(g->name, name) == 0)
+            return g->ty;
+        i++;
+    }
+    return 0;
+}
+
+/* A pointer operand as a `uint8_t *` expression. Globals are C objects, not
+ * pointers: an array decays to the right address (`x64_win_base`), a scalar
+ * needs `&x64_image_base`. The explicit cast keeps `base + byte_offset` byte
+ * arithmetic even for `[N x ptr]` tables. */
+static void mem_put_ptr_value(Emit *e, Val *v)
+{
+    if (v == 0 || v->kind == VAL_NULL) {
+        put_str(e, "((uint8_t *)0)");
+        return;
+    }
+    if (v->kind == VAL_GLOBAL) {
+        Ty *gt = mem_find_global_ty(e, v->name);
+        Ty *r = ty_resolve(gt);
+        if (r != 0 && r->kind == TY_ARR) {
+            put_str(e, "((uint8_t *)");
+            put_str(e, c_name(v->name));
+            put_str(e, ")");
+        } else {
+            put_str(e, "((uint8_t *)&");
+            put_str(e, c_name(v->name));
+            put_str(e, ")");
+        }
+        return;
+    }
+    put_value(e, v);
+}
+
+static void mem_put_result_head(Emit *e, IrInsn *in)
+{
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, " = ");
+}
+
+/* ---- unit tests ---------------------------------------------------------
+ *
+ * The test blocks are placed BEFORE the implementation on purpose: c6c 0.7.0
+ * mis-links a module whose exported function is defined before a `test` block
+ * in the same file (the export keeps `defined = 0` and the whole -test link
+ * reports it as a missing symbol). Tests first keeps every group symbol live.
+ */
+
+static char mem_g_diag[4096];
+
+/* A Buf is released by a defer while an error propagates, so a failure message
+ * must be copied into static storage first. */
+static const char *mem_diag_of(const char *s)
+{
+    u32 i = 0;
+    if (s == 0)
+        return "no output";
+    while (s[i] != 0 && i + 1 < sizeof(mem_g_diag)) {
+        mem_g_diag[i] = s[i];
+        i++;
+    }
+    mem_g_diag[i] = 0;
+    return mem_g_diag;
+}
+
+static void mem_test_emit_reset(Emit *e, IrModule *m, x64.ir.Buf *b)
+{
+    memset(e, 0, sizeof(Emit));
+    e->out = b;
+    e->m = m;
+    e->tmp = 100;
+    e->indent = 0;
+    e->line = 1;
+}
+
+static bool!error mem_expect_mem_text(IrModule *m, IrInsn *in, const char *want)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 0);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    mem_test_emit_reset(&e, m, &b);
+    bool got = try emit_mem_insn(&e, in);
+    if (!got)
+        return err(1, "emit_mem_insn did not claim its own opcode");
+    if (b.p == 0 || strcmp(b.p, want) != 0)
+        return err(2, mem_diag_of(b.p));
+    return 0;
+}
+
+static bool mem_emit_fails(Emit *e, IrInsn *in)
+{
+    bool failed = 0;
+    emit_mem_insn(e, in) catch ex {
+        (void)ex;
+        failed = 1;
+        return 1;
+    };
+    return failed;
+}
+
+static IrInsn *mem_make_mem(IrModule *m, u8 op, Ty *ty)!error
+{
+    IrInsn *in = try insn_new(m, op);
+    const char *res[1] = {"t1"};
+    try insn_set_results(m, in, res, 1);
+    in->ty = ty;
+    in->line = 21;
+    return in;
+}
+
+static IrInsn *mem_make_gep(IrModule *m, Ty *ty, Ty *ptr, Val *base)!error
+{
+    IrInsn *in = try mem_make_mem(m, OP_GEP, ty);
+    in->ty2 = ptr;
+    in->nops = 1;
+    in->ops[0] = base;
+    return in;
+}
+
+static void mem_gep_index(IrInsn *in, u32 i, Ty *ity, Val *v)
+{
+    in->gep_ty[i] = ity;
+    in->gep_idx[i] = v;
+    if (in->nidx < i + 1)
+        in->nidx = i + 1;
+}
+
+test "load/store 一律 memcpy，volatile 保留视图" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *t128 = try ty_int(&m, 128);
+    Ty *t1 = try ty_int(&m, 1);
+    Ty *ptr = try ty_ptr(&m);
+    Val *p = try val_ssa(&m, "p");
+    IrInsn *ld = try mem_make_mem(&m, OP_LOAD, t64);
+    ld->ty2 = ptr;
+    ld->nops = 1;
+    ld->ops[0] = p;
+    try mem_expect_mem_text(&m, ld, "/* load uint64_t */\nmemcpy(&t1, p, 8);\n");
+    IrInsn *w = try mem_make_mem(&m, OP_LOAD, t128);
+    w->ty2 = ptr;
+    w->nops = 1;
+    w->ops[0] = p;
+    try mem_expect_mem_text(&m, w, "/* load x64c_u128 */\nmemcpy(&t1, p, 16);\n");
+    IrInsn *b = try mem_make_mem(&m, OP_LOAD, t1);
+    b->ty2 = ptr;
+    b->nops = 1;
+    b->ops[0] = p;
+    try mem_expect_mem_text(&m, b,
+                        "/* load uint8_t */\nmemcpy(&t1, p, 1);\nt1 = t1 & 1u;\n");
+    Val *five = try val_int(&m, 5);
+    IrInsn *st = try insn_new(&m, OP_STORE);
+    st->ty = t64;
+    st->ty2 = ptr;
+    st->nops = 2;
+    st->ops[0] = five;
+    st->ops[1] = p;
+    try mem_expect_mem_text(&m, st,
+                        "/* store uint64_t */\nuint64_t t100 = 5ull;\nmemcpy(p, &t100, 8);\n");
+    IrInsn *vst = try insn_new(&m, OP_STORE);
+    vst->ty = t64;
+    vst->ty2 = ptr;
+    vst->nops = 2;
+    vst->ops[0] = five;
+    vst->ops[1] = p;
+    vst->is_volatile = 1;
+    try mem_expect_mem_text(&m, vst,
+                        "/* store volatile uint64_t */\nuint64_t t100 = 5ull;\n"
+                        "volatile uint8_t *t101 = p;\n"
+                        "memcpy((void *)t101, (const void *)&t100, 8);\n");
+    IrInsn *vld = try mem_make_mem(&m, OP_LOAD, t64);
+    vld->ty2 = ptr;
+    vld->nops = 1;
+    vld->ops[0] = p;
+    vld->is_volatile = 1;
+    try mem_expect_mem_text(&m, vld,
+                        "/* load volatile uint64_t */\n"
+                        "volatile uint8_t *t100 = p;\n"
+                        "memcpy((void *)&t1, (const void *)t100, 8);\n");
+    return 0;
+}
+
+test "全局对象取地址：数组退化、标量取址" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *ptr = try ty_ptr(&m);
+    try global_add(&m, "win_base", try ty_arr(&m, 32, t64), try val_zero(&m));
+    try global_add(&m, "scalar", t64, try val_zero(&m));
+    Val *arr = try val_global(&m, "win_base");
+    Val *sc = try val_global(&m, "scalar");
+    IrInsn *ld = try mem_make_mem(&m, OP_LOAD, t64);
+    ld->ty2 = ptr;
+    ld->nops = 1;
+    ld->ops[0] = arr;
+    try mem_expect_mem_text(&m, ld,
+                        "/* load uint64_t */\nmemcpy(&t1, ((uint8_t *)win_base), 8);\n");
+    IrInsn *ld2 = try mem_make_mem(&m, OP_LOAD, t64);
+    ld2->ty2 = ptr;
+    ld2->nops = 1;
+    ld2->ops[0] = sc;
+    try mem_expect_mem_text(&m, ld2,
+                        "/* load uint64_t */\nmemcpy(&t1, ((uint8_t *)&scalar), 8);\n");
+    return 0;
+}
+
+test "alloca 是块级 8 字节对齐缓冲" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    IrInsn *a = try mem_make_mem(&m, OP_ALLOCA, t64);
+    try mem_expect_mem_text(&m, a,
+                        "uint8_t t1_buf[8] __attribute__((aligned(8))); /* alloca */\n"
+                        "t1 = t1_buf;\n");
+    IrInsn *arr = try mem_make_mem(&m, OP_ALLOCA, try ty_arr(&m, 4, t64));
+    try mem_expect_mem_text(&m, arr,
+                        "uint8_t t1_buf[32] __attribute__((aligned(8))); /* alloca */\n"
+                        "t1 = t1_buf;\n");
+    return 0;
+}
+
+test "gep 数组下标按元素大小缩放" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *i32 = try ty_int(&m, 32);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *arr = try ty_arr(&m, 32, t64);
+    try global_add(&m, "win_base", arr, try val_zero(&m));
+    Val *base = try val_global(&m, "win_base");
+    Val *zero = try val_int(&m, 0);
+    Val *i = try val_ssa(&m, "i");
+    IrInsn *g = try mem_make_gep(&m, arr, ptr, base);
+    mem_gep_index(g, 0, t64, zero);
+    mem_gep_index(g, 1, t64, i);
+    try mem_expect_mem_text(&m, g,
+                        "t1 = (uint8_t *)(((uint8_t *)win_base) + "
+                        "(((uint64_t)i) * 8ull));\n");
+    Val *neg1 = try val_int_signed(&m, 1, 1);
+    IrInsn *n = try mem_make_gep(&m, arr, ptr, base);
+    mem_gep_index(n, 0, t64, zero);
+    mem_gep_index(n, 1, t64, neg1);
+    try mem_expect_mem_text(&m, n, "t1 = (uint8_t *)(((uint8_t *)win_base) - 8);\n");
+    IrInsn *sg = try mem_make_gep(&m, arr, ptr, base);
+    mem_gep_index(sg, 0, t64, zero);
+    mem_gep_index(sg, 1, i32, i);
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    mem_test_emit_reset(&e, &m, &buf);
+    try emit_mem_insn(&e, sg);
+    if (strstr(buf.p, "^ 2147483648ull") == 0
+            || strstr(buf.p, "- 2147483648ull") == 0
+            || strstr(buf.p, "* 8ull") == 0)
+        return err(1, mem_diag_of(buf.p));
+    return 0;
+}
+
+test "gep 结构体字段用 ty_field_offset" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *t1 = try ty_int(&m, 1);
+    Ty *i32 = try ty_int(&m, 32);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *fields[3] = {t64, t1, t64};
+    Ty *st_ty = try ty_struct(&m, fields, 3);
+    Val *st = try val_ssa(&m, "st");
+    Val *zero = try val_int(&m, 0);
+    Val *two = try val_int(&m, 2);
+    Val *one = try val_int(&m, 1);
+    IrInsn *g = try mem_make_gep(&m, st_ty, ptr, st);
+    mem_gep_index(g, 0, i32, zero);
+    mem_gep_index(g, 1, i32, two);
+    try mem_expect_mem_text(&m, g, "t1 = (uint8_t *)(st + 16);\n");
+    IrInsn *g1 = try mem_make_gep(&m, st_ty, ptr, st);
+    mem_gep_index(g1, 0, i32, zero);
+    mem_gep_index(g1, 1, i32, one);
+    try mem_expect_mem_text(&m, g1, "t1 = (uint8_t *)(st + 8);\n");
+    IrInsn *bad = try mem_make_gep(&m, st_ty, ptr, st);
+    mem_gep_index(bad, 0, i32, zero);
+    mem_gep_index(bad, 1, i32, try val_ssa(&m, "k"));
+    IrInsn *bad2 = try mem_make_gep(&m, st_ty, ptr, st);
+    mem_gep_index(bad2, 0, i32, zero);
+    mem_gep_index(bad2, 1, i32, try val_int(&m, 9));
+    IrInsn *bad3 = try mem_make_gep(&m, try ty_arr(&m, 4, t64), ptr, st);
+    mem_gep_index(bad3, 0, i32, zero);
+    mem_gep_index(bad3, 1, try ty_int(&m, 128), try val_ssa(&m, "wide"));
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    mem_test_emit_reset(&e, &m, &buf);
+    if (!mem_emit_fails(&e, bad))
+        return err(1, "non-constant struct index must fail");
+    mem_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    if (!mem_emit_fails(&e, bad2))
+        return err(2, "out-of-range struct index must fail");
+    mem_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    if (!mem_emit_fails(&e, bad3))
+        return err(3, "128-bit getelementptr index must fail");
+    return 0;
+}
+
+test "llvm.memcpy intrinsic 降成 memcpy，其它 call 让位" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *tvoid = try ty_void(&m);
+    Val *dst = try val_ssa(&m, "dst");
+    Val *src = try val_ssa(&m, "src");
+    IrInsn *in = try insn_new(&m, OP_CALL);
+    in->ty = tvoid;
+    in->callee = try val_global(&m, "llvm.memcpy.p0.p0.i64");
+    in->nargs = 3;
+    in->args[0] = dst;
+    in->args[1] = src;
+    in->args[2] = try val_int(&m, 16);
+    in->arg_ty[2] = t64;
+    try mem_expect_mem_text(&m, in, "memcpy(dst, src, 16ull);\n");
+    IrInsn *other = try insn_new(&m, OP_CALL);
+    other->ty = tvoid;
+    other->callee = try val_global(&m, "puts");
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    mem_test_emit_reset(&e, &m, &buf);
+    bool got = try emit_mem_insn(&e, other);
+    if (got || buf.len != 0)
+        return err(1, "a non-memcpy call must be left to emit_cf");
+    IrInsn *vol = try insn_new(&m, OP_CALL);
+    vol->ty = tvoid;
+    vol->callee = try val_global(&m, "llvm.memcpy.p0.p0.i64");
+    vol->nargs = 4;
+    vol->args[0] = dst;
+    vol->args[1] = src;
+    vol->args[2] = try val_int(&m, 16);
+    vol->args[3] = try val_int(&m, 1);
+    vol->arg_ty[2] = t64;
+    mem_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    if (!mem_emit_fails(&e, vol))
+        return err(2, "volatile llvm.memcpy must be a hard error");
+    IrInsn *short3 = try insn_new(&m, OP_CALL);
+    short3->ty = tvoid;
+    short3->callee = try val_global(&m, "llvm.memcpy.p0.p0.i64");
+    short3->nargs = 2;
+    mem_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    if (!mem_emit_fails(&e, short3))
+        return err(3, "llvm.memcpy with two arguments must be a hard error");
+    return 0;
+}
+
+test "访存组对缺失操作数报硬错误" {
+    IrModule m = {0};
+    defer release(&m);
+    Ty *t64 = try ty_int(&m, 64);
+    IrInsn *a = try insn_new(&m, OP_ALLOCA);
+    a->ty = t64;
+    IrInsn *ld = try mem_make_mem(&m, OP_LOAD, t64);
+    x64.ir.Buf buf = {0};
+    try x64.ir.init(&buf, 0);
+    defer x64.ir.release(&buf);
+    Emit e = {0};
+    mem_test_emit_reset(&e, &m, &buf);
+    if (!mem_emit_fails(&e, a))
+        return err(1, "alloca without a result must fail");
+    mem_test_emit_reset(&e, &m, &buf);
+    buf.len = 0;
+    buf.p[0] = 0;
+    if (!mem_emit_fails(&e, ld))
+        return err(2, "load without a pointer must fail");
+    return 0;
+}
+
+/* ---- load / store ------------------------------------------------------- */
+
+static bool!error mem_emit_load(Emit *e, IrInsn *in)
+{
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(3, emit_error("load without a result", in->line));
+    if (in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("load without a pointer operand", in->line));
+    u64 n = ty_size(in->ty);
+    if (n == 0)
+        return err(3, emit_error("load of a zero-sized type", in->line));
+    char dst[NAME_SLOT] = {0};
+    mem_copy_local(dst, (u32)NAME_SLOT, c_name(in->res[0]));
+    put_indent(e);
+    put_str(e, "/* load");
+    if (in->is_volatile)
+        put_str(e, " volatile");
+    put_str(e, " ");
+    put_str(e, c_type(e, in->ty));
+    put_str(e, " */");
+    put_line(e, "");
+    if (in->is_volatile) {
+        char view[NAME_SLOT] = {0};
+        mem_copy_local(view, (u32)NAME_SLOT, c_tmp(e));
+        put_indent(e);
+        put_str(e, "volatile uint8_t *");
+        put_str(e, view);
+        put_str(e, " = ");
+        mem_put_ptr_value(e, in->ops[0]);
+        put_str(e, ";");
+        put_line(e, "");
+        put_indent(e);
+        put_str(e, "memcpy((void *)&");
+        put_str(e, dst);
+        put_str(e, ", (const void *)");
+        put_str(e, view);
+        put_str(e, ", ");
+        put_u64(e, n);
+        put_str(e, ");");
+        put_line(e, "");
+    } else {
+        put_indent(e);
+        put_str(e, "memcpy(&");
+        put_str(e, dst);
+        put_str(e, ", ");
+        mem_put_ptr_value(e, in->ops[0]);
+        put_str(e, ", ");
+        put_u64(e, n);
+        put_str(e, ");");
+        put_line(e, "");
+    }
+    Ty *r = ty_resolve(in->ty);
+    if (r != 0 && r->kind == TY_INT && r->bits == 1) {
+        /* i1 occupies a byte but only bit 0 is the value (LLVM's load i1). */
+        put_indent(e);
+        put_str(e, dst);
+        put_str(e, " = ");
+        put_str(e, dst);
+        put_str(e, " & 1u;");
+        put_line(e, "");
+    }
+    return 1;
+}
+
+static bool!error mem_emit_store(Emit *e, IrInsn *in)
+{
+    if (in->nres != 0)
+        return err(3, emit_error("store cannot have a result", in->line));
+    if (in->nops < 2 || in->ops[0] == 0 || in->ops[1] == 0)
+        return err(3, emit_error("store needs a value and a pointer", in->line));
+    u64 n = ty_size(in->ty);
+    if (n == 0)
+        return err(3, emit_error("store of a zero-sized type", in->line));
+    char tmp[NAME_SLOT] = {0};
+    mem_copy_local(tmp, (u32)NAME_SLOT, c_tmp(e));
+    put_indent(e);
+    put_str(e, "/* store");
+    if (in->is_volatile)
+        put_str(e, " volatile");
+    put_str(e, " ");
+    put_str(e, c_type(e, in->ty));
+    put_str(e, " */");
+    put_line(e, "");
+    put_indent(e);
+    put_c_decl(e, in->ty, tmp);
+    put_str(e, " = ");
+    put_const_as(e, in->ty, in->ops[0]);
+    put_str(e, ";");
+    put_line(e, "");
+    if (in->is_volatile) {
+        char view[NAME_SLOT] = {0};
+        mem_copy_local(view, (u32)NAME_SLOT, c_tmp(e));
+        put_indent(e);
+        put_str(e, "volatile uint8_t *");
+        put_str(e, view);
+        put_str(e, " = ");
+        mem_put_ptr_value(e, in->ops[1]);
+        put_str(e, ";");
+        put_line(e, "");
+        put_indent(e);
+        put_str(e, "memcpy((void *)");
+        put_str(e, view);
+        put_str(e, ", (const void *)&");
+        put_str(e, tmp);
+        put_str(e, ", ");
+        put_u64(e, n);
+        put_str(e, ");");
+        put_line(e, "");
+    } else {
+        put_indent(e);
+        put_str(e, "memcpy(");
+        mem_put_ptr_value(e, in->ops[1]);
+        put_str(e, ", &");
+        put_str(e, tmp);
+        put_str(e, ", ");
+        put_u64(e, n);
+        put_str(e, ");");
+        put_line(e, "");
+    }
+    return 1;
+}
+
+/* ---- alloca ------------------------------------------------------------- */
+
+static bool!error mem_emit_alloca(Emit *e, IrInsn *in)
+{
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(3, emit_error("alloca without a result", in->line));
+    u64 size = ty_size(in->ty);
+    if (size == 0)
+        size = 1;
+    u32 align = in->align == 0 ? 8 : in->align;
+    if (align < 8)
+        align = 8;
+    char name[NAME_SLOT] = {0};
+    char buf[NAME_SLOT + 8] = {0};
+    mem_copy_local(name, (u32)NAME_SLOT, c_name(in->res[0]));
+    snprintf(buf, sizeof(buf), "%s_buf", name);
+    /* design §4.2: a block-scope byte buffer with an explicit alignment. The
+     * declarator is a plain array so C99 hosts without _Alignas still accept it
+     * (GCC/Clang attribute spelling). */
+    put_indent(e);
+    put_str(e, "uint8_t ");
+    put_str(e, buf);
+    put_str(e, "[");
+    put_u64(e, size);
+    put_str(e, "] __attribute__((aligned(");
+    put_u64(e, (u64)align);
+    put_str(e, "))); /* alloca */");
+    put_line(e, "");
+    put_indent(e);
+    put_str(e, name);
+    put_str(e, " = ");
+    put_str(e, buf);
+    put_str(e, ";");
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- getelementptr ------------------------------------------------------ */
+
+/* A GEP index is signed and is sign-extended to pointer width before it is
+ * scaled (LLVM LangRef getelementptr). Constants go through the same rule so
+ * a negative constant becomes a negative byte offset. */
+static void mem_put_gep_index(Emit *e, Ty *ity, Val *v)
+{
+    u8 bits = 0;
+    (void)mem_int_bits_of(ity, &bits);
+    if (bits == 64) {
+        put_str(e, "((uint64_t)");
+        put_value(e, v);
+        put_str(e, ")");
+        return;
+    }
+    if (bits == 1) {
+        put_str(e, "((uint64_t)(0ull - ((uint64_t)");
+        put_value(e, v);
+        put_str(e, " & 1ull)))");
+        return;
+    }
+    put_str(e, "((uint64_t)(((uint64_t)");
+    put_value(e, v);
+    put_str(e, " & ");
+    mem_put_mask_ull(e, bits);
+    put_str(e, ") ^ ");
+    mem_put_sign_ull(e, bits);
+    put_str(e, ") - ");
+    mem_put_sign_ull(e, bits);
+    put_str(e, ")");
+}
+
+static bool!error mem_gep_add_scaled(Emit *e, Val *idx, Ty *ity, u64 scale, u64 *off)
+{
+    if (idx == 0)
+        return err(3, emit_error("getelementptr index is missing", e->line));
+    if (idx->kind == VAL_INT) {
+        if (idx->ival_hi != 0)
+            return err(3, emit_error("128-bit getelementptr index is not supported",
+                                    e->line));
+        u64 delta = idx->ival * scale;
+        if (idx->neg)
+            *off = *off - delta;
+        else
+            *off = *off + delta;
+        return 1;
+    }
+    if (idx->kind == VAL_ZERO || idx->kind == VAL_UNDEF || idx->kind == VAL_POISON)
+        return 1;
+    if (idx->kind != VAL_SSA)
+        return err(3, emit_error("getelementptr with a non-integer index", e->line));
+    u8 bits = 0;
+    if (!mem_int_bits_of(ity, &bits))
+        return err(3, emit_error("getelementptr index of an unsupported type", e->line));
+    if (bits == 128)
+        return err(3, emit_error("128-bit getelementptr index is not supported", e->line));
+    put_str(e, " + (");
+    mem_put_gep_index(e, ity, idx);
+    if (scale != 1) {
+        put_str(e, " * ");
+        put_u64(e, scale);
+        put_str(e, "ull");
+    }
+    put_str(e, ")");
+    return 1;
+}
+
+static bool!error mem_emit_gep(Emit *e, IrInsn *in)
+{
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(3, emit_error("getelementptr without a result", in->line));
+    if (in->nops < 1 || in->ops[0] == 0)
+        return err(3, emit_error("getelementptr without a base", in->line));
+    Ty *cur = ty_resolve(in->ty);
+    if (cur == 0)
+        return err(3, emit_error("getelementptr without a source type", in->line));
+    mem_put_result_head(e, in);
+    put_str(e, "(uint8_t *)(");
+    mem_put_ptr_value(e, in->ops[0]);
+    u64 off = 0;
+    u32 i = 0;
+    while (i < in->nidx) {
+        Val *idx = in->gep_idx[i];
+        Ty *ity = in->gep_ty[i];
+        if (i == 0) {
+            try mem_gep_add_scaled(e, idx, ity, ty_size(in->ty), &off);
+        } else {
+            cur = ty_resolve(cur);
+            if (cur == 0)
+                return err(3, emit_error("getelementptr through a null type", in->line));
+            if (cur->kind == TY_STRUCT) {
+                if (idx == 0 || idx->kind != VAL_INT || idx->neg || idx->ival_hi != 0)
+                    return err(3, emit_error("struct getelementptr index must be a "
+                                            "non-negative constant", in->line));
+                u32 field = (u32)idx->ival;
+                if (field >= cur->nfields)
+                    return err(3, emit_error("struct getelementptr index out of range",
+                                            in->line));
+                u64 foff = 0;
+                if (!ty_field_offset(cur, field, &foff))
+                    return err(3, emit_error("cannot compute the struct field offset",
+                                            in->line));
+                off = off + foff;
+                cur = ty_resolve(cur->fields[field]);
+            } else if (cur->kind == TY_ARR || cur->kind == TY_VEC) {
+                Ty *elem = ty_resolve(cur->elem);
+                if (elem == 0)
+                    return err(3, emit_error("getelementptr into a null element type",
+                                            in->line));
+                u64 esize = ty_size(elem);
+                if (esize == 0)
+                    return err(3, emit_error("getelementptr into a zero-sized element",
+                                            in->line));
+                try mem_gep_add_scaled(e, idx, ity, esize, &off);
+                cur = elem;
+            } else {
+                return err(3, emit_error("getelementptr indexes into a non-aggregate",
+                                        in->line));
+            }
+        }
+        i++;
+    }
+    if (off != 0) {
+        if ((off & 0x8000000000000000ull) != 0) {
+            put_str(e, " - ");
+            put_u64(e, (u64)0 - off);
+        } else {
+            put_str(e, " + ");
+            put_u64(e, off);
+        }
+    }
+    put_str(e, ");");
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- llvm.memcpy -------------------------------------------------------- */
+
+static bool mem_is_memcpy_name(const char *name)
+{
+    return strcmp(name, "llvm.memcpy.p0.p0.i64") == 0
+           || strcmp(name, "llvm.memcpy.p0.p0.i32") == 0;
+}
+
+static bool!error mem_emit_memcpy_call(Emit *e, IrInsn *in)
+{
+    if (in->callee == 0 || in->callee->kind != VAL_GLOBAL || in->callee->name == 0)
+        return 0;
+    const char *name = in->callee->name;
+    if (!mem_starts_with(name, "llvm.memcpy"))
+        return 0;
+    if (!mem_is_memcpy_name(name))
+        return err(3, emit_error("unsupported llvm.memcpy variant", in->line));
+    if (in->nres != 0)
+        return err(3, emit_error("llvm.memcpy cannot have a result", in->line));
+    if (in->nargs < 3 || in->args[0] == 0 || in->args[1] == 0 || in->args[2] == 0)
+        return err(3, emit_error("llvm.memcpy needs destination, source and size",
+                                in->line));
+    if (in->nargs >= 4 && in->args[3] != 0 && in->args[3]->kind == VAL_INT
+            && in->args[3]->ival != 0)
+        return err(3, emit_error("volatile llvm.memcpy is outside the C99 subset",
+                                in->line));
+    put_indent(e);
+    put_str(e, "memcpy(");
+    mem_put_ptr_value(e, in->args[0]);
+    put_str(e, ", ");
+    mem_put_ptr_value(e, in->args[1]);
+    put_str(e, ", ");
+    put_const_as(e, in->arg_ty[2], in->args[2]);
+    put_str(e, ");");
+    put_line(e, "");
+    return 1;
+}
+
+/* ---- dispatch ----------------------------------------------------------- */
+
+static bool!error emit_mem_insn(Emit *e, IrInsn *in)
+{
+    if (in == 0)
+        return err(3, "memory instruction group: null instruction");
+    e->line = in->line;
+    switch (in->op) {
+    case OP_LOAD:
+        return mem_emit_load(e, in);
+    case OP_STORE:
+        return mem_emit_store(e, in);
+    case OP_ALLOCA:
+        return mem_emit_alloca(e, in);
+    case OP_GEP:
+        return mem_emit_gep(e, in);
+    case OP_CALL:
+        return mem_emit_memcpy_call(e, in);
+    }
+    return 0;
+}

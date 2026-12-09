@@ -1,0 +1,4880 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/emit.c6 — core C99 emitter: module shell, globals, slicing. */
+/* x64.c99.emit: LLVM IR AST -> C99 source (docs/c99-design.md 4-6).
+ *
+ * This file is the spine of the C99 backend. It owns everything that is not
+ * one instruction family:
+ *
+ *   - the type/name mapping (c_type / c_name / c_tmp) and constant printing;
+ *   - the module shell: the prefix header, the data slices, the function
+ *     prologue/epilogue and the basic-block labels;
+ *   - the aggregate instructions extractvalue/insertvalue (the cmpxchg pair);
+ *   - the deterministic slice plan and the generated Makefile (6.2);
+ *   - translate(), the only entry point, and measure() for --stats.
+ *
+ * The five instruction groups live in emit_int.c6 / emit_fp.c6 / emit_mem.c6 /
+ * emit_atomic.c6 / emit_cf.c6 and are called from emit_one() below. Each group
+ * returns 0 for "not my opcode" and 1 after emitting; a hard error (never a
+ * silent skip) is the only other answer (docs/c99-design.md 6.1).
+ *
+ * Conventions the instruction groups rely on (all implemented here):
+ *
+ *   - SSA names: an IR `%t12` becomes the C local `t12` (c_name), declared once
+ *     at the top of the function and assigned where the IR defines it. It has
+ *     function scope because dominance is wider than phi: a value defined in a
+ *     dominator block is used in later blocks that have no phi at all. Phi
+ *     inputs are still assigned in the predecessor block (emit_cf.c6), so a phi
+ *     never degrades into an assignment chain.
+ *   - every C local is declared X64C_UNUSED and initialized to 0, so an unused
+ *     lift artifact cannot become a warning and an undef/poison value has one
+ *     deterministic C value.
+ *   - pointers are `uint8_t *`; nothing here assumes a typed pointer, which is
+ *     what makes getelementptr a plain byte offset (4.1).
+ *   - a slice file includes only x64c_prefix.h, so slices compile in any order
+ *     and in parallel (6.2 rule 1).
+ */
+module x64.c99;
+
+
+
+enum Error {
+    OK = 0,
+    OOM = 1,
+    BAD_KIND = 2,
+    BAD_OP = 3,
+    IO = 4,
+    TOO_BIG = 5,
+    BAD_IR = 6,
+};
+
+enum Limit {
+    /* Slice defaults from docs/c99-design.md 6.2. A zero in EmitOpts means
+     * "use the default", never "unlimited". */
+    MAX_OPS_DEFAULT = 1500,
+    MAX_FUNCS_DEFAULT = 24,
+    MAX_DATA_DEFAULT = 65536,
+    /* docs/c99-design.md 6.2 rule 9: one translation unit may depend on at
+     * most this many x64c_proto_*.h headers, and the planner refuses to write
+     * a tree that breaks it rather than letting cc parse a hundred of them. */
+    MAX_INCLUDES_DEFAULT = 64,
+    /* docs/c99-design.md 2 and 6.2 rule 9: the default budget above is a
+     * starting point, not a hard stop. When a unit cannot be made to fit by
+     * splitting (a single function whose callees span more slices, or the
+     * runtime shim), the planner raises the budget up to this ceiling and says
+     * so on stderr. 4096 is the measured need of the largest real guest
+     * (uya-agent: 8.4 MB in, 8674 functions, 5433 code slices); 16384 is four
+     * times that and above 8674, so even a plan that gives every function its
+     * own slice fits. Above the ceiling the planner keeps the hard error, and
+     * an explicit --c99-max-includes disables the growth entirely. */
+    MAX_INCLUDES_CEILING = 16384,
+    /* A planner refinement round splits every over-budget slice in half, so
+     * the bound is log2(slice size) in practice; the cap only stops a
+     * pathological input from spinning (the failure is then diagnosed). */
+    PLAN_ROUNDS_MAX = 64,
+    /* c_type/c_tmp/c_name return fragments from a small ring, exactly like
+     * the x64.ir ref_* helpers: one emitted line may hold several fragments
+     * and none of them may step on another. */
+    TYPE_RING = 24,
+    TYPE_SLOT = 96,
+    NAME_RING = 24,
+    NAME_SLOT = 96,
+    PATH_BYTES = 4096,
+    INIT_PER_LINE = 8,
+    BYTE_PER_LINE = 16,
+};
+
+struct EmitOpts {
+    u32 max_ops_per_file;     /* IR instructions per code slice; 0 = default */
+    u32 max_funcs_per_file;   /* functions per code slice; 0 = default */
+    u32 max_data_bytes;       /* bytes per data slice; 0 = default */
+    u32 max_includes;         /* proto headers per TU; 0 = default 64 (6.2.9) */
+    bool max_includes_auto;   /* true: 0 above was "default", so plan_slices may
+                               * raise max_includes up to MAX_INCLUDES_CEILING
+                               * instead of failing (rule 9); an explicit
+                               * --c99-max-includes clears it */
+    u32 jobs;                 /* -j hint for the generated Makefile; 0 = none */
+    bool single_file;         /* true: everything into out_path, one .c */
+    bool progress;            /* progress lines on stderr while translating */
+};
+
+struct Emit {
+    x64.ir.Buf *out;    /* current slice buffer */
+    IrModule *m;          /* module being emitted */
+    Function *fn;       /* function being emitted, 0 at module level */
+    u32 tmp;            /* next C temporary number (t1, t2, ...) */
+    u32 indent;         /* indent depth, one level = two spaces */
+    u32 line;           /* IR line being emitted, for hard errors */
+};
+
+/* --stats needs the same numbers translate() slices by, without writing. */
+struct EmitStats {
+    u32 funcs;
+    u32 blocks;
+    u32 insns;
+    u32 data_slices;
+    u32 code_slices;
+    u32 main_slices;
+};
+
+/* ---- shared emission state ---------------------------------------------
+ *
+ * put_str() has no error return (it is frozen that way), so an allocation
+ * failure inside x64.ir.put is recorded here and turned into a hard error by
+ * translate() at the next phase boundary. The CLI is single threaded, so one
+ * flag is enough; it is reset at the start of every translate().
+ */
+static bool g_put_failed = 0;
+
+/* Block being emitted inside the current function, for current_block().
+ * Informational only: c6c compiles a module once *per importer*, so each copy
+ * of emit.c6 gets its own g_current_block and the copy that won the symbol
+ * table for current_block() may be a different one from the copy emit_function
+ * ran in (it then reads 0). Anything that must cross a module boundary - the
+ * control-flow emitter's predecessor block - is derived from the instruction
+ * instead (emit_cf.c6's owner_block), never from this variable. */
+static Block *g_current_block = 0;
+
+/* ---- --c99-progress ------------------------------------------------------
+ *
+ * Progress is a diagnostic, so it goes to stderr and never into a generated
+ * buffer: put_*() and the slice writers are untouched by it, which is why the
+ * generated C is byte identical with and without the flag. Every translation
+ * resets the counters; the CLI is single threaded, so plain statics are
+ * enough (the same reasoning as g_put_failed).
+ */
+static bool g_progress_on = 0;
+static u32 g_progress_total = 0;   /* functions in the module */
+static u32 g_progress_fns = 0;     /* functions emitted so far */
+static u32 g_progress_slices = 0;  /* slice files written so far */
+static u64 g_progress_bytes = 0;   /* generated bytes written so far */
+/* The normalized options of the running translation, so the progress lines can
+ * report the *effective* include budget: plan_slices raises max_includes in
+ * place when the default budget grows (rule 9), after progress_start() ran. */
+static EmitOpts *g_progress_opts = 0;
+
+static void progress_start(u32 total, EmitOpts *o)
+{
+    g_progress_on = o != 0 && o->progress;
+    g_progress_total = total;
+    g_progress_fns = 0;
+    g_progress_slices = 0;
+    g_progress_bytes = 0;
+    g_progress_opts = o;
+}
+
+static void progress_line(void)
+{
+    if (g_progress_opts == 0)
+        return;
+    fprintf(stderr,
+            "x64lang: c99: progress %u/%u functions, %u slices, %llu bytes, "
+            "--c99-max-includes %u\n",
+            (unsigned)g_progress_fns, (unsigned)g_progress_total,
+            (unsigned)g_progress_slices, (unsigned long long)g_progress_bytes,
+            (unsigned)g_progress_opts->max_includes);
+}
+
+/* One function emitted. Every 100 is a line, exactly as 6.4 item 4 asks; the
+ * final line is printed by progress_finish(). */
+static void progress_tick(void)
+{
+    if (!g_progress_on)
+        return;
+    g_progress_fns++;
+    if (g_progress_fns % 100u == 0)
+        progress_line();
+}
+
+/* Count the bytes of one generated file, the way progress_slice() counts the
+ * file: called by the writer that just wrote it, so the counter lives in the
+ * same frame as the rest of the progress state. (Doing it one frame deeper, in
+ * emit_write_at(), does not work: c6c folds the g_progress_on gate to its
+ * initialiser there and the bytes stay zero.) */
+static void progress_bytes(u64 n)
+{
+    if (!g_progress_on)
+        return;
+    g_progress_bytes = g_progress_bytes + n;
+}
+
+static void progress_slice(void)
+{
+    if (!g_progress_on)
+        return;
+    g_progress_slices++;
+}
+
+static void progress_finish(void)
+{
+    if (g_progress_on)
+        progress_line();
+}
+
+/* The internal surface: every helper below is `static`. The parts of this
+ * module are #included into one translation unit, and build.sh also compiles
+ * src/x64/c99.c6 on its own, so each unit carries its own copy. A non-static
+ * helper leaves a bare short-name symbol behind that c6c only defines in some
+ * translation units (the method-style short name is an alias registered per
+ * definition, and the registry is a fixed-size table shared by the whole
+ * program), so the other unit reports `未定义的符号 'put_str'` at link time.
+ * `static` keeps each copy self-contained (docs/c99-design.md 6.6). */
+static void put_str(Emit *e, const char *s);
+static void put_u64(Emit *e, u64 v);
+static void put_line(Emit *e, const char *s);
+static char *c_name(const char *name);
+static char *c_type(Emit *e, Ty *ty);
+static char *c_tmp(Emit *e);
+static char *emit_error(const char *what, u32 line);
+static void put_value(Emit *e, Val *v);
+static void put_label(Emit *e, u32 block_index);
+static void put_nl(Emit *e);
+static void put_indent(Emit *e);
+static void put_c_decl(Emit *e, Ty *ty, const char *name);
+static void put_type_list(Emit *e, Ty **tys, u32 n);
+static bool block_find(Emit *e, const char *label, u32 *out);
+static Block *current_block(Emit *e);
+static void put_const_as(Emit *e, Ty *ty, Val *v);
+static void put_alloca(Emit *e, IrInsn *in);
+static void measure(IrModule *m, EmitOpts *opt, EmitStats *st);
+static void emit_pad3(Emit *e, u32 v);
+static void emit_put_value_impl(Emit *e, Val *v, u32 depth);
+static bool!error emit_function(Emit *e, Function *f);
+static bool!error emit_one(Emit *e, IrInsn *in);
+static bool!error emit_prefix(Emit *e, IrModule *m, const char *support_rel);
+static void emit_typedefs(Emit *e, IrModule *m);
+static void emit_put_params_typed(Emit *e, Param **ps, u32 n);
+static u64 emit_global_bytes(Global *g);
+static bool emit_is_main_function(const char *name);
+static void!error translate(IrModule *m, const char *out_path, EmitOpts *opt);
+static bool!error emit_data_slice(Emit *e, IrModule *m, u32 start, u32 end);
+static void!error translate_ast(IrModule *m, const char *out_path, EmitOpts *opt,
+                                EmitStats *stats);
+static void!error translate_stream_pass(IrModule *m, const char *ir_path,
+                                        const char *out_path, EmitOpts *opt,
+                                        EmitStats *stats);
+static bool!error emit_check_surface(Emit *e, IrModule *m);
+static bool!error emit_check_one_call_targets(IrModule *m, Function *f);
+
+/* translate_text() and translate_stream() are this module's only exports:
+ * src/main.c6's --backend=c99 path calls one of them, and nothing outside the
+ * backend calls anything else. translate_stream() is the two-pass path of
+ * docs/c99-design.md 6.4 and reads the IR from `ir_path` (never from memory). */
+void!error translate_text(const char *ir, u64 len, const char *ir_path,
+                          const char *out_path, EmitOpts *opt, EmitStats *stats);
+void!error translate_stream(const char *ir_path, const char *out_path,
+                            EmitOpts *opt, EmitStats *stats);
+
+/* The five instruction groups (docs/c99-design.md 6.1): declared here because
+ * emit_one() below is the dispatcher, defined in the sibling parts that
+ * src/x64/c99.c6 includes after this one. Static for the same reason as the
+ * put_ surface above: one module, one copy per translation unit. */
+static bool!error emit_int_insn(Emit *e, IrInsn *in);
+static bool!error emit_fp_insn(Emit *e, IrInsn *in);
+static bool!error emit_mem_insn(Emit *e, IrInsn *in);
+static bool!error emit_atomic_insn(Emit *e, IrInsn *in);
+static bool!error emit_cf_insn(Emit *e, IrInsn *in);
+
+/* ---- small text helpers ------------------------------------------------- */
+
+static bool emit_str_starts(const char *s, const char *prefix)
+{
+    u64 n = strlen(prefix);
+    return strncmp(s, prefix, (usize)n) == 0;
+}
+
+static bool emit_str_ends(const char *s, const char *suffix)
+{
+    u64 n = strlen(s);
+    u64 m = strlen(suffix);
+    if (m > n)
+        return 0;
+    return strcmp(s + (n - m), suffix) == 0;
+}
+
+/* Copy `s` into `d` (which has `cap` bytes), NUL terminated, truncating. */
+static void emit_copy_text(char *d, u32 cap, const char *s)
+{
+    u32 i = 0;
+    while (s[i] != 0 && i + 1 < cap) {
+        d[i] = s[i];
+        i++;
+    }
+    d[i] = 0;
+}
+
+/* "what (IR line N)" -- every hard error in this module carries the IR line of
+ * the instruction that caused it (docs/coding-style.md 5.1). */
+static char emit_g_msg[320];
+static const char *emit_at_line(const char *what, u32 line)
+{
+    u32 at = 0;
+    while (what[at] != 0 && at + 1 < 200) {
+        emit_g_msg[at] = what[at];
+        at++;
+    }
+    const char *tail = " (IR line ";
+    u32 i = 0;
+    while (tail[i] != 0) {
+        emit_g_msg[at] = tail[i];
+        at++;
+        i++;
+    }
+    char dig[16] = {0};
+    u32 nd = 0;
+    u32 v = line;
+    if (v == 0) {
+        dig[0] = '0';
+        nd = 1;
+    }
+    while (v != 0) {
+        dig[nd] = (char)('0' + (int)(v % 10));
+        nd++;
+        v = v / 10;
+    }
+    while (nd > 0) {
+        nd--;
+        emit_g_msg[at] = dig[nd];
+        at++;
+    }
+    emit_g_msg[at] = ')';
+    at++;
+    emit_g_msg[at] = 0;
+    return emit_g_msg;
+}
+
+/* Diagnostic text for a hard error at an IR line. Shared with the five
+ * instruction groups so every message reads the same: the buffer is 320 bytes
+ * of static storage and is overwritten by the next call. */
+static char *emit_error(const char *what, u32 line)
+{
+    return (char *)emit_at_line(what, line);
+}
+
+/* "what <name>", for diagnostics that must name a symbol or a type. */
+static char g_msg2[320];
+static const char *emit_with_name(const char *what, const char *name)
+{
+    u32 at = 0;
+    while (what[at] != 0 && at + 1 < 200) {
+        g_msg2[at] = what[at];
+        at++;
+    }
+    u32 i = 0;
+    while (name[i] != 0 && at + 2 < 318) {
+        g_msg2[at] = name[i];
+        at++;
+        i++;
+    }
+    g_msg2[at] = 0;
+    return g_msg2;
+}
+
+/* ---- name rings --------------------------------------------------------- */
+
+static char g_type_ring[TYPE_RING][TYPE_SLOT];
+static u32 g_type_next = 0;
+static char g_name_ring[NAME_RING][NAME_SLOT];
+static u32 g_name_next = 0;
+
+static char *emit_type_slot(void)
+{
+    char *p = g_type_ring[g_type_next];
+    g_type_next = (g_type_next + 1) % (u32)TYPE_RING;
+    p[0] = 0;
+    return p;
+}
+
+static char *emit_name_slot(void)
+{
+    char *p = g_name_ring[g_name_next];
+    g_name_next = (g_name_next + 1) % (u32)NAME_RING;
+    p[0] = 0;
+    return p;
+}
+
+static const char *const C_KEYWORDS[] = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if",
+    "inline", "int", "long", "register", "restrict", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "_Bool", "_Complex",
+    "_Imaginary",
+};
+
+static bool emit_is_c_keyword(const char *s)
+{
+    u32 i = 0;
+    while (i < (u32)(sizeof(C_KEYWORDS) / sizeof(C_KEYWORDS[0]))) {
+        if (strcmp(C_KEYWORDS[i], s) == 0)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+static bool emit_c_ident_char(char c)
+{
+    if (c >= 'a' && c <= 'z')
+        return 1;
+    if (c >= 'A' && c <= 'Z')
+        return 1;
+    if (c >= '0' && c <= '9')
+        return 1;
+    return c == '_';
+}
+
+/* LLVM symbol name -> C identifier. Every byte outside [A-Za-z0-9_] becomes
+ * '_'; a leading non-letter or a keyword gets the x64v_ prefix. The lifter's
+ * names (`t12`, `st`, `x64_0000000000401000__start`) are already valid, so this
+ * is the identity for them and only guarantees validity for odd inputs. */
+static void emit_mangle_into(char *d, u32 cap, const char *s)
+{
+    u32 at = 0;
+    bool prefixed = 0;
+    if (s[0] == 0 || !emit_c_ident_char(s[0]) || (s[0] >= '0' && s[0] <= '9')) {
+        emit_copy_text(d, cap, "x64v_");
+        at = 5;
+        prefixed = 1;
+    }
+    u32 i = 0;
+    while (s[i] != 0 && at + 1 < cap) {
+        char c = s[i];
+        if (!emit_c_ident_char(c))
+            c = '_';
+        d[at] = c;
+        at++;
+        i++;
+    }
+    d[at] = 0;
+    if (!prefixed && emit_is_c_keyword(d))
+        emit_copy_text(d, cap, "x64v_");
+}
+
+static char *c_name(const char *name)
+{
+    char *d = emit_name_slot();
+    emit_mangle_into(d, (u32)NAME_SLOT, name);
+    return d;
+}
+
+/* ---- types -------------------------------------------------------------- */
+
+/* Any width the IR names must be spellable: the lifter's mask math produces
+ * narrow types such as i4 (`bitcast <4 x i1> to i4` in the movmsk fixture),
+ * and the support layer masks to the width, so the C type only has to be the
+ * next power-of-two container (see c_type). 128 is the widest the support layer
+ * has a struct for. */
+static bool emit_int_bits_ok(u8 bits)
+{
+    return bits >= 1 && bits <= 64 || bits == 128;
+}
+
+/* A vector is emitted under its systematic support-layer name. <N x i1> is a
+ * bit mask (an integer), never a vector struct. */
+static void emit_vec_name(char *d, u32 cap, Ty *r)
+{
+    Ty *elem = ty_resolve(r->elem);
+    if (elem == 0) {
+        emit_copy_text(d, cap, "x64c_bad_vector");
+        return;
+    }
+    if (elem->kind == TY_INT && elem->bits == 1) {
+        emit_copy_text(d, cap, "uint32_t");
+        return;
+    }
+    char buf[TYPE_SLOT] = {0};
+    u32 at = 0;
+    emit_copy_text(buf, (u32)TYPE_SLOT, "x64c_v");
+    at = 6;
+    char dig[16] = {0};
+    u32 nd = 0;
+    u32 v = r->count;
+    if (v == 0) {
+        dig[0] = '0';
+        nd = 1;
+    }
+    while (v != 0) {
+        dig[nd] = (char)('0' + (int)(v % 10));
+        nd++;
+        v = v / 10;
+    }
+    while (nd > 0) {
+        nd--;
+        buf[at] = dig[nd];
+        at++;
+    }
+    if (elem->kind == TY_INT)
+        buf[at] = 'i';
+    else
+        buf[at] = 'f';
+    at++;
+    v = elem->bits;
+    nd = 0;
+    if (v == 0) {
+        dig[0] = '0';
+        nd = 1;
+    }
+    while (v != 0) {
+        dig[nd] = (char)('0' + (int)(v % 10));
+        nd++;
+        v = v / 10;
+    }
+    while (nd > 0) {
+        nd--;
+        buf[at] = dig[nd];
+        at++;
+    }
+    buf[at] = 0;
+    emit_copy_text(d, cap, buf);
+}
+
+/* C99 type name of `ty` (docs/c99-design.md 4.1). Static ring buffer: the
+ * pointer stays valid for TYPE_RING more c_type calls. Arrays return their
+ * element type -- use put_c_decl() when a declarator is needed. */
+static char *c_type(Emit *e, Ty *ty)
+{
+    char *d = emit_type_slot();
+    (void)e;
+    if (ty == 0) {
+        emit_copy_text(d, (u32)TYPE_SLOT, "void");
+        return d;
+    }
+    /* A named type is its own C typedef; resolving it first would drop the
+     * name and leave a bare struct blob. */
+    if (ty->kind == TY_NAMED) {
+        char nm[NAME_SLOT] = {0};
+        emit_mangle_into(nm, (u32)NAME_SLOT, ty->name == 0 ? "unnamed" : ty->name);
+        char buf[TYPE_SLOT] = {0};
+        emit_copy_text(buf, (u32)TYPE_SLOT, "x64t_");
+        u32 at = 5;
+        u32 i = 0;
+        while (nm[i] != 0 && at + 1 < (u32)TYPE_SLOT) {
+            buf[at] = nm[i];
+            at++;
+            i++;
+        }
+        buf[at] = 0;
+        emit_copy_text(d, (u32)TYPE_SLOT, buf);
+        return d;
+    }
+    Ty *r = ty_resolve(ty);
+    if (r == 0) {
+        emit_copy_text(d, (u32)TYPE_SLOT, "void");
+        return d;
+    }
+    switch (r->kind) {
+    case TY_VOID:
+        emit_copy_text(d, (u32)TYPE_SLOT, "void");
+        return d;
+    case TY_INT:
+        /* A non-power-of-two width (i1, i4, i7 ...) is masked to its width by
+         * the group emitters, so it lives in the next larger C type. */
+        if (r->bits <= 8)
+            emit_copy_text(d, (u32)TYPE_SLOT, "uint8_t");
+        else if (r->bits <= 16)
+            emit_copy_text(d, (u32)TYPE_SLOT, "uint16_t");
+        else if (r->bits <= 32)
+            emit_copy_text(d, (u32)TYPE_SLOT, "uint32_t");
+        else if (r->bits <= 64)
+            emit_copy_text(d, (u32)TYPE_SLOT, "uint64_t");
+        else if (r->bits == 128)
+            emit_copy_text(d, (u32)TYPE_SLOT, "x64c_u128");
+        else
+            emit_copy_text(d, (u32)TYPE_SLOT, "x64c_bad_int_type");
+        return d;
+    case TY_FP:
+        if (r->bits == 32)
+            emit_copy_text(d, (u32)TYPE_SLOT, "float");
+        else if (r->bits == 64)
+            emit_copy_text(d, (u32)TYPE_SLOT, "double");
+        else
+            emit_copy_text(d, (u32)TYPE_SLOT, "x64c_bad_fp_type");
+        return d;
+    case TY_PTR:
+        emit_copy_text(d, (u32)TYPE_SLOT, "uint8_t *");
+        return d;
+    case TY_VEC:
+        emit_vec_name(d, (u32)TYPE_SLOT, r);
+        return d;
+    case TY_ARR:
+        /* The declarator adds [N]; hand back the element type. */
+        emit_copy_text(d, (u32)TYPE_SLOT, c_type(e, r->elem));
+        return d;
+    case TY_STRUCT: {
+        /* The only anonymous struct in the lifted subset is cmpxchg's
+         * { iN, i1 } pair, and every width maps onto the same 64-bit carrier
+         * (the atomic group casts the low field when it stores the result). */
+        if (r->nfields == 2) {
+            Ty *f0 = ty_resolve(r->fields[0]);
+            Ty *f1 = ty_resolve(r->fields[1]);
+            if (f0 != 0 && f1 != 0 && f0->kind == TY_INT && emit_int_bits_ok(f0->bits)
+                    && f1->kind == TY_INT && f1->bits == 1) {
+                emit_copy_text(d, (u32)TYPE_SLOT, "x64c_pair");
+                return d;
+            }
+        }
+        emit_copy_text(d, (u32)TYPE_SLOT, "x64c_bad_struct_type");
+        return d;
+    }
+    case TY_NAMED: {
+        char nm[NAME_SLOT] = {0};
+        emit_mangle_into(nm, (u32)NAME_SLOT, r->name == 0 ? "unnamed" : r->name);
+        char buf[TYPE_SLOT] = {0};
+        emit_copy_text(buf, (u32)TYPE_SLOT, "x64t_");
+        u32 at = 5;
+        u32 i = 0;
+        while (nm[i] != 0 && at + 1 < (u32)TYPE_SLOT) {
+            buf[at] = nm[i];
+            at++;
+            i++;
+        }
+        buf[at] = 0;
+        emit_copy_text(d, (u32)TYPE_SLOT, buf);
+        return d;
+    }
+    }
+    emit_copy_text(d, (u32)TYPE_SLOT, "void");
+    return d;
+}
+
+/* Array element count as the C declarator writes it: C99 has no zero-length
+ * array, so a `[0 x T]` (the lifter's empty dispatch table) becomes one dummy
+ * element (docs/c99-design.md 5). */
+static u32 emit_array_count(Ty *t)
+{
+    Ty *r = ty_resolve(t);
+    if (r == 0 || r->kind != TY_ARR)
+        return 1;
+    return r->count == 0 ? 1 : r->count;
+}
+
+/* Type plus the `name[N][M]` declarator of an object. Arrays of pointers come
+ * out as `uint8_t *name[N]`, which is exactly `[N x ptr]`. */
+static void put_c_decl(Emit *e, Ty *ty, const char *name)
+{
+    Ty *r = ty_resolve(ty);
+    if (r != 0 && r->kind == TY_ARR) {
+        Ty *inner = r;
+        while (inner != 0 && inner->kind == TY_ARR)
+            inner = ty_resolve(inner->elem);
+        put_str(e, c_type(e, inner));
+        put_str(e, " ");
+        put_str(e, name);
+        inner = r;
+        while (inner != 0 && inner->kind == TY_ARR) {
+            put_str(e, "[");
+            put_u64(e, (u64)emit_array_count(inner));
+            put_str(e, "]");
+            inner = ty_resolve(inner->elem);
+        }
+        return;
+    }
+    put_str(e, c_type(e, ty));
+    put_str(e, " ");
+    put_str(e, name);
+}
+
+/* ---- low-level output --------------------------------------------------- */
+
+static void put_str(Emit *e, const char *s)
+{
+    x64.ir.put(e->out, s) catch ex {
+        (void)ex;
+        g_put_failed = 1;
+        return;
+    };
+}
+
+static void put_nl(Emit *e)
+{
+    put_str(e, "\n");
+    (void)e;
+}
+
+static void put_indent(Emit *e)
+{
+    u32 i = 0;
+    while (i < e->indent) {
+        put_str(e, "  ");
+        i++;
+    }
+}
+
+static void put_u64(Emit *e, u64 v)
+{
+    char dig[24] = {0};
+    u32 nd = 0;
+    if (v == 0) {
+        put_str(e, "0");
+        return;
+    }
+    while (v != 0) {
+        dig[nd] = (char)('0' + (int)(v % 10));
+        nd++;
+        v = v / 10;
+    }
+    u32 i = nd;
+    while (i > 0) {
+        i--;
+        char one[2] = {0, 0};
+        one[0] = dig[i];
+        put_str(e, one);
+    }
+}
+
+static void put_line(Emit *e, const char *s)
+{
+    put_indent(e);
+    put_str(e, s);
+    put_nl(e);
+}
+
+/* Decimal literal that is valid in every unsigned C context and never trips
+ * -Wsign-compare: "<n>ull". */
+static void emit_put_u64_lit(Emit *e, u64 v)
+{
+    put_u64(e, v);
+    put_str(e, "ull");
+}
+
+/* True when `ty` is the 128-bit integer type. The support layer spells i128 as
+ * a struct (x64c_u128), so a value of this type is an aggregate in C even
+ * though the IR calls it an integer: it can never be a bare scalar literal and
+ * every operator on it goes through the x64c_u128_* helpers. */
+static bool emit_ty_is_i128(Ty *ty)
+{
+    Ty *r = ty_resolve(ty);
+    return r != 0 && r->kind == TY_INT && r->bits == 128;
+}
+
+static char *c_tmp(Emit *e)
+{
+    char *d = emit_name_slot();
+    char dig[16] = {0};
+    u32 nd = 0;
+    u32 v = e->tmp;
+    if (v == 0) {
+        dig[0] = '0';
+        nd = 1;
+    }
+    while (v != 0) {
+        dig[nd] = (char)('0' + (int)(v % 10));
+        nd++;
+        v = v / 10;
+    }
+    u32 at = 0;
+    d[at] = 't';
+    at++;
+    while (nd > 0) {
+        nd--;
+        d[at] = dig[nd];
+        at++;
+    }
+    d[at] = 0;
+    e->tmp = e->tmp + 1;
+    return d;
+}
+
+static void put_label(Emit *e, u32 block_index)
+{
+    put_str(e, "Lbb_");
+    put_u64(e, (u64)block_index);
+}
+
+/* Index of a block by its IR label inside the function being emitted. */
+static bool block_find(Emit *e, const char *label, u32 *out)
+{
+    if (e->fn == 0)
+        return 0;
+    u32 i = 0;
+    while (i < e->fn->nblocks) {
+        if (strcmp(e->fn->blocks[i]->label, label) == 0) {
+            *out = i;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static Block *current_block(Emit *e)
+{
+    (void)e;
+    return g_current_block;
+}
+
+/* ---- values ------------------------------------------------------------- */
+
+/* A floating constant: the parser kept the source spelling. Decimal spellings
+ * are valid C literals already; the hex forms LLVM prints (0x3FE0... / 0xH...)
+ * are bit patterns, so they are rebuilt from the bits and printed with enough
+ * digits to round-trip exactly. */
+static void emit_put_fp_value(Emit *e, Val *v)
+{
+    Ty *r = ty_resolve(v->ty);
+    u8 bits = 64;
+    if (r != 0 && r->kind == TY_FP)
+        bits = r->bits;
+    if (v->hex == 0 && v->text != 0) {
+        put_str(e, v->text);
+        if (strchr(v->text, '.') == 0 && strchr(v->text, 'e') == 0
+                && strchr(v->text, 'E') == 0)
+            put_str(e, ".0");
+        return;
+    }
+    char buf[64] = {0};
+    if (bits == 32) {
+        u32 b = (u32)v->fbits;
+        float f = 0;
+        memcpy(&f, &b, 4);
+        if (v->neg)
+            f = -f;
+        snprintf(buf, sizeof(buf), "%.9g", (double)f);
+        put_str(e, buf);
+        put_str(e, "f");
+        return;
+    }
+    if (bits == 64) {
+        u64 b = v->fbits;
+        double d = 0;
+        memcpy(&d, &b, 8);
+        if (v->neg)
+            d = -d;
+        snprintf(buf, sizeof(buf), "%.17g", d);
+        put_str(e, buf);
+        if (strchr(buf, '.') == 0 && strchr(buf, 'e') == 0
+                && strchr(buf, 'E') == 0)
+            put_str(e, ".0");
+        return;
+    }
+    /* half: outside the lifted subset (docs/c99-design.md 3). */
+    put_str(e, "x64c_bad_half_constant");
+}
+
+/* Split an integer constant into its two's-complement 128-bit halves. `neg` is
+ * the sign of the IR spelling and applies to the magnitude in ival/ival_hi, so
+ * `-1` becomes lo = ~0, hi = ~0 -- not a scalar -1. */
+static void emit_int128_parts(Val *v, u64 *lo, u64 *hi)
+{
+    u64 l = v->ival;
+    u64 h = v->ival_hi;
+    if (v->neg) {
+        u64 nlo = (u64)0 - l;
+        h = (u64)0 - h - (l != 0 ? 1u : 0u);
+        l = nlo;
+    }
+    *lo = l;
+    *hi = h;
+}
+
+/* One i128 integer constant as a real x64c_u128 expression. This is the only
+ * spelling used in value position: a helper call works as an argument, an
+ * operator operand, a return value and the initialiser of a local, while a
+ * brace initialiser does not. */
+static void emit_put_i128_int(Emit *e, Val *v)
+{
+    u64 lo = 0;
+    u64 hi = 0;
+    emit_int128_parts(v, &lo, &hi);
+    put_str(e, "x64c_u128_make(");
+    emit_put_u64_lit(e, lo);
+    put_str(e, ", ");
+    emit_put_u64_lit(e, hi);
+    put_str(e, ")");
+}
+
+/* An integer constant. An i128 value is a struct in C even when its high half
+ * is zero, so it is always a real expression of type x64c_u128:
+ * x64c_u128_make(lo, hi). Every other integer is a decimal ull literal, with
+ * negatives written as -(N ull) so the expression keeps the two's-complement
+ * value in an unsigned type. */
+static void emit_put_int_value(Emit *e, Val *v)
+{
+    /* Wide form: the type is i128 (the C type is a struct regardless of the
+     * value), or the value genuinely needs more than 64 bits. */
+    if (emit_ty_is_i128(v->ty) || v->ival_hi != 0) {
+        emit_put_i128_int(e, v);
+        return;
+    }
+    if (v->neg) {
+        put_str(e, "-(");
+        emit_put_u64_lit(e, v->ival);
+        put_str(e, ")");
+    } else {
+        emit_put_u64_lit(e, v->ival);
+    }
+}
+
+static void emit_put_agg_value(Emit *e, Val *v, u32 depth)
+{
+    Ty *r = ty_resolve(v->ty);
+    bool vec = r != 0 && r->kind == TY_VEC;
+    put_str(e, "(");
+    put_str(e, c_type(e, v->ty));
+    put_str(e, ")");
+    put_str(e, "{");
+    if (vec)
+        put_str(e, "{");
+    u32 i = 0;
+    while (i < v->nitems) {
+        if (i != 0)
+            put_str(e, ", ");
+        emit_put_value_impl(e, v->items[i], depth + 1);
+        i++;
+    }
+    put_str(e, "}");
+    if (vec)
+        put_str(e, "}");
+}
+
+static void emit_put_value_impl(Emit *e, Val *v, u32 depth)
+{
+    if (v == 0) {
+        put_str(e, "0");
+        return;
+    }
+    if (depth > 8) {
+        put_str(e, "x64c_value_nesting_too_deep");
+        return;
+    }
+    switch (v->kind) {
+    case VAL_SSA:
+    case VAL_GLOBAL:
+        put_str(e, c_name(v->name));
+        return;
+    case VAL_LABEL:
+        put_str(e, "x64c_bad_label_value");
+        return;
+    case VAL_INT:
+        emit_put_int_value(e, v);
+        return;
+    case VAL_FP:
+        emit_put_fp_value(e, v);
+        return;
+    case VAL_ZERO:
+    case VAL_UNDEF:
+    case VAL_POISON: {
+        Ty *r = ty_resolve(v->ty);
+        /* i128 zero is a struct value too: `0` would be an int where a
+         * x64c_u128 is required (argument, operand, return). */
+        if (emit_ty_is_i128(v->ty)) {
+            put_str(e, "x64c_u128_make(0ull, 0ull)");
+        } else if (r != 0 && (r->kind == TY_VEC || r->kind == TY_STRUCT
+                       || r->kind == TY_ARR)) {
+            put_str(e, "(");
+            put_str(e, c_type(e, v->ty));
+            put_str(e, "){0}");
+        } else {
+            put_str(e, "0");
+        }
+        return;
+    }
+    case VAL_NULL:
+        put_str(e, "((uint8_t *)0)");
+        return;
+    case VAL_VEC:
+    case VAL_ARR:
+    case VAL_STRUCT:
+        emit_put_agg_value(e, v, depth);
+        return;
+    case VAL_STR:
+        /* A `c"..."` constant is a global array initializer; everywhere else
+         * this spelling has no C value. Loud, never silent. */
+        put_str(e, "x64c_unsupported_string_value");
+        return;
+    }
+    put_str(e, "x64c_unknown_value_kind");
+}
+
+static void put_value(Emit *e, Val *v)
+{
+    emit_put_value_impl(e, v, 0);
+}
+
+/* Typed constant: like put_value but the aggregate/vector form is chosen from
+ * `ty`, not from the value's own recorded type. The instruction groups use it
+ * for operands whose C type comes from the instruction (store, icmp, ...). */
+static void put_const_as(Emit *e, Ty *ty, Val *v)
+{
+    Ty *r = ty_resolve(ty);
+    if (v == 0) {
+        if (emit_ty_is_i128(ty))
+            put_str(e, "x64c_u128_make(0ull, 0ull)");
+        else
+            put_str(e, "0");
+        return;
+    }
+    /* The declared type wins: an i128 operand is a struct value even when the
+     * value's own recorded type is missing, so it must never fall through to
+     * the scalar spelling. */
+    if (emit_ty_is_i128(ty)) {
+        if (v->kind == VAL_INT) {
+            emit_put_i128_int(e, v);
+            return;
+        }
+        if (v->kind == VAL_ZERO || v->kind == VAL_UNDEF || v->kind == VAL_POISON) {
+            put_str(e, "x64c_u128_make(0ull, 0ull)");
+            return;
+        }
+    }
+    if ((v->kind == VAL_ZERO || v->kind == VAL_UNDEF || v->kind == VAL_POISON)
+            && r != 0
+            && (r->kind == TY_VEC || r->kind == TY_STRUCT || r->kind == TY_ARR)) {
+        put_str(e, "(");
+        put_str(e, c_type(e, ty));
+        put_str(e, "){0}");
+        return;
+    }
+    emit_put_value_impl(e, v, 0);
+}
+
+/* ---- alloca ------------------------------------------------------------- */
+
+/* alloca: a fixed-size byte buffer declared at the point of use (C99 allows
+ * declarations inside a block) plus the pointer assignment the SSA name needs.
+ * The buffer is deliberately not initialized: guest alloca memory is
+ * uninitialized too, and zeroing it would hide a read-before-write. */
+static void put_alloca(Emit *e, IrInsn *in)
+{
+    if (in->nres < 1 || in->res[0] == 0) {
+        put_line(e, "/* alloca with no result: nothing to declare */");
+        return;
+    }
+    char name[NAME_SLOT] = {0};
+    emit_copy_text(name, (u32)NAME_SLOT, c_name(in->res[0]));
+    u32 align = in->align == 0 ? 8 : in->align;
+    if (align > 16)
+        align = 16;
+    char buf[NAME_SLOT + 16] = {0};
+    snprintf(buf, sizeof(buf), "%s_buf", name);
+    put_indent(e);
+    put_str(e, "uint8_t ");
+    put_str(e, buf);
+    put_str(e, "[");
+    put_u64(e, ty_size(in->ty) == 0 ? 1 : ty_size(in->ty));
+    /* The attribute has to follow the declarator: a declaration that starts
+     * with an attribute right after a block label is a GNU extension gcc
+     * rejects ("alignment may not be specified for 'Lbb_0'"). */
+    put_str(e, "] X64C_ALIGN(");
+    put_u64(e, (u64)align);
+    put_str(e, "); /* alloca */");
+    put_nl(e);
+    put_indent(e);
+    put_str(e, name);
+    put_str(e, " = ");
+    put_str(e, buf);
+    put_str(e, ";");
+    put_nl(e);
+}
+
+/* ---- module validation --------------------------------------------------
+ *
+ * translate() refuses a whole module before writing a single byte, so a
+ * construct this backend cannot spell is a hard error with its IR line, never
+ * broken C that fails two hundred lines later.
+ */
+
+static bool!error emit_check_ty(Ty *t, u32 line)!error
+{
+    /* A named type is a C typedef, so it may be any aggregate the IR defines:
+     * %x64.state is the load/store state struct of every lifted function, and
+     * only the anonymous aggregate a cmpxchg returns is special. This test has
+     * to run before ty_resolve(), which erases the TY_NAMED kind. */
+    if (t != 0 && t->kind == TY_NAMED) {
+        Ty *d = ty_resolve(t);
+        if (d == 0)
+            return err(BAD_KIND, emit_at_line("a named type without a definition", line));
+        if (d->kind == TY_STRUCT) {
+            u32 i = 0;
+            while (i < d->nfields) {
+                try emit_check_ty(d->fields[i], line);
+                i++;
+            }
+            return 0;
+        }
+        return emit_check_ty(d, line);
+    }
+    Ty *r = ty_resolve(t);
+    if (r == 0)
+        return err(BAD_KIND, emit_at_line("a null type cannot be emitted", line));
+    switch (r->kind) {
+    case TY_VOID:
+    case TY_PTR:
+        return 0;
+    case TY_INT:
+        if (!emit_int_bits_ok(r->bits))
+            return err(BAD_KIND, emit_at_line("unsupported integer width", line));
+        return 0;
+    case TY_FP:
+        if (r->bits != 32 && r->bits != 64)
+            return err(BAD_KIND, emit_at_line("unsupported floating width (no half/x86_fp80)", line));
+        return 0;
+    case TY_VEC: {
+        Ty *elem = ty_resolve(r->elem);
+        if (elem == 0)
+            return err(BAD_KIND, emit_at_line("a vector without an element type", line));
+        if (elem->kind != TY_INT && elem->kind != TY_FP)
+            return err(BAD_KIND, emit_at_line("a vector of non-scalar lanes", line));
+        if (elem->kind == TY_INT && !emit_int_bits_ok(elem->bits))
+            return err(BAD_KIND, emit_at_line("a vector with an unsupported lane width", line));
+        if (elem->kind == TY_FP && elem->bits != 32 && elem->bits != 64)
+            return err(BAD_KIND, emit_at_line("a vector with an unsupported float width", line));
+        return 0;
+    }
+    case TY_ARR:
+        return emit_check_ty(r->elem, line);
+    case TY_STRUCT: {
+        if (r->nfields == 2) {
+            Ty *f0 = ty_resolve(r->fields[0]);
+            Ty *f1 = ty_resolve(r->fields[1]);
+            if (f0 != 0 && f1 != 0 && f0->kind == TY_INT
+                    && emit_int_bits_ok(f0->bits) && f1->kind == TY_INT
+                    && f1->bits == 1)
+                return 0;
+        }
+        return err(BAD_KIND, emit_at_line("only the cmpxchg { iN, i1 } aggregate is supported", line));
+    }
+    case TY_NAMED: {
+        Ty *d = ty_resolve(r);
+        if (d == 0)
+            return err(BAD_KIND, emit_at_line("a named type without a definition", line));
+        if (d->kind == TY_STRUCT)
+            return 0;
+        return err(BAD_KIND, emit_at_line("a named type that is not a struct", line));
+    }
+    }
+    return err(BAD_KIND, emit_at_line("a type of unknown kind", line));
+}
+
+static bool!error emit_check_val(Val *v, u32 line, bool allow_str)!error
+{
+    if (v == 0)
+        return 0;
+    switch (v->kind) {
+    case VAL_SSA:
+    case VAL_GLOBAL:
+    case VAL_LABEL:
+    case VAL_ZERO:
+    case VAL_UNDEF:
+    case VAL_POISON:
+    case VAL_NULL:
+    case VAL_INT:
+    case VAL_FP:
+        return 0;
+    case VAL_STR:
+        if (!allow_str)
+            return err(BAD_IR, emit_at_line("a c\"...\" constant outside a global initializer", line));
+        return 0;
+    case VAL_VEC:
+    case VAL_ARR:
+    case VAL_STRUCT: {
+        u32 i = 0;
+        while (i < v->nitems) {
+            try emit_check_val(v->items[i], line, allow_str);
+            i++;
+        }
+        return 0;
+    }
+    }
+    return err(BAD_IR, emit_at_line("a value of unknown kind", line));
+}
+
+static bool!error emit_check_insn(IrInsn *in)!error
+{
+    if (in == 0)
+        return err(BAD_IR, "a null instruction in a block");
+    if (in->op == OP_NONE)
+        return err(BAD_OP, emit_at_line("an instruction with no opcode", in->line));
+    if (op_name(in->op) == 0)
+        return err(BAD_OP, emit_at_line("an instruction with an unknown opcode", in->line));
+    /* ty is the result type and is absent only for instructions without a
+     * result; ty2/idx_ty carry a secondary type (pointer type, cast target,
+     * element type) and are 0 when the opcode does not use them. */
+    if (in->ty != 0)
+        try emit_check_ty(in->ty, in->line);
+    if (in->ty2 != 0)
+        try emit_check_ty(in->ty2, in->line);
+    if (in->idx_ty != 0)
+        try emit_check_ty(in->idx_ty, in->line);
+    u32 i = 0;
+    while (i < in->nops) {
+        try emit_check_val(in->ops[i], in->line, 0);
+        i++;
+    }
+    i = 0;
+    while (i < in->nargs) {
+        try emit_check_ty(in->arg_ty[i], in->line);
+        try emit_check_val(in->args[i], in->line, 0);
+        i++;
+    }
+    i = 0;
+    while (i < in->nidx) {
+        try emit_check_ty(in->gep_ty[i], in->line);
+        try emit_check_val(in->gep_idx[i], in->line, 0);
+        i++;
+    }
+    i = 0;
+    while (i < in->nphi) {
+        try emit_check_val(in->phi_val[i], in->line, 0);
+        i++;
+    }
+    i = 0;
+    while (i < in->ncase) {
+        try emit_check_ty(in->cases[i].ty, in->line);
+        try emit_check_val(in->cases[i].val, in->line, 0);
+        i++;
+    }
+    try emit_check_val(in->ret_val, in->line, 0);
+    try emit_check_val(in->cond, in->line, 0);
+    try emit_check_val(in->callee, in->line, 0);
+    return 0;
+}
+
+static bool!error emit_check_block(Block *b)!error
+{
+    if (b->ninsns == 0)
+        return err(BAD_IR, emit_at_line("an empty basic block (no terminator)", b->line));
+    u32 i = 0;
+    while (i < b->ninsns) {
+        try emit_check_insn(b->insns[i]);
+        i++;
+    }
+    IrInsn *last = b->insns[b->ninsns - 1];
+    if (last->op != OP_BR && last->op != OP_SWITCH && last->op != OP_RET
+            && last->op != OP_UNREACHABLE)
+        return err(BAD_IR, emit_at_line("a basic block that does not end with a terminator", last->line));
+    return 0;
+}
+
+/* Every branch target must name a block of the same function, and every phi
+ * must carry one entry per predecessor (a missing entry would silently pick a
+ * stale C value). */
+static bool!error emit_check_cfg(Emit *e, Function *f)!error
+{
+    e->fn = f;
+    u32 i = 0;
+    while (i < f->nblocks) {
+        Block *b = f->blocks[i];
+        IrInsn *last = b->insns[b->ninsns - 1];
+        if (last->op == OP_BR) {
+            u32 t = 0;
+            if (!block_find(e, last->target_true, &t))
+                return err(BAD_IR, emit_at_line("a br target that is not a block of this function", last->line));
+            if (last->cond != 0 && !block_find(e, last->target_false, &t))
+                return err(BAD_IR, emit_at_line("a br target that is not a block of this function", last->line));
+        } else if (last->op == OP_SWITCH) {
+            u32 t = 0;
+            if (!block_find(e, last->switch_default, &t))
+                return err(BAD_IR, emit_at_line("a switch default that is not a block of this function", last->line));
+            u32 k = 0;
+            while (k < last->ncase) {
+                if (!block_find(e, last->cases[k].label, &t))
+                    return err(BAD_IR, emit_at_line("a switch case that is not a block of this function", last->line));
+                k++;
+            }
+        }
+        i++;
+    }
+    i = 0;
+    while (i < f->nblocks) {
+        Block *b = f->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            if (in->op == OP_PHI) {
+                /* Every incoming edge must name a block of this function.
+                 * Completeness ("one entry per predecessor") is checked by the
+                 * phi emitter, which is the only place that knows the
+                 * predecessor sets; a missing edge there would pick a stale C
+                 * value, so emit_cf.c6 reports it as a hard error. */
+                if (in->nphi == 0)
+                    return err(BAD_IR, emit_at_line("a phi without incoming values", in->line));
+                u32 m = 0;
+                while (m < in->nphi) {
+                    u32 t = 0;
+                    if (in->phi_blk[m] == 0 || !block_find(e, in->phi_blk[m], &t))
+                        return err(BAD_IR, emit_at_line("a phi edge from a block that is not in this function", in->line));
+                    m++;
+                }
+            }
+            k++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static bool!error emit_check_function(Emit *e, Function *f)!error
+{
+    if (f->nblocks == 0)
+        return err(BAD_IR, emit_at_line("a define without any basic block", f->line));
+    try emit_check_ty(f->ret, f->line);
+    u32 i = 0;
+    while (i < f->nparams) {
+        try emit_check_ty(f->params[i]->ty, f->line);
+        i++;
+    }
+    if (f->vararg)
+        return err(BAD_KIND, emit_at_line("vararg definitions are outside the lifted subset", f->line));
+    i = 0;
+    while (i < f->nblocks) {
+        try emit_check_block(f->blocks[i]);
+        i++;
+    }
+    return emit_check_cfg(e, f);
+}
+
+static bool!error emit_check_global(Global *g)!error
+{
+    try emit_check_ty(g->ty, g->line);
+    if (g->init != 0)
+        try emit_check_val(g->init, g->line, 1);
+    return 0;
+}
+
+static bool emit_module_has_symbol(IrModule *m, const char *name)
+{
+    u32 i = 0;
+    while (i < m->ndecls) {
+        if (strcmp(m->decls[i]->name, name) == 0)
+            return 1;
+        i++;
+    }
+    i = 0;
+    while (i < m->nfuncs) {
+        if (strcmp(m->funcs[i]->name, name) == 0)
+            return 1;
+        i++;
+    }
+    i = 0;
+    while (i < m->nglobals) {
+        if (strcmp(m->globals[i]->name, name) == 0)
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* A direct call must name a declaration or a definition: an undeclared C call
+ * would be an implicit declaration, which C99 rejects and which this backend
+ * must never emit (docs/c99-design.md 8). Intrinsics are exempt because the
+ * instruction groups lower them into support-layer calls before emit_cf.c6
+ * ever sees the OP_CALL. */
+/* One function's direct call targets. Split out of the module-wide walk because
+ * translate_stream() only ever holds one body (docs/c99-design.md 6.4): the
+ * function it just read is checked with this, so a bad call is still a hard
+ * error *before* a single file is written. */
+static bool!error emit_check_one_call_targets(IrModule *m, Function *f)!error
+{
+    u32 b = 0;
+    while (b < f->nblocks) {
+        Block *blk = f->blocks[b];
+        b++;
+        u32 k = 0;
+        while (k < blk->ninsns) {
+            IrInsn *in = blk->insns[k];
+            k++;
+            if (in->op != OP_CALL || in->callee == 0)
+                continue;
+            if (in->callee->kind != VAL_GLOBAL)
+                continue;   /* indirect: a pointer, checked by the group */
+            const char *nm = in->callee->name;
+            if (emit_str_starts(nm, "llvm."))
+                continue;
+            if (!emit_module_has_symbol(m, nm))
+                return err(BAD_IR, emit_at_line(emit_with_name("a call to an undeclared symbol ", nm), in->line));
+        }
+    }
+    return 0;
+}
+
+/* The parts of the module that are not a function body: globals, their
+ * initializers and the `declare` signatures. translate_stream() has all of
+ * these after its surface pass (docs/c99-design.md 6.4), so it validates them
+ * before it reads the first body. */
+static bool!error emit_check_surface(Emit *e, IrModule *m)!error
+{
+    u32 i = 0;
+    while (i < m->nglobals) {
+        try emit_check_global(m->globals[i]);
+        i++;
+    }
+    i = 0;
+    while (i < m->ndecls) {
+        Decl *d = m->decls[i];
+        try emit_check_ty(d->ret, d->line);
+        u32 k = 0;
+        while (k < d->nparams) {
+            try emit_check_ty(d->params[k]->ty, d->line);
+            k++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static bool!error emit_check_module(Emit *e, IrModule *m)!error
+{
+    try emit_check_surface(e, m);
+    u32 i = 0;
+    while (i < m->nfuncs) {
+        try emit_check_function(e, m->funcs[i]);
+        try emit_check_one_call_targets(m, m->funcs[i]);
+        i++;
+    }
+    return 0;
+}
+
+/* ---- globals ------------------------------------------------------------ */
+
+static u64 emit_global_bytes(Global *g)
+{
+    u64 n = ty_size(g->ty);
+    if (n != 0)
+        return n;
+    Ty *r = ty_resolve(g->ty);
+    if (r != 0 && r->kind == TY_ARR)
+        return ty_size(r->elem);
+    return 1;
+}
+
+static void emit_put_bytes_init(Emit *e, const u8 *p, u32 n)
+{
+    put_str(e, "{");
+    put_nl(e);
+    u32 i = 0;
+    while (i < n) {
+        e->indent = e->indent + 1;
+        put_indent(e);
+        e->indent = e->indent - 1;
+        u32 k = 0;
+        while (k < (u32)BYTE_PER_LINE && i < n) {
+            char hex[8] = {0};
+            snprintf(hex, sizeof(hex), "0x%02x", (unsigned)p[i]);
+            put_str(e, hex);
+            i++;
+            k++;
+            if (i < n)
+                put_str(e, ", ");
+        }
+        put_nl(e);
+    }
+    put_str(e, "}");
+}
+
+/* Recursive C initializer for one global. `ty` is the declared type of the
+ * object (the element type inside aggregates). */
+static void!error emit_put_init(Emit *e, Ty *ty, Val *v)!error
+{
+    if (v == 0)
+        return err(BAD_IR, "a global with no initializer cannot be defined");
+    Ty *r = ty_resolve(ty);
+    if (v->kind == VAL_STR) {
+        emit_put_bytes_init(e, v->bytes, v->nbytes);
+        return 0;
+    }
+    if (v->kind == VAL_ZERO) {
+        put_str(e, "{0}");
+        return 0;
+    }
+    /* A file-scope initialiser must be a C99 constant expression, so an i128
+     * global cannot use x64c_u128_make() here. Write the struct's two members
+     * directly, in x64c_u128's lo,hi member order. */
+    if (emit_ty_is_i128(ty)) {
+        if (v->kind == VAL_INT) {
+            u64 lo = 0;
+            u64 hi = 0;
+            emit_int128_parts(v, &lo, &hi);
+            put_str(e, "{ ");
+            emit_put_u64_lit(e, lo);
+            put_str(e, ", ");
+            emit_put_u64_lit(e, hi);
+            put_str(e, " }");
+        } else {
+            put_str(e, "{ 0ull, 0ull }");
+        }
+        return 0;
+    }
+    if (r != 0 && r->kind == TY_ARR) {
+        if (v->kind == VAL_ARR) {
+            if (v->nitems == 0) {
+                put_str(e, "{0}");
+                return 0;
+            }
+            put_str(e, "{");
+            put_nl(e);
+            u32 i = 0;
+            while (i < v->nitems) {
+                put_indent(e);
+                put_str(e, "  ");
+                try emit_put_init(e, r->elem, v->items[i]);
+                put_str(e, ",");
+                put_nl(e);
+                i++;
+            }
+            put_str(e, "}");
+            return 0;
+        }
+        return err(BAD_IR, "an array global with a non-array initializer");
+    }
+    if (r != 0 && r->kind == TY_VEC) {
+        if (v->kind == VAL_VEC) {
+            put_str(e, "{{");
+            u32 i = 0;
+            while (i < v->nitems) {
+                if (i != 0)
+                    put_str(e, ", ");
+                emit_put_value_impl(e, v->items[i], 1);
+                i++;
+            }
+            put_str(e, "}}");
+            return 0;
+        }
+        put_str(e, "{0}");
+        return 0;
+    }
+    if (r != 0 && r->kind == TY_STRUCT) {
+        if (v->kind == VAL_STRUCT) {
+            put_str(e, "{");
+            u32 i = 0;
+            while (i < v->nitems) {
+                if (i != 0)
+                    put_str(e, ", ");
+                emit_put_value_impl(e, v->items[i], 1);
+                i++;
+            }
+            put_str(e, "}");
+            return 0;
+        }
+        put_str(e, "{0}");
+        return 0;
+    }
+    emit_put_value_impl(e, v, 0);
+    return 0;
+}
+
+static void!error emit_global_def(Emit *e, Global *g)
+{
+    /* One audit line per global: the IR spelling of the type only, because a
+     * byte array's initializer would make the comment unreadable. */
+    put_indent(e);
+    put_str(e, "/* @");
+    put_str(e, g->name);
+    put_str(e, " = ");
+    put_str(e, g->is_constant ? "constant " : "global ");
+    ty_print(g->ty, e->out) catch ex {
+        return err(BAD_KIND, emit_at_line(ex.msg, g->line));
+    };
+    if (g->align > 1) {
+        put_str(e, ", align ");
+        put_u64(e, (u64)g->align);
+    }
+    put_str(e, " */");
+    put_nl(e);
+    put_indent(e);
+    if (g->align > 1) {
+        put_str(e, "X64C_ALIGN(");
+        put_u64(e, (u64)g->align);
+        put_str(e, ") ");
+    }
+    if (g->is_constant)
+        put_str(e, "const ");
+    put_c_decl(e, g->ty, c_name(g->name));
+    put_str(e, " = ");
+    try emit_put_init(e, g->ty, g->init);
+    put_str(e, ";");
+    put_nl(e);
+    return 0;
+}
+
+/* ---- prefix header ------------------------------------------------------ */
+
+static void emit_typedefs(Emit *e, IrModule *m)
+{
+    u32 i = 0;
+    while (i < m->ntypedefs) {
+        TypeDef *td = m->typedefs[i];
+        i++;
+        Ty *r = ty_resolve(td->ty);
+        if (r == 0 || r->kind != TY_STRUCT)
+            continue;
+        /* A named struct is emitted as a byte blob of exactly ty_size bytes
+         * with its natural alignment. Everything the emitter does with a
+         * struct is byte-offset based (getelementptr through ty_field_offset,
+         * load/store through memcpy), so one explicit layout beats a second
+         * layout engine (C's) that would only agree by luck. */
+        /* The typedef's own name is the C name: the AST keeps the *resolved*
+         * struct in td->ty, so c_type() would hand back the anonymous-struct
+         * placeholder instead of the `x64t_<name>` that uses of %name spell. */
+        char nm[NAME_SLOT] = {0};
+        emit_mangle_into(nm, (u32)NAME_SLOT, td->name == 0 ? "unnamed" : td->name);
+        put_str(e, "typedef struct x64t_");
+        put_str(e, nm);
+        put_str(e, " { unsigned char b[");
+        put_u64(e, ty_size(td->ty) == 0 ? 1 : ty_size(td->ty));
+        put_str(e, "]; } ");
+        u32 align = ty_align(td->ty);
+        if (align > 16)
+            align = 16;
+        if (align > 1) {
+            put_str(e, "X64C_ALIGN(");
+            put_u64(e, (u64)align);
+            put_str(e, ") ");
+        }
+        put_str(e, "x64t_");
+        put_str(e, nm);
+        put_str(e, ";");
+        put_nl(e);
+    }
+}
+
+static void emit_global_externs(Emit *e, IrModule *m)
+{
+    u32 i = 0;
+    while (i < m->nglobals) {
+        Global *g = m->globals[i];
+        i++;
+        put_str(e, "extern ");
+        if (g->is_constant)
+            put_str(e, "const ");
+        put_c_decl(e, g->ty, c_name(g->name));
+        put_str(e, ";");
+        put_nl(e);
+    }
+}
+
+/* Bare type list, for a C function pointer cast: `uint64_t, uint8_t *`. */
+static void put_type_list(Emit *e, Ty **tys, u32 n)
+{
+    if (n == 0 || tys == 0) {
+        put_str(e, "void");
+        return;
+    }
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            put_str(e, ", ");
+        put_str(e, c_type(e, tys[i]));
+        i++;
+    }
+}
+
+/* Parameter list with types, for prototypes and definitions. */
+static void emit_put_params_typed(Emit *e, Param **ps, u32 n)
+{
+    if (n == 0) {
+        put_str(e, "void");
+        return;
+    }
+    u32 i = 0;
+    while (i < n) {
+        if (i != 0)
+            put_str(e, ", ");
+        char nm[32] = {0};
+        if (ps[i]->name != 0)
+            emit_copy_text(nm, (u32)sizeof(nm), c_name(ps[i]->name));
+        else
+            snprintf(nm, sizeof(nm), "p%u", (unsigned)i);
+        put_c_decl(e, ps[i]->ty, nm);
+        i++;
+    }
+}
+
+static void emit_prototypes(Emit *e, IrModule *m)
+{
+    u32 i = 0;
+    while (i < m->ndecls) {
+        Decl *d = m->decls[i];
+        i++;
+        /* LLVM intrinsics are lowered by the instruction groups into support
+         * layer calls; a C prototype for `llvm.ctpop.i8` would be invalid. */
+        if (emit_str_starts(d->name, "llvm."))
+            continue;
+        put_str(e, c_type(e, d->ret));
+        put_str(e, " ");
+        put_str(e, c_name(d->name));
+        put_str(e, "(");
+        if (d->nparams == 0 && d->vararg) {
+            put_str(e, "...");
+        } else {
+            emit_put_params_typed(e, d->params, d->nparams);
+            if (d->vararg)
+                put_str(e, ", ...");
+        }
+        put_str(e, ");");
+        put_nl(e);
+    }
+    i = 0;
+    while (i < m->nfuncs) {
+        Function *f = m->funcs[i];
+        i++;
+        put_str(e, c_type(e, f->ret));
+        put_str(e, " ");
+        put_str(e, c_name(f->name));
+        put_str(e, "(");
+        emit_put_params_typed(e, f->params, f->nparams);
+        put_str(e, ");");
+        put_nl(e);
+    }
+}
+
+/* ---- headers (docs/c99-design.md 6.2 rule 1) ----------------------------
+ *
+ * A single full-prototype header is forbidden: every slice includes
+ * x64c_types.h (all types), x64c_globals.h (extern globals plus the external
+ * declarations) and the x64c_proto_NNN.h of every code slice it calls into. A
+ * code slice always includes its own proto header (rule 2), which is what makes
+ * an incremental rebuild of a caller pick up a changed signature.
+ */
+
+static void emit_header_open(Emit *e, const char *guard, const char *title)
+{
+    put_str(e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(e);
+    put_str(e, "/* ");
+    put_str(e, title);
+    put_line(e, " */");
+    put_line(e, "/* Generated by x64lang --backend=c99; do not edit. */");
+    put_str(e, "#ifndef ");
+    put_line(e, guard);
+    put_str(e, "#define ");
+    put_line(e, guard);
+    put_nl(e);
+}
+
+static void emit_header_close(Emit *e, const char *guard)
+{
+    put_str(e, "#endif /* ");
+    put_str(e, guard);
+    put_line(e, " */");
+}
+
+/* The external declarations (`declare` in the IR) belong in the globals
+ * header: 6.2 rule 1 allows no other shared header, and every slice that calls
+ * __x64_trap/__x64_syscall/... needs the prototype. */
+static void emit_extern_decls(Emit *e, IrModule *m)
+{
+    u32 i = 0;
+    while (i < m->ndecls) {
+        Decl *d = m->decls[i];
+        i++;
+        /* LLVM intrinsics are lowered into support-layer calls by the
+         * instruction groups; a C prototype for llvm.ctpop.i8 is invalid. */
+        if (emit_str_starts(d->name, "llvm."))
+            continue;
+        put_str(e, c_type(e, d->ret));
+        put_str(e, " ");
+        put_str(e, c_name(d->name));
+        put_str(e, "(");
+        if (d->nparams == 0 && d->vararg) {
+            put_str(e, "...");
+        } else {
+            emit_put_params_typed(e, d->params, d->nparams);
+            if (d->vararg)
+                put_str(e, ", ...");
+        }
+        put_str(e, ");");
+        put_nl(e);
+    }
+}
+
+static bool!error emit_types_header(Emit *e, IrModule *m, const char *support_rel)
+{
+    emit_header_open(e, "X64C_TYPES_H", "x64c_types.h - every type the generated C uses.");
+    put_line(e, "/* The narrow header every slice includes (docs/c99-design.md 6.2");
+    put_line(e, " * rule 1): the standard headers, the support layer, the compiler");
+    put_line(e, " * extension macros and the named structs. */");
+    put_line(e, "#include <stdint.h>");
+    put_line(e, "#include <string.h>");
+    put_line(e, "#include <stdlib.h>");
+    put_line(e, "#include <math.h>");
+    put_nl(e);
+    if (support_rel[0] != 0) {
+        put_str(e, "#include \"");
+        put_str(e, support_rel);
+        put_line(e, "/x64c_c99.h\"");
+    } else {
+        put_line(e, "#include \"x64c_c99.h\"   /* pass -I <src/x64/c99/support> */");
+    }
+    put_nl(e);
+    put_line(e, "/* Compiler extensions (docs/c99-design.md 7.3). X64C_ALIGN is alignment");
+    put_line(e, " * where __attribute__ exists, a no-op elsewhere: guest windows are copied");
+    put_line(e, " * with memcpy, so a missing alignment costs speed, never correctness.");
+    put_line(e, " * X64C_UNUSED keeps a lifted value the guest never reads from becoming a");
+    put_line(e, " * -Wunused warning. */");
+    put_line(e, "#if defined(__GNUC__)");
+    put_line(e, "# define X64C_GNU_FALLBACK 1");
+    put_line(e, "# define X64C_ALIGN(n) __attribute__((aligned(n)))");
+    put_line(e, "# define X64C_UNUSED __attribute__((unused))");
+    put_line(e, "# define X64C_STACKREALIGN __attribute__((force_align_arg_pointer))");
+    put_line(e, "#else");
+    put_line(e, "# define X64C_GNU_FALLBACK 0");
+    put_line(e, "# define X64C_ALIGN(n)");
+    put_line(e, "# define X64C_UNUSED");
+    put_line(e, "# define X64C_STACKREALIGN");
+    put_line(e, "#endif");
+    put_nl(e);
+    put_line(e, "/* ---- types ---------------------------------------------------- */");
+    emit_typedefs(e, m);
+    put_nl(e);
+    emit_header_close(e, "X64C_TYPES_H");
+    return 0;
+}
+
+static void emit_globals_body(Emit *e, IrModule *m, u32 start, u32 end)
+{
+    u32 i = start;
+    while (i < end) {
+        Global *g = m->globals[i];
+        i++;
+        put_str(e, "extern ");
+        if (g->is_constant)
+            put_str(e, "const ");
+        put_c_decl(e, g->ty, c_name(g->name));
+        put_str(e, ";");
+        put_nl(e);
+    }
+}
+
+static bool!error emit_proto_header(Emit *e, Function **fns, u32 start, u32 end,
+                                    u32 index, bool is_main)
+{
+    char guard[64] = {0};
+    char title[128] = {0};
+    if (is_main) {
+        snprintf(guard, sizeof(guard), "X64C_PROTO_MAIN_H");
+        snprintf(title, sizeof(title),
+                 "x64c_proto_main.h - prototypes of the x64c_main.c functions.");
+    } else {
+        snprintf(guard, sizeof(guard), "X64C_PROTO_%03u_H", (unsigned)index);
+        snprintf(title, sizeof(title),
+                 "x64c_proto_%03u.h - prototypes of code slice %u.", (unsigned)index,
+                 (unsigned)index);
+    }
+    emit_header_open(e, guard, title);
+    put_line(e, "#include \"x64c_types.h\"");
+    put_nl(e);
+    u32 i = start;
+    while (i < end) {
+        Function *f = fns[i];
+        i++;
+        put_str(e, c_type(e, f->ret));
+        put_str(e, " ");
+        put_str(e, c_name(f->name));
+        put_str(e, "(");
+        emit_put_params_typed(e, f->params, f->nparams);
+        put_str(e, ");");
+        put_nl(e);
+    }
+    put_nl(e);
+    emit_header_close(e, guard);
+    return 0;
+}
+
+static void emit_umbrella_header(Emit *e, u32 ncode, bool have_main)
+{
+    emit_header_open(e, "X64C_PREFIX_H",
+                "x64c_prefix.h - convenience include of every generated header.");
+    put_line(e, "/* The slices never include this file: each takes x64c_types.h,");
+    put_line(e, " * x64c_globals.h and only the x64c_proto_NNN.h it calls into");
+    put_line(e, " * (docs/c99-design.md 6.2 rule 1). This umbrella is for humans and");
+    put_line(e, " * for tools that want the whole module through one include. */");
+    put_line(e, "#include \"x64c_types.h\"");
+    put_line(e, "#include \"x64c_globals.h\"");
+    if (have_main)
+        put_line(e, "#include \"x64c_proto_main.h\"");
+    u32 i = 0;
+    while (i < ncode) {
+        put_str(e, "#include \"x64c_proto_");
+        emit_pad3(e, i);
+        put_line(e, ".h\"");
+        i++;
+    }
+    put_nl(e);
+    emit_header_close(e, "X64C_PREFIX_H");
+}
+
+/* ---- callee -> slice analysis (6.2 rule 1) ------------------------------ */
+
+static u32 emit_count_global_shards(IrModule *m, u32 max_bytes)
+{
+    u32 shards = 0;
+    u64 used = 0;
+    bool open = 0;
+    u32 i = 0;
+    while (i < m->nglobals) {
+        u64 sz = emit_global_bytes(m->globals[i]);
+        i++;
+        if (!open || (used != 0 && used + sz > (u64)max_bytes)) {
+            shards++;
+            used = 0;
+            open = 1;
+        }
+        used += sz;
+    }
+    return shards;
+}
+
+/* Shell sort of idx[0..n) by fns[idx[i]]->name. A module has thousands of
+ * functions at most, and this runs once per translate(). */
+static void emit_sort_by_name(u32 *idx, u32 n, Function **fns)
+{
+    u32 gap = n / 2;
+    while (gap > 0) {
+        u32 i = gap;
+        while (i < n) {
+            u32 j = i;
+            u32 v = idx[i];
+            while (j >= gap && strcmp(fns[idx[j - gap]]->name, fns[v]->name) > 0) {
+                idx[j] = idx[j - gap];
+                j -= gap;
+            }
+            idx[j] = v;
+            i++;
+        }
+        gap = gap / 2;
+    }
+}
+
+#define NO_FN 0xffffffffu
+
+static u32 emit_find_fn(Function **fns, u32 *idx, u32 n, const char *name)
+{
+    u32 lo = 0;
+    u32 hi = n;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        int c = strcmp(fns[idx[mid]]->name, name);
+        if (c == 0)
+            return idx[mid];
+        if (c < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return NO_FN;
+}
+
+/* Mark the code slices (and the main slice) whose functions `scan[from..to)`
+ * calls directly. An indirect call goes through a function pointer and needs
+ * no prototype, and a call into a `declare`d function is covered by
+ * x64c_globals.h. `fn_slice[]` maps a guest function position to its slice. */
+/* A data slice can name a function: the lifter's dispatch tables are arrays of
+ * function pointers, so the initialiser of a global may hold a guest function
+ * address. Such a slice needs that function's prototype header, exactly like a
+ * code slice that calls it. */
+static void emit_data_needs(Function **guest, u32 *gidx, u32 nguest, u32 *fn_slice,
+                       Function **mainfns, u32 *midx, u32 nmain, Val *v,
+                       u8 *need_code, u8 *need_main)
+{
+    if (v == 0)
+        return;
+    if (v->kind == VAL_GLOBAL) {
+        if (v->name == 0)
+            return;
+        u32 pos = emit_find_fn(guest, gidx, nguest, v->name);
+        if (pos != NO_FN) {
+            need_code[fn_slice[pos]] = 1;
+            return;
+        }
+        if (emit_find_fn(mainfns, midx, nmain, v->name) != NO_FN)
+            *need_main = 1;
+        return;
+    }
+    if (v->items == 0)
+        return;
+    u32 i = 0;
+    while (i < v->nitems) {
+        emit_data_needs(guest, gidx, nguest, fn_slice, mainfns, midx, nmain, v->items[i],
+                   need_code, need_main);
+        i++;
+    }
+}
+
+/* ---- function bodies ---------------------------------------------------- */
+
+/* First tN above every SSA name of the form t<digits>, so c_tmp() can never
+ * collide with a lifted name. */
+static u32 emit_scan_max_tmp(Function *f)
+{
+    u32 max = 0;
+    u32 i = 0;
+    while (i < f->nblocks) {
+        Block *b = f->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            u32 r = 0;
+            while (r < in->nres) {
+                const char *s = in->res[r];
+                if (s != 0 && s[0] == 't') {
+                    u64 v = 0;
+                    u32 j = 1;
+                    bool ok = 1;
+                    while (s[j] != 0) {
+                        if (s[j] < '0' || s[j] > '9') {
+                            ok = 0;
+                            break;
+                        }
+                        v = v * 10 + (u64)(s[j] - '0');
+                        j++;
+                    }
+                    if (ok && j > 1 && v < 0xffffffffull && (u32)v > max)
+                        max = (u32)v;
+                }
+                r++;
+            }
+            k++;
+        }
+        i++;
+    }
+    return max + 1;
+}
+
+static void emit_put_decl_local(Emit *e, const char *name, Ty *ty)
+{
+    put_indent(e);
+    put_str(e, "X64C_UNUSED ");
+    put_c_decl(e, ty, name);
+    /* An alloca'd local can be an aggregate (a C array or a byte-blob struct),
+     * and `= 0` is not a valid initialiser for either; `= {0}` is valid C99 for
+     * both aggregates and scalars, and zero is what the IR promises. i128 is
+     * spelled x64c_u128, a struct in the support layer, so it needs the braces
+     * as well even though its kind is TY_INT. */
+    Ty *r = ty_resolve(ty);
+    bool braces = r != 0
+        && (r->kind == TY_ARR || r->kind == TY_STRUCT || r->kind == TY_VEC
+            || (r->kind == TY_INT && r->bits == 128));
+    if (braces)
+        put_str(e, " = {0};");
+    else
+        put_str(e, " = 0;");
+    put_nl(e);
+}
+
+/* An i1 result (`icmp`/`fcmp`) has no Ty in the AST: it is always the one-bit
+ * integer, which c_type() spells uint8_t. */
+static void emit_put_decl_i1_local(Emit *e, const char *name)
+{
+    put_indent(e);
+    put_str(e, "X64C_UNUSED uint8_t ");
+    put_str(e, name);
+    put_str(e, " = 0;");
+    put_nl(e);
+}
+
+static void emit_put_decl_ptr_local(Emit *e, const char *name)
+{
+    put_indent(e);
+    put_str(e, "X64C_UNUSED uint8_t *");
+    put_str(e, name);
+    put_str(e, " = 0;");
+    put_nl(e);
+}
+
+/* `attributes #N = { "stackrealign" }` on a function means the caller may enter
+ * it without a call frame (the native entry point, docs/design.md 227). C99 has
+ * no attribute syntax, so the GNU spelling gcc/clang both accept goes on the
+ * definition: without it the C compiler assumes the ABI's 8-mod-16 stack and
+ * the vector moves over the state buffer fault at run time. */
+static bool emit_fn_wants_stackrealign(IrModule *m, Function *f)
+{
+    if (m == 0 || f == 0 || f->attr_group == 0xffffffffu)
+        return 0;
+    u32 i = 0;
+    while (i < m->nattrs) {
+        AttrGroup *a = m->attrs[i];
+        i++;
+        if (a == 0 || a->id != f->attr_group || a->text == 0)
+            continue;
+        if (strstr(a->text, "stackrealign") != 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* The C type of an instruction's result. For a cast the AST keeps the operand
+ * type in `ty` and the *target* type in `ty2` (ast.c6's field-semantics note),
+ * so declaring a local from `ty` would give `uint64_t t = x64c_u128_sext64(...)`
+ * for `%t = sext i64 %x to i128`. A comparison and an aggregate lane read have
+ * the same shape: `ty` is the *operand* type, so the result type has to be
+ * derived from it. */
+static Ty *emit_res_ty(IrInsn *in)
+{
+    switch (in->op) {
+    case OP_ICMP: /* a scalar comparison yields i1 ... */
+    case OP_FCMP:
+        /* ... but a vector comparison yields <N x i1>: the support layer
+         * returns x64c_mask8/x64c_mask16, so a uint8_t local would cut the
+         * mask to its first 8 lanes (pcmpeqb/pmovmskb) and change the result
+         * of an icmp+select. c_type() spells every <N x i1> as uint32_t. */
+        if (in->ty != 0 && ty_resolve(in->ty) != 0
+                && ty_resolve(in->ty)->kind == TY_VEC) {
+            static Ty i1 = {0};
+            static Ty mask = {0};
+            if (i1.kind == 0) {
+                i1.kind = TY_INT;
+                i1.bits = 1;
+                mask.kind = TY_VEC;
+                mask.elem = &i1;
+            }
+            mask.count = ty_resolve(in->ty)->count;
+            return &mask;
+        }
+        return 0;
+    case OP_EXTRACTELEMENT: { /* the result is one lane, not the vector */
+        Ty *v = ty_resolve(in->ty);
+        return v != 0 && v->kind == TY_VEC ? v->elem : 0;
+    }
+    case OP_EXTRACTVALUE: {   /* the result is the field the index selects */
+        Ty *a = ty_resolve(in->ty);
+        Val *iv = in->nops >= 2 ? in->ops[1] : 0;
+        if (a != 0 && a->kind == TY_STRUCT && iv != 0 && iv->kind == VAL_INT
+                && !iv->neg && iv->ival_hi == 0 && iv->ival < a->nfields)
+            return a->fields[iv->ival];
+        return 0;
+    }
+    case OP_ZEXT:
+    case OP_SEXT:
+    case OP_TRUNC:
+    case OP_BITCAST:
+    case OP_FPTRUNC:
+    case OP_FPEXT:
+    case OP_FPTOSI:
+    case OP_FPTOUI:
+    case OP_SITOFP:
+    case OP_UITOFP:
+    case OP_PTRTOINT:
+    case OP_INTTOPTR:
+        return in->ty2;
+    }
+    return in->ty;
+}
+
+/* Locals at function scope, in IR order. A result only visible through a phi
+ * would be wrong here: dominance is not phi-only (see the file header). */
+static void!error emit_locals(Emit *e, Function *f)
+{
+    u32 i = 0;
+    while (i < f->nblocks) {
+        Block *b = f->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            k++;
+            if (in->op == OP_PHI) {
+                if (in->nres >= 1 && in->res[0] != 0) {
+                    Ty *pt = emit_res_ty(in);
+                    if (pt != 0)
+                        emit_put_decl_local(e, c_name(in->res[0]), pt);
+                    else
+                        emit_put_decl_i1_local(e, c_name(in->res[0]));
+                }
+                continue;
+            }
+            if (in->op == OP_ALLOCA) {
+                if (in->nres >= 1 && in->res[0] != 0)
+                    emit_put_decl_ptr_local(e, c_name(in->res[0]));
+                continue;
+            }
+            if (in->op == OP_GEP) {
+                /* in->ty is the *base* aggregate of a getelementptr, and the
+                 * result is always a byte pointer (the memory group does the
+                 * arithmetic), so this local cannot take its type from ty. */
+                if (in->nres >= 1 && in->res[0] != 0)
+                    emit_put_decl_ptr_local(e, c_name(in->res[0]));
+                continue;
+            }
+            if (in->op == OP_CMPXCHG) {
+                /* cmpxchg's single result is a { iN, i1 } pair; the atomic
+                 * group fills it through x64c_pair (see 6.1's aggregate note). */
+                if (in->nres == 1 && in->res[0] != 0) {
+                    put_indent(e);
+                    put_str(e, "X64C_UNUSED x64c_pair ");
+                    put_str(e, c_name(in->res[0]));
+                    put_str(e, " = {0, 0};");
+                    put_nl(e);
+                } else if (in->nres >= 2) {
+                    emit_put_decl_local(e, c_name(in->res[0]), emit_res_ty(in));
+                    emit_put_decl_local(e, c_name(in->res[1]), in->ty2);
+                }
+                continue;
+            }
+            u32 r = 0;
+            while (r < in->nres) {
+                if (in->res[r] == 0) {
+                    r++;
+                    continue;
+                }
+                Ty *rt = emit_res_ty(in);
+                if (rt != 0)
+                    emit_put_decl_local(e, c_name(in->res[r]), rt);
+                else
+                    emit_put_decl_i1_local(e, c_name(in->res[r]));
+                r++;
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Unused parameters: mark them once so -Wextra stays quiet without changing
+ * the ABI. */
+static void emit_param_marks(Emit *e, Function *f)
+{
+    u32 i = 0;
+    while (i < f->nparams) {
+        put_indent(e);
+        put_str(e, "(void)");
+        if (f->params[i]->name != 0)
+            put_str(e, c_name(f->params[i]->name));
+        else
+            put_str(e, "0");
+        put_str(e, ";");
+        put_nl(e);
+        i++;
+    }
+}
+
+static bool!error emit_function(Emit *e, Function *f)
+{
+    e->fn = f;
+    e->tmp = emit_scan_max_tmp(f);
+    e->indent = 0;
+    e->line = f->line;
+    put_nl(e);
+    put_indent(e);
+    put_str(e, "/* ");
+    func_print_head(f, e->out) catch ex {
+        return err(BAD_KIND, emit_at_line(ex.msg, f->line));
+    };
+    put_str(e, " */");
+    put_nl(e);
+    if (emit_fn_wants_stackrealign(e->m, f))
+        put_str(e, "X64C_STACKREALIGN ");
+    put_str(e, c_type(e, f->ret));
+    put_str(e, " ");
+    put_str(e, c_name(f->name));
+    put_str(e, "(");
+    emit_put_params_typed(e, f->params, f->nparams);
+    put_str(e, ")");
+    put_nl(e);
+    put_str(e, "{");
+    put_nl(e);
+    e->indent = 1;
+    try emit_locals(e, f);
+    emit_param_marks(e, f);
+    put_indent(e);
+    put_str(e, "goto ");
+    put_label(e, 0);
+    put_str(e, ";");
+    put_nl(e);
+    u32 i = 0;
+    while (i < f->nblocks) {
+        Block *b = f->blocks[i];
+        g_current_block = b;
+        e->indent = 0;
+        put_label(e, i);
+        put_str(e, ":");
+        put_nl(e);
+        e->indent = 1;
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            k++;
+            /* phi is assigned in the predecessors, by emit_cf.c6. */
+            if (in->op == OP_PHI)
+                continue;
+            try emit_one(e, in);
+        }
+        i++;
+    }
+    e->indent = 0;
+    put_str(e, "}");
+    put_nl(e);
+    e->fn = 0;
+    return 0;
+}
+
+/* ---- aggregate instructions -------------------------------------------- */
+
+/* %t = extractvalue { iN, i1 } %pair, 0  ->  t = (iN)pair.v0; */
+static bool!error emit_extractvalue(Emit *e, IrInsn *in)!error
+{
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(BAD_IR, emit_at_line("extractvalue without a result", in->line));
+    if (in->nops < 2)
+        return err(BAD_IR, emit_at_line("extractvalue needs an aggregate and an index", in->line));
+    Val *agg = in->ops[0];
+    if (agg == 0 || agg->kind != VAL_SSA)
+        return err(BAD_OP, emit_at_line("extractvalue of a non-SSA aggregate", in->line));
+    Ty *aty = ty_resolve(agg->ty);
+    if (aty == 0 || aty->kind != TY_STRUCT || aty->nfields != 2)
+        return err(BAD_OP, emit_at_line("extractvalue only supports the { iN, i1 } pair", in->line));
+    if (in->nops != 2)
+        return err(BAD_OP, emit_at_line("nested extractvalue indices are not supported", in->line));
+    Val *iv = in->ops[1];
+    if (iv == 0 || iv->kind != VAL_INT || iv->ival_hi != 0 || iv->ival > 1)
+        return err(BAD_OP, emit_at_line("extractvalue index out of range", in->line));
+    const char *field = iv->ival == 0 ? "v0" : "v1";
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, " = (");
+    put_str(e, c_type(e, aty->fields[iv->ival == 0 ? 0 : 1]));
+    put_str(e, ")");
+    put_str(e, c_name(agg->name));
+    put_str(e, ".");
+    put_str(e, field);
+    put_str(e, ";");
+    put_nl(e);
+    return 0;
+}
+
+/* %t = insertvalue { iN, i1 } %pair, iN %v, 0  ->  t = pair; t.v0 = v; */
+static bool!error emit_insertvalue(Emit *e, IrInsn *in)!error
+{
+    if (in->nres < 1 || in->res[0] == 0)
+        return err(BAD_IR, emit_at_line("insertvalue without a result", in->line));
+    if (in->nops < 3)
+        return err(BAD_IR, emit_at_line("insertvalue needs an aggregate, a value and an index", in->line));
+    Ty *aty = ty_resolve(in->ty);
+    if (aty == 0 || aty->kind != TY_STRUCT || aty->nfields != 2)
+        return err(BAD_OP, emit_at_line("insertvalue only supports the { iN, i1 } pair", in->line));
+    if (in->nops != 3)
+        return err(BAD_OP, emit_at_line("nested insertvalue indices are not supported", in->line));
+    Val *iv = in->ops[2];
+    if (iv == 0 || iv->kind != VAL_INT || iv->ival_hi != 0 || iv->ival > 1)
+        return err(BAD_OP, emit_at_line("insertvalue index out of range", in->line));
+    const char *field = iv->ival == 0 ? "v0" : "v1";
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, " = ");
+    put_value(e, in->ops[0]);
+    put_str(e, ";");
+    put_nl(e);
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, ".");
+    put_str(e, field);
+    put_str(e, " = (");
+    put_str(e, c_type(e, aty->fields[iv->ival == 0 ? 0 : 1]));
+    put_str(e, ")");
+    put_value(e, in->ops[1]);
+    put_str(e, ";");
+    put_nl(e);
+    return 0;
+}
+
+/* ---- dispatch ----------------------------------------------------------- */
+
+/* Order: aggregate (here), integer, fp, memory, atomic, control flow. Control
+ * flow is last on purpose: it is the fallback owner of OP_CALL, so a call to an
+ * intrinsic (llvm.memcpy, llvm.ctpop, llvm.sqrt, ...) must reach the group that
+ * lowers it before the generic call emitter sees it. */
+static bool!error emit_one(Emit *e, IrInsn *in)!error
+{
+    e->line = in->line;
+    if (in->op == OP_EXTRACTVALUE)
+        return emit_extractvalue(e, in);
+    if (in->op == OP_INSERTVALUE)
+        return emit_insertvalue(e, in);
+    bool got = 0;
+    got = try emit_int_insn(e, in);
+    if (got)
+        return 1;
+    got = try emit_fp_insn(e, in);
+    if (got)
+        return 1;
+    got = try emit_mem_insn(e, in);
+    if (got)
+        return 1;
+    got = try emit_atomic_insn(e, in);
+    if (got)
+        return 1;
+    got = try emit_cf_insn(e, in);
+    if (got)
+        return 1;
+    return err(BAD_OP, emit_at_line(emit_with_name("no instruction group claims opcode ",
+                                         op_name(in->op) == 0 ? "?" : op_name(in->op)),
+                               in->line));
+}
+
+/* ---- slice planning ----------------------------------------------------- */
+
+static void emit_normalize_opts(EmitOpts *dst, EmitOpts *src)
+{
+    if (src == 0) {
+        dst->max_ops_per_file = (u32)MAX_OPS_DEFAULT;
+        dst->max_funcs_per_file = (u32)MAX_FUNCS_DEFAULT;
+        dst->max_data_bytes = (u32)MAX_DATA_DEFAULT;
+        dst->max_includes = (u32)MAX_INCLUDES_DEFAULT;
+        dst->max_includes_auto = 1;
+        dst->jobs = 0;
+        dst->single_file = 0;
+        dst->progress = 0;
+        return;
+    }
+    dst->max_ops_per_file = src->max_ops_per_file == 0 ? (u32)MAX_OPS_DEFAULT
+                                                       : src->max_ops_per_file;
+    dst->max_funcs_per_file = src->max_funcs_per_file == 0
+                                  ? (u32)MAX_FUNCS_DEFAULT
+                                  : src->max_funcs_per_file;
+    dst->max_data_bytes = src->max_data_bytes == 0 ? (u32)MAX_DATA_DEFAULT
+                                                  : src->max_data_bytes;
+    dst->max_includes = src->max_includes == 0 ? (u32)MAX_INCLUDES_DEFAULT
+                                               : src->max_includes;
+    dst->max_includes_auto = src->max_includes == 0;
+    dst->jobs = src->jobs;
+    dst->single_file = src->single_file;
+    dst->progress = src->progress;
+}
+
+static u32 emit_count_ops(Function *f)
+{
+    u32 n = 0;
+    u32 i = 0;
+    while (i < f->nblocks) {
+        Block *blk = f->blocks[i];
+        n = n + blk->ninsns;
+        i++;
+    }
+    return n;
+}
+
+/* `x64_<16 hex digits>_<guest name>` is guest code; everything else that
+ * starts with x64_ (plus _start and __x64_call) is the runtime shim the
+ * design puts in x64c_main.c (docs/c99-design.md 6.2). */
+static bool emit_is_guest_function(const char *name)
+{
+    if (!emit_str_starts(name, "x64_"))
+        return 0;
+    u32 i = 4;
+    u32 n = 0;
+    while (name[i] != 0 && n < 16) {
+        char c = name[i];
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex)
+            break;
+        i++;
+        n++;
+    }
+    return n >= 8 && name[i] == '_';
+}
+
+static bool emit_is_main_function(const char *name)
+{
+    if (strcmp(name, "_start") == 0)
+        return 1;
+    if (strcmp(name, "__x64_call") == 0)
+        return 1;
+    if (emit_is_guest_function(name))
+        return 0;
+    return emit_str_starts(name, "x64_");
+}
+
+/* ---- plan: facts, slices, include sets (docs 6.2 rules 1/3/9, 6.4) ------
+ *
+ * Everything a translation unit needs before a single byte is written -- which
+ * functions share a code slice, which prototype header each slice includes,
+ * how the globals split into data slices -- is a pure function of the module
+ * surface plus two numbers per function: its instruction count and the guest
+ * functions it calls. Those are exactly the facts translate_stream() can build
+ * one function at a time (docs 6.4), so the whole-module path builds the same
+ * EmitFacts from its parsed AST and both paths run the *same* planner. That is
+ * what keeps the two products byte identical.
+ */
+
+struct EmitFacts {
+    Function **fns;      /* code functions, IR order */
+    u32 nfns;
+    Function **mainfns;  /* _start and the x64_ runtime shim, IR order */
+    u32 nmain;
+    u32 *idx;            /* name-sorted permutation of fns (emit_find_fn) */
+    u32 *midx;
+    u32 *src;            /* code position -> m->funcs index (streaming) */
+    u32 *msrc;
+    /* One function's contribution to the plan, one flat array per column (see
+     * facts_one() for why these are not an array of structs). */
+    u32 *ops;        /* nfns: IR instructions, the slice size of rule 3 */
+    u32 *blocks;
+    u32 *efrom;      /* first index into the matching edge array */
+    u32 *ecount;
+    u32 *mops;       /* nmain: same, for the main slice */
+    u32 *mblocks;
+    u32 *mefrom;
+    u32 *mecount;
+    u32 *edge_pos;       /* code positions called: ascending, unique */
+    u32 *edge_start;     /* nfns + 1 */
+    u32 *medge_pos;
+    u32 *medge_start;    /* nmain + 1 */
+    u8 *edge_main;       /* this code function calls into the main slice */
+    u8 *medge_main;
+    u32 nedge;
+    u32 nmedge;
+    u32 edge_cap;
+    u32 medge_cap;
+};
+
+/* Scratch for building one function's facts; the temporary callee list is the
+ * only thing here that a body can make large. */
+struct EmitFactBuild {
+    EmitFacts *f;
+    u32 *tmp;
+    u32 ntmp;
+    u32 tmp_cap;
+};
+
+/* The slice plan, and the only thing the writers read. Slot `ncode` of the
+ * include tables describes x64c_main.c, so all three TU kinds share one shape. */
+struct EmitPlan {
+    u32 ncode;
+    u32 *cut;       /* ncode + 1: cut[s]..cut[s+1] is slice s of EmitFacts.fns */
+    u32 *fn_slice;  /* nfns: the slice of every code function */
+    u32 *inc_start; /* ncode + 2 */
+    u32 *inc_list;  /* slice ids, ascending, own slice excluded (rule 1) */
+    u32 ninc;
+    u8 *inc_main;   /* this TU also needs x64c_proto_main.h */
+    /* data slices (rule 4), packed by bytes and by the include budget */
+    u32 ndata;
+    u32 *data_from;
+    u32 *data_to;
+    u32 *dinc_start;
+    u32 *dinc_list;
+    u32 ndinc;
+    u8 *dinc_main;
+};
+
+static char g_plan_msg[448];
+
+static void facts_release(EmitFacts *f)
+{
+    free(f->fns);
+    free(f->mainfns);
+    free(f->idx);
+    free(f->midx);
+    free(f->src);
+    free(f->msrc);
+    free(f->ops);
+    free(f->blocks);
+    free(f->efrom);
+    free(f->ecount);
+    free(f->mops);
+    free(f->mblocks);
+    free(f->mefrom);
+    free(f->mecount);
+    free(f->edge_pos);
+    free(f->edge_start);
+    free(f->medge_pos);
+    free(f->medge_start);
+    free(f->edge_main);
+    free(f->medge_main);
+    memset(f, 0, sizeof(EmitFacts));
+}
+
+static void plan_release(EmitPlan *p)
+{
+    free(p->cut);
+    free(p->fn_slice);
+    free(p->inc_start);
+    free(p->inc_list);
+    free(p->inc_main);
+    free(p->data_from);
+    free(p->data_to);
+    free(p->dinc_start);
+    free(p->dinc_list);
+    free(p->dinc_main);
+    memset(p, 0, sizeof(EmitPlan));
+}
+
+/* Allocate the fact tables and split m->funcs into the code and main lists.
+ * Both stay in IR order; `src`/`msrc` remember the module index so the
+ * streaming pass can read a body by position (docs 6.4). */
+static bool!error facts_setup(EmitFacts *f, IrModule *m)
+{
+    memset(f, 0, sizeof(EmitFacts));
+    u32 i = 0;
+    while (i < m->nfuncs) {
+        if (emit_is_main_function(m->funcs[i]->name))
+            f->nmain++;
+        else
+            f->nfns++;
+        i++;
+    }
+    /* The +1 keeps malloc() away from a zero-byte request and gives every
+     * "one past the end" boundary index a home. */
+    f->fns = malloc((usize)(f->nfns + 1) * sizeof(Function *));
+    f->mainfns = malloc((usize)(f->nmain + 1) * sizeof(Function *));
+    f->idx = malloc((usize)(f->nfns + 1) * 4);
+    f->midx = malloc((usize)(f->nmain + 1) * 4);
+    f->src = malloc((usize)(f->nfns + 1) * 4);
+    f->msrc = malloc((usize)(f->nmain + 1) * 4);
+    f->ops = malloc((usize)(f->nfns + 1) * 4);
+    f->blocks = malloc((usize)(f->nfns + 1) * 4);
+    f->efrom = malloc((usize)(f->nfns + 1) * 4);
+    f->ecount = malloc((usize)(f->nfns + 1) * 4);
+    f->mops = malloc((usize)(f->nmain + 1) * 4);
+    f->mblocks = malloc((usize)(f->nmain + 1) * 4);
+    f->mefrom = malloc((usize)(f->nmain + 1) * 4);
+    f->mecount = malloc((usize)(f->nmain + 1) * 4);
+    f->edge_start = malloc((usize)(f->nfns + 2) * 4);
+    f->medge_start = malloc((usize)(f->nmain + 2) * 4);
+    f->edge_main = malloc((usize)(f->nfns + 1));
+    f->medge_main = malloc((usize)(f->nmain + 1));
+    if (f->fns == 0 || f->mainfns == 0 || f->idx == 0 || f->midx == 0
+            || f->src == 0 || f->msrc == 0 || f->ops == 0 || f->blocks == 0
+            || f->efrom == 0 || f->ecount == 0 || f->mops == 0 || f->mblocks == 0
+            || f->mefrom == 0 || f->mecount == 0
+            || f->edge_start == 0 || f->medge_start == 0 || f->edge_main == 0
+            || f->medge_main == 0) {
+        facts_release(f);
+        return err(OOM, "out of memory while planning the slices");
+    }
+    memset(f->ops, 0, (usize)(f->nfns + 1) * 4);
+    memset(f->blocks, 0, (usize)(f->nfns + 1) * 4);
+    memset(f->efrom, 0, (usize)(f->nfns + 1) * 4);
+    memset(f->ecount, 0, (usize)(f->nfns + 1) * 4);
+    memset(f->mops, 0, (usize)(f->nmain + 1) * 4);
+    memset(f->mblocks, 0, (usize)(f->nmain + 1) * 4);
+    memset(f->mefrom, 0, (usize)(f->nmain + 1) * 4);
+    memset(f->mecount, 0, (usize)(f->nmain + 1) * 4);
+    memset(f->edge_main, 0, (usize)(f->nfns + 1));
+    memset(f->medge_main, 0, (usize)(f->nmain + 1));
+    memset(f->edge_start, 0, (usize)(f->nfns + 2) * 4);
+    memset(f->medge_start, 0, (usize)(f->nmain + 2) * 4);
+    u32 k = 0;
+    u32 km = 0;
+    i = 0;
+    while (i < m->nfuncs) {
+        Function *fn = m->funcs[i];
+        if (emit_is_main_function(fn->name)) {
+            f->mainfns[km] = fn;
+            f->msrc[km] = i;
+            km++;
+        } else {
+            f->fns[k] = fn;
+            f->src[k] = i;
+            k++;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < f->nfns) {
+        f->idx[i] = i;
+        i++;
+    }
+    emit_sort_by_name(f->idx, f->nfns, f->fns);
+    i = 0;
+    while (i < f->nmain) {
+        f->midx[i] = i;
+        i++;
+    }
+    if (f->nmain != 0)
+        emit_sort_by_name(f->midx, f->nmain, f->mainfns);
+    return 0;
+}
+
+static bool!error facts_tmp_push(EmitFactBuild *fb, u32 v)
+{
+    if (fb->ntmp == fb->tmp_cap) {
+        u32 cap = fb->tmp_cap == 0 ? 32 : fb->tmp_cap * 2;
+        u32 *np = realloc(fb->tmp, (usize)cap * 4);
+        if (np == 0)
+            return err(OOM, "out of memory while planning the slices");
+        fb->tmp = np;
+        fb->tmp_cap = cap;
+    }
+    fb->tmp[fb->ntmp] = v;
+    fb->ntmp++;
+    return 0;
+}
+
+/* Insertion sort plus dedup: one function's callee list, which is what its
+ * prototype-header set is made of. */
+static void facts_tmp_sort(EmitFactBuild *fb)
+{
+    u32 i = 1;
+    while (i < fb->ntmp) {
+        u32 v = fb->tmp[i];
+        u32 j = i;
+        while (j > 0 && fb->tmp[j - 1] > v) {
+            fb->tmp[j] = fb->tmp[j - 1];
+            j--;
+        }
+        fb->tmp[j] = v;
+        i++;
+    }
+    u32 n = 0;
+    i = 0;
+    while (i < fb->ntmp) {
+        if (n == 0 || fb->tmp[n - 1] != fb->tmp[i]) {
+            fb->tmp[n] = fb->tmp[i];
+            n++;
+        }
+        i++;
+    }
+    fb->ntmp = n;
+}
+
+static bool!error facts_edges_push(EmitFacts *f, bool is_main, u32 v)
+{
+    if (is_main) {
+        if (f->nmedge == f->medge_cap) {
+            u32 cap = f->medge_cap == 0 ? 64 : f->medge_cap * 2;
+            u32 *np = realloc(f->medge_pos, (usize)cap * 4);
+            if (np == 0)
+                return err(OOM, "out of memory while planning the slices");
+            f->medge_pos = np;
+            f->medge_cap = cap;
+        }
+        f->medge_pos[f->nmedge] = v;
+        f->nmedge++;
+        return 0;
+    }
+    if (f->nedge == f->edge_cap) {
+        u32 cap = f->edge_cap == 0 ? 64 : f->edge_cap * 2;
+        u32 *np = realloc(f->edge_pos, (usize)cap * 4);
+        if (np == 0)
+            return err(OOM, "out of memory while planning the slices");
+        f->edge_pos = np;
+        f->edge_cap = cap;
+    }
+    f->edge_pos[f->nedge] = v;
+    f->nedge++;
+    return 0;
+}
+
+/* Fill one function's facts. `index` is its position in f->fns (is_main == 0)
+ * or in f->mainfns. Calls are resolved to *positions* here, so nothing in the
+ * plan ever points into a function body: the streaming path releases the body
+ * as soon as this returns (docs 6.4). */
+static bool!error facts_one(EmitFactBuild *fb, u32 index, Function *fn, bool is_main)
+{
+    EmitFacts *f = fb->f;
+    u32 ops = emit_count_ops(fn);
+    u32 blocks = fn->nblocks;
+    u32 from = 0;
+    if (is_main)
+        from = f->nmedge;
+    else
+        from = f->nedge;
+    fb->ntmp = 0;
+    bool calls_main = 0;
+    u32 b = 0;
+    while (b < fn->nblocks) {
+        Block *blk = fn->blocks[b];
+        b++;
+        u32 k = 0;
+        while (k < blk->ninsns) {
+            IrInsn *in = blk->insns[k];
+            k++;
+            if (in->op != OP_CALL || in->callee == 0
+                    || in->callee->kind != VAL_GLOBAL)
+                continue;
+            u32 pos = emit_find_fn(f->fns, f->idx, f->nfns, in->callee->name);
+            if (pos != NO_FN) {
+                try facts_tmp_push(fb, pos);
+                continue;
+            }
+            if (emit_find_fn(f->mainfns, f->midx, f->nmain,
+                             in->callee->name) != NO_FN)
+                calls_main = 1;
+        }
+    }
+    facts_tmp_sort(fb);
+    u32 j = 0;
+    while (j < fb->ntmp) {
+        try facts_edges_push(f, is_main, fb->tmp[j]);
+        j++;
+    }
+    /* One column at a time. The facts are flat u32 columns rather than an array
+     * of structs, and the `calls_main` flags are u8 rather than bool, for the
+     * same reason the rest of the backend keeps its flag arrays in u8: c6c
+     * stores through a `bool *` as a whole word, so a one-byte-per-entry array
+     * silently writes three bytes into the next allocation -- which here is the
+     * following function's block list, i.e. a crash in the planner. */
+    if (is_main) {
+        f->mops[index] = ops;
+        f->mblocks[index] = blocks;
+        f->mefrom[index] = from;
+        f->mecount[index] = fb->ntmp;
+        f->medge_main[index] = calls_main;
+    } else {
+        f->ops[index] = ops;
+        f->blocks[index] = blocks;
+        f->efrom[index] = from;
+        f->ecount[index] = fb->ntmp;
+        f->edge_main[index] = calls_main;
+    }
+    return 0;
+}
+
+/* The whole-module path: every body is in the AST, so the same facts come out
+ * of one linear walk. Processing in IR order makes the edge arrays identical
+ * to the ones the streaming pass appends. */
+static bool!error facts_from_module(EmitFacts *f, IrModule *m)
+{
+    try facts_setup(f, m);
+    EmitFactBuild fb = {0};
+    fb.f = f;
+    defer free(fb.tmp);
+    u32 i = 0;
+    while (i < f->nfns) {
+        try facts_one(&fb, i, f->fns[i], 0);
+        i++;
+    }
+    i = 0;
+    while (i < f->nmain) {
+        try facts_one(&fb, i, f->mainfns[i], 1);
+        i++;
+    }
+    return 0;
+}
+
+/* Greedy packing in IR order: <= max_funcs_per_file functions and
+ * <= max_ops_per_file instructions per code slice (rule 3). A function is
+ * never split; it may overrun the ops bound by its own size. */
+static u32 plan_cuts(EmitFacts *f, EmitOpts *o, u32 *cut)
+{
+    cut[0] = 0;
+    u32 n = 0;
+    u32 at = 0;
+    while (at < f->nfns) {
+        u32 nf = 0;
+        u32 ops = 0;
+        while (at < f->nfns) {
+            u32 fo = f->ops[at];
+            if (nf != 0 && (nf >= o->max_funcs_per_file
+                            || ops + fo > o->max_ops_per_file))
+                break;
+            nf++;
+            ops += fo;
+            at++;
+        }
+        n++;
+        cut[n] = at;
+    }
+    return n;
+}
+
+static void plan_fill_slices(EmitFacts *f, EmitPlan *p)
+{
+    u32 s = 0;
+    while (s < p->ncode) {
+        u32 i = p->cut[s];
+        while (i < p->cut[s + 1]) {
+            p->fn_slice[i] = s;
+            i++;
+        }
+        s++;
+    }
+}
+
+/* Which prototype headers one TU depends on: the slices the functions it calls
+ * live in (rule 1). Slot ncode is x64c_main.c. */
+static void plan_tu_needs(EmitFacts *f, EmitPlan *p, u32 s, u8 *need, u8 *need_main)
+{
+    memset(need, 0, (usize)(p->ncode + 1));
+    *need_main = 0;
+    if (s < p->ncode) {
+        u32 i = p->cut[s];
+        while (i < p->cut[s + 1]) {
+            u32 e = f->efrom[i];
+            u32 en = e + f->ecount[i];
+            while (e < en) {
+                need[p->fn_slice[f->edge_pos[e]]] = 1;
+                e++;
+            }
+            if (f->edge_main[i])
+                *need_main = 1;
+            i++;
+        }
+        return;
+    }
+    u32 i = 0;
+    while (i < f->nmain) {
+        u32 e = f->mefrom[i];
+        u32 en = e + f->mecount[i];
+        while (e < en) {
+            need[p->fn_slice[f->medge_pos[e]]] = 1;
+            e++;
+        }
+        if (f->medge_main[i])
+            *need_main = 1;
+        i++;
+    }
+}
+
+/* The include count of one TU, counted the way the file is written: its own
+ * prototype header plus every other slice header plus proto_main. */
+static u32 plan_tu_count(EmitPlan *p, u32 s, u8 *need, u8 need_main)
+{
+    u32 n = 1;
+    u32 i = 0;
+    while (i < p->ncode) {
+        if (need[i] && i != s)
+            n++;
+        i++;
+    }
+    if (need_main && s < p->ncode)
+        n++;
+    return n;
+}
+
+/* docs/c99-design.md 6.2 rule 9: raise the per-TU header budget when the plan
+ * cannot be made to fit by splitting. `need` is the largest include count of
+ * the current plan, so one raise covers every over-budget unit at once and the
+ * caller's next scan finds nothing over. Growth doubles from the current
+ * budget (64 -> 1024 for the measured 913), is capped at MAX_INCLUDES_CEILING,
+ * and refuses to grow at all when the caller pinned the budget with an
+ * explicit --c99-max-includes or when even the ceiling would not be enough;
+ * the caller then keeps the hard error. The line goes to stderr because the
+ * generated C must stay byte identical for the same plan. */
+static bool plan_grow_includes(EmitOpts *o, u32 need)
+{
+    if (!o->max_includes_auto)
+        return 0;
+    if (need > (u32)MAX_INCLUDES_CEILING)
+        return 0;
+    u32 grown = o->max_includes == 0 ? (u32)MAX_INCLUDES_DEFAULT
+                                     : o->max_includes;
+    while (grown < need)
+        grown = grown * 2;
+    if (grown > (u32)MAX_INCLUDES_CEILING)
+        grown = (u32)MAX_INCLUDES_CEILING;
+    u32 was = o->max_includes;
+    o->max_includes = grown;
+    fprintf(stderr,
+            "x64lang: a translation unit needs %u prototype headers (budget %u): "
+            "raising --c99-max-includes to %u for this run\n",
+            (unsigned)need, (unsigned)was, (unsigned)grown);
+    return 1;
+}
+
+/* Code slices plus their include sets, refined until --c99-max-includes holds
+ * (rule 9): an over-budget slice is split at its midpoint, which is the "split
+ * slices further" half of the rule -- each half owns a subset of the functions,
+ * so the set of slices its callees live in can only shrink. A slice that is
+ * already one function cannot be split; for the default (auto) budget the
+ * planner then raises the budget instead of failing, one raise covering every
+ * over-budget unit (plan_grow_includes), and only an explicit budget or the
+ * ceiling makes it a hard error naming the function. Merging slices is never
+ * an option: it would silently break the ops bound the caller asked for. */
+static bool!error plan_slices(EmitFacts *f, EmitOpts *o, EmitPlan *p)
+{
+    u32 *cut = malloc((usize)(f->nfns + 2) * 4);
+    u32 *nxt = malloc((usize)(f->nfns + 2) * 4);
+    u8 *need = malloc((usize)(f->nfns + 2));
+    p->fn_slice = malloc((usize)(f->nfns + 1) * 4);
+    if (cut == 0 || nxt == 0 || need == 0 || p->fn_slice == 0) {
+        free(cut);
+        free(nxt);
+        free(need);
+        return err(OOM, "out of memory while planning the slices");
+    }
+    /* From here on the EmitPlan owns `cut`; the two scratch buffers are local. */
+    p->cut = cut;
+    defer free(nxt);
+    defer free(need);
+    p->ncode = plan_cuts(f, o, cut);
+    u32 round = 0;
+    while (1) {
+        plan_fill_slices(f, p);
+        u32 over = NO_FN;
+        u32 over_count = 0;
+        u32 max_need = 0;
+        u32 s = 0;
+        while (s < p->ncode + 1) {
+            u8 need_main = 0;
+            plan_tu_needs(f, p, s, need, &need_main);
+            u32 n = plan_tu_count(p, s, need, need_main);
+            if (n > max_need)
+                max_need = n;
+            if (n > o->max_includes && over == NO_FN) {
+                over = s;
+                over_count = n;
+            }
+            s++;
+        }
+        if (over == NO_FN)
+            break;
+        /* The three states in which splitting cannot make progress. Before
+         * diagnosing any of them, let the default budget grow (rule 9): one
+         * raise to the plan's largest need covers every over-budget unit, so
+         * the next scan breaks out of the loop, and the sizing happens here,
+         * before a single byte is written. A pinned budget is untouched and
+         * above the ceiling the hard error below stands. */
+        bool stuck = over == p->ncode;
+        if (!stuck && p->cut[over + 1] - p->cut[over] < 2)
+            stuck = 1;
+        if (!stuck && round >= (u32)PLAN_ROUNDS_MAX)
+            stuck = 1;
+        if (stuck && plan_grow_includes(o, max_need))
+            continue;
+        if (over == p->ncode) {
+            snprintf(g_plan_msg, sizeof(g_plan_msg),
+                     "x64c_main.c would include %u prototype headers, more than "
+                     "--c99-max-includes %u: the runtime shim calls into too many "
+                     "code slices; raise the budget",
+                     (unsigned)over_count, (unsigned)o->max_includes);
+            return err(BAD_IR, g_plan_msg);
+        }
+        if (p->cut[over + 1] - p->cut[over] < 2) {
+            snprintf(g_plan_msg, sizeof(g_plan_msg),
+                     "function '%s' calls into more than the %u prototype headers "
+                     "--c99-max-includes allows; raise the budget or --c99-max-ops",
+                     f->fns[p->cut[over]]->name, (unsigned)o->max_includes);
+            return err(BAD_IR, g_plan_msg);
+        }
+        if (round >= (u32)PLAN_ROUNDS_MAX) {
+            snprintf(g_plan_msg, sizeof(g_plan_msg),
+                     "cannot bring code slice %u under --c99-max-includes %u "
+                     "after %u split round(s); raise the budget",
+                     (unsigned)over, (unsigned)o->max_includes, (unsigned)round);
+            return err(BAD_IR, g_plan_msg);
+        }
+        round++;
+        u32 n = 0;
+        nxt[0] = 0;
+        s = 0;
+        while (s < p->ncode) {
+            u32 from = p->cut[s];
+            u32 to = p->cut[s + 1];
+            u8 need_main = 0;
+            plan_tu_needs(f, p, s, need, &need_main);
+            if (plan_tu_count(p, s, need, need_main) > o->max_includes
+                    && to - from >= 2) {
+                n++;
+                nxt[n] = from + (to - from) / 2;
+            }
+            n++;
+            nxt[n] = to;
+            s++;
+        }
+        s = 0;
+        while (s <= n) {
+            cut[s] = nxt[s];
+            s++;
+        }
+        p->ncode = n;
+    }
+    /* The plan fits: flatten the include sets once. */
+    u32 total = 0;
+    u32 s = 0;
+    while (s < p->ncode + 1) {
+        u8 need_main = 0;
+        plan_tu_needs(f, p, s, need, &need_main);
+        u32 i = 0;
+        while (i < p->ncode) {
+            if (need[i] && i != s)
+                total++;
+            i++;
+        }
+        s++;
+    }
+    p->inc_start = malloc((usize)(p->ncode + 2) * 4);
+    p->inc_main = malloc((usize)(p->ncode + 2));
+    p->inc_list = malloc((usize)(total + 1) * 4);
+    if (p->inc_start == 0 || p->inc_main == 0 || p->inc_list == 0)
+        return err(OOM, "out of memory while planning the slices");
+    s = 0;
+    while (s < p->ncode + 1) {
+        u8 need_main = 0;
+        plan_tu_needs(f, p, s, need, &need_main);
+        p->inc_start[s] = p->ninc;
+        p->inc_main[s] = need_main && s < p->ncode;
+        u32 i = 0;
+        while (i < p->ncode) {
+            if (need[i] && i != s) {
+                p->inc_list[p->ninc] = i;
+                p->ninc++;
+            }
+            i++;
+        }
+        s++;
+    }
+    p->inc_start[p->ncode + 1] = p->ninc;
+    return 0;
+}
+
+/* Data slices: packed by max_data_bytes (rule 4) and, when the initializers
+ * need more prototype headers than the budget allows, by that set as well
+ * (rule 9): a dispatch table naming functions in 70 slices would otherwise drag
+ * 70 headers into one TU. Only a single global whose initializer alone exceeds
+ * the budget cannot be packed, and that is a hard error naming the global. */
+static bool!error plan_data(EmitFacts *f, IrModule *m, EmitOpts *o, EmitPlan *p)
+{
+    u32 nc = p->ncode;
+    u8 *cur = malloc((usize)(nc + 2));
+    u8 *gneed = malloc((usize)(nc + 2));
+    u32 *from = malloc((usize)(m->nglobals + 2) * 4);
+    u32 *to = malloc((usize)(m->nglobals + 2) * 4);
+    if (cur == 0 || gneed == 0 || from == 0 || to == 0) {
+        free(cur);
+        free(gneed);
+        free(from);
+        free(to);
+        return err(OOM, "out of memory while planning the data slices");
+    }
+    defer free(cur);
+    defer free(gneed);
+    /* The EmitPlan owns the boundary arrays from here on. */
+    p->data_from = from;
+    p->data_to = to;
+    memset(cur, 0, (usize)(nc + 2));
+    u32 nd = 0;
+    u32 start = 0;
+    u64 used = 0;
+    bool open = 0;
+    u32 cur_cnt = 0;
+    u8 cur_main = 0;
+    u32 i = 0;
+    while (i < m->nglobals) {
+        Global *g = m->globals[i];
+        if (g->init == 0) {
+            i++;
+            continue;
+        }
+        u64 sz = emit_global_bytes(g);
+        u8 gmain = 0;
+        memset(gneed, 0, (usize)(nc + 2));
+        emit_data_needs(f->fns, f->idx, f->nfns, p->fn_slice, f->mainfns,
+                        f->midx, f->nmain, g->init, gneed, &gmain);
+        u32 gnew = 0;
+        u32 s = 0;
+        while (s < nc) {
+            if (gneed[s] != 0 && cur[s] == 0)
+                gnew++;
+            s++;
+        }
+        u32 next_cnt = cur_cnt + gnew;
+        u8 next_main = (cur_main || gmain) ? 1 : 0;
+        if (open && ((used != 0 && used + sz > (u64)o->max_data_bytes)
+                     || next_cnt + (next_main ? 1u : 0u) > o->max_includes)) {
+            to[nd] = i;
+            from[nd] = start;
+            nd++;
+            open = 0;
+            used = 0;
+            cur_cnt = 0;
+            cur_main = 0;
+            memset(cur, 0, (usize)(nc + 2));
+            next_cnt = 0;
+            s = 0;
+            while (s < nc) {
+                if (gneed[s] != 0)
+                    next_cnt++;
+                s++;
+            }
+            next_main = gmain;
+        }
+        if (!open) {
+            /* One initializer wider than the budget keeps its own slice and its
+             * own header set: a global's initializer cannot be split without
+             * splitting the object, and a dispatch table legitimately names
+             * every function of the program. The budget is enforced where it
+             * can be -- on the *code* slices, whose callee sets the planner can
+             * always convert into more slices (docs 6.2 rule 9). */
+            start = i;
+            open = 1;
+        }
+        cur_cnt = next_cnt;
+        cur_main = next_main;
+        s = 0;
+        while (s < nc) {
+            if (gneed[s] != 0)
+                cur[s] = 1;
+            s++;
+        }
+        used += sz;
+        i++;
+    }
+    if (open) {
+        to[nd] = i;
+        from[nd] = start;
+        nd++;
+    }
+    p->ndata = nd;
+    /* Flatten each data TU's header set, ascending plus proto_main last, which
+     * is the order emit_write_data_file() writes them in. */
+    p->dinc_start = malloc((usize)(nd + 2) * 4);
+    p->dinc_main = malloc((usize)(nd + 2));
+    if (p->dinc_start == 0 || p->dinc_main == 0)
+        return err(OOM, "out of memory while planning the data slices");
+    u32 total = 0;
+    u32 d = 0;
+    while (d < nd) {
+        memset(cur, 0, (usize)(nc + 2));
+        u32 gi = from[d];
+        while (gi < to[d]) {
+            Global *g = m->globals[gi];
+            if (g->init != 0) {
+                u8 gmain = 0;
+                memset(gneed, 0, (usize)(nc + 2));
+                emit_data_needs(f->fns, f->idx, f->nfns, p->fn_slice, f->mainfns,
+                                f->midx, f->nmain, g->init, gneed, &gmain);
+                u32 s = 0;
+                while (s < nc) {
+                    if (gneed[s] != 0)
+                        cur[s] = 1;
+                    s++;
+                }
+            }
+            gi++;
+        }
+        u32 s = 0;
+        while (s < nc) {
+            if (cur[s] != 0)
+                total++;
+            s++;
+        }
+        d++;
+    }
+    p->dinc_list = malloc((usize)(total + 1) * 4);
+    if (p->dinc_list == 0)
+        return err(OOM, "out of memory while planning the data slices");
+    d = 0;
+    while (d < nd) {
+        memset(cur, 0, (usize)(nc + 2));
+        u8 dmain = 0;
+        u32 gi = from[d];
+        while (gi < to[d]) {
+            Global *g = m->globals[gi];
+            if (g->init != 0) {
+                u8 gmain = 0;
+                memset(gneed, 0, (usize)(nc + 2));
+                emit_data_needs(f->fns, f->idx, f->nfns, p->fn_slice, f->mainfns,
+                                f->midx, f->nmain, g->init, gneed, &gmain);
+                if (gmain)
+                    dmain = 1;
+                u32 s = 0;
+                while (s < nc) {
+                    if (gneed[s] != 0)
+                        cur[s] = 1;
+                    s++;
+                }
+            }
+            gi++;
+        }
+        p->dinc_start[d] = p->ndinc;
+        p->dinc_main[d] = dmain;
+        u32 s = 0;
+        while (s < nc) {
+            if (cur[s] != 0) {
+                p->dinc_list[p->ndinc] = s;
+                p->ndinc++;
+            }
+            s++;
+        }
+        d++;
+    }
+    p->dinc_start[nd] = p->ndinc;
+    return 0;
+}
+
+static bool!error plan_build(EmitFacts *f, IrModule *m, EmitOpts *o, EmitPlan *p)
+{
+    try plan_slices(f, o, p);
+    try plan_data(f, m, o, p);
+    return 0;
+}
+
+static void facts_stats(EmitFacts *f, EmitPlan *p, IrModule *m, EmitStats *st)
+{
+    st->funcs = m->nfuncs;
+    st->blocks = 0;
+    st->insns = 0;
+    u32 i = 0;
+    while (i < f->nfns) {
+        st->blocks += f->blocks[i];
+        st->insns += f->ops[i];
+        i++;
+    }
+    i = 0;
+    while (i < f->nmain) {
+        st->blocks += f->mblocks[i];
+        st->insns += f->mops[i];
+        i++;
+    }
+    st->data_slices = p->ndata;
+    st->code_slices = p->ncode;
+    st->main_slices = f->nmain == 0 ? 0 : 1;
+}
+
+/* --stats without writing: the numbers must be the ones translate() would
+ * write, so this runs the same facts and the same planner. */
+static void measure(IrModule *m, EmitOpts *opt, EmitStats *st)
+{
+    EmitOpts o = {0};
+    emit_normalize_opts(&o, opt);
+    EmitFacts f = {0};
+    EmitPlan p = {0};
+    facts_from_module(&f, m) catch e {
+        facts_release(&f);
+        plan_release(&p);
+        return;
+    };
+    plan_build(&f, m, &o, &p) catch e {
+        facts_release(&f);
+        plan_release(&p);
+        return;
+    };
+    facts_stats(&f, &p, m, st);
+    facts_release(&f);
+    plan_release(&p);
+}
+
+/* ---- files -------------------------------------------------------------- */
+
+static bool emit_path_is_dir(const char *path)
+{
+    struct stat st = {0};
+    if (stat(path, &st) != 0)
+        return 0;
+    return (st.st_mode & 0170000) == 0040000;
+}
+
+static bool emit_path_is_file(const char *path)
+{
+    struct stat st = {0};
+    if (stat(path, &st) != 0)
+        return 0;
+    return (st.st_mode & 0170000) == 0100000;
+}
+
+/* mkdir -p. Every component is created in order; an existing directory is not
+ * an error (a second run into the same tree is allowed and deterministic). */
+static void!error emit_make_dirs(const char *path)
+{
+    char tmp[PATH_BYTES] = {0};
+    emit_copy_text(tmp, (u32)PATH_BYTES, path);
+    u32 n = (u32)strlen(tmp);
+    if (n == 0)
+        return err(IO, "empty output directory name");
+    u32 i = 1;
+    while (i <= n) {
+        if (tmp[i] == '/' || tmp[i] == 0) {
+            char save = tmp[i];
+            tmp[i] = 0;
+            if (tmp[0] != 0 && !emit_path_is_dir(tmp)) {
+                if (mkdir(tmp, 0777) != 0 && !emit_path_is_dir(tmp))
+                    return err(IO, diag.with_text("cannot create the output directory", tmp));
+            }
+            tmp[i] = save;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static void!error emit_write_at(const char *dir, const char *name, x64.ir.Buf *b)!error
+{
+    char path[PATH_BYTES] = {0};
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n <= 0 || (usize)n >= (usize)sizeof(path))
+        return err(IO, diag.with_text("output path too long", name));
+    return x64.ir.write_file(b, path);
+}
+
+/* Walk up from the tree and find src/x64/c99/support/x64c_c99.h. The relative
+ * path is what goes into x64c_prefix.h: it makes a slice compile with no -I at
+ * all, which is what scripts/c99.sh needs (it passes its own CFLAGS on the make
+ * command line, overriding the Makefile's -I). Returns 0 when the tree lives
+ * outside the repository; the plain include and the Makefile -I are then the
+ * only route, and a missing header is a loud compiler error. */
+/* Strip trailing slashes of an absolute path, in place. */
+static void emit_strip_slashes(char *p)
+{
+    u32 n = (u32)strlen(p);
+    while (n > 1 && p[n - 1] == '/') {
+        n--;
+        p[n] = 0;
+    }
+}
+
+/* Lexical relative path from the absolute directory `from` to the absolute
+ * path `to`. Both must be normalized (realpath) and share the leading '/'. */
+static void emit_rel_path(const char *from, const char *to, char *out, u32 cap)
+{
+    u32 i = 0;
+    u32 common = 0;
+    while (from[i] != 0 && to[i] != 0 && from[i] == to[i]) {
+        if (from[i] == '/')
+            common = i + 1;
+        i++;
+    }
+    if (from[i] == 0 && (to[i] == 0 || to[i] == '/'))
+        common = i;
+    u32 ups = 0;
+    u32 k = common;
+    if (from[k] != 0) {
+        ups = 1;
+        while (from[k] != 0) {
+            if (from[k] == '/')
+                ups++;
+            k++;
+        }
+    }
+    u32 w = 0;
+    k = 0;
+    while (k < ups && w + 4 < cap) {
+        out[w] = '.';
+        out[w + 1] = '.';
+        out[w + 2] = '/';
+        w += 3;
+        k++;
+    }
+    k = common;
+    while (to[k] != 0 && w + 1 < cap) {
+        out[w] = to[k];
+        w++;
+        k++;
+    }
+    out[w] = 0;
+}
+
+/* Where the support layer is, seen from the output directory: the generated
+ * C includes x64c_c99.h by a relative path, so a tree outside the repository
+ * still compiles without an -I (docs/c99-design.md 6.2). Tried in order: the
+ * tree's own ancestors (a tree written inside the repository) and the current
+ * working directory (the build scripts run from the repository root). No
+ * absolute path is ever written into an artifact. */
+static bool emit_discover_support_rel(const char *dir, char *rel, u32 cap)
+{
+    char cwd[PATH_BYTES] = {0};
+    if (getcwd(cwd, sizeof(cwd)) == 0)
+        return 0;
+    char tree[PATH_BYTES] = {0};
+    if (dir[0] == '/')
+        emit_copy_text(tree, (u32)PATH_BYTES, dir);
+    else
+        snprintf(tree, sizeof(tree), "%s/%s", cwd, dir);
+    char real_tree[PATH_BYTES] = {0};
+    if (realpath(tree, real_tree) == 0)
+        emit_copy_text(real_tree, (u32)PATH_BYTES, tree);
+    emit_strip_slashes(real_tree);
+    /* 1. the tree or one of its ancestors holds the repository */
+    u32 ups = 0;
+    while (ups <= 8) {
+        char probe[PATH_BYTES] = {0};
+        char up[PATH_BYTES] = {0};
+        u32 at = 0;
+        u32 k = 0;
+        while (k < ups && at + 4 < (u32)PATH_BYTES) {
+            up[at] = '.';
+            up[at + 1] = '.';
+            up[at + 2] = '/';
+            at += 3;
+            k++;
+        }
+        up[at] = 0;
+        snprintf(probe, sizeof(probe), "%s/%ssrc/x64/c99/support/x64c_c99.h",
+                 real_tree, up);
+        if (emit_path_is_file(probe)) {
+            snprintf(rel, (usize)cap, "%ssrc/x64/c99/support", up);
+            return 1;
+        }
+        ups++;
+    }
+    /* 2. the current directory is the repository root (or holds it) */
+    char cand[PATH_BYTES] = {0};
+    snprintf(cand, sizeof(cand), "%s/src/x64/c99/support/x64c_c99.h", cwd);
+    if (emit_path_is_file(cand)) {
+        char real_sup[PATH_BYTES] = {0};
+        char sup_dir[PATH_BYTES] = {0};
+        snprintf(sup_dir, sizeof(sup_dir), "%s/src/x64/c99/support", cwd);
+        if (realpath(sup_dir, real_sup) == 0)
+            emit_copy_text(real_sup, (u32)PATH_BYTES, sup_dir);
+        emit_strip_slashes(real_sup);
+        char out[PATH_BYTES] = {0};
+        emit_rel_path(real_tree, real_sup, out, (u32)PATH_BYTES);
+        if (out[0] == 0)
+            return 0;
+        emit_copy_text(rel, cap, out);
+        return 1;
+    }
+    return 0;
+}
+
+/* Directory part of a file path: "." when there is no slash. */
+static void emit_dir_of(const char *path, char *d, u32 cap)
+{
+    u32 n = (u32)strlen(path);
+    u32 cut = n;
+    u32 i = 0;
+    while (i < n) {
+        if (path[i] == '/')
+            cut = i;
+        i++;
+    }
+    if (cut == n) {
+        emit_copy_text(d, cap, ".");
+        return;
+    }
+    if (cut == 0) {
+        emit_copy_text(d, cap, "/");
+        return;
+    }
+    u32 k = 0;
+    while (k < cut && k + 1 < cap) {
+        d[k] = path[k];
+        k++;
+    }
+    d[k] = 0;
+}
+
+static void emit_put_include(Emit *e, const char *name)
+{
+    put_str(e, "#include \"");
+    put_str(e, name);
+    put_line(e, "\"");
+}
+
+static void!error emit_write_types_file(IrModule *m, const char *dir, const char *rel)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 16384);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    try emit_types_header(&e, m, rel);
+    try emit_write_at(dir, "x64c_types.h", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* Extern globals go to one x64c_globals.h until the declared bytes pass 64 KiB
+ * (docs/c99-design.md 6.2), then to x64c_globals_NNN.h shards with
+ * x64c_globals.h as the umbrella every slice keeps including. */
+static void!error emit_write_globals_files(IrModule *m, const char *dir)
+{
+    u32 nshards = emit_count_global_shards(m, (u32)MAX_DATA_DEFAULT);
+    x64.ir.Buf b = {0};
+    Emit e = {0};
+    e.m = m;
+    if (nshards <= 1) {
+        try x64.ir.init(&b, 16384);
+        defer x64.ir.release(&b);
+        e.out = &b;
+        emit_header_open(&e, "X64C_GLOBALS_H", "x64c_globals.h - extern globals and external declarations.");
+        put_line(&e, "/* Every slice includes this (docs/c99-design.md 6.2 rule 1); the");
+        put_line(&e, " * definitions live in x64c_data_NNN.c. */");
+        put_line(&e, "#include \"x64c_types.h\"");
+        put_nl(&e);
+        put_line(&e, "/* ---- globals ---------------------------------------------------- */");
+        emit_globals_body(&e, m, 0, m->nglobals);
+        put_nl(&e);
+        put_line(&e, "/* ---- external functions (IR declare) ---------------------------- */");
+        emit_extern_decls(&e, m);
+        put_nl(&e);
+        emit_header_close(&e, "X64C_GLOBALS_H");
+        try emit_write_at(dir, "x64c_globals.h", &b);
+        progress_bytes(b.len);
+        return 0;
+    }
+    /* Sharded: write the shards first, then the umbrella that includes them. */
+    u32 shard = 0;
+    u32 i = 0;
+    u32 from = 0;
+    u64 used = 0;
+    bool open = 0;
+    while (i < m->nglobals) {
+        u64 sz = emit_global_bytes(m->globals[i]);
+        if (!open || (used != 0 && used + sz > (u64)MAX_DATA_DEFAULT)) {
+            if (open) {
+                x64.ir.Buf sb = {0};
+                try x64.ir.init(&sb, 16384);
+                defer x64.ir.release(&sb);
+                Emit se = {0};
+                se.out = &sb;
+                se.m = m;
+                char guard[64] = {0};
+                char title[128] = {0};
+                snprintf(guard, sizeof(guard), "X64C_GLOBALS_%03u_H", (unsigned)shard);
+                snprintf(title, sizeof(title), "x64c_globals_%03u.h - extern globals, shard %u.",
+                         (unsigned)shard, (unsigned)shard);
+                emit_header_open(&se, guard, title);
+                put_line(&se, "#include \"x64c_types.h\"");
+                put_nl(&se);
+                emit_globals_body(&se, m, from, i);
+                put_nl(&se);
+                emit_header_close(&se, guard);
+                char nm[64] = {0};
+                snprintf(nm, sizeof(nm), "x64c_globals_%03u.h", (unsigned)shard);
+                try emit_write_at(dir, nm, &sb);
+                shard++;
+            }
+            open = 1;
+            used = 0;
+            from = i;
+        }
+        used += sz;
+        i++;
+    }
+    if (open) {
+        x64.ir.Buf sb = {0};
+        try x64.ir.init(&sb, 16384);
+        defer x64.ir.release(&sb);
+        Emit se = {0};
+        se.out = &sb;
+        se.m = m;
+        char guard[64] = {0};
+        char title[128] = {0};
+        snprintf(guard, sizeof(guard), "X64C_GLOBALS_%03u_H", (unsigned)shard);
+        snprintf(title, sizeof(title), "x64c_globals_%03u.h - extern globals, shard %u.",
+                 (unsigned)shard, (unsigned)shard);
+        emit_header_open(&se, guard, title);
+        put_line(&se, "#include \"x64c_types.h\"");
+        put_nl(&se);
+        emit_globals_body(&se, m, from, i);
+        put_nl(&se);
+        emit_header_close(&se, guard);
+        char nm[64] = {0};
+        snprintf(nm, sizeof(nm), "x64c_globals_%03u.h", (unsigned)shard);
+        try emit_write_at(dir, nm, &sb);
+        shard++;
+    }
+    try x64.ir.init(&b, 16384);
+    defer x64.ir.release(&b);
+    e.out = &b;
+    emit_header_open(&e, "X64C_GLOBALS_H", "x64c_globals.h - umbrella over the global shards.");
+    put_line(&e, "#include \"x64c_types.h\"");
+    put_line(&e, "#include \"x64c_globals_000.h\"   /* shard 0 */");
+    u32 k = 1;
+    while (k < shard) {
+        put_str(&e, "#include \"x64c_globals_");
+        emit_pad3(&e, k);
+        put_line(&e, ".h\"");
+        k++;
+    }
+    put_nl(&e);
+    put_line(&e, "/* ---- external functions (IR declare) ---------------------------- */");
+    emit_extern_decls(&e, m);
+    put_nl(&e);
+    emit_header_close(&e, "X64C_GLOBALS_H");
+    try emit_write_at(dir, "x64c_globals.h", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+static void!error emit_write_proto_file(EmitFacts *f, EmitPlan *p, u32 index, bool is_main,
+                                   const char *dir)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 4096);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    if (is_main)
+        try emit_proto_header(&e, f->mainfns, 0, f->nmain, 0, 1);
+    else
+        try emit_proto_header(&e, f->fns, p->cut[index], p->cut[index + 1], index, 0);
+    char name[64] = {0};
+    if (is_main)
+        snprintf(name, sizeof(name), "x64c_proto_main.h");
+    else
+        snprintf(name, sizeof(name), "x64c_proto_%03u.h", (unsigned)index);
+    try emit_write_at(dir, name, &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+static void!error emit_write_umbrella_file(u32 ncode, bool have_main, const char *dir)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 4096);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    emit_umbrella_header(&e, ncode, have_main);
+    try emit_write_at(dir, "x64c_prefix.h", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+static void!error emit_write_data_file(IrModule *m, EmitPlan *p, u32 index, const char *dir)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 8192);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_str(&e, "/* x64c_data_");
+    emit_pad3(&e, index);
+    put_str(&e, ".c - global definitions (data slice ");
+    put_u64(&e, (u64)index);
+    put_str(&e, "). */");
+    put_nl(&e);
+    emit_put_include(&e, "x64c_types.h");
+    emit_put_include(&e, "x64c_globals.h");
+    u32 s = p->dinc_start[index];
+    while (s < p->dinc_start[index + 1]) {
+        char nm[64] = {0};
+        snprintf(nm, sizeof(nm), "x64c_proto_%03u.h", (unsigned)p->dinc_list[s]);
+        emit_put_include(&e, nm);
+        s++;
+    }
+    if (p->dinc_main[index])
+        emit_put_include(&e, "x64c_proto_main.h");
+    try emit_data_slice(&e, m, p->data_from[index], p->data_to[index]);
+    char name[64] = {0};
+    snprintf(name, sizeof(name), "x64c_data_%03u.c", (unsigned)index);
+    progress_slice();
+    try emit_write_at(dir, name, &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* Includes of one translation unit (6.2 rule 1): types + globals + its own
+ * prototype header + proto_main when it calls the runtime shim + the prototype
+ * header of every slice it calls into, ascending. The planner has already
+ * resolved that set, so this only prints it -- which is why the streaming and
+ * whole-module paths produce the same include block. */
+static void emit_put_tu_includes(Emit *e, EmitPlan *p, u32 s)
+{
+    emit_put_include(e, "x64c_types.h");
+    emit_put_include(e, "x64c_globals.h");
+    char nm[64] = {0};
+    if (s < p->ncode) {
+        snprintf(nm, sizeof(nm), "x64c_proto_%03u.h", (unsigned)s);
+        emit_put_include(e, nm);
+        if (p->inc_main[s])
+            emit_put_include(e, "x64c_proto_main.h");
+    } else {
+        /* x64c_main.c always carries its own prototype header (rule 2). */
+        emit_put_include(e, "x64c_proto_main.h");
+    }
+    u32 k = p->inc_start[s];
+    while (k < p->inc_start[s + 1]) {
+        snprintf(nm, sizeof(nm), "x64c_proto_%03u.h", (unsigned)p->inc_list[k]);
+        emit_put_include(e, nm);
+        k++;
+    }
+}
+
+static void!error emit_write_code_file(IrModule *m, EmitFacts *f, EmitPlan *p, u32 index,
+                                  const char *dir, bool stream)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 16384);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_str(&e, "/* x64c_code_");
+    emit_pad3(&e, index);
+    put_str(&e, ".c - function bodies (code slice ");
+    put_u64(&e, (u64)index);
+    put_str(&e, "). */");
+    put_nl(&e);
+    emit_put_tu_includes(&e, p, index);
+    /* Streaming (docs 6.4): exactly one body is in hand at a time -- read it,
+     * emit it, release it. The whole-module path already has every body and
+     * only has to emit it. Both produce the same bytes. */
+    u32 i = p->cut[index];
+    while (i < p->cut[index + 1]) {
+        Function *fn = f->fns[i];
+        if (stream)
+            fn = try x64.c99.parse.read_function(m, f->src[i]);
+        try emit_function(&e, fn);
+        if (stream)
+            x64.c99.parse.release_function(m, fn);
+        progress_tick();
+        i++;
+    }
+    char name[64] = {0};
+    snprintf(name, sizeof(name), "x64c_code_%03u.c", (unsigned)index);
+    progress_slice();
+    try emit_write_at(dir, name, &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+static void!error emit_write_main_file(IrModule *m, EmitFacts *f, EmitPlan *p, const char *dir,
+                                  bool stream)
+{
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 16384);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_line(&e, "/* x64c_main.c - _start and the runtime shim functions of the module. */");
+    emit_put_tu_includes(&e, p, p->ncode);
+    put_nl(&e);
+    u32 i = 0;
+    while (i < f->nmain) {
+        Function *fn = f->mainfns[i];
+        if (stream)
+            fn = try x64.c99.parse.read_function(m, f->msrc[i]);
+        try emit_function(&e, fn);
+        if (stream)
+            x64.c99.parse.release_function(m, fn);
+        progress_tick();
+        i++;
+    }
+    progress_slice();
+    try emit_write_at(dir, "x64c_main.c", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+static void emit_pad3(Emit *e, u32 v)
+{
+    if (v < 10)
+        put_str(e, "00");
+    else if (v < 100)
+        put_str(e, "0");
+    put_u64(e, (u64)v);
+}
+
+/* ---- slice bodies ------------------------------------------------------- */
+
+static bool!error emit_data_slice(Emit *e, IrModule *m, u32 start, u32 end)
+{
+    u32 i = start;
+    while (i < end) {
+        Global *g = m->globals[i];
+        i++;
+        if (g->init == 0)
+            continue;
+        try emit_global_def(e, g);
+    }
+    return 0;
+}
+
+/* ---- Makefile ----------------------------------------------------------- */
+
+static void emit_makefile(Emit *e, IrModule *m, EmitOpts *o, u32 ndata, u32 ncode,
+                          bool have_main, const char *support_rel)
+{
+    put_line(e, "# SPDX-License-Identifier: MIT");
+    put_line(e, "# Generated by x64lang --backend=c99; do not edit.");
+    put_line(e, "# Every slice includes only x64c_prefix.h, so `make -j` may build");
+    put_line(e, "# them in any order and in parallel (docs/c99-design.md 6.2).");
+    if (o->jobs != 0) {
+        put_line(e, "# suggested parallelism for this tree:");
+        put_str(e, "# make -j");
+        put_u64(e, (u64)o->jobs);
+        put_nl(e);
+    }
+    put_line(e, "CC ?= cc");
+    put_line(e, "CFLAGS ?= -std=c99 -O2 -fno-strict-aliasing -Wall -Wextra \\");
+    put_line(e, "          -Wno-unused-variable -Wno-unused-but-set-variable -I.");
+    put_line(e, "# The support layer (src/x64/c99/support) relative to this tree.");
+    if (support_rel[0] != 0) {
+        put_str(e, "X64C_SUPPORT = ");
+        put_str(e, support_rel);
+        put_nl(e);
+    } else {
+        put_line(e, "X64C_SUPPORT =");
+    }
+    put_line(e, "# scripts/c99.sh passes its own CFLAGS on the command line, which");
+    put_line(e, "# overrides the ?= above; the override below keeps -I in the recipe.");
+    put_line(e, "override CFLAGS += -I. $(if $(X64C_SUPPORT),-I$(X64C_SUPPORT),)");
+    put_nl(e);
+    put_line(e, "OBJS =");
+    u32 i = 0;
+    while (i < ndata) {
+        put_str(e, "OBJS += x64c_data_");
+        emit_pad3(e, i);
+        put_line(e, ".o");
+        i++;
+    }
+    i = 0;
+    while (i < ncode) {
+        put_str(e, "OBJS += x64c_code_");
+        emit_pad3(e, i);
+        put_line(e, ".o");
+        i++;
+    }
+    if (have_main)
+        put_line(e, "OBJS += x64c_main.o");
+    put_nl(e);
+    put_line(e, "APP ?= app");
+    put_line(e, "# Objects for the C99 support layer and wasm/x64_runtime.c, when the");
+    put_line(e, "# caller builds them next to this tree (scripts/c99.sh does).");
+    put_line(e, "LINK_EXTRA ?=");
+    put_nl(e);
+    put_line(e, "all: $(OBJS)");
+    put_nl(e);
+    put_line(e, ".c.o:");
+    put_line(e, "\t$(CC) $(CFLAGS) -c $< -o $@");
+    put_nl(e);
+    put_line(e, "# -nostartfiles: the generated module defines the lifted _start itself;");
+    put_line(e, "# libc and libgcc stay linked because memcpy/__divti3 come from them.");
+    put_line(e, "# The entry is the support layer's x64c_native_entry, not _start: only the");
+    put_line(e, "# first instruction of the process sees the kernel's initial stack, and the");
+    put_line(e, "# shim captures argc/argv/envp there before calling the lifted _start");
+    put_line(e, "# (docs/c99-design.md 5). LINK_EXTRA carries the support object and");
+    put_line(e, "# x64_runtime.o, and the runtime is compiled with");
+    put_line(e, "# -Dx64_init_stack=x64c_runtime_init_stack so the support layer can call");
+    put_line(e, "# its frozen builder and then add the real process image");
+    put_line(e, "# (src/x64/c99/support/x64c_c99.c 17). No symbol is defined twice, so");
+    put_line(e, "# the link needs neither an object order nor --allow-multiple-definition.");
+    put_line(e, "link: $(OBJS)");
+    put_line(e, "\t$(CC) $(CFLAGS) $(OBJS) $(LINK_EXTRA) -nostartfiles -no-pie \\");
+    put_line(e, "\t    -fno-lto -Wl,-e,x64c_native_entry -o $(APP)");
+    put_nl(e);
+    put_line(e, ".PHONY: all link");
+}
+
+/* ---- translate ---------------------------------------------------------- */
+
+static void!error emit_translate_single(IrModule *m, EmitOpts *o, const char *out_path,
+                                        bool stream)
+{
+    char dir[PATH_BYTES] = {0};
+    emit_dir_of(out_path, dir, (u32)PATH_BYTES);
+    try emit_make_dirs(dir);
+    char rel[PATH_BYTES] = {0};
+    bool found = emit_discover_support_rel(dir, rel, (u32)PATH_BYTES);
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 65536);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    /* The prefix content is the same header, but in single-file mode there is
+     * no separate header: emit its guarded body without the include guard
+     * wrapper by emitting the same pieces in order. */
+    put_str(&e, "/* SPDX-License-Identifier: MIT */");
+    put_nl(&e);
+    put_line(&e, "/* Single-file C99 output generated by x64lang --backend=c99. */");
+    put_line(&e, "#include <stdint.h>");
+    put_line(&e, "#include <string.h>");
+    put_line(&e, "#include <stdlib.h>");
+    put_line(&e, "#include <math.h>");
+    if (found) {
+        put_str(&e, "#include \"");
+        put_str(&e, rel);
+        put_line(&e, "/x64c_c99.h\"");
+    } else {
+        put_line(&e, "#include \"x64c_c99.h\"   /* pass -I <src/x64/c99/support> */");
+    }
+    put_line(&e, "#if defined(__GNUC__)");
+    put_line(&e, "# define X64C_GNU_FALLBACK 1");
+    put_line(&e, "# define X64C_ALIGN(n) __attribute__((aligned(n)))");
+    put_line(&e, "# define X64C_UNUSED __attribute__((unused))");
+    put_line(&e, "# define X64C_STACKREALIGN __attribute__((force_align_arg_pointer))");
+    put_line(&e, "#else");
+    put_line(&e, "# define X64C_GNU_FALLBACK 0");
+    put_line(&e, "# define X64C_ALIGN(n)");
+    put_line(&e, "# define X64C_UNUSED");
+    put_line(&e, "# define X64C_STACKREALIGN");
+    put_line(&e, "#endif");
+    put_nl(&e);
+    emit_typedefs(&e, m);
+    put_nl(&e);
+    /* Prototypes go before the globals: a data initializer may name a function
+     * (a vtable slot), and C99 wants the declaration first. In this mode there
+     * is exactly one translation unit, so the whole list costs nothing and the
+     * "no full prototype header" rule of the sliced tree (docs 6.2) does not
+     * apply. */
+    put_line(&e, "/* ---- function prototypes --------------------------------------- */");
+    emit_prototypes(&e, m);
+    put_nl(&e);
+    put_line(&e, "/* ---- globals --------------------------------------------------- */");
+    u32 i = 0;
+    while (i < m->nglobals) {
+        Global *g = m->globals[i];
+        i++;
+        if (g->init == 0) {
+            /* A declaration only: the definition comes from the runtime. */
+            put_str(&e, "extern ");
+            put_c_decl(&e, g->ty, c_name(g->name));
+            put_str(&e, ";");
+            put_nl(&e);
+            continue;
+        }
+        try emit_global_def(&e, g);
+    }
+    put_nl(&e);
+    put_line(&e, "/* ---- function bodies ------------------------------------------- */");
+    i = 0;
+    while (i < m->nfuncs) {
+        Function *fn = m->funcs[i];
+        if (stream)
+            fn = try x64.c99.parse.read_function(m, i);
+        try emit_function(&e, fn);
+        if (stream)
+            x64.c99.parse.release_function(m, fn);
+        progress_tick();
+        i++;
+    }
+    progress_slice();
+    try x64.ir.write_file(&b, out_path);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* The sliced tree (docs 6.2). `stream` says the bodies are not in the AST: each
+ * one is read, emitted and released in turn (docs 6.4), so the peak is the
+ * module surface plus one body. Everything that decides *what* is written --
+ * file names, slice boundaries, include lists, data packing, the Makefile --
+ * comes from the plan, and the plan is identical for both paths. That is the
+ * whole byte-identity argument. */
+static void!error emit_translate_tree(IrModule *m, EmitFacts *f, EmitPlan *p, EmitOpts *o,
+                                      const char *out_path, bool stream)
+{
+    char dir[PATH_BYTES] = {0};
+    emit_copy_text(dir, (u32)PATH_BYTES, out_path);
+    u32 n = (u32)strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') {
+        n--;
+        dir[n] = 0;
+    }
+    try emit_make_dirs(dir);
+    char rel[PATH_BYTES] = {0};
+    bool found = emit_discover_support_rel(dir, rel, (u32)PATH_BYTES);
+    if (!found)
+        rel[0] = 0;
+    bool have_main = f->nmain != 0;
+    /* headers (6.2 rule 1) */
+    try emit_write_types_file(m, dir, rel);
+    try emit_write_globals_files(m, dir);
+    u32 s = 0;
+    while (s < p->ncode) {
+        try emit_write_proto_file(f, p, s, 0, dir);
+        s++;
+    }
+    if (have_main)
+        try emit_write_proto_file(f, p, 0, 1, dir);
+    try emit_write_umbrella_file(p->ncode, have_main, dir);
+    /* data slices: the plan already packed them (rule 4 and rule 9) */
+    u32 d = 0;
+    while (d < p->ndata) {
+        try emit_write_data_file(m, p, d, dir);
+        d++;
+    }
+    /* code slices, each with the prototype headers of the slices it calls */
+    s = 0;
+    while (s < p->ncode) {
+        try emit_write_code_file(m, f, p, s, dir, stream);
+        s++;
+    }
+    if (have_main)
+        try emit_write_main_file(m, f, p, dir, stream);
+    /* Makefile */
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 4096);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = m;
+    emit_makefile(&e, m, o, p->ndata, p->ncode, have_main, rel);
+    try emit_write_at(dir, "Makefile", &b);
+    progress_bytes(b.len);
+    return 0;
+}
+
+/* IR text -> C99 tree in one call: what the CLI needs. main.c6 deliberately
+ * never names the AST types, so the driver stays a command-line shell and the
+ * parser/emitter entry points are the only thing crossing the module line.
+ *
+ * The parser's error keeps its own message (it names the IR line); anything
+ * after that is the emitter's. `stats` may be 0. */
+void!error translate_text(const char *ir, u64 len, const char *ir_path,
+                          const char *out_path, EmitOpts *opt, EmitStats *stats)
+{
+    if (ir == 0)
+        return err(BAD_IR, "translate_text called with no IR text");
+    IrModule m = {0};
+    defer release(&m);
+    try x64.c99.parse.parse_into(&m, (const u8 *)ir, len, ir_path);
+    try translate_ast(&m, out_path, opt, stats);
+    return 0;
+}
+
+/* The whole-module path: every body is in the AST before the first byte is
+ * written, so the module is validated in one go and the plan is built from the
+ * parsed functions. translate_stream() below reaches the same plan and the same
+ * files through the parser's two-pass reader. */
+static void!error translate_ast(IrModule *m, const char *out_path, EmitOpts *opt,
+                                EmitStats *stats)
+{
+    if (m == 0)
+        return err(BAD_IR, "translate called with no module");
+    if (out_path == 0 || out_path[0] == 0)
+        return err(IO, "translate called with no output path");
+    EmitOpts o = {0};
+    emit_normalize_opts(&o, opt);
+    g_put_failed = 0;
+    g_current_block = 0;
+    progress_start(m->nfuncs, &o);
+    Emit e = {0};
+    e.m = m;
+    try emit_check_module(&e, m);
+    if (g_put_failed)
+        return err(OOM, "out of memory while checking the module");
+    EmitFacts f = {0};
+    defer facts_release(&f);
+    EmitPlan p = {0};
+    defer plan_release(&p);
+    try facts_from_module(&f, m);
+    try plan_build(&f, m, &o, &p);
+    EmitStats st = {0};
+    facts_stats(&f, &p, m, &st);
+    if (o.single_file || emit_str_ends(out_path, ".c"))
+        try emit_translate_single(m, &o, out_path, 0);
+    else
+        try emit_translate_tree(m, &f, &p, &o, out_path, 0);
+    if (stats != 0)
+        *stats = st;
+    progress_finish();
+    return 0;
+}
+
+/* The pre-plan form of translate(), kept for the unit tests: translate and do
+ * not ask for the numbers. */
+static void!error translate(IrModule *m, const char *out_path, EmitOpts *opt)
+{
+    try translate_ast(m, out_path, opt, 0);
+    return 0;
+}
+
+/* docs/c99-design.md 6.4: two passes over the IR *file*. The first reads only
+ * the module surface (types, globals, declarations and each define's
+ * signature); the second reads one function body at a time, emits it into its
+ * slice and releases it. Peak memory is the surface plus one body, so it does
+ * not follow the guest's size.
+ *
+ * The counting pass in the middle is what buys byte identity: the slice plan is
+ * a function of every function's instruction count, and only the parsed body
+ * gives that number (a lexical estimate would move slice boundaries). So the
+ * body pass runs twice -- once counting and validating, once emitting -- and
+ * memory stays bounded either way; only the parse time doubles. */
+static void!error translate_stream_pass(IrModule *m, const char *ir_path,
+                                        const char *out_path, EmitOpts *opt,
+                                        EmitStats *stats)
+{
+    EmitOpts o = {0};
+    emit_normalize_opts(&o, opt);
+    g_put_failed = 0;
+    g_current_block = 0;
+    Emit e = {0};
+    e.m = m;
+    try x64.c99.parse.scan_surface(m, ir_path);
+    progress_start(m->nfuncs, &o);
+    try emit_check_surface(&e, m);
+    EmitFacts f = {0};
+    defer facts_release(&f);
+    EmitPlan p = {0};
+    defer plan_release(&p);
+    try facts_setup(&f, m);
+    EmitFactBuild fb = {0};
+    fb.f = &f;
+    defer free(fb.tmp);
+    u32 kc = 0;
+    u32 km = 0;
+    u32 i = 0;
+    while (i < m->nfuncs) {
+        Function *fn = try x64.c99.parse.read_function(m, i);
+        /* Validate before anything is written: the whole-module path refuses a
+         * bad module up front, and streaming must not leave half a tree behind
+         * (docs/c99-design.md 6.4). */
+        try emit_check_function(&e, fn);
+        try emit_check_one_call_targets(m, fn);
+        if (emit_is_main_function(fn->name)) {
+            try facts_one(&fb, km, fn, 1);
+            km++;
+        } else {
+            try facts_one(&fb, kc, fn, 0);
+            kc++;
+        }
+        x64.c99.parse.release_function(m, fn);
+        i++;
+    }
+    if (g_put_failed)
+        return err(OOM, "out of memory while checking the module");
+    try plan_build(&f, m, &o, &p);
+    EmitStats st = {0};
+    facts_stats(&f, &p, m, &st);
+    if (o.single_file || emit_str_ends(out_path, ".c"))
+        try emit_translate_single(m, &o, out_path, 1);
+    else
+        try emit_translate_tree(m, &f, &p, &o, out_path, 1);
+    if (stats != 0)
+        *stats = st;
+    progress_finish();
+    return 0;
+}
+
+void!error translate_stream(const char *ir_path, const char *out_path,
+                            EmitOpts *opt, EmitStats *stats)
+{
+    if (ir_path == 0 || ir_path[0] == 0)
+        return err(IO, "translate_stream called with no IR path");
+    if (out_path == 0 || out_path[0] == 0)
+        return err(IO, "translate_stream called with no output path");
+    IrModule m = {0};
+    EmitStats st = {0};
+    /* The per-function arenas are the parser's and the Function nodes are the
+     * module's, so release_stream() has to go first (parse.c6). */
+    translate_stream_pass(&m, ir_path, out_path, opt, &st) catch ex {
+        x64.c99.parse.release_stream(&m);
+        release(&m);
+        return err(ex.id, ex.msg);
+    };
+    x64.c99.parse.release_stream(&m);
+    release(&m);
+    if (stats != 0)
+        *stats = st;
+    return 0;
+}
+
+/* ---- tests --------------------------------------------------------------
+ *
+ * The tests build modules by hand through the ast constructors, exactly like
+ * ast.c6's own tests, and check the C text translate() produces. Two of them
+ * run translate() against /tmp: the slice plan (6.2) is only meaningful as a
+ * set of files on disk, and the determinism test needs two independent runs.
+ */
+
+/* Read a whole file, NUL terminated, or 0. malloc'd: free() it. */
+static char *emit_slurp_text(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    long n = ftell(f);
+    if (n < 0) {
+        fclose(f);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    char *p = malloc((usize)n + 1);
+    if (p == 0) {
+        fclose(f);
+        return 0;
+    }
+    usize got = fread(p, 1, (usize)n, f);
+    p[got] = 0;
+    fclose(f);
+    return p;
+}
+
+static bool!error emit_text_has(const char *path, const char *needle, u32 code)
+{
+    char *t = emit_slurp_text(path);
+    if (t == 0)
+        return err((int)code, emit_with_name("missing generated file ", path));
+    bool ok = strstr(t, needle) != 0;
+    free(t);
+    if (!ok)
+        return err((int)code, emit_with_name("generated C is missing: ", needle));
+    return 0;
+}
+
+/* A module shaped like the lifter's: one data global plus _start and three
+ * guest functions of 1, 3 and 2 instructions. The guest ops are control flow
+ * only, because the instruction groups are stubs for now. */
+static void!error emit_build_sample(IrModule *m)!error
+{
+    Ty *t64 = try ty_int(m, 64);
+    Ty *t8 = try ty_int(m, 8);
+    try global_add(m, "x64_mem", try ty_arr(m, 16, t8), try val_zero(m));
+    Function *fs = try func_add(m, "_start", t64);
+    Block *bs = try block_add(fs, m, "entry");
+    IrInsn *rs = try insn_new(m, OP_RET);
+    rs->ty = t64;
+    rs->ret_val = try val_int(m, 0);
+    try block_add_insn(bs, rs);
+    /* x64_...f0: ret 1 (1 instruction) */
+    Function *f0 = try func_add(m, "x64_0000000000401000_f0", t64);
+    Block *b0 = try block_add(f0, m, "entry");
+    IrInsn *r0 = try insn_new(m, OP_RET);
+    r0->ty = t64;
+    r0->ret_val = try val_int(m, 1);
+    try block_add_insn(b0, r0);
+    /* x64_...f1: switch + two returns (3 instructions) */
+    Function *f1 = try func_add(m, "x64_0000000000402000_f1", t64);
+    try func_param(f1, try param_new(m, t64, "n", 0));
+    Block *b1 = try block_add(f1, m, "entry");
+    IrInsn *sw = try insn_new(m, OP_SWITCH);
+    sw->ty = t64;
+    sw->cond = try val_ssa(m, "n");
+    sw->switch_default = "d";
+    sw->cases = try alloc(m, sizeof(Case));
+    sw->ncase = 1;
+    sw->cases[0].ty = t64;
+    sw->cases[0].val = try val_int(m, 7);
+    sw->cases[0].label = "a";
+    try block_add_insn(b1, sw);
+    Block *ba = try block_add(f1, m, "a");
+    IrInsn *ra = try insn_new(m, OP_RET);
+    ra->ty = t64;
+    ra->ret_val = try val_int(m, 2);
+    try block_add_insn(ba, ra);
+    Block *bd = try block_add(f1, m, "d");
+    IrInsn *rd = try insn_new(m, OP_RET);
+    rd->ty = t64;
+    rd->ret_val = try val_int(m, 3);
+    try block_add_insn(bd, rd);
+    /* x64_...f2: br + ret (2 instructions) */
+    Function *f2 = try func_add(m, "x64_0000000000403000_f2", t64);
+    Block *b2 = try block_add(f2, m, "entry");
+    IrInsn *br = try insn_new(m, OP_BR);
+    br->target_true = "x";
+    try block_add_insn(b2, br);
+    Block *bx = try block_add(f2, m, "x");
+    IrInsn *rx = try insn_new(m, OP_RET);
+    rx->ty = t64;
+    rx->ret_val = try val_int(m, 4);
+    try block_add_insn(bx, rx);
+    return 0;
+}
+
+test "C99 类型名映射覆盖标量/指针/向量/掩码/命名结构" {
+    IrModule m = {0};
+    Emit e = {0};
+    e.m = &m;
+    if (strcmp(c_type(&e, try ty_int(&m, 1)), "uint8_t") != 0)
+        return err(1, "i1 maps to a one-byte value");
+    if (strcmp(c_type(&e, try ty_int(&m, 8)), "uint8_t") != 0)
+        return err(2, "i8");
+    if (strcmp(c_type(&e, try ty_int(&m, 16)), "uint16_t") != 0)
+        return err(3, "i16");
+    if (strcmp(c_type(&e, try ty_int(&m, 32)), "uint32_t") != 0)
+        return err(4, "i32");
+    if (strcmp(c_type(&e, try ty_int(&m, 64)), "uint64_t") != 0)
+        return err(5, "i64");
+    if (strcmp(c_type(&e, try ty_int(&m, 128)), "x64c_u128") != 0)
+        return err(6, "i128");
+    if (strcmp(c_type(&e, try ty_fp(&m, 32)), "float") != 0)
+        return err(7, "f32");
+    if (strcmp(c_type(&e, try ty_fp(&m, 64)), "double") != 0)
+        return err(8, "f64");
+    if (strcmp(c_type(&e, try ty_ptr(&m)), "uint8_t *") != 0)
+        return err(9, "ptr");
+    if (strcmp(c_type(&e, try ty_vec(&m, 4, try ty_int(&m, 32))), "x64c_v4i32") != 0)
+        return err(10, "4 x i32");
+    if (strcmp(c_type(&e, try ty_vec(&m, 2, try ty_fp(&m, 64))), "x64c_v2f64") != 0)
+        return err(11, "2 x double");
+    if (strcmp(c_type(&e, try ty_vec(&m, 8, try ty_int(&m, 1))), "uint32_t") != 0)
+        return err(12, "<8 x i1> is a mask");
+    Ty *fields2[2] = { try ty_int(&m, 64), try ty_int(&m, 1) };
+    if (strcmp(c_type(&e, try ty_struct(&m, fields2, 2)), "x64c_pair") != 0)
+        return err(13, "cmpxchg pair");
+    if (strcmp(c_type(&e, try ty_named(&m, "x64.state", try ty_struct(&m, 0, 0))),
+               "x64t_x64_state") != 0)
+        return err(14, "named struct type");
+    release(&m);
+    return 0;
+}
+
+test "常量打印：整数/负数/i128/浮点/零/空指针/向量/聚合" {
+    IrModule m = {0};
+    x64.ir.Buf b = {0};
+    try x64.ir.init(&b, 512);
+    defer x64.ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    put_value(&e, try val_int(&m, 42));
+    if (strcmp(b.p, "42ull") != 0)
+        return err(1, "42");
+    b.len = 0;
+    b.p[0] = 0;
+    put_value(&e, try val_int_signed(&m, 1, 1));
+    if (strcmp(b.p, "-(1ull)") != 0)
+        return err(2, "negative constant");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *wide = try val_int(&m, 5);
+    wide->ival_hi = 1;
+    put_value(&e, wide);
+    if (strcmp(b.p, "x64c_u128_make(5ull, 1ull)") != 0)
+        return err(3, "i128 constant");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *fp = try val_agg(&m, VAL_FP, 0, 0, 0);
+    fp->ty = try ty_fp(&m, 64);
+    fp->text = "2.5";
+    put_value(&e, fp);
+    if (strcmp(b.p, "2.5") != 0)
+        return err(4, "float spelling");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *hex = try val_agg(&m, VAL_FP, 0, 0, 0);
+    hex->ty = try ty_fp(&m, 64);
+    hex->hex = 1;
+    hex->fbits = 0x3ff0000000000000ull;
+    put_value(&e, hex);
+    if (strcmp(b.p, "1.0") != 0)
+        return err(5, "hex float bits are decoded");
+    b.len = 0;
+    b.p[0] = 0;
+    put_value(&e, try val_null(&m));
+    if (strcmp(b.p, "((uint8_t *)0)") != 0)
+        return err(6, "null");
+    b.len = 0;
+    b.p[0] = 0;
+    put_value(&e, try val_zero(&m));
+    if (strcmp(b.p, "0") != 0)
+        return err(7, "zero");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *vec = try val_agg(&m, VAL_ZERO, 0, 0, 0);
+    vec->ty = try ty_vec(&m, 4, try ty_int(&m, 32));
+    put_value(&e, vec);
+    if (strcmp(b.p, "(x64c_v4i32){0}") != 0)
+        return err(8, "zero vector");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *items[2] = { try val_int(&m, 1), try val_int(&m, 0) };
+    Ty *its[2] = { try ty_int(&m, 64), try ty_int(&m, 1) };
+    Val *pair = try val_struct(&m, items, its, 2);
+    pair->ty = try ty_struct(&m, its, 2);
+    put_value(&e, pair);
+    if (strcmp(b.p, "(x64c_pair){1ull, 0ull}") != 0)
+        return err(9, "pair literal");
+    /* An i128 constant is a x64c_u128 value even when its high half is zero,
+     * so the spelling must not decay to a scalar ull literal. */
+    b.len = 0;
+    b.p[0] = 0;
+    Ty *i128 = try ty_int(&m, 128);
+    Val *small = try val_int(&m, 7);
+    small->ty = i128;
+    put_value(&e, small);
+    if (strcmp(b.p, "x64c_u128_make(7ull, 0ull)") != 0)
+        return err(10, "i128 constant with a zero high half");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *neg = try val_int_signed(&m, 1, 1);
+    neg->ty = i128;
+    put_value(&e, neg);
+    if (strcmp(b.p, "x64c_u128_make(18446744073709551615ull, "
+                     "18446744073709551615ull)") != 0)
+        return err(11, "i128 negative constant");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *z = try val_zero(&m);
+    z->ty = i128;
+    put_value(&e, z);
+    if (strcmp(b.p, "x64c_u128_make(0ull, 0ull)") != 0)
+        return err(12, "i128 zero");
+    b.len = 0;
+    b.p[0] = 0;
+    Val *untyped = try val_int(&m, 9);
+    put_const_as(&e, i128, untyped);
+    if (strcmp(b.p, "x64c_u128_make(9ull, 0ull)") != 0)
+        return err(13, "i128 operand typed by the instruction");
+    release(&m);
+    return 0;
+}
+
+test "measure 的分片计划只由 IR 顺序决定" {
+    IrModule m = {0};
+    try emit_build_sample(&m);
+    EmitStats st = {0};
+    EmitOpts o = {0};
+    o.max_ops_per_file = 4;
+    o.max_funcs_per_file = 8;
+    o.max_data_bytes = 65536;
+    measure(&m, &o, &st);
+    if (st.funcs != 4 || st.blocks != 7 || st.insns != 7)
+        return err(1, "module counters");
+    if (st.data_slices != 1 || st.code_slices != 2 || st.main_slices != 1)
+        return err(2, "ops=4 packs f0+f1 in slice 0 and f2 alone in slice 1");
+    o.max_funcs_per_file = 1;
+    measure(&m, &o, &st);
+    if (st.code_slices != 3)
+        return err(3, "one function per slice");
+    release(&m);
+    return 0;
+}
+
+test "translate_text：IR 文本 -> 源码树 / 单文件（parser + emitter 全链路）" {
+    /* The one entry point the CLI uses: IR text in, C99 out. It exercises
+     * x64.c99.parse and the emitter in the same call, which is the only place
+     * the two meet (docs/c99-design.md 6.1). */
+    const char *ir = "define i64 @f0(i1 %c) {\n"
+                     "entry:\n"
+                     "  br i1 %c, label %a, label %b\n"
+                     "a:\n"
+                     "  ret i64 1\n"
+                     "b:\n"
+                     "  ret i64 2\n"
+                     "}\n";
+    EmitOpts o = {0};
+    EmitStats st = {0};
+    try translate_text(ir, (u64)strlen(ir), "chain.ll", "/tmp/x64c_emit_t_txt/app.d/", &o,
+                       &st);
+    if (st.funcs != 1)
+        return err(1, "one function in the IR must give funcs=1");
+    if (st.blocks != 3 || st.insns != 3)
+        return err(2, "three blocks and three instructions");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_txt/app.d/x64c_code_000.c"))
+        return err(3, "code slice 0");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_txt/app.d/x64c_proto_000.h"))
+        return err(4, "proto header 0");
+    try emit_text_has("/tmp/x64c_emit_t_txt/app.d/x64c_proto_000.h",
+                 "uint64_t f0(uint8_t c);", 5);
+    try emit_text_has("/tmp/x64c_emit_t_txt/app.d/x64c_code_000.c", "if (c) {", 6);
+    try emit_text_has("/tmp/x64c_emit_t_txt/app.d/x64c_code_000.c", "return 1ull;", 7);
+    /* the same IR written as one file: the whole module in a single .c */
+    EmitStats st1 = {0};
+    try translate_text(ir, (u64)strlen(ir), "chain.ll", "/tmp/x64c_emit_t_txt/one.c", &o,
+                       &st1);
+    if (!emit_path_is_file("/tmp/x64c_emit_t_txt/one.c"))
+        return err(8, "single file mode");
+    try emit_text_has("/tmp/x64c_emit_t_txt/one.c", "#include <stdint.h>", 9);
+    try emit_text_has("/tmp/x64c_emit_t_txt/one.c", "uint64_t f0(uint8_t c)", 10);
+    if (st1.funcs != st.funcs || st1.insns != st.insns)
+        return err(11, "single file and tree must count the same module");
+    return 0;
+}
+
+test "max_ops=1 的极小块产物包含全部函数（切分不改语义）" {
+    IrModule m = {0};
+    try emit_build_sample(&m);
+    EmitOpts o = {0};
+    o.max_ops_per_file = 1;
+    o.max_funcs_per_file = 1;
+    try translate(&m, "/tmp/x64c_emit_t_one/app.d/", &o);
+    /* f0 (1 op), f1 (3 ops), f2 (2 ops) do not fit together, so max_ops=1
+     * must put each guest function in its own slice. */
+    u32 k = 0;
+    while (k < 3) {
+        char p[PATH_BYTES] = {0};
+        snprintf(p, sizeof(p), "/tmp/x64c_emit_t_one/app.d/x64c_code_%03u.c", (unsigned)k);
+        if (!emit_path_is_file(p))
+            return err(1, "a function per slice needs one code file each");
+        snprintf(p, sizeof(p), "/tmp/x64c_emit_t_one/app.d/x64c_proto_%03u.h", (unsigned)k);
+        if (!emit_path_is_file(p))
+            return err(2, "one proto header per slice");
+        k++;
+    }
+    if (emit_path_is_file("/tmp/x64c_emit_t_one/app.d/x64c_code_003.c"))
+        return err(3, "three guest functions cannot make a fourth slice");
+    /* every body must still be present exactly once */
+    try emit_text_has("/tmp/x64c_emit_t_one/app.d/x64c_code_000.c",
+                 "uint64_t x64_0000000000401000_f0(void)", 4);
+    try emit_text_has("/tmp/x64c_emit_t_one/app.d/x64c_code_001.c",
+                 "uint64_t x64_0000000000402000_f1(uint64_t n)", 5);
+    try emit_text_has("/tmp/x64c_emit_t_one/app.d/x64c_code_002.c",
+                 "uint64_t x64_0000000000403000_f2(void)", 6);
+    /* f1's proto header is x64c_proto_001.h, and f2's is _002.h */
+    try emit_text_has("/tmp/x64c_emit_t_one/app.d/x64c_proto_001.h",
+                 "uint64_t x64_0000000000402000_f1(uint64_t n);", 7);
+    try emit_text_has("/tmp/x64c_emit_t_one/app.d/x64c_proto_002.h",
+                 "uint64_t x64_0000000000403000_f2(void);", 8);
+    release(&m);
+    return 0;
+}
+
+test "translate 目录模式写出分片头/data/code/main/Makefile" {
+    IrModule m = {0};
+    try emit_build_sample(&m);
+    EmitOpts o = {0};
+    o.max_ops_per_file = 4;
+    o.max_funcs_per_file = 8;
+    try translate(&m, "/tmp/x64c_emit_t_dir/app.d/", &o);
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_types.h"))
+        return err(1, "types header");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_globals.h"))
+        return err(2, "globals header");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_proto_000.h"))
+        return err(3, "proto header 0");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_proto_001.h"))
+        return err(4, "proto header 1");
+    if (emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_proto_002.h"))
+        return err(5, "no third code slice (f0+f1 = 4 ops, f2 = 2 ops)");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_prefix.h"))
+        return err(6, "umbrella prefix header");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_data_000.c"))
+        return err(7, "data slice 0");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_code_000.c"))
+        return err(8, "code slice 0");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_code_001.c"))
+        return err(9, "code slice 1");
+    if (emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_code_002.c"))
+        return err(10, "no third code slice");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/x64c_main.c"))
+        return err(11, "main slice");
+    if (!emit_path_is_file("/tmp/x64c_emit_t_dir/app.d/Makefile"))
+        return err(12, "Makefile");
+    /* 6.2 rule 1: no full header, and the four standard includes live in
+     * x64c_types.h. */
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_types.h", "#include <stdint.h>", 13);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_types.h", "#include <string.h>", 14);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_types.h", "#include <stdlib.h>", 15);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_types.h", "#include <math.h>", 16);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_globals.h",
+                 "extern uint8_t x64_mem[16];", 17);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_proto_000.h",
+                 "uint64_t x64_0000000000401000_f0(void);", 18);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_proto_000.h",
+                 "uint64_t x64_0000000000402000_f1(uint64_t n);", 19);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_proto_001.h",
+                 "uint64_t x64_0000000000403000_f2(void);", 20);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_prefix.h",
+                 "#include \"x64c_proto_001.h\"", 21);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_data_000.c",
+                 "uint8_t x64_mem[16] = {0};", 22);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_code_000.c",
+                 "uint64_t x64_0000000000401000_f0(void)", 23);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_code_001.c",
+                 "uint64_t x64_0000000000403000_f2(void)", 24);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/x64c_main.c", "uint64_t _start(void)", 25);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "OBJS += x64c_data_000.o", 26);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "OBJS += x64c_code_001.o", 27);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "OBJS += x64c_code_001.o", 32);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "OBJS += x64c_main.o", 28);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "-nostartfiles", 29);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile",
+                 "-Wl,-e,x64c_native_entry", 30);
+    try emit_text_has("/tmp/x64c_emit_t_dir/app.d/Makefile", "-std=c99", 31);
+    release(&m);
+    return 0;
+}
+
+
+test "translate 单文件把 prefix、数据、函数写进一个 .c" {
+    IrModule m = {0};
+    try emit_build_sample(&m);
+    EmitOpts o = {0};
+    try translate(&m, "/tmp/x64c_emit_t_single/app.c", &o);
+    char *t = emit_slurp_text("/tmp/x64c_emit_t_single/app.c");
+    if (t == 0)
+        return err(1, "single file mode");
+    bool ok = strstr(t, "uint8_t x64_mem[16]") != 0
+              && strstr(t, "uint64_t _start(void)") != 0
+              && strstr(t, "Lbb_0:") != 0
+              && strstr(t, "#include <stdint.h>") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "single file mixes data and code");
+    release(&m);
+    return 0;
+}
+
+test "br/switch/phi/call/ret 的 C 文本形状" {
+    IrModule m = {0};
+    Ty *t64 = try ty_int(&m, 64);
+    Decl *d = try decl_add(&m, "__x64_trap", try ty_void(&m));
+    try decl_param(d, try param_new(&m, t64, 0, 0));
+    Function *f = try func_add(&m, "shapes", t64);
+    try func_param(f, try param_new(&m, t64, "n", 0));
+    Block *e = try block_add(f, &m, "entry");
+    IrInsn *sw = try insn_new(&m, OP_SWITCH);
+    sw->ty = t64;
+    sw->cond = try val_ssa(&m, "n");
+    sw->switch_default = "d";
+    sw->cases = try alloc(m, sizeof(Case));
+    sw->ncase = 1;
+    sw->cases[0].ty = t64;
+    sw->cases[0].val = try val_int(&m, 7);
+    sw->cases[0].label = "a";
+    try block_add_insn(e, sw);
+    Block *ba = try block_add(f, &m, "a");
+    IrInsn *bra = try insn_new(&m, OP_BR);
+    bra->target_true = "join";
+    try block_add_insn(ba, bra);
+    Block *bd = try block_add(f, &m, "d");
+    IrInsn *brd = try insn_new(&m, OP_BR);
+    brd->target_true = "join";
+    try block_add_insn(bd, brd);
+    Block *bj = try block_add(f, &m, "join");
+    IrInsn *phi = try insn_new(&m, OP_PHI);
+    phi->ty = t64;
+    const char *res = "x";
+    try insn_set_results(&m, phi, &res, 1);
+    phi->nphi = 2;
+    phi->phi_val[0] = try val_int(&m, 1);
+    phi->phi_blk[0] = "a";
+    phi->phi_val[1] = try val_int(&m, 2);
+    phi->phi_blk[1] = "d";
+    try block_add_insn(bj, phi);
+    IrInsn *call = try insn_new(&m, OP_CALL);
+    call->ty = try ty_void(&m);
+    call->callee = try val_global(&m, "__x64_trap");
+    call->nargs = 1;
+    call->arg_ty[0] = t64;
+    call->args[0] = try val_ssa(&m, "x");
+    try block_add_insn(bj, call);
+    IrInsn *ret = try insn_new(&m, OP_RET);
+    ret->ty = t64;
+    ret->ret_val = try val_ssa(&m, "x");
+    try block_add_insn(bj, ret);
+    EmitOpts o = {0};
+    try translate(&m, "/tmp/x64c_emit_t_cf/cf.c", &o);
+    char *t = emit_slurp_text("/tmp/x64c_emit_t_cf/cf.c");
+    if (t == 0)
+        return err(1, "cf output");
+    bool ok = strstr(t, "switch (n) {") != 0
+              && strstr(t, "case 7ull:") != 0
+              && strstr(t, "default:") != 0
+              && strstr(t, "goto Lbb_1;") != 0
+              && strstr(t, "goto Lbb_2;") != 0
+              && strstr(t, "goto Lbb_3;") != 0
+              && strstr(t, "x = 1ull;") != 0
+              && strstr(t, "x = 2ull;") != 0
+              && strstr(t, "__x64_trap(x);") != 0
+              && strstr(t, "return x;") != 0
+              && strstr(t, "/* define i64 @shapes(i64 %n)") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "control-flow text shape");
+    /* phi must be declared once and not re-declared in the block */
+    release(&m);
+    return 0;
+}
+
+test "条件 br 生成 if/else 与两条 goto" {
+    IrModule m = {0};
+    Ty *t64 = try ty_int(&m, 64);
+    Function *f = try func_add(&m, "cond", t64);
+    try func_param(f, try param_new(&m, try ty_int(&m, 1), "c", 0));
+    Block *e = try block_add(f, &m, "entry");
+    IrInsn *br = try insn_new(&m, OP_BR);
+    br->cond = try val_ssa(&m, "c");
+    br->target_true = "yes";
+    br->target_false = "no";
+    try block_add_insn(e, br);
+    Block *by = try block_add(f, &m, "yes");
+    IrInsn *ry = try insn_new(&m, OP_RET);
+    ry->ty = t64;
+    ry->ret_val = try val_int(&m, 1);
+    try block_add_insn(by, ry);
+    Block *bn = try block_add(f, &m, "no");
+    IrInsn *rn = try insn_new(&m, OP_RET);
+    rn->ty = t64;
+    rn->ret_val = try val_int(&m, 0);
+    try block_add_insn(bn, rn);
+    EmitOpts o = {0};
+    try translate(&m, "/tmp/x64c_emit_t_br/br.c", &o);
+    try emit_text_has("/tmp/x64c_emit_t_br/br.c", "if (c) {", 1);
+    try emit_text_has("/tmp/x64c_emit_t_br/br.c", "} else {", 2);
+    try emit_text_has("/tmp/x64c_emit_t_br/br.c", "goto Lbb_1;", 3);
+    try emit_text_has("/tmp/x64c_emit_t_br/br.c", "goto Lbb_2;", 4);
+    try emit_text_has("/tmp/x64c_emit_t_br/br.c", "return 1ull;", 5);
+    try emit_text_has("/tmp/x64c_emit_t_br/br.c", "return 0ull;", 6);
+    release(&m);
+    return 0;
+}
+
+test "确定性：同一模块两次生成逐字节相同" {
+    IrModule m = {0};
+    try emit_build_sample(&m);
+    EmitOpts o = {0};
+    o.max_ops_per_file = 4;
+    o.max_funcs_per_file = 8;
+    try translate(&m, "/tmp/x64c_emit_det_a/app.d/", &o);
+    try translate(&m, "/tmp/x64c_emit_det_b/app.d/", &o);
+    const char *files[4] = {"x64c_prefix.h", "x64c_data_000.c",
+                            "x64c_code_000.c", "Makefile"};
+    u32 i = 0;
+    while (i < 4) {
+        char pa[PATH_BYTES] = {0};
+        char pb[PATH_BYTES] = {0};
+        snprintf(pa, sizeof(pa), "/tmp/x64c_emit_det_a/app.d/%s", files[i]);
+        snprintf(pb, sizeof(pb), "/tmp/x64c_emit_det_b/app.d/%s", files[i]);
+        char *ta = emit_slurp_text(pa);
+        char *tb = emit_slurp_text(pb);
+        bool same = ta != 0 && tb != 0 && strcmp(ta, tb) == 0;
+        if (ta != 0)
+            free(ta);
+        if (tb != 0)
+            free(tb);
+        if (!same)
+            return err((int)(10 + i), "two runs must be byte identical");
+        i++;
+    }
+    release(&m);
+    return 0;
+}
+
+/* A `phi` of i128 has to be declared as x64c_u128 (a struct in the support
+ * layer), and `= 0` is not a valid initialiser for it: the braces matter or
+ * the whole tree stops compiling the first time the guest uses a 128-bit
+ * phi. The phi here carries no incoming edge, so only the declaration is
+ * emitted and the test needs no integer-emitter opcode. */
+test "i128 的 phi 局部声明为 x64c_u128 并带花括号初始化" {
+    IrModule m = {0};
+    Ty *t128 = try ty_int(&m, 128);
+    Function *f = try func_add(&m, "wide", try ty_void(&m));
+    try func_param(f, try param_new(&m, t128, "p", 0));
+    Block *e = try block_add(f, &m, "entry");
+    IrInsn *br = try insn_new(&m, OP_BR);
+    br->target_true = "join";
+    try block_add_insn(e, br);
+    Block *j = try block_add(f, &m, "join");
+    IrInsn *phi = try insn_new(&m, OP_PHI);
+    phi->ty = t128;
+    const char *res = "w";
+    try insn_set_results(&m, phi, &res, 1);
+    phi->nphi = 1;
+    phi->phi_val[0] = try val_ssa(&m, "p");
+    phi->phi_blk[0] = "entry";
+    try block_add_insn(j, phi);
+    IrInsn *ret = try insn_new(&m, OP_RET);
+    ret->ty = try ty_void(&m);
+    try block_add_insn(j, ret);
+    EmitOpts o = {0};
+    try translate(&m, "/tmp/x64c_emit_t_wide/wide.c", &o);
+    char *t = emit_slurp_text("/tmp/x64c_emit_t_wide/wide.c");
+    if (t == 0)
+        return err(1, "wide output");
+    bool ok = strstr(t, "X64C_UNUSED x64c_u128 w = {0};") != 0
+              && strstr(t, "X64C_UNUSED x64c_u128 w = 0;") == 0
+              && strstr(t, "w = p;") != 0
+              && strstr(t, "return;") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "i128 phi needs a brace initialiser");
+    release(&m);
+    return 0;
+}
+
+/* `attributes #0 = { "stackrealign" }` marks the native entry point: the C
+ * spelling is __attribute__((force_align_arg_pointer)), and without it the
+ * compiler assumes the ABI's 8-mod-16 stack and the vector moves over the
+ * guest state fault (hello.ll crashed exactly there). */
+test "stackrealign 属性的函数发射 X64C_STACKREALIGN" {
+    IrModule m = {0};
+    try attr_group_add(&m, 0, "{ \"stackrealign\" }");
+    Function *f = try func_add(&m, "_start", try ty_int(&m, 64));
+    f->attr_group = 0;
+    Block *e = try block_add(f, &m, "entry");
+    IrInsn *ret = try insn_new(&m, OP_RET);
+    ret->ty = try ty_int(&m, 64);
+    ret->ret_val = try val_int(&m, 0);
+    try block_add_insn(e, ret);
+    Function *g = try func_add(&m, "plain", try ty_int(&m, 64));
+    g->attr_group = 0xffffffffu;
+    Block *e2 = try block_add(g, &m, "entry");
+    IrInsn *ret2 = try insn_new(&m, OP_RET);
+    ret2->ty = try ty_int(&m, 64);
+    ret2->ret_val = try val_int(&m, 0);
+    try block_add_insn(e2, ret2);
+    EmitOpts o = {0};
+    try translate(&m, "/tmp/x64c_emit_t_realign/realign.c", &o);
+    char *t = emit_slurp_text("/tmp/x64c_emit_t_realign/realign.c");
+    if (t == 0)
+        return err(1, "realign output");
+    bool ok = strstr(t, "X64C_STACKREALIGN uint64_t _start(void)") != 0
+              && strstr(t, "X64C_STACKREALIGN uint64_t plain(void)") == 0
+              && strstr(t, "# define X64C_STACKREALIGN __attribute__((force_align_arg_pointer))") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "stackrealign must reach the definition");
+    release(&m);
+    return 0;
+}

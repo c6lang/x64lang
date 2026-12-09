@@ -1,0 +1,849 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/emit_cf.c6 - C99 control-flow emitter. */
+/* x64.c99.emit_cf: LLVM IR -> C99 control flow (docs/c99-design.md 6.1). */
+module x64.c99;
+
+
+
+/* ---- frozen helpers from emit.c6 ---- */
+
+
+/* ---- local prototypes ---- */
+
+static IrInsn *cf_find_def(Emit *e, const char *name);
+static Block *cf_block_of(Emit *e, IrInsn *needle);
+
+/* ---- phi ---- */
+
+static Block *cf_block_of(Emit *e, IrInsn *needle)
+{
+    u32 i = 0;
+    while (i < e->fn->nblocks) {
+        Block *b = e->fn->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            if (b->insns[k] == needle)
+                return b;
+            k++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static IrInsn *cf_find_def(Emit *e, const char *name)
+{
+    u32 i = 0;
+    while (i < e->fn->nblocks) {
+        Block *b = e->fn->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            u32 r = 0;
+            while (r < in->nres) {
+                if (in->res[r] != 0 && strcmp(in->res[r], name) == 0)
+                    return in;
+                r++;
+            }
+            k++;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static IrInsn *cf_phi_for(Block *to, const char *name)
+{
+    u32 k = 0;
+    while (k < to->ninsns) {
+        IrInsn *in = to->insns[k];
+        k++;
+        if (in->op != OP_PHI)
+            continue;
+        if (in->nres < 1 || in->res[0] == 0)
+            continue;
+        if (strcmp(in->res[0], name) == 0)
+            return in;
+    }
+    return 0;
+}
+
+static bool cf_emit_phi_moves(Emit *e, Block *from, Block *to, u32 depth)
+{
+    if (depth > 8)
+        return 0;
+    u32 k = 0;
+    while (k < to->ninsns) {
+        IrInsn *in = to->insns[k];
+        k++;
+        if (in->op != OP_PHI)
+            continue;
+        u32 m = 0;
+        while (m < in->nphi) {
+            if (in->phi_blk[m] != 0 && strcmp(in->phi_blk[m], from->label) == 0) {
+                Val *v = in->phi_val[m];
+                if (v != 0 && v->kind == VAL_SSA) {
+                    IrInsn *def = cf_find_def(e, v->name);
+                    if (def != 0 && def->op == OP_PHI) {
+                        Block *db = cf_block_of(e, def);
+                        if (db != 0 && db != from && db != to)
+                            cf_emit_phi_moves(e, db, to, depth + 1);
+                    }
+                }
+                put_indent(e);
+                put_str(e, c_name(in->res[0]));
+                put_str(e, " = ");
+                if (v != 0 && v->kind == VAL_SSA) {
+                    IrInsn *def = cf_find_def(e, v->name);
+                    Block *db = def != 0 ? cf_block_of(e, def) : 0;
+                    if (db != 0 && db != from)
+                        put_str(e, c_name(v->name));
+                    else
+                        put_value(e, v);
+                } else {
+                    put_value(e, v);
+                }
+                put_str(e, ";");
+                put_nl(e);
+            }
+            m++;
+        }
+    }
+    return 1;
+}
+
+/* ---- terminators ---- */
+
+/* The block that owns `in`. c6c compiles a module once per importer, so a
+ * file-scope `static` of emit.c6 (its g_current_block) is *not* shared with
+ * this module: `current_block(e)` returns whatever the duplicate copy that won
+ * the symbol table was left with, which is 0. Recovering the predecessor from
+ * the instruction itself costs one linear scan per terminator and cannot
+ * depend on which copy is called. */
+static Block *cf_owner_block(Emit *e, IrInsn *in)
+{
+    if (e == 0 || e->fn == 0 || in == 0)
+        return 0;
+    Block *b = cf_block_of(e, in);
+    return b;
+}
+
+static bool cf_br(Emit *e, IrInsn *in)
+{
+    Block *b = cf_owner_block(e, in);
+    if (b == 0)
+        return 0;
+    Block *t = 0;
+    u32 idx = 0;
+    if (in->cond == 0) {
+        if (!block_find(e, in->target_true, &idx))
+            return 0;
+        t = e->fn->blocks[idx];
+        if (!cf_emit_phi_moves(e, b, t, 0))
+            return 0;
+        put_indent(e);
+        put_str(e, "goto ");
+        put_label(e, idx);
+        put_str(e, ";");
+        put_nl(e);
+        return 1;
+    }
+    u32 it = 0;
+    u32 iff = 0;
+    if (!block_find(e, in->target_true, &it))
+        return 0;
+    if (!block_find(e, in->target_false, &iff))
+        return 0;
+    put_indent(e);
+    put_str(e, "if (");
+    put_value(e, in->cond);
+    put_str(e, ") {");
+    put_nl(e);
+    e->indent = e->indent + 1;
+    if (!cf_emit_phi_moves(e, b, e->fn->blocks[it], 0))
+        return 0;
+    put_indent(e);
+    put_str(e, "goto ");
+    put_label(e, it);
+    put_str(e, ";");
+    put_nl(e);
+    e->indent = e->indent - 1;
+    put_indent(e);
+    put_str(e, "} else {");
+    put_nl(e);
+    e->indent = e->indent + 1;
+    if (!cf_emit_phi_moves(e, b, e->fn->blocks[iff], 0))
+        return 0;
+    put_indent(e);
+    put_str(e, "goto ");
+    put_label(e, iff);
+    put_str(e, ";");
+    put_nl(e);
+    e->indent = e->indent - 1;
+    put_indent(e);
+    put_str(e, "}");
+    put_nl(e);
+    return 1;
+}
+
+/* The discriminant of `switch ty v, label %d [ ... ]` is ops[0]: that is what
+ * parse_switch stores (in->nops = 1) and what ast_print_switch prints back.
+ * `cond` belongs to `br` alone and is 0 on every parsed switch, so reading it
+ * here emitted `switch (0)` and every switch took its default edge (callstack
+ * then re-ran the function prologue until the guest stack was exhausted).
+ * Hand-built switch nodes in emit.c6's self-tests still carry only cond, so
+ * prefer the real operand and fall back to it only when ops[0] is absent. */
+static Val *cf_switch_val(IrInsn *in)
+{
+    if (in->nops >= 1 && in->ops[0] != 0)
+        return in->ops[0];
+    return in->cond;
+}
+
+static bool cf_switch(Emit *e, IrInsn *in)
+{
+    Block *b = cf_owner_block(e, in);
+    if (b == 0)
+        return 0;
+    Val *disc = cf_switch_val(in);
+    if (disc == 0)
+        return 0;
+    put_indent(e);
+    put_str(e, "switch (");
+    put_value(e, disc);
+    put_str(e, ") {");
+    put_nl(e);
+    u32 k = 0;
+    while (k < in->ncase) {
+        Case *c = &in->cases[k];
+        u32 idx = 0;
+        if (!block_find(e, c->label, &idx))
+            return 0;
+        put_indent(e);
+        put_str(e, "case ");
+        put_value(e, c->val);
+        put_str(e, ":");
+        put_nl(e);
+        e->indent = e->indent + 1;
+        if (!cf_emit_phi_moves(e, b, e->fn->blocks[idx], 0))
+            return 0;
+        put_indent(e);
+        put_str(e, "goto ");
+        put_label(e, idx);
+        put_str(e, ";");
+        put_nl(e);
+        put_indent(e);
+        put_str(e, "break;");
+        put_nl(e);
+        e->indent = e->indent - 1;
+        k++;
+    }
+    u32 d = 0;
+    if (!block_find(e, in->switch_default, &d))
+        return 0;
+    put_indent(e);
+    put_str(e, "default:");
+    put_nl(e);
+    e->indent = e->indent + 1;
+    if (!cf_emit_phi_moves(e, b, e->fn->blocks[d], 0))
+        return 0;
+    put_indent(e);
+    put_str(e, "goto ");
+    put_label(e, d);
+    put_str(e, ";");
+    put_nl(e);
+    e->indent = e->indent - 1;
+    put_indent(e);
+    put_str(e, "}");
+    put_nl(e);
+    return 1;
+}
+
+static bool cf_ret(Emit *e, IrInsn *in)
+{
+    /* `ret void` carries no result type in the AST (ty stays 0), so a void
+     * function is recognised by its own return type: `return 0;` in a `void`
+     * function is a hard error in C, not a warning. */
+    Ty *r = in->ty;
+    if (r == 0 && in->ret_val == 0 && e->fn != 0)
+        r = e->fn->ret;
+    put_indent(e);
+    if (r != 0 && ty_resolve(r) != 0 && ty_resolve(r)->kind == TY_VOID) {
+        put_str(e, "return;");
+        put_nl(e);
+        return 1;
+    }
+    put_str(e, "return ");
+    put_value(e, in->ret_val);
+    put_str(e, ";");
+    put_nl(e);
+    return 1;
+}
+
+static bool cf_unreachable(Emit *e, IrInsn *in)
+{
+    put_indent(e);
+    put_str(e, "/* line ");
+    put_u64(e, (u64)in->line);
+    put_str(e, " */");
+    put_nl(e);
+    put_indent(e);
+    put_str(e, "abort();");
+    put_nl(e);
+    return 1;
+}
+
+/* ---- call ---- */
+
+/* str_starts would collide with the same-named static in emit_fp/emit_mem:
+ * c6c compiles every module into one translation unit, so a duplicate static
+ * name silently binds both callers to whichever body came first. */
+static bool cf_starts(const char *s, const char *prefix)
+{
+    if (s == 0 || prefix == 0)
+        return 0;
+    u64 n = strlen(prefix);
+    return strncmp(s, prefix, (usize)n) == 0;
+}
+
+/* `llvm.ctpop.i8`, `llvm.ctlz.i64`, `llvm.cttz.i16`, `llvm.bswap.i32`: no
+ * llvm.* symbol exists in the C world, the support layer spells them
+ * x64c_ctpop_u8 and friends (docs/c99-design.md 4.2). ctlz/cttz carry an
+ * `is_zero_poison` flag that is ignored here: the support helpers already
+ * return the operand width for 0, which is the semantics the lifter's flag
+ * math needs. llvm.memcpy belongs to the memory group and llvm.sqrt to the
+ * floating-point group; both are claimed before this runs. */
+static bool cf_bit_intrinsic(Emit *e, IrInsn *in)
+{
+    if (in->callee == 0 || in->callee->kind != VAL_GLOBAL
+            || in->callee->name == 0)
+        return 0;
+    const char *nm = in->callee->name;
+    if (!cf_starts(nm, "llvm."))
+        return 0;
+    const char *rest = nm + 5;
+    const char *kind = 0;
+    if (cf_starts(rest, "ctpop."))
+        kind = "ctpop";
+    else if (cf_starts(rest, "ctlz."))
+        kind = "ctlz";
+    else if (cf_starts(rest, "cttz."))
+        kind = "cttz";
+    else if (cf_starts(rest, "bswap."))
+        kind = "bswap";
+    if (kind == 0)
+        return 0;
+    const char *w = rest + strlen(kind) + 1;
+    const char *cw = 0;
+    if (cf_starts(w, "i8"))
+        cw = "u8";
+    else if (cf_starts(w, "i16"))
+        cw = "u16";
+    else if (cf_starts(w, "i32"))
+        cw = "u32";
+    else if (cf_starts(w, "i64"))
+        cw = "u64";
+    if (cw == 0 || in->nargs < 1 || in->nres < 1 || in->res[0] == 0)
+        return 0;
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, " = (");
+    put_str(e, c_type(e, in->ty));
+    put_str(e, ")x64c_");
+    put_str(e, kind);
+    put_str(e, "_");
+    put_str(e, cw);
+    put_str(e, "((x64c_");
+    put_str(e, cw);
+    put_str(e, ")");
+    put_value(e, in->args[0]);
+    put_str(e, ");");
+    put_nl(e);
+    return 1;
+}
+
+/* ---- the post-call frame guard ------------------------------------------ */
+
+/* A guest call is emitted as a plain C call, so the C stack *is* the guest
+ * stack: the caller pushes the return address on the guest stack, remembers it
+ * as the frame's expected return address, and the callee's own lifted `ret`
+ * pops it and publishes it in %st.rip (src/x64/machine.c6 emit_call_push /
+ * emit_guest_ret). After the callee returns, the C code that follows the call
+ * is the guest instruction at that return address -- which is only true when
+ * the callee actually returned to *this* call site.
+ *
+ * A call that transfers control instead of returning -- `longjmp`, i.e. a
+ * `returns_twice` sibling whose continuation is an interior block of an
+ * ancestor, or any lifted body that ends in a dispatcher jump -- leaves
+ * %st.rip pointing at some *outer* frame's continuation and has already run
+ * the code that follows it: the transfer entered the owning block through
+ * __x64_call, which calls the owning function as a fresh activation, and that
+ * activation's `ret` pops the ancestor's return address and returns. The
+ * abandoned C frames are still on the stack, and without a guard each of them
+ * would resume the guest instruction after its own call, i.e. would run guest
+ * code the guest has already left (tests/c99/run.sh --elf --only ljmp: the
+ * frame resumed at the trap the lifter emits at the end of a function whose
+ * tail call never returns, and the run died on reason 1).
+ *
+ * So: after a guest call, continue inline only when %st.rip is still the
+ * return address this frame pushed; otherwise return and let the next frame
+ * decide. Exactly one frame in the chain owns the continuation (its pushed
+ * return address *is* the resumed pc) and falls through; every abandoned frame
+ * above the resumption point drops itself, which hands the guest stack back
+ * the shape it has on the machine. This is the C-stack form of the wasm
+ * backend's wb_pending_guard (src/x64/wasm/blocks.c6), which unwinds the same
+ * way over its own frames.
+ *
+ * The pair (return address, rip slot) is read straight out of the call's own
+ * shape, never guessed:
+ *
+ *   %e = getelementptr ..., i32 0, i32 <expected member>
+ *   store i64 %ret, ptr %e          <- return address of this frame
+ *   %r = getelementptr ..., i32 0, i32 <rip member>
+ *   store i64 <callee entry>, ptr %r
+ *   call void @callee(ptr %st)
+ *
+ * A call with a different shape has no guest frame behind it: a runtime
+ * trampoline pops its frame itself, an intrinsic has none, and the dispatcher
+ * (@__x64_call) publishes its own target -- none of them may be guarded, and
+ * none of them matches. */
+
+/* The %rip member of %x64.state, taken from the function's own entry block:
+ * its first getelementptr is the rip slot the dispatcher prologue reads the
+ * resume pc from (src/x64/lift/dispatch.c6). Recovering it that way keeps the
+ * state layout out of this file -- only the IR's own shape is compared. */
+static IrInsn *cf_rip_slot_gep(Emit *e)
+{
+    if (e == 0 || e->fn == 0 || e->fn->nblocks == 0)
+        return 0;
+    Block *b = e->fn->blocks[0];
+    u32 k = 0;
+    while (k < b->ninsns) {
+        if (b->insns[k]->op == OP_GEP)
+            return b->insns[k];
+        k++;
+    }
+    return 0;
+}
+
+/* Two getelementptr instructions into the same place: same base SSA value and
+ * the same constant index list. Types are compared as indices, not as Ty
+ * pointers, because each gep carries its own parsed copy of the struct type. */
+static bool cf_same_gep(IrInsn *a, IrInsn *b)
+{
+    if (a == 0 || b == 0 || a->op != OP_GEP || b->op != OP_GEP)
+        return 0;
+    if (a->nidx != b->nidx || a->nops < 1 || b->nops < 1)
+        return 0;
+    if (a->ops[0] == 0 || b->ops[0] == 0 || a->ops[0]->kind != VAL_SSA
+            || b->ops[0]->kind != VAL_SSA || a->ops[0]->name == 0
+            || b->ops[0]->name == 0)
+        return 0;
+    if (strcmp(a->ops[0]->name, b->ops[0]->name) != 0)
+        return 0;
+    u32 i = 0;
+    while (i < a->nidx) {
+        Val *x = a->gep_idx[i];
+        Val *y = b->gep_idx[i];
+        if (x == 0 || y == 0 || x->kind != VAL_INT || y->kind != VAL_INT)
+            return 0;
+        if (x->ival != y->ival || x->ival_hi != y->ival_hi || x->neg != y->neg)
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* Index of `in` in `b`, or b->ninsns when it is not there. */
+static u32 cf_index_of(Block *b, IrInsn *in)
+{
+    u32 k = 0;
+    if (b == 0)
+        return 0;
+    while (k < b->ninsns && b->insns[k] != in)
+        k++;
+    return k;
+}
+
+/* The gep at `at` is the definition of the pointer value `p`. */
+static bool cf_store_gep(Block *b, u32 at, Val *p)
+{
+    if (b == 0 || p == 0 || p->kind != VAL_SSA || p->name == 0)
+        return 0;
+    if (at < 1 || at >= b->ninsns)
+        return 0;
+    IrInsn *g = b->insns[at - 1];
+    if (g->op != OP_GEP || g->nres < 1 || g->res[0] == 0)
+        return 0;
+    return strcmp(g->res[0], p->name) == 0;
+}
+
+/* Recover (return address, rip slot pointer) of the guest call `in`. */
+static bool cf_call_frame(Emit *e, IrInsn *in, Val **ret, Val **rip)
+{
+    Block *b = cf_owner_block(e, in);
+    if (b == 0 || ret == 0 || rip == 0)
+        return 0;
+    u32 i = cf_index_of(b, in);
+    if (i >= b->ninsns || i < 4)
+        return 0;
+    IrInsn *st_rip = b->insns[i - 1];
+    if (st_rip->op != OP_STORE || st_rip->nops < 2 || st_rip->ops[0] == 0
+            || st_rip->ops[0]->kind != VAL_INT)
+        return 0;
+    Val *rp = st_rip->ops[1];
+    if (!cf_store_gep(b, i - 1, rp))
+        return 0;
+    if (!cf_same_gep(b->insns[i - 2], cf_rip_slot_gep(e)))
+        return 0;
+    IrInsn *st_exp = b->insns[i - 3];
+    if (st_exp->op != OP_STORE || st_exp->nops < 2)
+        return 0;
+    if (!cf_store_gep(b, i - 3, st_exp->ops[1]))
+        return 0;
+    Val *v = st_exp->ops[0];
+    if (v == 0 || (v->kind != VAL_SSA && v->kind != VAL_INT))
+        return 0;
+    /* The two stores must be different members of the state, or this is not
+     * the push/entry pair. */
+    if (cf_same_gep(b->insns[i - 4], b->insns[i - 2]))
+        return 0;
+    *ret = v;
+    *rip = rp;
+    return 1;
+}
+
+static bool cf_call_guard(Emit *e, IrInsn *in)
+{
+    /* Only a lifted guest body has guest frames to abandon; a value-returning
+     * C-level function (the module's own helpers) never takes this path. */
+    Ty *r = (e->fn != 0) ? ty_resolve(e->fn->ret) : 0;
+    if (r == 0 || r->kind != TY_VOID)
+        return 0;
+    Val *ret = 0;
+    Val *rip = 0;
+    if (!cf_call_frame(e, in, &ret, &rip))
+        return 0;
+    put_indent(e);
+    put_str(e, "{ uint64_t x64c_pc;");
+    put_nl(e);
+    put_indent(e);
+    put_str(e, "  memcpy(&x64c_pc, ");
+    put_value(e, rip);
+    put_str(e, ", 8);");
+    put_nl(e);
+    put_indent(e);
+    put_str(e, "  if (x64c_pc != ");
+    put_value(e, ret);
+    put_str(e, ") return; } /* the callee left this frame behind */");
+    put_nl(e);
+    return 1;
+}
+
+static bool cf_call(Emit *e, IrInsn *in)
+{
+    if (cf_bit_intrinsic(e, in))
+        return 1;
+    bool has_res = in->nres >= 1 && in->res[0] != 0;
+    Ty *ret = in->ty;
+    put_indent(e);
+    if (has_res) {
+        put_str(e, c_name(in->res[0]));
+        put_str(e, " = ");
+        if (ret != 0 && ret->kind != TY_VOID) {
+            put_str(e, "(");
+            put_str(e, c_type(e, ret));
+            put_str(e, ")");
+        }
+    }
+    if (in->callee != 0 && in->callee->kind == VAL_SSA) {
+        put_str(e, "((");
+        put_str(e, c_type(e, ret));
+        put_str(e, " (*)(");
+        put_type_list(e, in->arg_ty, in->nargs);
+        put_str(e, "))");
+        put_value(e, in->callee);
+        put_str(e, ")");
+    } else if (in->callee != 0) {
+        put_str(e, c_name(in->callee->name));
+    } else {
+        return 0;
+    }
+    put_str(e, "(");
+    u32 i = 0;
+    while (i < in->nargs) {
+        if (i != 0)
+            put_str(e, ", ");
+        put_value(e, in->args[i]);
+        i++;
+    }
+    put_str(e, ");");
+    put_nl(e);
+    cf_call_guard(e, in);
+    return 1;
+}
+
+/* ---- dispatch ---- */
+
+static bool!error emit_cf_insn(Emit *e, IrInsn *in);
+static bool!error emit_cf_insn(Emit *e, IrInsn *in)
+{
+    e->line = in->line;
+    switch (in->op) {
+    case OP_BR:
+        return cf_br(e, in);
+    case OP_SWITCH:
+        return cf_switch(e, in);
+    case OP_RET:
+        return cf_ret(e, in);
+    case OP_UNREACHABLE:
+        return cf_unreachable(e, in);
+    case OP_CALL:
+        return cf_call(e, in);
+    }
+    return 0;
+}
+/* ---- tests -------------------------------------------------------------- */
+
+static char *cf_test_slurp(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    long n = ftell(f);
+    if (n < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    char *p = malloc((usize)n + 1);
+    if (p == 0) {
+        fclose(f);
+        return 0;
+    }
+    if (fread(p, 1, (usize)n, f) != (usize)n) {
+        free(p);
+        fclose(f);
+        return 0;
+    }
+    p[n] = 0;
+    fclose(f);
+    return p;
+}
+
+/* The predecessor block of a terminator is recovered from the instruction
+ * (cf_owner_block), not from emit.c6's g_current_block: c6c compiles emit.c6 once
+ * per importer, so the copy that answers current_block() may be a different one
+ * from the copy emit_function ran in and the phi move then dereferences a null
+ * predecessor. A conditional br into a block that carries a phi is exactly the
+ * shape that crashed. */
+test "条件 br 到带 phi 的块：phi 的移动取自真正的源块" {
+    IrModule m = {0};
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *t1 = try ty_int(&m, 1);
+    Function *f = try func_add(&m, "pick", t64);
+    try func_param(f, try param_new(&m, t1, "c", 0));
+    Block *e = try block_add(f, &m, "entry");
+    IrInsn *br = try insn_new(&m, OP_BR);
+    br->cond = try val_ssa(&m, "c");
+    br->target_true = "a";
+    br->target_false = "b";
+    try block_add_insn(e, br);
+    Block *ba = try block_add(f, &m, "a");
+    IrInsn *bra = try insn_new(&m, OP_BR);
+    bra->target_true = "join";
+    try block_add_insn(ba, bra);
+    Block *bb = try block_add(f, &m, "b");
+    IrInsn *brb = try insn_new(&m, OP_BR);
+    brb->target_true = "join";
+    try block_add_insn(bb, brb);
+    Block *bj = try block_add(f, &m, "join");
+    IrInsn *phi = try insn_new(&m, OP_PHI);
+    phi->ty = t64;
+    const char *res = "x";
+    try insn_set_results(&m, phi, &res, 1);
+    phi->nphi = 2;
+    phi->phi_val[0] = try val_int(&m, 7);
+    phi->phi_blk[0] = "a";
+    phi->phi_val[1] = try val_int(&m, 9);
+    phi->phi_blk[1] = "b";
+    try block_add_insn(bj, phi);
+    IrInsn *ret = try insn_new(&m, OP_RET);
+    ret->ty = t64;
+    ret->ret_val = try val_ssa(&m, "x");
+    try block_add_insn(bj, ret);
+    EmitOpts o = {0};
+    try x64.c99.emit.translate(&m, "/tmp/x64c_cf_t_phi/phi.c", &o);
+    char *t = cf_test_slurp("/tmp/x64c_cf_t_phi/phi.c");
+    if (t == 0)
+        return err(1, "phi output");
+    bool ok = strstr(t, "if (c) {") != 0
+              && strstr(t, "x = 7ull;") != 0
+              && strstr(t, "x = 9ull;") != 0
+              && strstr(t, "goto Lbb_3;") != 0
+              && strstr(t, "return x;") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "phi moves must come from the real predecessor");
+    release(&m);
+    return 0;
+}
+
+/* llvm.ctpop/ctlz/cttz/bswap have no symbol in the C world; they must lower to
+ * the support layer (docs/c99-design.md 4.2) or the tree fails to link. */
+test "llvm.ctpop/cttz 走支持层，不再调用 llvm.* 符号" {
+    IrModule m = {0};
+    Ty *t8 = try ty_int(&m, 8);
+    Function *f = try func_add(&m, "bits", t8);
+    try func_param(f, try param_new(&m, t8, "n", 0));
+    Block *e = try block_add(f, &m, "entry");
+    IrInsn *pop = try insn_new(&m, OP_CALL);
+    pop->ty = t8;
+    pop->callee = try val_global(&m, "llvm.ctpop.i8");
+    pop->nargs = 1;
+    pop->arg_ty[0] = t8;
+    pop->args[0] = try val_ssa(&m, "n");
+    const char *r1 = "p";
+    try insn_set_results(&m, pop, &r1, 1);
+    try block_add_insn(e, pop);
+    IrInsn *tz = try insn_new(&m, OP_CALL);
+    tz->ty = t8;
+    tz->callee = try val_global(&m, "llvm.cttz.i8");
+    tz->nargs = 2;
+    tz->arg_ty[0] = t8;
+    tz->args[0] = try val_ssa(&m, "n");
+    tz->arg_ty[1] = try ty_int(&m, 1);
+    tz->args[1] = try val_int(&m, 0);
+    const char *r2 = "z";
+    try insn_set_results(&m, tz, &r2, 1);
+    try block_add_insn(e, tz);
+    IrInsn *sum = try insn_new(&m, OP_RET);
+    sum->ty = t8;
+    sum->ret_val = try val_ssa(&m, "p");
+    try block_add_insn(e, sum);
+    EmitOpts o = {0};
+    try x64.c99.emit.translate(&m, "/tmp/x64c_cf_t_bits/bits.c", &o);
+    char *t = cf_test_slurp("/tmp/x64c_cf_t_bits/bits.c");
+    if (t == 0)
+        return err(1, "bits output");
+    bool ok = strstr(t, "x64c_ctpop_u8((x64c_u8)n)") != 0
+              && strstr(t, "x64c_cttz_u8((x64c_u8)n)") != 0
+              && strstr(t, "llvm_ctpop") == 0;
+    free(t);
+    if (!ok)
+        return err(2, "bit intrinsics must lower to the support layer");
+    release(&m);
+    return 0;
+}
+
+/* A `returns_twice`/`noreturn` callee can leave the caller's C frame behind
+ * (cf_call_guard), so a guest call must carry the post-call guard while a call
+ * with no guest frame behind it -- an intrinsic, a runtime trampoline, the
+ * dispatcher -- must not. `caller` has the lifter's push shape (the expected
+ * return address, then the callee entry in %st.rip); `plain` calls the same
+ * function with nothing pushed. Exactly one guard may appear. */
+
+/* gep %x64.state, ptr %st, i32 0, i32 <field>  (the shape both the prologue and
+ * a guest call's push use). */
+static IrInsn *cf_t_gep(IrModule *m, Ty *state, Ty *ptr, Ty *t32, u64 field,
+                        const char *res)!error
+{
+    IrInsn *g = try insn_new(m, OP_GEP);
+    g->ty = state;
+    g->ty2 = ptr;
+    g->nops = 1;
+    g->ops[0] = try val_ssa(m, "st");
+    g->nidx = 2;
+    g->gep_ty[0] = t32;
+    g->gep_idx[0] = try val_int(m, 0);
+    g->gep_ty[1] = t32;
+    g->gep_idx[1] = try val_int(m, field);
+    try insn_set_results(m, g, &res, 1);
+    return g;
+}
+
+/* store i64 <v>, ptr %<ptr> */
+static IrInsn *cf_t_store(IrModule *m, Ty *t64, Ty *ptr, Val *v, const char *p)!error
+{
+    IrInsn *s = try insn_new(m, OP_STORE);
+    s->ty = t64;
+    s->ty2 = ptr;
+    s->nops = 2;
+    s->ops[0] = v;
+    s->ops[1] = try val_ssa(m, p);
+    return s;
+}
+
+test "调用后的帧守卫只跟随带回返回地址的访客调用" {
+    IrModule m = {0};
+    Ty *t64 = try ty_int(&m, 64);
+    Ty *t32 = try ty_int(&m, 32);
+    Ty *ptr = try ty_ptr(&m);
+    Ty *v = try ty_void(&m);
+    /* { [16 x i64], i64 x11 }: member 1 is %rip and member 11 the frame's
+     * expected return address (src/x64/machine.c6 emit_set_rip / expected_ptr). */
+    Ty *fs[12] = {0};
+    fs[0] = try ty_arr(&m, 16, t64);
+    u32 k = 1;
+    while (k < 12) {
+        fs[k] = t64;
+        k++;
+    }
+    Ty *state = try ty_named(&m, "x64.state", try ty_struct(&m, fs, 12));
+    Function *ca = try func_add(&m, "callee", v);
+    try func_param(ca, try param_new(&m, ptr, "st", 0));
+    Block *b0 = try block_add(ca, &m, "entry");
+    try block_add_insn(b0, try insn_new(&m, OP_RET));
+    Function *cr = try func_add(&m, "caller", v);
+    try func_param(cr, try param_new(&m, ptr, "st", 0));
+    Block *b1 = try block_add(cr, &m, "entry");
+    /* The entry prologue's first gep is the rip slot (cf_rip_slot_gep). */
+    try block_add_insn(b1, try cf_t_gep(&m, state, ptr, t32, 1, "p1"));
+    try block_add_insn(b1, try cf_t_gep(&m, state, ptr, t32, 11, "pe"));
+    try block_add_insn(b1, try cf_t_store(&m, t64, ptr, try val_int(&m, 4198443), "pe"));
+    try block_add_insn(b1, try cf_t_gep(&m, state, ptr, t32, 1, "pr"));
+    try block_add_insn(b1, try cf_t_store(&m, t64, ptr, try val_int(&m, 4198400), "pr"));
+    IrInsn *c1 = try insn_new(&m, OP_CALL);
+    c1->ty = v;
+    c1->callee = try val_global(&m, "callee");
+    c1->nargs = 1;
+    c1->arg_ty[0] = ptr;
+    c1->args[0] = try val_ssa(&m, "st");
+    try block_add_insn(b1, c1);
+    try block_add_insn(b1, try insn_new(&m, OP_RET));
+    /* A bare call: no pushed return address, so no guard. */
+    Function *cp = try func_add(&m, "plain", v);
+    try func_param(cp, try param_new(&m, ptr, "st", 0));
+    Block *b2 = try block_add(cp, &m, "entry");
+    IrInsn *c2 = try insn_new(&m, OP_CALL);
+    c2->ty = v;
+    c2->callee = try val_global(&m, "callee");
+    c2->nargs = 1;
+    c2->arg_ty[0] = ptr;
+    c2->args[0] = try val_ssa(&m, "st");
+    try block_add_insn(b2, c2);
+    try block_add_insn(b2, try insn_new(&m, OP_RET));
+    EmitOpts o = {0};
+    try x64.c99.emit.translate(&m, "/tmp/x64c_cf_t_guard/guard.c", &o);
+    char *t = cf_test_slurp("/tmp/x64c_cf_t_guard/guard.c");
+    if (t == 0)
+        return err(1, "guard output");
+    u32 hits = 0;
+    char *q = t;
+    while ((q = strstr(q, "the callee left this frame behind")) != 0) {
+        hits++;
+        q++;
+    }
+    bool ok = hits == 1
+              && strstr(t, "memcpy(&x64c_pc, pr, 8);") != 0
+              && strstr(t, "if (x64c_pc != 4198443ull) return;") != 0
+              && strstr(t, "callee(st);") != 0;
+    free(t);
+    if (!ok)
+        return err(2, "only a guest call with a pushed return address is guarded");
+    release(&m);
+    return 0;
+}

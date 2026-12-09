@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99.c6 — the C99 backend as one module (docs/c99-design.md 6). */
+/* x64.c99: LLVM IR in, C99 source out.
+ *
+ * Why one module and not eight: c6c's `import` only inlines *declarations*
+ * (docs/modules.md: "import a.b.c;" is rewritten to #include "a/b/c.c6"), and
+ * its cross-module export renaming is still v0 — a call from module A to a
+ * function module B defines resolves to `emit_name(callee)` with A's prefix and
+ * is an undefined symbol at link time (docs/c99-design.md 6.6). A parent file
+ * that #includes its parts, all declaring `module x64.c99;`, is how this repo
+ * already handles that (src/x64/lift.c6 is the reference): inside one
+ * translation unit every call is a plain, ordinary call.
+ *
+ * The parts are included in dependency order — the AST types first, then the
+ * parser, then the emitter core (which owns the frozen put_ and c_ surface and
+ * forward declares the five group entry points, 6.1), then the five groups.
+ * Each part still starts with the same `module x64.c99;` line, so a part reads
+ * standalone; only this file is ever compiled (build.sh's src/x64/*.c6 glob
+ * picks it up, exactly like x64/lift.c6).
+ *
+ * Ownership per file is unchanged from 6:
+ *   ast.c6        the IR AST and the canonical IR writer (roundtrip)
+ *   parse.c6      the text parser (whole-file and streaming, 6.4)
+ *   emit.c6       core: type/name mapping, module shell, slices, translate()
+ *   emit_int.c6   integer ALU, icmp, select, shifts, mul/div, casts
+ *   emit_fp.c6    float/double, fcmp, SSE vectors, fptosi/sitofp, sqrt
+ *   emit_mem.c6   load/store/gep/alloca/memcpy, global addressing
+ *   emit_cf.c6    br/switch/phi/call/ret/unreachable + the dispatcher tail
+ *   emit_atomic.c6 atomicrmw/cmpxchg/fence
+ */
+module x64.c99;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+import x64.types;
+import x64.ir;
+import x64.diag;
+
+#include "c99/ast.c6"
+#include "c99/parse.c6"
+#include "c99/emit.c6"
+#include "c99/emit_cf.c6"
+#include "c99/emit_int.c6"
+#include "c99/emit_mem.c6"
+#include "c99/emit_fp.c6"
+#include "c99/emit_atomic.c6"

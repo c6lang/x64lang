@@ -29,6 +29,7 @@ import x64.machine;
 import x64.link;
 import x64.lift;
 import x64.wasm.module;
+import x64.c99;
 
 #define X64LANG_VERSION "0.4.0-m3"
 
@@ -42,6 +43,12 @@ import x64.wasm.module;
 enum Backend {
     BACKEND_IR = 0,
     BACKEND_DIRECT = 1,
+    /* BACKEND_C99 is the C99 source generator (docs/c99-design.md): the lift
+     * runs as usual, then the IR text is parsed by x64.c99.parse_text and turned
+     * into either one .c file (-o out.c) or a source tree (-o dir/). It is a
+     * pure format conversion, so it is also the reference the other two paths
+     * are checked against. Not the default: `--backend=c99` asks for it. */
+    BACKEND_C99 = 2,
 };
 
 /* Parsed command line. The arrays use the linker's own limits, so a longer
@@ -87,6 +94,27 @@ struct Cli {
      * default it is documented to override. */
     u8 backend;
     bool backend_set;
+    /* --c99-max-ops / --c99-jobs: the code-slice bounds and the -j hint of the
+     * generated Makefile (docs/c99-design.md 6.2). Zero means "the default"
+     * (1500 instructions per slice, no explicit -j), never "unlimited". */
+    u64 c99_max_ops;
+    u64 c99_jobs;
+    /* --c99-max-includes: the per-TU budget on x64c_proto_*.h headers
+     * (docs/c99-design.md 6.2 rule 9). Zero means the default (start at 64),
+     * never "unlimited": an explicit value is a hard budget, while the default
+     * is a starting point the planner raises by itself -- up to its own
+     * ceiling of 16384, one stderr line per run -- when a unit cannot be split
+     * any further. Above the ceiling the hard error stands. */
+    u64 c99_max_includes;
+    /* --c99-stream forces the two-pass translator (docs/c99-design.md 6.4)
+     * even when the IR would fit the whole-module cap; the default is auto:
+     * above IR_FILE_MAX the driver selects the streaming path itself and says
+     * so on stderr, below it the whole-module path stays in place. The setting
+     * only records the explicit flag; run() makes the size decision.
+     * --c99-progress is likewise off by default. Both paths write byte
+     * identical C. */
+    bool c99_stream;
+    bool c99_progress;
     /* --survey: with --backend=direct, analyse every function of the program and
      * report the block-model buckets without writing an artifact. It exists so
      * the backend's coverage numbers are measured, not quoted. */
@@ -112,14 +140,18 @@ static void usage(void)
     printf("x64lang %s -- x86-64 machine code as an LLVM source language\n",
            X64LANG_VERSION);
     printf("\n");
-    printf("usage: x64lang <exe> [-o <out>] [--backend=<ir|direct>]\n");
+    printf("usage: x64lang <exe> [-o <out>] [--backend=<ir|direct|c99>]\n");
     printf("               [--lib <path>]... [--lib-path <dir>]... [--lift-all]\n");
     printf("               [--dump-ir] [--stats] [--dump-symbols]\n");
     printf("               [--cache-dir <dir>] [--no-cache] [--argv a,b,c]\n");
+    printf("               [--c99-max-ops <n>] [--c99-jobs <n>]\n");
+    printf("               [--c99-max-includes <n>] [--c99-stream] [--c99-progress]\n");
     printf("\n");
     printf("options:\n");
     printf("  -o <path>        write the artifact: the .wasm by default, the LLVM IR\n");
-    printf("                   with --backend=ir (optional with --dump-ir)\n");
+    printf("                   with --backend=ir (optional with --dump-ir), and with\n");
+    printf("                   --backend=c99 a directory (a source tree) or a name\n");
+    printf("                   ending in .c (one self-contained C file); required\n");
     printf("  --lib <path>     add a DSO to the program model (repeatable, 16 modules total)\n");
     printf("  --lib-path <dir> add a DT_NEEDED search directory (repeatable, in order)\n");
     printf("  --lift-all       lift every symbol-table function, not only the reachable ones\n");
@@ -137,11 +169,41 @@ static void usage(void)
     printf("                   --program-module) so several program modules share one\n");
     printf("                   address space; it is not --module, which is a DSO with no\n");
     printf("                   entry and no process windows of its own\n");
-    printf("  --backend=<ir|direct>  code generator: direct (default: the D1 direct\n");
+    printf("  --backend=<ir|direct|c99>  code generator: direct (default: the D1 direct\n");
     printf("                   wasm32 emitter; an instruction it cannot lower is a hard\n");
-    printf("                   error, -o names the .wasm) or ir (the old LLVM-IR pipeline,\n");
-    printf("                   -o names the .ll). X64LANG_BACKEND=<ir|direct> sets the\n");
-    printf("                   default; there is no 'auto' and no silent fallback\n");
+    printf("                   error, -o names the .wasm), ir (the old LLVM-IR pipeline,\n");
+    printf("                   -o names the .ll) or c99 (parse the lifted IR and write\n");
+    printf("                   C99: -o <dir> writes x64c_types.h/x64c_globals.h/\n");
+    printf("                   x64c_proto_NNN.h/x64c_data_NNN.c/x64c_code_NNN.c/\n");
+    printf("                   x64c_main.c/Makefile, -o <file.c> writes one file).\n");
+    printf("                   X64LANG_BACKEND=<ir|direct|c99> sets the default; no\n");
+    printf("                   backend is auto-selected and none falls back to another\n");
+    printf("  --c99-max-ops <n>  with --backend=c99: split a code slice after n IR\n");
+    printf("                   instructions (default 1500); slices never split a\n");
+    printf("                   function, so a slice may exceed n by one function\n");
+    printf("  --c99-jobs <n>     with --backend=c99: the -j hint recorded for the\n");
+    printf("                   generated Makefile (default: no explicit -j)\n");
+    printf("  --c99-max-includes <n>  with --backend=c99: the budget on how many\n");
+    printf("                   x64c_proto_*.h headers one code translation unit may\n");
+    printf("                   include. Default: auto-grow, starting at 64 and raised\n");
+    printf("                   by the planner as far as a unit needs it, up to a\n");
+    printf("                   ceiling of 16384, with one line on stderr when it\n");
+    printf("                   grows. An explicit <n> is a hard budget: a unit that\n");
+    printf("                   would exceed it is split further, and one that cannot\n");
+    printf("                   be split is a hard error naming the function (data\n");
+    printf("                   slices are packed by the same budget, but one\n");
+    printf("                   initializer cannot be split)\n");
+    printf("  --c99-stream     with --backend=c99: force the streaming two-pass\n");
+    printf("                   translator even for a small IR. It is already the\n");
+    printf("                   default when the lifted IR is above the 32 MiB\n");
+    printf("                   whole-module cap: the driver then falls back on its\n");
+    printf("                   own and says so on stderr. Either path writes byte\n");
+    printf("                   identical C; streaming keeps peak memory at the module\n");
+    printf("                   surface plus one function instead of the whole AST,\n");
+    printf("                   at the cost of one extra parse pass to keep the slice\n");
+    printf("                   plan the same\n");
+    printf("  --c99-progress   with --backend=c99: print a progress line to stderr every\n");
+    printf("                   100 functions (functions done, slices written, bytes)\n");
     printf("  --soft-mmu       on --backend=ir: emit the opt-in software-MMU access\n");
     printf("                   path (requires a runtime built with -DX64_SOFT_MMU=1);\n");
     printf("                   on --backend=direct: translate every guest address\n");
@@ -463,13 +525,18 @@ static int parse_backend_value(const char *value, const char *source, u8 *out)
         *out = BACKEND_IR;
         return 0;
     }
+    if (strcmp(value, "c99") == 0) {
+        *out = BACKEND_C99;
+        return 0;
+    }
     if (strcmp(value, "auto") == 0) {
         fprintf(stderr,
                 "x64lang: %s=auto was removed: the direct backend is the default "
-                "and there is no silent fallback; use 'ir' or 'direct'\n", source);
+                "and there is no silent fallback; use 'ir', 'direct' or 'c99'\n", source);
         return 2;
     }
-    fprintf(stderr, "x64lang: %s takes 'ir' or 'direct', got '%s'\n", source, value);
+    fprintf(stderr, "x64lang: %s takes 'ir', 'direct' or 'c99', got '%s'\n", source,
+            value);
     return 2;
 }
 
@@ -515,6 +582,57 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--stats") == 0) {
             c->stats = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--c99-max-ops") == 0) {
+            int rc = need_arg(argc, i, "--c99-max-ops", "a positive instruction count");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->c99_max_ops) != 0
+                    || c->c99_max_ops == 0) {
+                fprintf(stderr,
+                        "x64lang: --c99-max-ops needs a positive instruction count, "
+                        "got '%s'\n", argv[i + 1]);
+                return 2;
+            }
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--c99-jobs") == 0) {
+            int rc = need_arg(argc, i, "--c99-jobs", "a positive job count");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->c99_jobs) != 0 || c->c99_jobs == 0) {
+                fprintf(stderr,
+                        "x64lang: --c99-jobs needs a positive job count, got '%s'\n",
+                        argv[i + 1]);
+                return 2;
+            }
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--c99-max-includes") == 0) {
+            int rc = need_arg(argc, i, "--c99-max-includes", "a positive header count");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->c99_max_includes) != 0
+                    || c->c99_max_includes == 0) {
+                fprintf(stderr,
+                        "x64lang: --c99-max-includes needs a positive header count, "
+                        "got '%s'\n", argv[i + 1]);
+                return 2;
+            }
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--c99-stream") == 0) {
+            c->c99_stream = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--c99-progress") == 0) {
+            c->c99_progress = 1;
             i++;
             continue;
         }
@@ -573,7 +691,7 @@ static int parse_args(int argc, char **argv, Cli *c)
                 value = arg + 10;
                 i++;
             } else {
-                int rc = need_arg(argc, i, "--backend", "ir or direct");
+                int rc = need_arg(argc, i, "--backend", "ir, direct or c99");
                 if (rc != 0)
                     return rc;
                 value = argv[i + 1];
@@ -1334,6 +1452,24 @@ static int write_ir_path(const char *path, const char *p, u64 len)
     return 0;
 }
 
+/* --c99-stream needs the IR on disk (docs/c99-design.md 6.4: the reader is a
+ * bounded, line-oriented cursor over a file). The driver spools the lift's
+ * buffer here and unlinks it when translation returns; the name carries the pid
+ * so two runs cannot collide, and it lands under $TMPDIR so a site can point it
+ * at a filesystem with room for a 900 MB module. */
+static int c99_spool_ir(const char *p, u64 len, char *path, u32 cap)
+{
+    const char *dir = getenv("TMPDIR");
+    if (dir == 0 || dir[0] == 0)
+        dir = "/tmp";
+    int n = snprintf(path, cap, "%s/x64lang-c99-ir.%u.ll", dir, (unsigned)getpid());
+    if (n <= 0 || (usize)n >= (usize)cap) {
+        fprintf(stderr, "x64lang: cannot form a temporary IR path under %s\n", dir);
+        return 1;
+    }
+    return write_ir_path(path, p, len);
+}
+
 /* The direct backend's -o: write the module through a pid-suffixed temporary
  * and rename it into place once every byte is out. A refused build never opens
  * the output at all, and a failed write removes the temporary, so a non-zero
@@ -1600,8 +1736,46 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     return 0;
 }
 
+/* --backend=c99 is a conversion of the lifted IR to C (docs/c99-design.md 6),
+ * so the flags that change how the other two paths emit are refused by name:
+ * ignoring one would silently produce a different artifact than the user asked
+ * for. The -o shape decides single file vs tree, and there is no default
+ * output path for a tree, so -o is required here. */
+static int refuse_c99_flags(Cli *c)
+{
+    if (c->backend != BACKEND_C99)
+        return 0;
+    const char *bad = 0;
+    if (c->soft_mmu)
+        bad = "--soft-mmu";
+    else if (c->mmu_outline)
+        bad = "--soft-mmu-outline";
+    else if (c->program_module)
+        bad = "--program-module";
+    else if (c->rtld)
+        bad = "--rtld";
+    else if (c->cache_dir != 0)
+        bad = "--cache-dir";
+    if (bad != 0) {
+        fprintf(stderr,
+                "x64lang: %s does not apply to --backend=c99: the C99 backend only "
+                "converts the lifted IR to C source (docs/c99-design.md)\n", bad);
+        return 2;
+    }
+    if (c->output == 0) {
+        fprintf(stderr,
+                "x64lang: --backend=c99 needs -o <dir> (a source tree) or "
+                "-o <file.c> (one file)\n");
+        return 2;
+    }
+    return 0;
+}
+
 static int run(Cli *c)
 {
+    int rc99 = refuse_c99_flags(c);
+    if (rc99 != 0)
+        return rc99;
     Elf e = {0};
     if (load_elf(&e, c->input) != 0)
         return 1;
@@ -1728,6 +1902,79 @@ static int run(Cli *c)
             fprintf(stderr, "x64lang: short write on the IR dump\n");
             return 1;
         }
+    }
+    /* --backend=c99: the lift above is the only place guest semantics live, so
+     * the backend is literally parse-the-IR-text-and-write-C. A path ending in
+     * .c is one file; anything else is a source tree (docs/c99-design.md 6.2).
+     * The tree carries its own Makefile, so the .ll is not written here. */
+    if (c->backend == BACKEND_C99) {
+        EmitOpts eo = {0};
+        eo.max_ops_per_file = (u32)c->c99_max_ops;
+        eo.max_includes = (u32)c->c99_max_includes;
+        eo.jobs = (u32)c->c99_jobs;
+        eo.progress = c->c99_progress;
+        EmitStats est = {0};
+        /* The whole-module parser refuses IR text above IR_FILE_MAX
+         * (src/x64/c99/parse.c6) and the streaming reader has no such limit,
+         * so the driver picks the path by the IR's size before either runs --
+         * never by running one and retrying after its error. The constant is
+         * x64.c99's own, shared through the import, not a second copy.
+         * --c99-stream still forces the streaming path at any size; no flag
+         * forces the whole-module path, because above the cap it cannot run. */
+        bool stream = c->c99_stream;
+        if (!stream && ir_len > (u64)IR_FILE_MAX) {
+            stream = 1;
+            fprintf(stderr,
+                    "x64lang: IR is %.1f MiB, above the %llu MiB whole-module "
+                    "cap: translating incrementally (same output, streaming "
+                    "path)\n",
+                    (double)ir_len / (1024.0 * 1024.0),
+                    (unsigned long long)(IR_FILE_MAX / (1024 * 1024)));
+        }
+        if (stream) {
+            /* The streaming translator reads the IR from a file (docs 6.4), and
+             * this driver only ever has the lift's buffer. Spool it next to
+             * TMPDIR, drop the buffer so the translate phase does not carry it,
+             * and remove the spool on every exit path: the second pass reopens
+             * it once per function, so it cannot go away earlier. */
+            char spool[4096] = {0};
+            if (c99_spool_ir(ir_text, ir_len, spool, (u32)sizeof(spool)) != 0) {
+                remove(spool);
+                return 1;
+            }
+            x64.ir.release(&buf);
+            x64.c99.translate_stream(spool, c->output, &eo, &est) catch ex {
+                remove(spool);
+                fprintf(stderr, "x64lang: cannot emit C99: %s\n",
+                        ex.msg == 0 ? "out of memory" : ex.msg);
+                return 1;
+            };
+            remove(spool);
+        } else {
+            x64.c99.translate_text(ir_text, ir_len, c->input, c->output, &eo,
+                                        &est) catch ex {
+                fprintf(stderr, "x64lang: cannot emit C99: %s\n",
+                        ex.msg == 0 ? "out of memory" : ex.msg);
+                return 1;
+            };
+        }
+        fprintf(stderr,
+                "x64lang: wrote %s (%llu function(s), %llu block(s), "
+                "%llu instruction(s), %llu data + %llu code + %llu main slice(s))\n",
+                c->output, (unsigned long long)est.funcs,
+                (unsigned long long)est.blocks, (unsigned long long)est.insns,
+                (unsigned long long)est.data_slices,
+                (unsigned long long)est.code_slices,
+                (unsigned long long)est.main_slices);
+        if (c->stats)
+            fprintf(stderr,
+                    "x64lang: stats backend=c99 funcs=%llu blocks=%llu "
+                    "instructions=%llu slices=%llu\n",
+                    (unsigned long long)est.funcs, (unsigned long long)est.blocks,
+                    (unsigned long long)est.insns,
+                    (unsigned long long)(est.data_slices + est.code_slices
+                                         + est.main_slices));
+        return 0;
     }
     if (c->output != 0) {
         if (write_ir_path(c->output, ir_text, ir_len) != 0)

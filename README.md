@@ -178,6 +178,8 @@ Each limit is an error or a trap, never a silent guess:
 ./build.sh                                  # c6c -> build/x64lang (alias: build/x64lift)
 ./build/x64lang app -o app.wasm             # default: the direct wasm32 backend
 ./build/x64lang app -o app.ll --backend=ir  # the explicit LLVM-IR pipeline
+./build/x64lang app --backend=c99 -o app.d/ # standard C99 source tree (multi-file)
+./scripts/c99.sh app app.bin --time         # ... and compile+link it with the host cc
 ./build/x64lang app --lib dist/libdep.so -o app.ll --backend=ir --stats
 ./build/x64lang app --lib dist/libplug.so --lift-all -o app.ll --backend=ir
 ./scripts/build-wasm.sh app app.wasm --lib dist/libdep.so
@@ -195,6 +197,10 @@ done
 `opt`/`qemu-x86_64`). Every test is offline and reproducible. The C6 suite is
 run one module per `c6c` process: c6c's test registry is a fixed 512-slot
 table, so one command over the whole import closure can silently drop tests.
+A module assembled from parts is tested through its parent: the C99 backend is
+one module, `src/x64/c99.c6`, which `#include`s `src/x64/c99/*.c6` (the same
+pattern as `src/x64/lift.c6`), so `c6c -test src/x64/c99.c6` is its only unit
+run — a part compiled on its own does not parse. See `docs/c99-design.md` §6.
 
 M3 test commands (each one is also a card gate):
 
@@ -384,16 +390,53 @@ The line is emitted once per run, names the decoder's address, every opcode byte
 and the mnemonic, and no output file is written (not even a partial one: the
 module is renamed into place only after it is complete). `--backend=ir` selects
 the old lift -> LLVM IR -> clang pipeline explicitly and its bytes are
-unchanged; `X64LANG_BACKEND=<ir|direct>` sets the default when the flag is
-absent, accepts only those two values, and `auto` is a usage error (exit 2).
+unchanged; `X64LANG_BACKEND=<ir|direct|c99>` sets the default when the flag is
+absent, accepts only those three values, and `auto` is a usage error (exit 2).
 IR-path-only options (`--lib`, `--lift-all`, `--dump-ir`, `--module`,
 `--program-module`, `--rtld`, `--table-base`, `--soft-mmu`,
-`--soft-mmu-outline`, the lift cache) must be combined with `--backend=ir`;
-the direct backend refuses them by name rather than ignoring them.
+`--soft-mmu-outline`, the lift cache) are accepted by `--backend=ir` and
+`--backend=c99`; the direct backend refuses them by name rather than ignoring
+them.
 `--soft-mmu-outline` needs `--soft-mmu`: it replaces that path's per-access
 inline TLB probe with a call to the runtime's `x64_mmu_read`/`x64_mmu_write`
 helper, so guest-visible behaviour is unchanged and the artifact is smaller
 (`docs/wasm.md` §4a, measured sizes there); the inline path stays the default.
+
+### C99 backend: standard C source
+
+`--backend=c99` lifts the guest exactly like `--backend=ir` (same lifter, same
+program model: multi-DSO, relocations, init/fini, ifuncs, the dispatcher) but
+emits **C99 source** instead of LLVM IR text, and the host `cc` builds it. The
+point is that the semantics live in one place: a new guest instruction changes
+the lifter's IR, and `--backend=ir`, `--backend=direct` and `--backend=c99` all
+follow from it (`docs/c99-design.md`).
+
+Multi-file output is the default. `-o app.d/` writes `x64c_types.h` (types),
+`x64c_globals.h` (extern globals), one `x64c_proto_N.h` per code slice,
+`x64c_data_N.c` (constant arrays), `x64c_code_N.c` (functions) and a
+`Makefile`; `make -j` compiles the slices in parallel and a translation unit
+includes only the prototype headers of the slices it actually calls, so no
+mega-header is ever parsed N times. `-o app.c` emits a single file, for small
+programs and for debugging the emitter.
+
+```sh
+$ ./build/x64lang app --backend=c99 -o app.d/ --stats
+x64lang: wrote app.d/ (3 code slices, 2 data slices)
+x64lang: stats backend=c99 functions=412 instructions=58031 slices=5 ...
+
+$ sh scripts/c99.sh app app.bin --time
+c99: 3 code slices, 2 data slices
+c99: lift 0.02s translate 0.11s cc 1.34s link 0.04s total 1.51s
+```
+
+`scripts/c99.sh` runs the whole pipeline (translate, compile with `nproc` jobs,
+link with `-fuse-ld=lld` when it exists, two-level link above 500 slices) and
+owns the defaults; `--opt auto` picks `-O0` when the generated C is 512 MiB or
+more and `-O2` otherwise, `--jobs N` overrides the parallelism, `--single-file`
+forces one file. `--c99-max-ops`, `--c99-jobs` and `--c99-max-includes` are the
+emitter knobs. The gate for this backend is `tests/c99/run.sh` (differential
+against the native reference, plus the slice-invariance leg), wired into
+`tests/run.sh` as L40–L42.
 
 The CLI takes exactly one positional input (the main program); DSOs are given
 with repeatable `--lib <path>` or resolved through repeatable
@@ -461,6 +504,8 @@ src/x64/machine.c6   lifter state, CPU-state/flags/memory IR helpers
 src/x64/lower.c6     per-instruction semantics
 src/x64/link.c6      module model: symbols, relocations, GOT/PLT, init order
 src/x64/lift.c6      seeds, CFG, multi-module IR emission, ABI 3 symbols
+src/x64/c99.c6       C99 backend: one module, #includes src/x64/c99/*.c6
+src/x64/c99/*.c6     AST, parser, emitter core + the five instruction groups
 wasm/x64_runtime.c   syscall + dlopen + SMC + ABI 3 runtime (wasm32 + native)
 js/api.mjs           public API: createRuntime, createWorkerRuntime
 js/core.mjs          DOM-free core: options, run loop, sinks, capture

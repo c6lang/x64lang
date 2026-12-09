@@ -1,0 +1,407 @@
+/* SPDX-License-Identifier: MIT */
+/* src/x64/c99/emit_atomic.c6 - C99 atomic instruction group. */
+/* x64.c99.emit_atomic: LLVM IR -> C99 atomics (docs/c99-design.md 6.1).
+ *
+ * The lifted subset only carries the seq_cst shapes that the guest's locked
+ * instructions produce: atomicrmw with xchg/add/sub/and/or/xor on i8/i16/i32/
+ * i64, cmpxchg as a { iN, i1 } pair, and fence seq_cst. Everything here maps
+ * onto src/x64/c99/support/x64c_c99.h, which lowers to __atomic_* builtins
+ * (or a volatile fallback when X64C_HAS_ATOMICS is 0) -- this file never
+ * hand-rolls a read-modify-write.
+ *
+ * A shape with no support-layer entry is a hard error with the IR line, never
+ * a silent skip: that covers i128/i1 widths, nand/max/min/umax/umin/fadd/
+ * fsub, weak cmpxchg and any ordering other than seq_cst. The lifter may only
+ * produce those if the guest used an instruction this backend does not model,
+ * and dropping it would change program behaviour.
+ *
+ * volatile: the support layer implements every operation with __atomic_*
+ * builtins, which the compiler may not elide, so a volatile flag is already
+ * honoured; there is no separate non-volatile fast path to choose.
+ */
+module x64.c99;
+
+
+
+
+/* Does this group own `in`? Ranges are the ast's enum Op order; the names are
+ * the contract, the numbers only group related opcodes together. */
+static bool atomic_emit_atomic_owns(IrInsn *in)
+{
+    if (in->op == OP_ATOMICRMW || in->op == OP_CMPXCHG || in->op == OP_FENCE)
+        return 1;
+    return 0;
+}
+
+/* A hard error for an unsupported shape; the message carries the IR line. */
+static bool!error atomic_at_bad(IrInsn *in, const char *what)!error
+{
+    return err(3, emit_error(what, in->line));
+}
+
+/* Width of the atomic value type, or 0 when the support layer has no
+ * x64c_a_*_u<N> for it. i1 and i128 are deliberately excluded. */
+static u32 atomic_at_width(Ty *ty)
+{
+    Ty *t = ty == 0 ? 0 : ty_resolve(ty);
+    if (t == 0 || t->kind != TY_INT)
+        return 0;
+    if (t->bits == 8 || t->bits == 16 || t->bits == 32 || t->bits == 64)
+        return t->bits;
+    return 0;
+}
+
+/* Support-layer suffix for an atomicrmw operator, or 0 when there is no
+ * x64c_a_<op>_u<N> entry. */
+static const char *atomic_at_rmw_suffix(u8 op)
+{
+    switch (op) {
+    case AT_XCHG: return "xchg";
+    case AT_ADD:  return "add";
+    case AT_SUB:  return "sub";
+    case AT_AND:  return "and";
+    case AT_OR:   return "or";
+    case AT_XOR:  return "xor";
+    }
+    return 0;
+}
+
+static void atomic_put_assign(Emit *e, IrInsn *in)
+{
+    put_indent(e);
+    put_str(e, c_name(in->res[0]));
+    put_str(e, " = ");
+}
+
+static void atomic_put_end(Emit *e)
+{
+    put_str(e, ";");
+    put_nl(e);
+}
+
+/* ---- atomicrmw --------------------------------------------------------- */
+
+static bool!error atomic_at_atomicrmw(Emit *e, IrInsn *in)!error
+{
+    const char *suf = atomic_at_rmw_suffix(in->pred);
+    if (suf == 0)
+        return atomic_at_bad(in, "atomicrmw operator has no x64c_a_*_uN support function "
+                          "(only xchg/add/sub/and/or/xor)");
+    if (in->order != ORD_SEQ_CST)
+        return atomic_at_bad(in, "atomicrmw ordering other than seq_cst is not supported");
+    u32 bits = atomic_at_width(in->ty);
+    if (bits == 0)
+        return atomic_at_bad(in, "atomicrmw value type is not i8/i16/i32/i64");
+    if (in->nops < 2 || in->ops[0] == 0 || in->ops[1] == 0)
+        return atomic_at_bad(in, "atomicrmw without a pointer and a value");
+    if (in->nres < 1 || in->res[0] == 0)
+        return atomic_at_bad(in, "atomicrmw without a result to hold the old value");
+    atomic_put_assign(e, in);
+    put_str(e, "x64c_a_");
+    put_str(e, suf);
+    put_str(e, "_u");
+    put_u64(e, (u64)bits);
+    put_str(e, "(");
+    put_value(e, in->ops[0]);
+    put_str(e, ", ");
+    put_value(e, in->ops[1]);
+    put_str(e, ")");
+    atomic_put_end(e);
+    return 1;
+}
+
+/* ---- cmpxchg -----------------------------------------------------------
+ *
+ * The support layer returns x64c_pair { v0 = old value, v1 = 1 on success }.
+ * The lifted subset consumes it as the { iN, i1 } aggregate with extractvalue
+ * (tests/ir/06-atomic-cmpxchg.ll), so the emitter fills a single x64c_pair
+ * result. Split results are rejected: emit.c6 declares res[1] with the
+ * instruction's secondary type, which for cmpxchg is the pointer type, and
+ * assigning a success bit there would generate C that does not compile.
+ */
+
+static bool!error atomic_at_cmpxchg(Emit *e, IrInsn *in)!error
+{
+    if (in->is_weak)
+        return atomic_at_bad(in, "weak cmpxchg is not supported (the support layer is "
+                          "always a strong compare-exchange)");
+    if (in->order != ORD_SEQ_CST || in->order_fail != ORD_SEQ_CST)
+        return atomic_at_bad(in, "cmpxchg success/failure ordering other than seq_cst is "
+                          "not supported");
+    u32 bits = atomic_at_width(in->ty);
+    if (bits == 0)
+        return atomic_at_bad(in, "cmpxchg value type is not i8/i16/i32/i64");
+    if (in->nops < 3 || in->ops[0] == 0 || in->ops[1] == 0 || in->ops[2] == 0)
+        return atomic_at_bad(in, "cmpxchg without a pointer, a compare and a new value");
+    if (in->nres >= 2)
+        return atomic_at_bad(in, "split-result cmpxchg is not supported; the { iN, i1 } "
+                          "result must stay an aggregate consumed by extractvalue");
+    if (in->nres < 1 || in->res[0] == 0)
+        return atomic_at_bad(in, "cmpxchg without a result pair");
+    atomic_put_assign(e, in);
+    put_str(e, "x64c_cmpxchg_u");
+    put_u64(e, (u64)bits);
+    put_str(e, "(");
+    put_value(e, in->ops[0]);
+    put_str(e, ", ");
+    put_value(e, in->ops[1]);
+    put_str(e, ", ");
+    put_value(e, in->ops[2]);
+    put_str(e, ")");
+    atomic_put_end(e);
+    return 1;
+}
+
+/* ---- fence ------------------------------------------------------------- */
+
+static bool!error atomic_at_fence(Emit *e, IrInsn *in)!error
+{
+    if (in->order != ORD_SEQ_CST)
+        return atomic_at_bad(in, "fence ordering other than seq_cst is not supported");
+    put_indent(e);
+    put_str(e, "x64c_fence_seq_cst();");
+    put_nl(e);
+    return 1;
+}
+
+/* ---- dispatch ---------------------------------------------------------- */
+
+static bool!error emit_atomic_insn(Emit *e, IrInsn *in);
+static bool!error emit_atomic_insn(Emit *e, IrInsn *in)
+{
+    if (in == 0)
+        return err(3, "x64.c99.emit_atomic: null instruction");
+    if (!atomic_emit_atomic_owns(in))
+        return 0;
+    e->line = in->line;
+    if (in->op == OP_ATOMICRMW)
+        return atomic_at_atomicrmw(e, in);
+    if (in->op == OP_CMPXCHG)
+        return atomic_at_cmpxchg(e, in);
+    return atomic_at_fence(e, in);
+}
+
+/* ---- tests -------------------------------------------------------------- */
+
+static char g_at_expect[512];
+
+static const char *atomic_at_expect_msg(const char *want, const char *got)
+{
+    snprintf(g_at_expect, sizeof(g_at_expect),
+             "emit mismatch: wanted [%s] got [%s]", want, got);
+    return g_at_expect;
+}
+
+static void!error atomic_at_check(Buf *b, const char *want)!error
+{
+    if (strcmp(b->p, want) != 0)
+        return err(3, atomic_at_expect_msg(want, b->p));
+    b->len = 0;
+    b->p[0] = 0;
+    return 0;
+}
+
+static void atomic_at_set_res(IrInsn *in, const char *name)
+{
+    in->res[0] = name;
+    in->nres = 1;
+}
+
+test "atomicrmw 六个算子与四种宽度" {
+    IrModule m = {0};
+    defer release(&m);
+    Buf b = {0};
+    try ir.init(&b, 256);
+    defer ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    e.indent = 1;
+    Ty *i8 = try ty_int(&m, 8);
+    Ty *i16 = try ty_int(&m, 16);
+    Ty *i32 = try ty_int(&m, 32);
+    Ty *i64 = try ty_int(&m, 64);
+    IrInsn *in = try insn_new(&m, OP_ATOMICRMW);
+    atomic_at_set_res(in, "t1");
+    in->line = 12;
+    in->order = ORD_SEQ_CST;
+    in->nops = 2;
+    in->ops[0] = try val_ssa(&m, "p");
+    in->ops[1] = try val_ssa(&m, "v");
+    in->ty2 = try ty_ptr(&m);
+
+    in->ty = i32;
+    in->pred = AT_ADD;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_add_u32(p, v);\n");
+    in->pred = AT_SUB;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_sub_u32(p, v);\n");
+    in->pred = AT_AND;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_and_u32(p, v);\n");
+    in->pred = AT_OR;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_or_u32(p, v);\n");
+    in->pred = AT_XOR;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_xor_u32(p, v);\n");
+    in->pred = AT_XCHG;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_xchg_u32(p, v);\n");
+    in->ty = i8;
+    in->pred = AT_XCHG;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_xchg_u8(p, v);\n");
+    in->ty = i16;
+    in->pred = AT_ADD;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_add_u16(p, v);\n");
+    in->ty = i64;
+    in->pred = AT_XCHG;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_a_xchg_u64(p, v);\n");
+    return 0;
+}
+
+test "cmpxchg 结果对与 fence" {
+    IrModule m = {0};
+    defer release(&m);
+    Buf b = {0};
+    try ir.init(&b, 256);
+    defer ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    e.indent = 1;
+    Ty *i64 = try ty_int(&m, 64);
+    Ty *i32 = try ty_int(&m, 32);
+    IrInsn *in = try insn_new(&m, OP_CMPXCHG);
+    atomic_at_set_res(in, "t1");
+    in->line = 398;
+    in->order = ORD_SEQ_CST;
+    in->order_fail = ORD_SEQ_CST;
+    in->ty2 = try ty_ptr(&m);
+    in->nops = 3;
+    in->ops[0] = try val_ssa(&m, "p");
+    in->ops[1] = try val_ssa(&m, "c");
+    in->ops[2] = try val_ssa(&m, "n");
+    in->ty = i64;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_cmpxchg_u64(p, c, n);\n");
+    in->ty = i32;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  t1 = x64c_cmpxchg_u32(p, c, n);\n");
+
+    in->op = OP_FENCE;
+    in->order = ORD_SEQ_CST;
+    in->nres = 0;
+    try emit_atomic_insn(&e, in);
+    try atomic_at_check(&b, "  x64c_fence_seq_cst();\n");
+    return 0;
+}
+
+test "原子组把非本组指令让给后面的组" {
+    IrModule m = {0};
+    defer release(&m);
+    Buf b = {0};
+    try ir.init(&b, 256);
+    defer ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    e.indent = 1;
+    IrInsn *in = try insn_new(&m, OP_LOAD);
+    bool got = try emit_atomic_insn(&e, in);
+    if (got)
+        return err(3, "a load must be left to emit_mem.c6");
+    if (b.len != 0)
+        return err(3, "a declined instruction must not emit text");
+    return 0;
+}
+
+test "非 seq_cst 的 atomicrmw 是硬错误并带 IR 行号" {
+    IrModule m = {0};
+    defer release(&m);
+    Buf b = {0};
+    try ir.init(&b, 256);
+    defer ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    e.indent = 1;
+    IrInsn *in = try insn_new(&m, OP_ATOMICRMW);
+    atomic_at_set_res(in, "t1");
+    in->line = 21;
+    in->ty = try ty_int(&m, 32);
+    in->ty2 = try ty_ptr(&m);
+    in->pred = AT_ADD;
+    in->order = ORD_ACQUIRE;
+    in->nops = 2;
+    in->ops[0] = try val_ssa(&m, "p");
+    in->ops[1] = try val_ssa(&m, "v");
+    emit_atomic_insn(&e, in) catch ex {
+        if (strstr(ex.msg, "IR line 21") == 0)
+            return err(3, "the ordering error does not name the IR line");
+        return 0;
+    };
+    return err(3, "a non-seq_cst atomicrmw must be a hard error");
+}
+
+test "atomicrmw 的 nand 是硬错误" {
+    IrModule m = {0};
+    defer release(&m);
+    Buf b = {0};
+    try ir.init(&b, 256);
+    defer ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    e.indent = 1;
+    IrInsn *in = try insn_new(&m, OP_ATOMICRMW);
+    atomic_at_set_res(in, "t1");
+    in->line = 33;
+    in->order = ORD_SEQ_CST;
+    in->ty2 = try ty_ptr(&m);
+    in->nops = 2;
+    in->ops[0] = try val_ssa(&m, "p");
+    in->ops[1] = try val_ssa(&m, "v");
+    in->ty = try ty_int(&m, 32);
+    in->pred = AT_NAND;
+    emit_atomic_insn(&e, in) catch ex {
+        if (strstr(ex.msg, "IR line 33") == 0)
+            return err(3, "the nand error does not name the IR line");
+        return 0;
+    };
+    return err(3, "atomicrmw nand must be a hard error");
+}
+
+test "weak cmpxchg 是硬错误" {
+    IrModule m = {0};
+    defer release(&m);
+    Buf b = {0};
+    try ir.init(&b, 256);
+    defer ir.release(&b);
+    Emit e = {0};
+    e.out = &b;
+    e.m = &m;
+    e.indent = 1;
+    IrInsn *in = try insn_new(&m, OP_CMPXCHG);
+    atomic_at_set_res(in, "t1");
+    in->line = 41;
+    in->order = ORD_SEQ_CST;
+    in->order_fail = ORD_SEQ_CST;
+    in->ty = try ty_int(&m, 64);
+    in->ty2 = try ty_ptr(&m);
+    in->nops = 3;
+    in->ops[0] = try val_ssa(&m, "p");
+    in->ops[1] = try val_ssa(&m, "c");
+    in->ops[2] = try val_ssa(&m, "n");
+    in->is_weak = 1;
+    emit_atomic_insn(&e, in) catch ex {
+        if (strstr(ex.msg, "IR line 41") == 0)
+            return err(3, "the weak error does not name the IR line");
+        return 0;
+    };
+    return err(3, "weak cmpxchg must be a hard error");
+}
