@@ -624,14 +624,17 @@ CFLAGS="$CFLAGS -fno-lto"
 # so it has to keep a name of its own in this product.  Nothing else is renamed,
 # and the native x64lang binary and the wasm builds are untouched.
 #
-# X64_LINUX_ABI turns the runtime's host interface into the one-entry
-# `__x64_linux_syscall` bridge.  On wasm32 that is the `linux.syscall` import
-# (scripts/build-wasm.sh --linux-abi); on this native build wasm/x64_runtime.c
+# Provider native_linux (X64_ABI_PROVIDER=3, wasm/x64_abi_provider.h) turns
+# the runtime's host interface into the one-entry `__x64_linux_syscall`
+# bridge.  On wasm32 provider 2 (c6os_wasm, scripts/build-wasm.sh --linux-abi)
+# is the `linux.syscall` import; on this native build wasm/x64_runtime.c
 # implements the same entry with a raw six-argument syscall, so every guest
 # syscall in the Linux-ABI table reaches the kernel this product runs on
 # instead of the runtime's default -ENOSYS.  Without it a C99 product would
 # answer -ENOSYS to open/mkdir/ioctl/..., i.e. it would not be a process at all.
-RUNTIME_CFLAGS="$CFLAGS -Dx64_init_stack=x64c_runtime_init_stack -DX64_LINUX_ABI"
+# The legacy -DX64_LINUX_ABI spelling is kept next to =3 for compatibility;
+# the header derives provider 3 from it alone and rejects mismatched pairs.
+RUNTIME_CFLAGS="$CFLAGS -Dx64_init_stack=x64c_runtime_init_stack -DX64_ABI_PROVIDER=3 -DX64_LINUX_ABI"
 
 # --- 2. compile the runtime, the support layer and the slices ---------------
 [ -f "$RUNTIME" ] || die "missing $RUNTIME: broken checkout"

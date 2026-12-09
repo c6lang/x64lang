@@ -581,18 +581,19 @@ DRIVER_C_EOF
 
 # ---------------------------------------------------------------------------
 # Build and run.  The runtime is compiled exactly as scripts/c99.sh compiles it
-# for a product: the native build plus -DX64_LINUX_ABI.  The driver supplies
+# for a product: the native build plus provider native_linux (3),
+# -DX64_ABI_PROVIDER=3 (legacy -DX64_LINUX_ABI kept).  The driver supplies
 # the lifted module's address model and calls __x64_syscall directly.
 # ---------------------------------------------------------------------------
 say "build the native linux-abi runtime against a mock lifted module"
 CFLAGS="-std=c99 -O2 -fno-strict-aliasing -Wall -Wextra -g0 -fno-lto"
-if ! $CC $CFLAGS -DX64_LINUX_ABI -o "$WORK/driver" \
+if ! $CC $CFLAGS -DX64_ABI_PROVIDER=3 -DX64_LINUX_ABI -o "$WORK/driver" \
         "$WORK/driver.c" "$ROOT/wasm/x64_runtime.c" >"$WORK/link.log" 2>&1; then
     cat "$WORK/link.log"
     bad "the native linux-abi link failed"
     finish
 fi
-ok "linked build/linux-abi-native/driver with -DX64_LINUX_ABI"
+ok "linked build/linux-abi-native/driver with -DX64_ABI_PROVIDER=3 (native_linux)"
 
 say "real kernel effects through __x64_syscall"
 SCRATCH="$WORK/scratch"
