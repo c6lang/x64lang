@@ -646,6 +646,16 @@ static bool cf_call_frame(Emit *e, IrInsn *in, Val **ret, Val **rip)
     if (st_rip->op != OP_STORE || st_rip->nops < 2 || st_rip->ops[0] == 0
             || st_rip->ops[0]->kind != VAL_INT)
         return 0;
+    /* Both stores of the push pair are i64 (emit_call_push/store_expected and
+     * emit_set_rip, src/x64/machine.c6). A guest store of any other width to
+     * a state member right before a call -- e.g. an i128 XMM spill ending in
+     * `mov %rsp`-shaped state writes before a tail call -- must not be read
+     * as the frame pair: the guard compares against a uint64_t, so a u128/i8
+     * operand is not even valid C (sub076 mintui: `x64c_pc != t134` with
+     * t134 x64c_u128 failed to compile the whole tree). */
+    Ty *rt = ty_resolve(st_rip->ty);
+    if (rt == 0 || rt->kind != TY_INT || rt->bits != 64)
+        return 0;
     Val *rp = st_rip->ops[1];
     if (!cf_store_gep(b, i - 1, rp))
         return 0;
@@ -653,6 +663,9 @@ static bool cf_call_frame(Emit *e, IrInsn *in, Val **ret, Val **rip)
         return 0;
     IrInsn *st_exp = b->insns[i - 3];
     if (st_exp->op != OP_STORE || st_exp->nops < 2)
+        return 0;
+    Ty *et = ty_resolve(st_exp->ty);
+    if (et == 0 || et->kind != TY_INT || et->bits != 64)
         return 0;
     if (!cf_store_gep(b, i - 3, st_exp->ops[1]))
         return 0;
