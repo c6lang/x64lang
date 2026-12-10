@@ -49,6 +49,45 @@ typedef char x64c__check_i64[(sizeof(int64_t) == 8) ? 1 : -1];
 #  define X64C_USE_BUILTIN_BITS 0
 #endif
 
+/* Can this compiler put a function attribute on one definition? */
+#if defined(__clang__)
+#  if __has_attribute(target)
+#    define X64C_HAS_TARGET_ATTR 1
+#  else
+#    define X64C_HAS_TARGET_ATTR 0
+#  endif
+#elif defined(__GNUC__) && (__GNUC__ >= 5)
+#  define X64C_HAS_TARGET_ATTR 1
+#else
+#  define X64C_HAS_TARGET_ATTR 0
+#endif
+
+/* `target("popcnt")` on the popcount helpers (sub-077).
+ *
+ * Without it the builtin path is not a fast path at all on a baseline x86-64
+ * target: GCC expands __builtin_popcountll to a call to the libgcc routine
+ * __popcountdi2 (measured on the shipped idle guest: 3.6% of all cycles sat
+ * inside __popcountdi2, another 0.9% in x64c_ctpop_u8's call sequence), i.e.
+ * the translator's own output pays a function call plus libgcc's bit-twiddling
+ * for every guest popcnt.  The attribute is per-definition, so the rest of the
+ * translation unit keeps whatever -m flags the tree Makefile passed: the tree
+ * is compiled with plain `-std=c99 -O2` on any host, and this file must keep
+ * building on a pre-Nehalem x86-64 (POPCNT is SSE4.2-era) and on non-x86 hosts,
+ * whose compiler ignores the attribute entirely.
+ *
+ * ctlz/cttz need no attribute: GCC/Clang already expand __builtin_clzll/
+ * __builtin_ctzll to bsr/tzcnt inline, and the helpers keep their explicit
+ * `v == 0` branch, so ctlz(0)/cttz(0) still return the operand width.
+ *
+ * X64C_NO_BUILTIN, the c6os target and every non-x86 host take the portable
+ * branch below unchanged (X64C_USE_BUILTIN_BITS == 0 / no target attribute). */
+#if X64C_USE_BUILTIN_BITS && X64C_HAS_TARGET_ATTR \
+        && (defined(__x86_64__) || defined(__i386__))
+#  define X64C_BITS_TARGET __attribute__((target("popcnt")))
+#else
+#  define X64C_BITS_TARGET
+#endif
+
 /* The portable bit helpers are needed by the non-builtin paths and by the
  * portable i128 -> double conversion. */
 #if !X64C_USE_BUILTIN_BITS
@@ -701,7 +740,11 @@ x64c_u128 x64c_u128_from_f64_unsigned(double v)
 
 /* ---- bit builtins ------------------------------------------------------ */
 
-x64c_u8 x64c_ctpop_u8(x64c_u8 v)
+/* The popcount helpers carry X64C_BITS_TARGET (see the definition above): with
+ * a builtin compiler that is `target("popcnt")`, so the builtin path really is
+ * one instruction instead of a libgcc call. Where the builtin is unavailable
+ * the attribute is empty and the portable helper runs instead. */
+X64C_BITS_TARGET x64c_u8 x64c_ctpop_u8(x64c_u8 v)
 {
 #if X64C_USE_BUILTIN_BITS
     return (x64c_u8)__builtin_popcount((unsigned)v);
@@ -710,7 +753,7 @@ x64c_u8 x64c_ctpop_u8(x64c_u8 v)
 #endif
 }
 
-x64c_u16 x64c_ctpop_u16(x64c_u16 v)
+X64C_BITS_TARGET x64c_u16 x64c_ctpop_u16(x64c_u16 v)
 {
 #if X64C_USE_BUILTIN_BITS
     return (x64c_u16)__builtin_popcount((unsigned)v);
@@ -719,7 +762,7 @@ x64c_u16 x64c_ctpop_u16(x64c_u16 v)
 #endif
 }
 
-x64c_u32 x64c_ctpop_u32(x64c_u32 v)
+X64C_BITS_TARGET x64c_u32 x64c_ctpop_u32(x64c_u32 v)
 {
 #if X64C_USE_BUILTIN_BITS
     return (x64c_u32)__builtin_popcount(v);
@@ -728,7 +771,7 @@ x64c_u32 x64c_ctpop_u32(x64c_u32 v)
 #endif
 }
 
-x64c_u64 x64c_ctpop_u64(x64c_u64 v)
+X64C_BITS_TARGET x64c_u64 x64c_ctpop_u64(x64c_u64 v)
 {
 #if X64C_USE_BUILTIN_BITS
     return (x64c_u64)__builtin_popcountll(v);
