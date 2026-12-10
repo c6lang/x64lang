@@ -75,10 +75,12 @@ const char *x64_diag_fn_name[];
 | 窗口 | 基址 | 大小 | 用途 |
 | --- | --- | --- | --- |
 | image（模块 0） | `ET_EXEC` 基址或 `0x10000000` | `image_size` ≤ 16 MiB | 主程序 |
-| module（id 1..n） | `0x10000000 + id * 0x01000000` | `image_size` ≤ 16 MiB | DSO |
+| module（id 1..n） | `0x10000000 + id * 0x01000000` | `image_size` ≤ 16 MiB | DSO；模块区整段 `[0x10000000, 0x20000000)`，任何窗口都不得压在上面 |
 | stack | `0x7fffff010000` | 8 MiB | guest `rsp` |
 | heap | `0x4000000` | 4 MiB | `brk` |
-| mmap | `0x5000000` | 16 MiB | 匿名映射 bump 分配 |
+| mmap | `0x5000000` | 16 MiB | 匿名映射 bump 分配（`--backend=direct`、`--c99-target=c6os`） |
+| mmap（native C99） | `0x40000000` | 256 MiB | 同一张表，`--backend=c99 --c99-target=native`：窗口是 `.bss` 预留、由内核按需映射，不需要线性内存兜底，见 §4 |
+| TLS | `0x20000000` | 1 MiB | 静态 TLS 窗口（§13） |
 | rt | `0x6000000` | 64 KiB | `dlerror` 缓冲、trampoline 地址 |
 
 任何 guest 指针进入宿主前都必须先过 `x64_check_range()` 再用 `x64_addr()` 翻译；
@@ -366,15 +368,39 @@ trap，而不是悄悄返回错值。
 - `prot` 只接受 `0x7` 以内的位，其它位 → `-EINVAL`；映射的 `prot` 作为该段
   软件页权限的默认值（`PROT_NONE` 的映射不可读/写，`PROT_READ` 的映射不可写）；
 - `fd` 必须是 `-1`，`offset` 必须是 0，否则 `-EINVAL`；
-- `addr` 仅当作 hint，运行时忽略它，从 `x64_mmap_base` 起 bump 分配；
+- `addr` 仅当作 hint，运行时忽略它：先在空闲表（`munmap` 归还的段，按地址有序、
+  相邻合并）里找第一段装得下的，找不到才从 `x64_mmap_base` 起 bump 分配；
 - 窗口装不下、或固定表（1024 项）耗尽 → `-ENOMEM`；
-- 返回的地址 4 KiB 对齐；窗口初值为 0 且 **从不复用**，所以新映射天然是零页。
+- 返回的地址 4 KiB 对齐；窗口初值为 0，复用段的字节在交出前被清零，所以新映射
+  **永远是零页**（与 Linux 的匿名映射一致）。
+
+窗口大小按目标分两档（`src/x64/machine.c6`）：`--backend=direct` 和
+`--c99-target=c6os` 的窗口要由 wasm32 线性内存逐字节兜底，所以保持 16 MiB
+（`MMAP_SIZE`，基址 `0x5000000`）；`--backend=c99 --c99-target=native` 的窗口是
+生成代码里的 `@x64_mmap` 数组，`.bss` 预留、内核按需映射，所以用 256 MiB
+（`MMAP_SIZE_NATIVE`，基址 `0x40000000`）。这不是「更大的同一个数」：真实客户机
+分配器（例如 uya 的 heap：按 region `mmap`、trim 时整段 `munmap`）在大 store 上
+会有几十 MiB 的**同时存活**映射，16 MiB 窗口会在 `malloc` 侧报 `ENOMEM`，而进程
+其实只用了十几 MiB 物理内存。
+
+native 窗口的基址**不能**选在 `[0x10000000, 0x20000000)`：那是模块区
+（`MODULE_BASE` + `MODULE_SLOT * MODULE_MAX`，`x64.link`），压上去会让所有
+`--lib` / `--rtld` / DSO 程序在链接期失败
+（`module 'libx.so' at 0x11000000 overlaps the mmap window`）。`0x40000000`
+在模块区、TLS（`0x20000000`）、rt（`0x6000000`）之上，栈（`0x7fffff010000`）之下，
+是全局唯一一块既够大又没人用的洞。`x64_mmap_base`/`x64_mmap_size` 仍然是运行时
+读的那两个全局；窗口表由 `x64.lift.lf_win_order` 按 base 排序后再发
+（`x64_win_find` 是二分查找，依赖这个序），所以两档走的是同一套
+`x64_win_find`/`x64_addr` 路径。
 
 `munmap` 只释放 **整段** 映射：
 
 - `addr` 必须 4 KiB 对齐、`len > 0`；
 - 必须命中表中某项的起始地址且 `len` 等于登记长度，否则 `-EINVAL`；
-- 释放后地址空间 **不回收复用**（`used` 只增不减），表项可以给后续映射复用；
+- 释放后地址空间 **回到空闲表复用**（与 Linux 的 `munmap` 一致）：下一次 `mmap`
+  优先从这里分配。`used` 是历史最高水位、只增不减，所以 bump 指针不会把已经
+  登记在空闲表里的段再发一次。空闲表 64 项，装满后新释放的段不登记（空间保持
+  「烧掉」，退化成老的 bump 行为，不会变成新的失败）；
 - 释放时同时清除该段的软件页权限表项；之后访问该段按 mmap 窗口的默认
   `PROT_NONE` 处理，读/写触发 protection fault（exit 134）；
 - 对已释放或越界的地址调用 `munmap` 返回 `-EINVAL`，不假装成功。
@@ -994,8 +1020,9 @@ done
   空间，窗口总量约 276 MiB（16 × 16 MiB 模块 + stack/heap/mmap/rt）。
 - Node 侧 stdin 用同步 `readSync`，输出不处理背压（写入即视为接受）；
   `maxOutputBytes` 是唯一硬闸。Worker 侧 stdin 必须预注入，不能在运行中追加。
-- mmap 是纯 bump 分配器，`munmap` 只释放整段且空间不复用；`mprotect` 通过
-  软件页权限表执行读/写保护（`PROT_EXEC` 不执行），见 §4a。
+- mmap 窗口是 16 MiB 的固定地址段：`munmap` 归还的段会回到空闲表、后续 `mmap`
+  复用（与 Linux 一致，见 §4）；`mprotect` 通过软件页权限表执行读/写保护
+  （`PROT_EXEC` 不执行），见 §4a。
 - 时区/单调时钟精度取决于宿主（`Date.now` 毫秒、`performance.now` 微秒级）。
 - **浏览器 Cache API 未实现**：Node 的 `cacheDir` 是显式、Node-only 的 wasm
   产物缓存；浏览器只有进程内 `Map`，字节/`Module` 输入永远 `cache='off'`。

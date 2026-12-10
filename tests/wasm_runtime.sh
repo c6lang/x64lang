@@ -75,6 +75,13 @@ typedef long long i64;
 #define GUEST_BASE 0x40000000ULL
 #define GUEST_SIZE 65536ULL
 
+/* The mmap window is real host memory in a lifted module: the runtime hands
+ * out guest addresses inside it and zeroes a range it reuses from the free
+ * list through x64_addr(). The mock backs it for the same reason, so the
+ * reuse path (scenario_mmap) has bytes to clear. */
+#define MMAP_BASE 0x5000000ULL
+#define MMAP_SIZE 0x1000000ULL
+
 /* Guest-memory scratch offsets, all inside the 64 KiB window. */
 #define OFF_MSG 0
 #define OFF_IOV 1024
@@ -83,6 +90,7 @@ typedef long long i64;
 #define OFF_SEL 8192
 
 static unsigned char g_mem[GUEST_SIZE];
+static unsigned char g_mmap_win[MMAP_SIZE];
 
 /* Layout constants read by the runtime; it never repeats these numbers.
  * The stack window is inside this mock's addressable 64 KiB so that the
@@ -94,8 +102,8 @@ u64 x64_stack_base = 0x40000000ULL;
 u64 x64_stack_size = 65536ULL;
 u64 x64_heap_base = 0x4000000ULL;
 u64 x64_heap_size = 0x400000ULL;
-u64 x64_mmap_base = 0x5000000ULL;
-u64 x64_mmap_size = 0x1000000ULL;
+u64 x64_mmap_base = MMAP_BASE;
+u64 x64_mmap_size = MMAP_SIZE;
 
 extern i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5,
                          i64 a6);
@@ -125,28 +133,41 @@ void x64_state_set_seg_base(void *st, i64 which, i64 base)
     p[which == 1 ? 18 : 19] = (u64)base;
 }
 
+/* Host byte behind guest address `a`, or 0 when [a, a+w) is outside both
+ * windows. Same address rule as the lifter: base, size, and no overflow in
+ * addr+width. */
+static unsigned char *win_host(u64 a, u64 w)
+{
+    u64 off;
+
+    if (w <= GUEST_SIZE) {
+        off = a - GUEST_BASE;
+        if (a >= GUEST_BASE && off <= GUEST_SIZE - w)
+            return g_mem + off;
+    }
+    if (w <= MMAP_SIZE) {
+        off = a - MMAP_BASE;
+        if (a >= MMAP_BASE && off <= MMAP_SIZE - w)
+            return g_mmap_win + off;
+    }
+    return (unsigned char *)0;
+}
+
 i64 x64_probe(i64 addr, i64 width)
 {
-    u64 a = (u64)addr;
     u64 w = (u64)width;
-    if (w != 0 && w <= GUEST_SIZE) {
-        u64 off = a - GUEST_BASE;
-        if (a >= GUEST_BASE && off <= GUEST_SIZE - w)
-            return 1;
-    }
+
+    if (w != 0 && win_host((u64)addr, w) != (unsigned char *)0)
+        return 1;
     return 0;
 }
 
-/* Same address rule as the lifter: base, size, and no overflow in addr+width. */
 void *x64_addr(i64 addr, i64 width)
 {
-    u64 a = (u64)addr;
-    u64 w = (u64)width;
-    if (w <= GUEST_SIZE) {
-        u64 off = a - GUEST_BASE;
-        if (a >= GUEST_BASE && off <= GUEST_SIZE - w)
-            return (void *)(g_mem + off);
-    }
+    unsigned char *p = win_host((u64)addr, (u64)width);
+
+    if (p != (unsigned char *)0)
+        return (void *)p;
     __x64_bad_addr(addr, width);
     __builtin_trap();
     return (void *)0;
@@ -154,15 +175,12 @@ void *x64_addr(i64 addr, i64 width)
 
 void x64_check_range(i64 addr, i64 len)
 {
-    u64 a = (u64)addr;
     u64 n = (u64)len;
+
     if (n == 0)
         return;
-    if (n <= GUEST_SIZE) {
-        u64 off = a - GUEST_BASE;
-        if (a >= GUEST_BASE && off <= GUEST_SIZE - n)
-            return;
-    }
+    if (win_host((u64)addr, n) != (unsigned char *)0)
+        return;
     __x64_bad_addr(addr, len);
     __builtin_trap();
 }
@@ -336,6 +354,10 @@ static i64 scenario_mmap(void)
         return 9;
     if (sys(9, 0, 0x7fffffffffffffffLL, 3, 0x22, -1, 0) != -12)
         return 10;
+    /* Dirty both pages so the reuse below has something to prove: a range
+     * taken back from the free list is zero-filled like a fresh mapping. */
+    *(volatile unsigned char *)x64_addr(first, 1) = 0xAB;
+    *(volatile unsigned char *)x64_addr(second + 4095, 1) = 0xCD;
     if (sys(11, first, 4096, 0, 0, 0, 0) != 0)
         return 11;
     if (sys(11, first, 4096, 0, 0, 0, 0) != -22)       /* already freed */
@@ -344,10 +366,19 @@ static i64 scenario_mmap(void)
         return 13;
     if (sys(11, second, 4096, 0, 0, 0, 0) != 0)
         return 14;
-    if (sys(9, 0, 4096, 3, 0x22, -1, 0) != (i64)(base + 8192))
-        return 15;                                     /* freed space is not reused */
+    if (sys(9, 0, 4096, 3, 0x22, -1, 0) != first)
+        return 15;                                     /* freed space is reused */
+    if (*(volatile unsigned char *)x64_addr(first, 1) != 0
+        || *(volatile unsigned char *)x64_addr(first + 4095, 1) != 0)
+        return 16;                                     /* ... and reads as zero */
+    /* The two freed pages merged into one hole, so an 8 KiB request fits it
+     * without moving the bump pointer. */
+    if (sys(11, first, 4096, 0, 0, 0, 0) != 0)
+        return 17;
+    if (sys(9, 0, 8192, 3, 0x22, -1, 0) != first)
+        return 18;                                     /* coalesced reuse */
     if (guest_puts(1, "mmap-ok\n") != 8)
-        return 16;
+        return 19;
     return 0;
 }
 

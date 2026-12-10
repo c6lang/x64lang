@@ -83,6 +83,14 @@ cc *.o -Wl,-e,_start -o app
 
 - 运行时复用 `wasm/x64_runtime.c`（它同时按 native 编译，M0 起就在用）：
   客户机内存窗口、12 个 syscall、`-errno`、trap 记录、ABI 3 探针全部不变。
+- 客户机 mmap 窗口按目标分档（`src/x64/machine.c6`）：`--c99-target=native` 用
+  `MMAP_BASE_NATIVE`/`MMAP_SIZE_NATIVE`（`0x40000000` / 256 MiB），因为窗口就是
+  生成的 `@x64_mmap` 数组，`.bss` 预留、内核按需映射；`--c99-target=c6os` 与
+  `--backend=direct` 一样要由 wasm32 线性内存逐字节兜底，保持 16 MiB。基址刻意
+  避开 `[0x10000000, 0x20000000)`（模块区）：压上去会让所有 `--lib` / `--rtld`
+  程序在 `link_assign_bases` 里报 overlap。理由与影响见 `docs/wasm.md` §4：真实
+  客户机分配器（按 region `mmap`、trim 时整段 `munmap`）在大 store 上会有几十 MiB
+  同时存活的映射。
 - `--backend=c99` 与 `--backend=ir` 共用 lift 与程序模型（多 DSO、reloc、init/fini、
   dispatcher、SMC trap），差别只在最后一个写文件的步骤。
 - 选项边界：`--backend=c99` 下 `--dump-ir` 仍可打印 IR；`--soft-mmu` 家族、

@@ -347,11 +347,24 @@ void!error link_assign_bases(Linker *lk)
      * (a module cursor that has advanced past 0x20000000 moves TLS, it does
      * not fail the placement). */
     static const char *const WIN_NAME[4] = {"heap", "mmap", "rt", "stack"};
-    static const u64 WIN_BASE[4] = {
-        (u64)HEAP_BASE, (u64)MMAP_BASE, (u64)RT_BASE, 140737471643648ull
+    /* The mmap window comes from x64.machine, not from the constants: the
+     * native C99 host moves it out of the low layout entirely (see
+     * x64.machine.set_native_mmap_window), and a module placed where the
+     * window now lives would alias guest heap memory instead of failing.
+     * That window must also stay clear of the module area this function fills
+     * -- [MODULE_BASE, MODULE_BASE + MODULE_SLOT*MODULE_MAX) =
+     * [0x10000000, 0x20000000) -- or every --lib / --rtld program fails the
+     * placement below; x64.machine.MMAP_BASE_NATIVE is 0x40000000 for exactly
+     * that reason. These four rows are a per-window overlap test, not a
+     * layout, so their order here carries no meaning: the emitted window
+     * table is sorted by base in x64.lift.lf_win_order. */
+    const u64 WIN_BASE[4] = {
+        (u64)HEAP_BASE, x64.machine.mmap_window_base(), (u64)RT_BASE,
+        140737471643648ull
     };
-    static const u64 WIN_SIZE[4] = {
-        (u64)HEAP_SIZE, (u64)MMAP_SIZE, (u64)RT_SIZE, (u64)STACK_SIZE
+    const u64 WIN_SIZE[4] = {
+        (u64)HEAP_SIZE, x64.machine.mmap_window_size(), (u64)RT_SIZE,
+        (u64)STACK_SIZE
     };
     /* The ET_DYN cursor: module i's base is where the previous module's own
      * span ended, rounded to a page, with MODULE_SLOT as the *minimum* stride

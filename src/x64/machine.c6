@@ -95,6 +95,28 @@ enum Const {
     HEAP_SIZE = 4194304,
     MMAP_BASE = 83886080,
     MMAP_SIZE = 16777216,
+    /* The native C99 host's mmap window (--backend=c99 --c99-target=native).
+     * MMAP_SIZE above is the *linear-memory* window: --backend=direct and
+     * --c99-target=c6os back every byte of it with wasm32 memory, so it stays
+     * 16 MiB. The native host has no such backing: there the window is the
+     * emitted @x64_mmap array, a .bss reservation the kernel maps lazily, so
+     * the guest can be given the address space a real Linux process sees.
+     * 256 MiB is what a guest that keeps a real allocator alive needs: uya's
+     * heap trims by munmap and re-maps, and 16 MiB of *live* mappings is not
+     * enough for a process holding a 100 MiB store (docs/wasm.md).
+     *
+     * 0x40000000 (1 GiB) on purpose, not the first free-looking hole under
+     * TLS_BASE: [0x10000000, 0x20000000) is the *module area* (MODULE_BASE +
+     * MODULE_SLOT * MODULE_MAX, x64.link), so a window there fails every
+     * --lib / --rtld / DSO program at link time with "module 'libx.so' at
+     * 0x11000000 overlaps the mmap window". 0x40000000 sits below the stack
+     * (0x7fffff010000) and clear of the module area, of the TLS window
+     * (0x20000000) and of rt (0x6000000). The emitted window table is sorted
+     * by base (x64.lift.lf_win_order), so this row lands between TLS and the
+     * stack; the order inside link_assign_bases' WIN_BASE does not matter (it
+     * is a per-window overlap test, not a layout). */
+    MMAP_BASE_NATIVE = 1073741824,
+    MMAP_SIZE_NATIVE = 268435456,
 };
 
 /* Base of the emulated guest stack. Kept out of `enum Const` because it does
@@ -105,6 +127,35 @@ u64 stack_base(void)
     /* 0x7fffff010000 = 0x7fffff810000 - 8 MiB. Keeping the top fixed makes
      * the M2 legacy rsp (base + size = 140737480032256) unchanged. */
     return 140737471643648;
+}
+
+/* The mmap window the emitted layout uses. MMAP_BASE/MMAP_SIZE are the
+ * defaults every existing path keeps (direct, soft-MMU rows, IR-only dumps and
+ * the whole test suite), so nothing that reads the constants moves. The native
+ * C99 host opts into MMAP_BASE_NATIVE/MMAP_SIZE_NATIVE through
+ * set_native_mmap_window(): there the window is a lazily-backed reservation
+ * rather than wasm32 linear memory, and a real guest allocator needs the room.
+ *
+ * Process-wide on purpose, exactly like set_mmu_fast: link_assign_bases() and
+ * the lift/emit helpers have no Cli parameter, and the CLI sets the mode once,
+ * before either runs, so the two can never disagree about the layout. */
+static u64 g_mmap_win_base;
+static u64 g_mmap_win_size;
+
+void set_native_mmap_window(void)
+{
+    g_mmap_win_base = (u64)MMAP_BASE_NATIVE;
+    g_mmap_win_size = (u64)MMAP_SIZE_NATIVE;
+}
+
+u64 mmap_window_base(void)
+{
+    return g_mmap_win_base != 0 ? g_mmap_win_base : (u64)MMAP_BASE;
+}
+
+u64 mmap_window_size(void)
+{
+    return g_mmap_win_size != 0 ? g_mmap_win_size : (u64)MMAP_SIZE;
 }
 
 enum Error {
