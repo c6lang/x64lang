@@ -1381,6 +1381,116 @@ void!error emit_perm_write(Lifter *l, u32 addr, u32 width)
     try line(l, f" i64 {ir.ref_tmp(width)})");
 }
 
+/* --win-fast inline permission probe (sub-030): the runtime's
+ * x64_perm_allows single-page TLB branch (wasm/x64_runtime.c), inlined.
+ * The runtime exports its perm TLB as extern symbols with a frozen
+ * 16-byte slot layout (page i64 @0, gen i32 @8, prot i8 @12; 65536 slots,
+ * slot = ((page >> 12) ^ (page >> 22)) & 65535), plus g_tlb_gen and
+ * g_prot_any. The probe skips the __x64_perm_read/__x64_perm_write call
+ * in exactly the two cases the runtime itself allows without consulting
+ * the hash table:
+ *   - g_prot_any == 0: no mmap/mprotect ever set a non-default page, so
+ *     x64_perm_allows returns 1 before touching the table;
+ *   - one-page access, no addr+width wrap, width > 0, and the home slot
+ *     hits (gen == g_tlb_gen && page == slot page) with the prot bit for
+ *     this direction set -- the same answer the runtime's own TLB branch
+ *     returns.
+ * Every other outcome -- multi-page, wrap, width 0, cold or foreign slot,
+ * prot deny -- falls through to the unchanged runtime call on the miss
+ * edge, which owns the hash lookup, the refill and the __x64_prot_fault
+ * diagnostic. A slot is only filled with the slow path's answer and the
+ * only writers (x64_page_put/x64_page_del) rewrite the home slot in the
+ * same call that changes the answer, and the guest is single-threaded
+ * (CLONE_VM is -ENOSYS), so a hit cannot be stale. `a_op`/`w_op` are IR
+ * operand strings (a temp or a literal); they are copied at entry because
+ * ir.ref_tmp's static buffer is overwritten by the temps allocated below. */
+void!error perm_probe(Lifter *l, const char *a_op, const char *w_op, bool write)
+{
+    char a[40] = {0};
+    char w[40] = {0};
+    snprintf(a, sizeof(a), "%s", a_op);
+    snprintf(w, sizeof(w), "%s", w_op);
+    u32 id = tnew(l);
+    u32 any = tnew(l);
+    try line(l, f"  {ir.ref_tmp(any)} = load i32, ptr @g_prot_any, align 4");
+    u32 none = tnew(l);
+    try line(l, f"  {ir.ref_tmp(none)} = icmp eq i32 {ir.ref_tmp(any)}, 0");
+    try line(l, f"  br i1 {ir.ref_tmp(none)}, label %x64pj{id}, label %x64pk{id}");
+    try line(l, f"x64pk{id}:");
+    u32 page = tnew(l);
+    try line(l, f"  {ir.ref_tmp(page)} = and i64 {a}, -4096");
+    u32 end = tnew(l);
+    try line(l, f"  {ir.ref_tmp(end)} = add i64 {a}, {w}");
+    u32 lastv = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lastv)} = sub i64 {ir.ref_tmp(end)}, 1");
+    u32 last = tnew(l);
+    try line(l, f"  {ir.ref_tmp(last)} = and i64 {ir.ref_tmp(lastv)}, -4096");
+    u32 single = tnew(l);
+    try line(l, f"  {ir.ref_tmp(single)} = icmp eq i64 {ir.ref_tmp(page)}, {ir.ref_tmp(last)}");
+    u32 nocarry = tnew(l);
+    try line(l, f"  {ir.ref_tmp(nocarry)} = icmp uge i64 {ir.ref_tmp(end)}, {a}");
+    u32 nz = tnew(l);
+    try line(l, f"  {ir.ref_tmp(nz)} = icmp ugt i64 {w}, 0");
+    u32 pn = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pn)} = lshr i64 {ir.ref_tmp(page)}, 12");
+    u32 pn2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pn2)} = lshr i64 {ir.ref_tmp(page)}, 22");
+    u32 px = tnew(l);
+    try line(l, f"  {ir.ref_tmp(px)} = xor i64 {ir.ref_tmp(pn)}, {ir.ref_tmp(pn2)}");
+    u32 idx = tnew(l);
+    try line(l, f"  {ir.ref_tmp(idx)} = and i64 {ir.ref_tmp(px)}, 65535");
+    u32 boff = tnew(l);
+    try line(l, f"  {ir.ref_tmp(boff)} = shl i64 {ir.ref_tmp(idx)}, 4");
+    u32 slot = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(slot)} = getelementptr [1048576 x i8],");
+    try line(l, f" ptr @g_perm_tlb, i64 0, i64 {ir.ref_tmp(boff)}");
+    u32 tpage = tnew(l);
+    try line(l, f"  {ir.ref_tmp(tpage)} = load i64, ptr {ir.ref_tmp(slot)}, align 8");
+    u32 pok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(pok)} = icmp eq i64 {ir.ref_tmp(tpage)}, {ir.ref_tmp(page)}");
+    u32 genp = tnew(l);
+    try line(l, f"  {ir.ref_tmp(genp)} = getelementptr i8, ptr {ir.ref_tmp(slot)}, i64 8");
+    u32 sgen = tnew(l);
+    try line(l, f"  {ir.ref_tmp(sgen)} = load i32, ptr {ir.ref_tmp(genp)}, align 4");
+    u32 lgen = tnew(l);
+    try line(l, f"  {ir.ref_tmp(lgen)} = load i32, ptr @g_tlb_gen, align 4");
+    u32 gok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(gok)} = icmp eq i32 {ir.ref_tmp(sgen)}, {ir.ref_tmp(lgen)}");
+    u32 protp = tnew(l);
+    try line(l, f"  {ir.ref_tmp(protp)} = getelementptr i8, ptr {ir.ref_tmp(slot)}, i64 12");
+    u32 prot8 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(prot8)} = load i8, ptr {ir.ref_tmp(protp)}, align 1");
+    u32 prot = tnew(l);
+    try line(l, f"  {ir.ref_tmp(prot)} = zext i8 {ir.ref_tmp(prot8)} to i64");
+    int bitv = write ? 2 : 1;
+    u32 bit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(bit)} = and i64 {ir.ref_tmp(prot)}, {bitv}");
+    u32 aok = tnew(l);
+    try line(l, f"  {ir.ref_tmp(aok)} = icmp ne i64 {ir.ref_tmp(bit)}, 0");
+    u32 h1 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(h1)} = and i1 {ir.ref_tmp(single)}, {ir.ref_tmp(nocarry)}");
+    u32 h2 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(h2)} = and i1 {ir.ref_tmp(h1)}, {ir.ref_tmp(nz)}");
+    u32 h3 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(h3)} = and i1 {ir.ref_tmp(h2)}, {ir.ref_tmp(pok)}");
+    u32 h4 = tnew(l);
+    try line(l, f"  {ir.ref_tmp(h4)} = and i1 {ir.ref_tmp(h3)}, {ir.ref_tmp(gok)}");
+    u32 hit = tnew(l);
+    try line(l, f"  {ir.ref_tmp(hit)} = and i1 {ir.ref_tmp(h4)}, {ir.ref_tmp(aok)}");
+    try line(l, f"  br i1 {ir.ref_tmp(hit)}, label %x64pj{id}, label %x64ps{id}");
+    try line(l, f"x64ps{id}:");
+    if (write) {
+        try ir.put(l->out, f"  call void @__x64_perm_write(i64 {a},");
+        try line(l, f" i64 {w})");
+    } else {
+        try ir.put(l->out, f"  call void @__x64_perm_read(i64 {a},");
+        try line(l, f" i64 {w})");
+    }
+    try line(l, f"  br label %x64pj{id}");
+    try line(l, f"x64pj{id}:");
+    return;
+}
+
 /* ---- inline software-MMU fast path (X2w) ---------------------------------
  *
  * In --soft-mmu mode a guest load/store used to resolve its address with a
@@ -1484,15 +1594,18 @@ bool mmu_outline_mode_enabled(void)
     return mmu_outline_mode;
 }
 
-/* --win-fast (sub-029 prototype): emit the @x64_win_find memo probe inline
- * at every guest load instead of calling @x64_addr on every access. The
- * probe is the memo check @x64_win_find already runs (sub-027): generation
- * equality, the row fit rule, and the successor bound. A miss is exactly
- * the @x64_addr call the probe replaced, so the helper stays the authority
- * for addressing, diagnostics and the binary search. Stores are excluded:
- * @x64_store_addr also runs the self-modifying-code check, which an inline
- * probe would have to reproduce per site. Default off, so every existing
- * artifact keeps its bytes. */
+/* --win-fast: at every guest access, emit the @x64_win_find memo probe
+ * inline instead of calling @x64_addr/@x64_store_addr on every access, and
+ * the software-permission TLB probe (perm_probe below, sub-030) inline
+ * instead of calling __x64_perm_read/__x64_perm_write. A window-memo miss
+ * is exactly the translation call the probe replaced; a perm miss is
+ * exactly the perm call it replaced, so @x64_win_find, @x64_addr,
+ * @x64_store_addr and the runtime permission table stay the authorities
+ * for addressing, diagnostics, SMC and faults. Stores take the same probe
+ * (sub-030): the memo-hit edge still runs the SMC check through
+ * @x64_smc_check (src/x64/lift/addr.c6), the miss edge is the unchanged
+ * @x64_store_addr call. Default off, so every existing artifact keeps its
+ * bytes. */
 static bool win_fast_mode;
 
 void set_win_fast_mode(bool enabled)
@@ -1929,12 +2042,12 @@ u32!error mmu_fast_ptr_dyn(Lifter *l, const char *addr_op,
  * filled -- so a hit returns exactly what the helper's memo hit returns,
  * and everything else takes the call. The guest is single-threaded, so no
  * writer can invalidate the memo between the probe and the load. */
-u32!error win_fast_ptr(Lifter *l, u32 addr, u64 width)
+u32!error win_fast_ptr_dyn(Lifter *l, const char *addr_op, const char *width_op, bool store)
 {
     char a[40] = {0};
     char w[40] = {0};
-    snprintf(a, sizeof(a), "%s", ir.ref_tmp(addr));
-    snprintf(w, sizeof(w), "%s", ir.ref_u64(width));
+    snprintf(a, sizeof(a), "%s", addr_op);
+    snprintf(w, sizeof(w), "%s", width_op);
     u32 gen = tnew(l);
     try line(l, f"  {ir.ref_tmp(gen)} = load i64, ptr @x64_win_gen, align 8");
     u32 fill = tnew(l);
@@ -1974,16 +2087,36 @@ u32!error win_fast_ptr(Lifter *l, u32 addr, u64 width)
     try line(l, f"  {ir.ref_tmp(mptr)} = load ptr, ptr @x64_win_memo_ptr, align 8");
     u32 host = tnew(l);
     try line(l, f"  {ir.ref_tmp(host)} = getelementptr i8, ptr {ir.ref_tmp(mptr)}, i64 {ir.ref_tmp(off)}");
+    if (store) {
+        /* sub-030: the memo hit must still pass the SMC check before the
+         * store runs, exactly as @x64_store_addr does first. The helper
+         * traps (via @__x64_smc) when the access hits an executable
+         * segment and returns otherwise; it never returns a pointer, so
+         * the memo host pointer above stays the stored-through value. */
+        try ir.put(l->out, f"  call void @x64_smc_check(ptr %st,");
+        try line(l, f" i64 {a}, i64 {w})");
+    }
     try line(l, f"  br label %x64wj{id}");
     try line(l, f"x64ws{id}:");
     u32 slow = tnew(l);
-    try line(l, f"  {ir.ref_tmp(slow)} = call ptr @x64_addr(i64 {a}, i64 {w})");
+    if (store) {
+        try ir.put(l->out, f"  {ir.ref_tmp(slow)} = call ptr @x64_store_addr(ptr %st,");
+        try line(l, f" i64 {a}, i64 {w})");
+    } else {
+        try line(l, f"  {ir.ref_tmp(slow)} = call ptr @x64_addr(i64 {a}, i64 {w})");
+    }
     try line(l, f"  br label %x64wj{id}");
     try line(l, f"x64wj{id}:");
     u32 res = tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(res)} = phi ptr [ {ir.ref_tmp(host)}, %x64wf{id} ],");
     try line(l, f" [ {ir.ref_tmp(slow)}, %x64ws{id} ]");
     return res;
+}
+
+/* --win-fast inline probe for one guest load of compile-time width >= 1. */
+u32!error win_fast_ptr(Lifter *l, u32 addr, u64 width)
+{
+    return win_fast_ptr_dyn(l, ir.ref_tmp(addr), ir.ref_u64(width), 0);
 }
 
 /* Guest address -> host pointer through @x64_addr at a real access width.
@@ -2003,7 +2136,7 @@ u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
      * probes: its accept rule (width > 0) is false by construction. */
     if (win_fast_mode && !mmu_fast_mode && width != 0) {
         u32 t = try win_fast_ptr(l, addr, width);
-        try emit_perm_read(l, addr, width);
+        try perm_probe(l, ir.ref_tmp(addr), ir.ref_u64(width), 0);
         return t;
     }
     u32 t = tnew(l);
@@ -2013,8 +2146,14 @@ u32!error checked_ptr(Lifter *l, u32 addr, u64 width)
      * above already trapped on a page it denies; the window-based permission
      * table behind __x64_perm_read is only populated by the non-MMU mprotect
      * path, so re-checking it here would be a second, strictly weaker gate. */
-    if (!mmu_fast_mode)
-        try emit_perm_read(l, addr, width);
+    if (!mmu_fast_mode) {
+        /* Width 0 under --win-fast reaches here (the memo needs width > 0):
+         * the perm probe answers it inline exactly as the runtime does. */
+        if (win_fast_mode)
+            try perm_probe(l, ir.ref_tmp(addr), ir.ref_u64(width), 0);
+        else
+            try emit_perm_read(l, addr, width);
+    }
     return t;
 }
 
@@ -2351,6 +2490,19 @@ void!error emit_dispatch_call(Lifter *l, u32 target_tmp)
  * is the fresh one used in that store; the caller decides its width. */
 u32!error emit_store_addr_call(Lifter *l, u32 addr_tmp, u32 width_tmp)
 {
+    /* --win-fast (sub-030): the inline window-memo probe replaces the
+     * @x64_store_addr call on a memo hit, with @x64_smc_check running on
+     * that edge so the SMC diagnostic is preserved exactly; a miss is the
+     * unchanged @x64_store_addr call (SMC chain + @x64_addr). The width is
+     * checked > 0 by the probe's own fit rule, matching @x64_win_find.
+     * Width 0 never probes the window (its accept rule needs width > 0),
+     * but the perm probe still answers it inline, as the runtime does. */
+    if (win_fast_mode && !mmu_fast_mode) {
+        u32 t = try win_fast_ptr_dyn(l, ir.ref_tmp(addr_tmp),
+                                     ir.ref_tmp(width_tmp), 1);
+        try perm_probe(l, ir.ref_tmp(addr_tmp), ir.ref_tmp(width_tmp), 1);
+        return t;
+    }
     u32 t = tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(t)} = call ptr @x64_store_addr(ptr %st,");
     try line(l, f" i64 {ir.ref_tmp(addr_tmp)}, i64 {ir.ref_tmp(width_tmp)})");
@@ -2792,7 +2944,10 @@ test "win-fast 内联窗口探针只在启用时出现" {
     bool probe = strstr(b.p, "@x64_win_memo_base") != 0
               && strstr(b.p, "call ptr @x64_addr") != 0
               && strstr(b.p, "= phi ptr") != 0
-              && strstr(b.p, "@__x64_perm_read") != 0;
+              && strstr(b.p, "@__x64_perm_read") != 0
+              && strstr(b.p, "@g_perm_tlb") != 0
+              && strstr(b.p, "@g_prot_any") != 0
+              && strstr(b.p, "@g_tlb_gen") != 0;
     x64.ir.release(&b);
     if (!plain)
         return err(4, "the default checked_ptr must stay the plain @x64_addr call");
@@ -2800,6 +2955,34 @@ test "win-fast 内联窗口探针只在启用时出现" {
         return err(5, "--win-fast must emit the memo probe, the fallback call and the perm check");
     if (t0 == 0 || t1 == 0)
         return err(6, "checked_ptr must return a tmp");
+    return 0;
+}
+
+test "win-fast store probe keeps SMC on the memo-hit edge" {
+    ir.Buf b = {0};
+    x64.ir.init(&b, 16384) catch ex {
+        return err(1, "out of memory for the IR buffer");
+    };
+    Lifter l = {0};
+    l.out = &b;
+    x64.machine.set_win_fast_mode(1);
+    u32 t = x64.machine.emit_store_addr_call(&l, 3, 8) catch ex {
+        x64.machine.set_win_fast_mode(0);
+        x64.ir.release(&b);
+        return err(2, "emit_store_addr_call must not fail on a live buffer");
+    };
+    x64.machine.set_win_fast_mode(0);
+    bool probe = strstr(b.p, "@x64_win_memo_base") != 0
+              && strstr(b.p, "call void @x64_smc_check(ptr %st,") != 0
+              && strstr(b.p, "call ptr @x64_store_addr(ptr %st,") != 0
+              && strstr(b.p, "= phi ptr") != 0
+              && strstr(b.p, "@__x64_perm_write") != 0
+              && strstr(b.p, "@g_perm_tlb") != 0;
+    x64.ir.release(&b);
+    if (!probe)
+        return err(3, "--win-fast store must emit the memo probe, @x64_smc_check on the hit edge, the @x64_store_addr miss edge, the phi and the perm probe");
+    if (t == 0)
+        return err(4, "emit_store_addr_call must return a tmp");
     return 0;
 }
 

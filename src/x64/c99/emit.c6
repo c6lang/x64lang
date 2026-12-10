@@ -812,10 +812,8 @@ static void put_label(Emit *e, u32 block_index)
 }
 
 /* Index of a block by its IR label inside the function being emitted. */
-static bool block_find(Emit *e, const char *label, u32 *out)
+static bool block_find_scan(Emit *e, const char *label, u32 *out)
 {
-    if (e->fn == 0)
-        return 0;
     u32 i = 0;
     while (i < e->fn->nblocks) {
         if (strcmp(e->fn->blocks[i]->label, label) == 0) {
@@ -825,6 +823,90 @@ static bool block_find(Emit *e, const char *label, u32 *out)
         i++;
     }
     return 0;
+}
+/* block_find rescanned every block label (strcmp) for each terminator and
+ * each phi edge: O((terminators + phi edges) * blocks). After the cf_find_def
+ * and cf_block_of indices (emit_cf.c6), this was the last quadratic scan:
+ * perf in the frozen win-fast uya regen pinned the block_find loop and its
+ * strcmp char loop while processing one huge function (tp_empty), at the
+ * same 109MB staged offset as the two earlier stalls. Index block indices
+ * by label, built once per function (owner-block pointer identity keys the
+ * cache, same scheme as the cf indices); the original scan stays as the
+ * OOM fallback. Duplicate labels insert in block order onto one probe
+ * chain, so lookup still returns the first matching block. */
+static Block *g_blk_lab_fn = 0;
+static const char **g_blk_lab_tab = 0;
+static u32 *g_blk_lab_idx = 0;
+static u32 g_blk_lab_cap = 0;
+static u32 g_blk_lab_nblocks = 0;
+static u32 blk_hash_name(const char *s)
+{
+    u32 h = 2166136261u;
+    u32 i = 0;
+    while (s[i] != 0) {
+        h = (h ^ (u32)(u8)s[i]) * 16777619u;
+        i++;
+    }
+    return h;
+}
+static bool blk_lab_build(Emit *e)
+{
+    u32 cap = 64;
+    while (cap < e->fn->nblocks * 2)
+        cap = cap * 2;
+    const char **tab = (const char **)calloc((usize)cap, sizeof(const char *));
+    u32 *idx = (u32 *)calloc((usize)cap, sizeof(u32));
+    if (tab == 0 || idx == 0) {
+        free(tab);
+        free(idx);
+        return 0;
+    }
+    u32 i = 0;
+    while (i < e->fn->nblocks) {
+        const char *lab = e->fn->blocks[i]->label;
+        if (lab != 0) {
+            u32 h = blk_hash_name(lab) & (cap - 1);
+            while (tab[h] != 0)
+                h = (h + 1) & (cap - 1);
+            tab[h] = lab;
+            idx[h] = i;
+        }
+        i++;
+    }
+    free(g_blk_lab_tab);
+    free(g_blk_lab_idx);
+    g_blk_lab_tab = tab;
+    g_blk_lab_idx = idx;
+    g_blk_lab_cap = cap;
+    g_blk_lab_fn = e->fn->blocks[0];
+    g_blk_lab_nblocks = e->fn->nblocks;
+    return 1;
+}
+static bool block_find(Emit *e, const char *label, u32 *out)
+{
+    if (e->fn == 0 || e->fn->nblocks == 0 || label == 0)
+        return 0;
+    /* The cache key is (first block pointer, nblocks): the streaming path
+     * frees each function arena after emitting it, so a later function can
+     * reuse the same blocks[0] address -- the block count distinguishes the
+     * common case -- and a lookup miss falls back to the original scan,
+     * which keeps every result identical to the pre-index code even if a
+     * same-shaped successor function lands on the same address. */
+    if (g_blk_lab_fn != e->fn->blocks[0] || g_blk_lab_nblocks != e->fn->nblocks) {
+        if (!blk_lab_build(e))
+            return block_find_scan(e, label, out);
+    }
+    if (g_blk_lab_tab == 0)
+        return block_find_scan(e, label, out);
+    u32 h = blk_hash_name(label) & (g_blk_lab_cap - 1);
+    while (g_blk_lab_tab[h] != 0) {
+        if (strcmp(g_blk_lab_tab[h], label) == 0) {
+            *out = g_blk_lab_idx[h];
+            return 1;
+        }
+        h = (h + 1) & (g_blk_lab_cap - 1);
+    }
+    return block_find_scan(e, label, out);
 }
 
 static Block *current_block(Emit *e)

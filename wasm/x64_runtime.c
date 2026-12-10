@@ -2671,8 +2671,13 @@ typedef struct X64PagePerm {
 static X64PagePerm g_page_perm[X64_PAGE_PERM_SLOTS];
 static u32 g_page_perm_used;
 /* Zero until an mmap/mprotect makes page state non-default; lets programs that
- * never touch either skip the table lookup with one predictable branch. */
-static int g_prot_any;
+ * never touch either skip the table lookup with one predictable branch.
+ * Exported (non-static) since sub-030: the --win-fast inline perm probe reads
+ * it to skip the __x64_perm_read/__x64_perm_write call entirely while no
+ * mmap/mprotect has made any page non-default -- exactly the runtime's own
+ * first test in x64_perm_allows. Writers are sys_mmap/sys_munmap/
+ * x64_page_set_range below; readers only test zero/non-zero. */
+int g_prot_any;
 
 static u8 x64_prot_to_perm(u64 prot)
 {
@@ -2758,6 +2763,10 @@ static X64PagePerm *x64_page_slot(u64 page)
 #define X64_TLB_ENTRIES 65536U
 #define X64_TLB_MASK (X64_TLB_ENTRIES - 1U)
 
+/* Frozen 16-byte layout, probed field-by-field by the --win-fast inline
+ * perm check in the lifted slices (src/x64/machine.c6): page at byte 0,
+ * gen at byte 8, prot at byte 12. Do not reorder, resize or repack without
+ * changing the emitter's slot arithmetic in the same commit. */
 typedef struct X64PermTlb {
     u64 page;   /* page-aligned guest address */
     u32 gen;    /* fill generation; 0 = cold */
@@ -2765,8 +2774,28 @@ typedef struct X64PermTlb {
     u8 pad[3];
 } X64PermTlb;
 
-static X64PermTlb g_perm_tlb[X64_TLB_ENTRIES];
-static u32 g_tlb_gen = 1;
+/* sub-030 export: --win-fast slices probe this TLB inline, so the array and
+ * its generation are extern symbols with the layout above, not TU-private.
+ * The contract that makes an inline read exact:
+ *   - the only writers of a slot are x64_page_put, x64_page_del and the
+ *     refill tail of x64_page_perm_for, all in this file, and each rewrites
+ *     the page's home slot (page, prot, gen) in the same call that changes
+ *     the answer -- no stale slot can survive a permission change;
+ *   - a slot is only ever filled with the slow path's answer for its page
+ *     (hash-table prot, or the permanent-window RW default), and mmap-window
+ *     pages are never filled (their bytes live in g_mmap_perm), so an inline
+ *     probe that finds gen == g_tlb_gen && page == slot.page may trust prot,
+ *     and every other outcome must fall back to __x64_perm_read/write;
+ *   - the guest is single-threaded (CLONE_VM is -ENOSYS in sys_clone), so no
+ *     writer can change a slot between an inline probe and the access it
+ *     guards; no atomics are needed.
+ * g_tlb_gen is part of the export for parity with the runtime check (cold
+ * slots carry gen 0 and never match the live generation 1). */
+X64PermTlb g_perm_tlb[X64_TLB_ENTRIES];
+u32 g_tlb_gen = 1;
+
+_Static_assert(sizeof(X64PermTlb) == 16,
+               "the --win-fast perm TLB probe layout is frozen at 16 bytes");
 
 static inline u32 x64_tlb_slot(u64 page)
 {

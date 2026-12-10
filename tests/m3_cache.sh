@@ -131,9 +131,11 @@ key_part() {
 # key_of <main> <lib-or-empty> <lift_all> <soft_mmu>: the expected sha256 of
 # the canonical 7.4 text, computed independently of x64lang. The opt line
 # carries every flag that changes the IR; src/main.c6 cache_prepare() writes
-# "opt=lift_all=<0|1> soft_mmu=<0|1>", so the test spells out both.
+# "opt=lift_all=<0|1> soft_mmu=<0|1> mmu_outline=<0|1> win_fast=<0|1>",
+# so the test spells out all four (mmu_outline/win_fast are 0 here; the
+# key_of helper has no callers that set them).
 key_of() {
-    canon="x64lang-cache-v1
+    canon="x64lang-cache-v2
 tool=0.4.0-m3
 abi=3
 main=$(key_part "$1")"
@@ -142,7 +144,7 @@ main=$(key_part "$1")"
 lib=$(key_part "$2")"
     fi
     canon="$canon
-opt=lift_all=$3 soft_mmu=$4"
+opt=lift_all=$3 soft_mmu=$4 mmu_outline=0 win_fast=0"
     printf '%s\n' "$canon" | sha256sum | awk '{print $1}'
 }
 
