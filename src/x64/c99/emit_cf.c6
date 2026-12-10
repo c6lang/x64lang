@@ -15,7 +15,60 @@ static Block *cf_block_of(Emit *e, IrInsn *needle);
 
 /* ---- phi ---- */
 
-static Block *cf_block_of(Emit *e, IrInsn *needle)
+/* cf_block_of rescanned every instruction of the function for each
+ * terminator/phi edge (cf_owner_block per terminator, cf_block_of per phi
+ * def): O(terminators * insns) pointer walks. With the def index in place
+ * this was the next wall (same 109MB freeze offset in the wf3 regen).
+ * Map each insn to its owning block once per function alongside the def
+ * index; cf_block_of reads the map keyed by insn pointer identity. */
+static Block *g_cf_own_fn = 0;
+static Block **g_cf_own_tab = 0;
+static u32 g_cf_own_cap = 0;
+static u32 g_cf_own_nblocks = 0;
+static IrInsn **g_cf_own_insn = 0;
+static bool cf_own_build(Emit *e)
+{
+    u32 total = 0;
+    u32 i = 0;
+    while (i < e->fn->nblocks) {
+        total = total + e->fn->blocks[i]->ninsns;
+        i++;
+    }
+    u32 cap = 64;
+    while (cap < total * 2)
+        cap = cap * 2;
+    Block **btab = (Block **)calloc((usize)cap, sizeof(Block *));
+    IrInsn **itab = (IrInsn **)calloc((usize)cap, sizeof(IrInsn *));
+    if (btab == 0 || itab == 0) {
+        free(btab);
+        free(itab);
+        return 0;
+    }
+    i = 0;
+    while (i < e->fn->nblocks) {
+        Block *b = e->fn->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            u32 h = (u32)((u64)(usize)in >> 4) & (cap - 1);
+            while (itab[h] != 0)
+                h = (h + 1) & (cap - 1);
+            itab[h] = in;
+            btab[h] = b;
+            k++;
+        }
+        i++;
+    }
+    free(g_cf_own_tab);
+    free(g_cf_own_insn);
+    g_cf_own_tab = btab;
+    g_cf_own_insn = itab;
+    g_cf_own_cap = cap;
+    g_cf_own_fn = e->fn->blocks[0];
+    g_cf_own_nblocks = e->fn->nblocks;
+    return 1;
+}
+static Block *cf_block_of_scan(Emit *e, IrInsn *needle)
 {
     u32 i = 0;
     while (i < e->fn->nblocks) {
@@ -30,8 +83,46 @@ static Block *cf_block_of(Emit *e, IrInsn *needle)
     }
     return 0;
 }
+static Block *cf_block_of(Emit *e, IrInsn *needle)
+{
+    if (e->fn == 0 || e->fn->nblocks == 0 || needle == 0)
+        return 0;
+    if (g_cf_own_fn != e->fn->blocks[0] || g_cf_own_nblocks != e->fn->nblocks) {
+        if (!cf_own_build(e))
+            return cf_block_of_scan(e, needle);
+    }
+    if (g_cf_own_tab == 0)
+        return cf_block_of_scan(e, needle);
+    u32 h = (u32)((u64)(usize)needle >> 4) & (g_cf_own_cap - 1);
+    while (g_cf_own_insn[h] != 0) {
+        if (g_cf_own_insn[h] == needle)
+            return g_cf_own_tab[h];
+        h = (h + 1) & (g_cf_own_cap - 1);
+    }
+    return cf_block_of_scan(e, needle);
+}
 
-static IrInsn *cf_find_def(Emit *e, const char *name)
+/* cf_find_def used to rescan the whole function (every result name,
+ * strcmp) for each phi edge: O(insns^2 * phis). Win-fast join/slow blocks
+ * multiply both, which staged 109MB of the uya tree and then spun forever
+ * in this scan. Index result names in an open-addressing hash table built
+ * once per function (owner-block pointer identity keys the cache); on OOM
+ * the original scan stays as the fallback, so the output is unchanged. */
+static Block *g_cf_idx_fn = 0;
+static IrInsn **g_cf_idx_tab = 0;
+static u32 g_cf_idx_nblocks = 0;
+static u32 g_cf_idx_cap = 0;
+static u32 cf_hash_name(const char *s)
+{
+    u32 h = 2166136261u;
+    u32 i = 0;
+    while (s[i] != 0) {
+        h = (h ^ (u32)(u8)s[i]) * 16777619u;
+        i++;
+    }
+    return h;
+}
+static IrInsn *cf_find_def_scan(Emit *e, const char *name)
 {
     u32 i = 0;
     while (i < e->fn->nblocks) {
@@ -50,6 +141,70 @@ static IrInsn *cf_find_def(Emit *e, const char *name)
         i++;
     }
     return 0;
+}
+static bool cf_idx_build(Emit *e)
+{
+    u32 total = 0;
+    u32 i = 0;
+    while (i < e->fn->nblocks) {
+        total = total + e->fn->blocks[i]->ninsns;
+        i++;
+    }
+    u32 cap = 64;
+    while (cap < total * 2)
+        cap = cap * 2;
+    IrInsn **tab = (IrInsn **)calloc((usize)cap, sizeof(IrInsn *));
+    if (tab == 0)
+        return 0;
+    i = 0;
+    while (i < e->fn->nblocks) {
+        Block *b = e->fn->blocks[i];
+        u32 k = 0;
+        while (k < b->ninsns) {
+            IrInsn *in = b->insns[k];
+            u32 r = 0;
+            while (r < in->nres) {
+                if (in->res[r] != 0) {
+                    u32 h = cf_hash_name(in->res[r]) & (cap - 1);
+                    while (tab[h] != 0)
+                        h = (h + 1) & (cap - 1);
+                    tab[h] = in;
+                }
+                r++;
+            }
+            k++;
+        }
+        i++;
+    }
+    free(g_cf_idx_tab);
+    g_cf_idx_tab = tab;
+    g_cf_idx_cap = cap;
+    g_cf_idx_fn = e->fn->blocks[0];
+    g_cf_idx_nblocks = e->fn->nblocks;
+    return 1;
+}
+static IrInsn *cf_find_def(Emit *e, const char *name)
+{
+    if (e->fn == 0 || e->fn->nblocks == 0)
+        return 0;
+    if (g_cf_idx_fn != e->fn->blocks[0] || g_cf_idx_nblocks != e->fn->nblocks) {
+        if (!cf_idx_build(e))
+            return cf_find_def_scan(e, name);
+    }
+    if (g_cf_idx_tab == 0)
+        return cf_find_def_scan(e, name);
+    u32 h = cf_hash_name(name) & (g_cf_idx_cap - 1);
+    while (g_cf_idx_tab[h] != 0) {
+        IrInsn *in = g_cf_idx_tab[h];
+        u32 r = 0;
+        while (r < in->nres) {
+            if (in->res[r] != 0 && strcmp(in->res[r], name) == 0)
+                return in;
+            r++;
+        }
+        h = (h + 1) & (g_cf_idx_cap - 1);
+    }
+    return cf_find_def_scan(e, name);
 }
 
 static IrInsn *cf_phi_for(Block *to, const char *name)
