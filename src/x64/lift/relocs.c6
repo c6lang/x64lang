@@ -638,8 +638,21 @@ static void!error lf_emit_apply_ifuncs(Prog *p)
     try x64.machine.line(l, "loop:");
     u32 iv = x64.machine.tnew(l);
     u32 inext = x64.machine.tnew(l);
+    /* --win-fast: emit_call_push's store takes the inline window probe
+     * (win_fast_ptr_dyn), whose branches split %loop, so the back edge
+     * below leaves from the probe's inner blocks rather than %loop
+     * itself. The phi's latch incoming must then name the %body latch
+     * block the tail instructions sit in -- the shape @x64_apply_relocs
+     * already uses. Naming %loop is invalid LLVM (the verifier: "PHI
+     * node entries do not match predecessors"), and the C99 backend,
+     * which emits a phi move only on the edge whose predecessor name
+     * matches, would never advance %iv: entry 0 replays forever. */
+    bool wf_split = win_fast_enabled() && !lf_soft_mmu_mode;
     try ir.put(l->out, f"  {ir.ref_tmp(iv)} = phi i64 [ 0, %entry ],");
-    try x64.machine.line(l, f" [ {ir.ref_tmp(inext)}, %loop ]");
+    if (wf_split)
+        try x64.machine.line(l, f" [ {ir.ref_tmp(inext)}, %body ]");
+    else
+        try x64.machine.line(l, f" [ {ir.ref_tmp(inext)}, %loop ]");
     u32 rp = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(rp)} = getelementptr [");
     try ir.put(l->out, f"{ir.ref_u64((u64)n)} x i64], ptr @x64_ifunc_resolver,");
@@ -667,6 +680,14 @@ static void!error lf_emit_apply_ifuncs(Prog *p)
     try x64.machine.line(l, " i64 8)");
     try ir.put(l->out, f"  store volatile i64 {ir.ref_tmp(val)}, ptr {ir.ref_tmp(ptr)},");
     try x64.machine.line(l, " align 1");
+    /* The latch block of the phi above: without --win-fast the tail
+     * instructions sit in %loop itself and no extra block is emitted, so
+     * the default artifact keeps its bytes. With it, %body is the true
+     * predecessor the back edge leaves from (see the phi above). */
+    if (wf_split) {
+        try x64.machine.line(l, "  br label %body");
+        try x64.machine.line(l, "body:");
+    }
     try x64.machine.line(l, f"  {ir.ref_tmp(inext)} = add i64 {ir.ref_tmp(iv)}, 1");
     u32 done = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(done)} = icmp eq i64 {ir.ref_tmp(inext)}, ");
