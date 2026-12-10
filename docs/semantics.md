@@ -1807,6 +1807,45 @@ Wasm 代码，没有从 guest 字节取指的通路，本模型只约束读/写�
 独立的 `errno`；FS/GS 基址只是 `%x64.state` 里的两个成员（§2.6），
 供 `arch_prctl` 与 `mov %fs:`/`mov %gs:` 使用，不等于实现了线程局部存储。
 
+### 7.1 信号投递（`rt_sigaction`/`rt_sigprocmask`）
+
+仅 `native_linux` x86-64 provider 启用 guest handler 投递；wasm32 保持
+`-ENOSYS`。模型如下（实现见 `wasm/x64_runtime.c` 的 `sys_rt_sigaction` /
+`x64_deliver_pending` / `__x64_syscall` 边界）：
+
+- **影子表不回漏**：运行时按 signo 记录 guest 最后装的
+  `kernel_sigaction` 四字（handler/flags/restorer/mask）。`SIG_DFL`/`SIG_IGN`
+  仍原样转发内核并更新影子；真实 guest handler 则在内核里装一个 runtime
+  自备的 host 蹦床（`SA_RESTORER` 指向 runtime 的 `rt_sigreturn` 小桩）——
+  guest VA 绝不进 host `rt_sigaction`。`oldact` 与 `act==NULL` 查询一律从
+  影子合成，host 蹦床地址永不出现在 guest 内存里；内核错误（如
+  SIGKILL/SIGSTOP 装真 handler `-EINVAL`、坏 signo、`size!=8`）不更新影子；
+- **边界投递**：host 蹦床只递增 `volatile pending[signo]`。投递只发生在
+  `__x64_syscall` 回程：先保存整份 `%x64.state`，在 guest 栈上压
+  `-1` sentinel（`RET_EXPECTED_LONGJMP`，guest `ret` 照常弹栈）、设
+  `rdi=signo`、`rsi=rdx=0`，经 `__x64_call(handler, st)` 运行 guest handler，
+  返回后整份恢复被中断上下文（内存副作用保留，如 `sigx_on_term` 的
+  termios 恢复与 `exit(128+sig)`）。pending 先清零再投递，同 signo 不
+  重入（`active[]` held）；投递期间新到的信号留 pending，handler 返回后
+  继续投递。handler 内再进 `__x64_syscall` 可重入（状态全在调用栈上）；
+- **SA_SIGINFO 偏差**：`rsi`(siginfo*) 与 `rdx`(ucontext*) 恒填 0，不合成
+  `siginfo`/`ucontext`。只读 signo 的 handler（如 uya-agent `sigx`）不受
+  影响；
+- **SA_RESTART 与 never-restart**：host act 不设 `SA_RESTART`，阻塞调用先
+  回 `-EINTR`，边界投递后再按 guest flags 重发。但 Linux 从不重启的接口
+  即使带 `SA_RESTART` 也直接返回 `-EINTR`，本模型同样不重发：
+  `poll(7)`、`ppoll(271)`、`select(23)`、`pselect6(270)`、`epoll_wait(232)`、
+  `epoll_pwait(281)`、`nanosleep(35)`、`clock_nanosleep(230)`。这保证
+  guest 主循环（检查 SIGWINCH 标志、TUI 的 epoll 等待）能看到 handler 已跑；
+  `futex(202)` 走内核 restart-block，本模型重发与之等价。重发的相对超时
+  按原值重发，不按剩余时间重算（近似）；
+- **限制**：纯用户态自旋等待下一次 syscall 才投递（无函数入口插桩）；
+  guest `sa_mask` 不在投递期间应用到 host（host 蹦床掩码为 0）；
+  `rt_sigprocmask` 仍转发内核，guest 阻塞语义真实；guest restorer 不执行
+  （handler 经 sentinel 栈帧返回，不走 `rt_sigreturn(15)`）；
+- **验收**：`tests/sigdeliver.sh` + `tests/fixtures/sigdeliver.c`（SIGWINCH
+  置标志不退出、SIGINT 写标记后 `exit(130)`），native 与生成版双跑对比。
+
 ## 8. trap 与硬错误
 
 `@__x64_trap(where, reason)` 写 fd 2 一行诊断后退出 132：

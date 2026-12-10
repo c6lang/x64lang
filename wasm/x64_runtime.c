@@ -245,6 +245,7 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_ENODEV  (-19)
 #define X64_EINVAL  (-22)
 #define X64_ENAMETOOLONG (-36)
+#define X64_EINTR       (-4)
 #define X64_ENOSYS  (-38)
 
 /* Linux syscall numbers. */
@@ -382,6 +383,15 @@ __attribute__((weak)) u64 x64_image_entry;
 #define X64_NR_PRLIMIT64    302
 #define X64_NR_RT_SIGACTION  13
 #define X64_NR_RT_SIGPROCMASK 14
+#define X64_NR_RT_SIGRETURN  15
+/* Guest signal delivery exists only on the native_linux x86-64 provider
+ * (see the rt_sigaction block): wasm32 keeps the honest -ENOSYS. */
+#if defined(X64_LINUX_ABI) && X64_PROVIDER_IS_NATIVE_LINUX \
+    && defined(__x86_64__)
+#define X64_SIG_DELIVER 1
+#else
+#define X64_SIG_DELIVER 0
+#endif
 
 /* arch_prctl(2) codes, <asm/prctl.h> on x86-64. */
 #define X64_ARCH_SET_GS 0x1001
@@ -4206,109 +4216,271 @@ static i64 sys_prlimit64(i64 pid, i64 resource, i64 newlim, i64 oldlim)
 
 /* ---- rt_sigaction(13) / rt_sigprocmask(14) -------------------------------
  *
- * The C99 uya-agent installs its SIGTERM handler through glibc, which issues
- * rt_sigaction(13).  Without these arms the guest got -ENOSYS, printed
- * `warning: signal-handler installation failed ...` and lost the
- * terminal-restore sequence on SIGTERM.  Both numbers are scalar-only
- * bridges over the one host call, with one deliberate hole: delivery of a
- * real guest handler is NOT forwarded (see below).
+ * The C99 uya-agent installs its SIGTERM/SIGINT handlers through glibc,
+ * which issues rt_sigaction(13).  This block is the guest-visible contract:
  *
- * Layout, verified against the host's <asm/signal.h> and by direct kernel
- * probes (sizeof and the read-back shape both measured, not guessed):
+ *   - A runtime shadow table records, per signo, the disposition the guest
+ *     last installed (handler/flags/restorer/mask, the 32-byte
+ *     kernel_sigaction word for word).  oldact answers and act==NULL
+ *     queries are synthesised from the shadow, so a host trampoline address
+ *     installed in the kernel never leaks into guest memory, and a
+ *     DFL/IGN disposition reads back with the exact flags/restorer/mask the
+ *     guest stored (the kernel keeps them verbatim for DFL/IGN too).
+ *   - SIG_DFL(0)/SIG_IGN(1) installs still forward to the kernel verbatim
+ *     (kernel mirror), and a kernel error (SIGKILL/SIGSTOP installs, bad
+ *     signum) leaves the shadow untouched.
+ *   - A real guest handler (handler not in {0,1}) is NEVER handed to the
+ *     host kernel: a guest VA inside a lifted window is not host code the
+ *     kernel could jump to.  On the native_linux x86-64 provider the
+ *     runtime instead installs a host trampoline for that signo whose
+ *     whole job is to bump a volatile pending counter, and delivers the
+ *     guest handler later, at the __x64_syscall boundary (see
+ *     x64_deliver_pending below).  The host act deliberately omits
+ *     SA_RESTART, so a blocked host call returns -EINTR and the boundary
+ *     gets its chance; SA_RESTART in the guest flags is then honoured by
+ *     re-issuing the interrupted call inside __x64_syscall.
+ *   - On every other provider (wasm32) a real guest handler still returns
+ *     -ENOSYS and installs nothing, exactly as before.
  *
- *   struct kernel_sigaction (x86-64, _NSIG_WORDS == 1), 32 bytes:
- *     +0  handler (int, siginfo, void) -- SIG_DFL=0, SIG_IGN=1
- *     +8  flags (SA_RESTORER = 0x04000000)
- *     +16 restorer (used only when SA_RESTORER is set)
- *     +24 mask, kernel_sigset_t (two unsigned longs; 8 bytes transferred)
+ * Validation is local and mirrors the kernel: size must be 8 and signum
+ * must be 1..64 (-EINVAL); SIGKILL/SIGSTOP with a real handler is -EINVAL;
+ * an out-of-window act/oldact is -EFAULT (probed first, never trapped).
  *
- * The 4th syscall argument is the user sigset size: the kernel compares it
- * against sizeof(kernel_sigset_t) and answers -EINVAL for 4, 0 or 16
- * (measured).  Signal validation is the kernel's (-EINVAL for 0, 65, 999,
- * -1, and for SIGKILL/SIGSTOP installs), and a bad act/oldact pointer is the
- * kernel's -EFAULT -- but those last two are only true below after our own
- * guest-window gate, because a raw guest address handed to the host would
- * be a wild host pointer:
- *
- *   - act/oldact are gated with x64_probe() (the non-trapping window test
- *     arch_prctl/net_ptr use) + x64_check_range() before translation, and
- *     oldact additionally with x64_out_ok(): an out-of-window pointer is
- *     -EFAULT here, exactly what Linux answers for an unmapped buffer, not
- *     the x64_addr() trap a real guest load raises.  A NULL act/oldact (or
- *     set/oldset) stays NULL: Linux permits query-only and both-NULL.
- *   - The size is re-asserted as 8 for rt_sigaction and as 8 for
- *     rt_sigprocmask (4th argument), so a guest's arg is never forwarded
- *     unvalidated; anything else is -EINVAL, the kernel's own answer.
- *   - rt_sigprocmask's `how` (SIG_BLOCK=0/SIG_UNBLOCK=1/SIG_SETMASK=2) and
- *     the sigaction signum are forwarded untouched, so the kernel's
- *     -EINVAL for a bad how/signum and SIGKILL/SIGSTOP installs is the
- *     kernel's answer, not a local fabrication.  No scalar is altered.
- *
- * What forwards exactly: SIG_DFL (0) and SIG_IGN (1) installs with their
- * flags/restorer/mask carried verbatim (the kernel stores all four fields
- * even for DFL/IGN -- measured: a DFL install carrying a restorer and mask
- * reads them back), act==NULL queries, and oldact read-back (the kernel
- * writes exactly 32 bytes; guest bytes 32.. keep their sentinel).  No
- * function pointer crosses the bridge in these cases: 0 and 1 are the
- * kernel's own sentinels, and a stored restorer for IGN/DFL is never jumped
- * through.
- *
- * What does NOT forward, and why it is -ENOSYS rather than a faked success:
- * a real guest handler (handler not in {SIG_DFL, SIG_IGN}).  (A DFL/IGN
- * restorer forwards as inert data above: the kernel stores it verbatim and
- * never jumps through it for those dispositions.)  In the native C99 product a guest handler/restorer is a
- * guest virtual address inside a lifted window, not a host VA the kernel can
- * jump to: the generated code dispatches guest addresses through
- * @x64_dispatch_fn/@x64_dispatch_kind (src/x64/lift/dispatch.c6) via
- * __x64_call(target, st), which binary-searches the table, stores the target
- * in %st.rip (+128) and calls fn(st) -- a whole lifted-function ABI with a
- * per-context %x64.state, not a raw (int, siginfo*, void*) kernel handler
- * frame.  A faithful trampoline would need, per signal: a stable host
- * handler registered with the kernel (SA_SIGINFO + a runtime-owned
- * SA_RESTORER whose rt_sigreturn frame the kernel builds), guest-context
- * reconstruction on the interrupted guest stack (registers, %x64.state,
- * FS/GS bases, signal mask, interrupted RIP resp. SA_RESTART restart
- * semantics), argument translation (siginfo/ucontext guest<->host), chaining
- * back through the guest restorer (glibc's __ restoration code is itself
- * lifted guest code), and nested/two-signal re-entry rules.  None of that
- * exists in this runtime today, and registering the guest address verbatim
- * would make the kernel jump into guest-window bytes as host code -- the
- * worst of a wrong-but-accepted rt_sigaction.  So a real guest handler
- * returns -ENOSYS and installs nothing; the guest libc sees a failed
- * sigaction and degrades honestly instead of believing a handler exists
- * that will never run.  Query-only (act==NULL) and DFL/IGN with a NULL
- * restorer are unaffected and forward.
- *
- * The same split applies to the query side: a kernel disposition that is a
- * real host handler (installed host-side, never by this bridge) reads back
- * verbatim through oldact -- the guest sees a foreign host address it cannot
- * call.  That is faithful to the kernel's answer; re-installing it as an
- * act would hit the -ENOSYS arm above. */
+ * Delivery model and documented deviations (docs/semantics.md, signals):
+ *   - Timed at syscall boundaries only: a signal that lands while the guest
+ *     spins in pure user code waits for the next __x64_syscall.  A TUI
+ *     parked in poll/read is woken at once (the host call returns -EINTR).
+ *   - The guest handler runs through __x64_call(handler, st) on the
+ *     interrupted guest stack with rdi=signo; SA_SIGINFO handlers receive
+ *     rsi=0, rdx=0 (no siginfo/ucontext is synthesised) -- a deviation the
+ *     sigx handlers do not depend on (they read only the signo).
+ *   - The same signo never re-enters: its pending bit is cleared before
+ *     delivery and held active across the call; further arrivals stay
+ *     pending and are delivered when the handler returns.  The guest
+ *     sa_mask is not applied to the host during delivery (the host
+ *     trampoline masks nothing beyond the kernel default); rt_sigprocmask
+ *     still forwards to the host kernel, so guest blocking is real.
+ *   - rt_sigreturn(15) has no arm: handlers return through the -1 stack
+ *     sentinel __x64_call frames on, never through a guest restorer.
+ */
+#if X64_SIG_DELIVER
+/* The lifted dispatcher (src/x64/lift/dispatch.c6), generated into every
+ * product as void __x64_call(uint64_t target, uint8_t *st).  Weak so the
+ * hand-written linux_abi_native test driver, which links this file against
+ * stub state and no dispatcher, still links; delivery there is skipped
+ * because the weak symbol resolves to NULL. */
+extern void __x64_call(u64 target, void *st) __attribute__((weak));
+
+/* %x64.state byte offsets consumed below (src/x64/lift.c6 owns the type;
+ * verified against generated C): [16 x i64] GPRs at 0 (register order is
+ * the x86-64 encoding order rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6
+ * rdi=7 r8..r15=8..15, src/x64/types.c6 enum Reg), RIP member 1 at 128,
+ * RFLAGS member 2 at 136, RET_EXPECTED member 11 at 2368, whole state
+ * 2448 bytes. */
+#define X64_ST_SIZE        2448
+#define X64_ST_GPR_RDX     16   /* GPR index 2 (rdx) * 8 */
+#define X64_ST_GPR_RSP     32   /* GPR index 4 (rsp) * 8 */
+#define X64_ST_GPR_RSI     48   /* GPR index 6 (rsi) * 8 */
+#define X64_ST_GPR_RDI     56   /* GPR index 7 (rdi) * 8 */
+#define X64_ST_RETEXP_OFF  2368
+#define X64_RETEXP_SENTINEL 0xffffffffffffffffULL /* longjmp sentinel: machine.c6 */
+
+static i64 x64_st_load(void *st, int off)
+{
+    i64 v;
+    memcpy(&v, (const unsigned char *)st + off, 8);
+    return v;
+}
+
+static void x64_st_store(void *st, int off, i64 v)
+{
+    memcpy((unsigned char *)st + off, &v, 8);
+}
+#endif /* X64_SIG_DELIVER */
+
+/* SA_* bits and signals named by the shadow/delivery code. */
+#define X64_SA_RESTART   0x10000000ULL
+#define X64_SA_RESTORER  0x04000000ULL
+#define X64_SIGKILL_N    9
+#define X64_SIGSTOP_N    19
+
+/* One shadow row: the guest kernel_sigaction words verbatim. */
+typedef struct X64GuestSig {
+    u64 handler;
+    u64 flags;
+    u64 restorer;
+    u64 mask;
+} X64GuestSig;
+
+static X64GuestSig x64_guest_sig[65];
+#if X64_SIG_DELIVER
+/* Async-signal-safe pending evidence: the host trampoline only increments.
+ * active[] is non-signal state used to keep the signo being delivered from
+ * re-entering while its handler runs. */
+static volatile unsigned int x64_sig_pending[65];
+static volatile unsigned char x64_sig_active[65];
+
+/* rt_sigreturn(15) restorer stub for host trampolines: the kernel requires
+ * SA_RESTORER to point at a rt_sigreturn trampoline or delivery faults. */
+__attribute__((naked)) static void x64_sig_restorer(void)
+{
+    __asm__ volatile ("mov $15, %rax\n\t"
+                      "syscall\n\t");
+}
+
+/* The entire host-side handler: async-signal-safe by construction (one
+ * volatile increment, no calls, no locks). */
+static void x64_sig_tramp(int signo)
+{
+    if (signo > 0 && signo < 65)
+        x64_sig_pending[signo]++;
+}
+
+/* Install the host trampoline for signo.  No SA_RESTART on purpose: the
+ * interrupted host call must surface -EINTR at the __x64_syscall boundary.
+ * Returns the raw kernel result (0 ok). */
+static i64 x64_sig_install_host(int signo)
+{
+    u64 hact[4];
+
+    hact[0] = (u64)(unsigned long)x64_sig_tramp;
+    hact[1] = X64_SA_RESTORER;
+    hact[2] = (u64)(unsigned long)x64_sig_restorer;
+    hact[3] = 0;
+    return __x64_linux_syscall(X64_NR_RT_SIGACTION, signo,
+                               (i64)(long)hact, 0, X64_SIGSET_SIZE, 0, 0);
+}
+
+/* Deliver every pending guest-handled signal on this context, oldest first.
+ * For each: clear pending, snapshot the whole %x64.state, push the -1
+ * sentinel a guest ret accepts (machine.c6 RET_EXPECTED_LONGJMP), set
+ * rdi=signo (rsi=rdx=0), call __x64_call, then restore the snapshot so the
+ * interrupted guest resumes with its registers intact.  Signals arriving
+ * during a handler stay pending and are picked up by the loop (a signo
+ * already active is skipped, never re-entered).  Sets *any_restart when a
+ * delivered disposition carried SA_RESTART.  All state lives on the C
+ * stack, so a handler that blocks in its own syscall nests safely. */
+static void x64_deliver_pending(void *st, int *any_restart)
+{
+    *any_restart = 0;
+    if (__x64_call == 0)
+        return; /* test-driver stub state: no dispatcher, nothing to run */
+    for (;;) {
+        int signo = 0;
+        int s;
+
+        for (s = 1; s < 65; s++) {
+            if (x64_sig_pending[s] == 0 || x64_sig_active[s] != 0)
+                continue;
+            if (x64_guest_sig[s].handler > 1) {
+                signo = s;
+                break;
+            }
+            x64_sig_pending[s] = 0; /* no longer guest-handled: drop */
+        }
+        if (signo == 0)
+            return;
+        {
+            X64GuestSig disp = x64_guest_sig[signo];
+            unsigned char saved[X64_ST_SIZE];
+            i64 rsp;
+            i64 nrsp;
+            unsigned char *cell;
+
+            x64_sig_pending[signo] = 0; /* clear before delivery: no re-entry */
+            x64_sig_active[signo] = 1;
+            if ((disp.flags & X64_SA_RESTART) != 0)
+                *any_restart = 1;
+            memcpy(saved, st, X64_ST_SIZE);
+            rsp = x64_st_load(st, X64_ST_GPR_RSP);
+            nrsp = (rsp & ~7LL) - 8;
+            if (x64_probe(nrsp, 8) == 0) {
+                /* Nowhere legal to build the call frame: put the state
+                 * back and stop delivering (the signal stays dropped,
+                 * like a faulting handler frame on a real kernel). */
+                memcpy(st, saved, X64_ST_SIZE);
+                x64_sig_active[signo] = 0;
+                return;
+            }
+            x64_check_range(nrsp, 8);
+            cell = (unsigned char *)x64_addr(nrsp, 8);
+            store_u64_le(cell, X64_RETEXP_SENTINEL);
+            x64_st_store(st, X64_ST_GPR_RSP, nrsp);
+            x64_st_store(st, X64_ST_RETEXP_OFF, (i64)X64_RETEXP_SENTINEL);
+            x64_st_store(st, X64_ST_GPR_RDI, signo);
+            x64_st_store(st, X64_ST_GPR_RSI, 0);
+            x64_st_store(st, X64_ST_GPR_RDX, 0);
+            __x64_call(disp.handler, st);
+            /* A terminating handler (sigx_on_term) exits inside the call
+             * and never reaches here; a returning handler has popped the
+             * sentinel.  Restore the interrupted context wholesale. */
+            memcpy(st, saved, X64_ST_SIZE);
+            x64_sig_active[signo] = 0;
+        }
+    }
+}
+#endif /* X64_SIG_DELIVER */
+
+/* Write one shadow row to a guest oldact buffer (already validated). */
+static void x64_sig_write_oldact(i64 oldact, const X64GuestSig *row)
+{
+    unsigned char *o =
+        (unsigned char *)x64_out_ptr(oldact, X64_SIGACTION_SIZE);
+
+    store_u64_le(o + 0, row->handler);
+    store_u64_le(o + 8, row->flags);
+    store_u64_le(o + 16, row->restorer);
+    store_u64_le(o + 24, row->mask);
+}
+
 static i64 sys_rt_sigaction(i64 signum, i64 act, i64 oldact, i64 size)
 {
-    i64 a = 0;
-    i64 o = 0;
+    X64GuestSig prev;
+    X64GuestSig next;
+    int have_act = 0;
 
     if (size != X64_SIGSET_SIZE)
         return X64_EINVAL;
+    if (signum < 1 || signum > 64)
+        return X64_EINVAL;
     if (act != 0) {
         const unsigned char *ap;
-        u64 handler;
 
         if (x64_probe(act, X64_SIGACTION_SIZE) == 0)
             return X64_EFAULT;
         x64_check_range(act, X64_SIGACTION_SIZE);
         ap = (const unsigned char *)x64_addr(act, X64_SIGACTION_SIZE);
-        handler = load_u64_le(ap);
-        if (handler != 0 && handler != 1)
-            return X64_ENOSYS; /* real guest handler: undeliverable, see above */
-        /* SIG_DFL/SIG_IGN forward with flags/restorer/mask verbatim, exactly
-         * as the kernel stores them (all four fields, measured): a DFL/IGN
-         * restorer is never jumped through, so carrying a guest restorer
-         * word is inert data, not a delivery promise.  glibc installs
-         * SIG_IGN with its __restore_rt restorer and SA_RESTORER set; refusing
-         * that shape would break the exact case this bridge exists for. */
-        a = linux_offset(ap);
+        next.handler = load_u64_le(ap + 0);
+        next.flags = load_u64_le(ap + 8);
+        next.restorer = load_u64_le(ap + 16);
+        next.mask = load_u64_le(ap + 24);
+        have_act = 1;
+        if (next.handler > 1) {
+#if X64_SIG_DELIVER
+            int signo = (int)signum;
+            i64 r;
+
+            if (signo == X64_SIGKILL_N || signo == X64_SIGSTOP_N)
+                return X64_EINVAL; /* the kernel answer, locally */
+            prev = x64_guest_sig[signo];
+            if (oldact != 0) {
+                if (x64_probe(oldact, X64_SIGACTION_SIZE) == 0)
+                    return X64_EFAULT;
+                x64_check_range(oldact, X64_SIGACTION_SIZE);
+                if (!x64_out_ok((u64)oldact, X64_SIGACTION_SIZE))
+                    return X64_EFAULT;
+            }
+            r = x64_sig_install_host(signo);
+            if (r < 0)
+                return r;
+            x64_guest_sig[signo] = next;
+            if (oldact != 0)
+                x64_sig_write_oldact(oldact, &prev);
+            return 0;
+#else
+            return X64_ENOSYS; /* real guest handler: undeliverable here */
+#endif
+        }
     }
     if (oldact != 0) {
         if (x64_probe(oldact, X64_SIGACTION_SIZE) == 0)
@@ -4316,10 +4488,22 @@ static i64 sys_rt_sigaction(i64 signum, i64 act, i64 oldact, i64 size)
         x64_check_range(oldact, X64_SIGACTION_SIZE);
         if (!x64_out_ok((u64)oldact, X64_SIGACTION_SIZE))
             return X64_EFAULT;
-        o = linux_offset(x64_out_ptr(oldact, X64_SIGACTION_SIZE));
     }
-    return __x64_linux_syscall(X64_NR_RT_SIGACTION, signum, a, o,
-                               X64_SIGSET_SIZE, 0, 0);
+    prev = x64_guest_sig[signum];
+    if (have_act) {
+        /* DFL/IGN: mirror to the kernel verbatim (it stores all four
+         * fields and never jumps through a DFL/IGN restorer).  A kernel
+         * error leaves the shadow untouched. */
+        i64 a = linux_offset(x64_addr(act, X64_SIGACTION_SIZE));
+        i64 r = __x64_linux_syscall(X64_NR_RT_SIGACTION, signum, a, 0,
+                                    X64_SIGSET_SIZE, 0, 0);
+        if (r < 0)
+            return r;
+        x64_guest_sig[signum] = next;
+    }
+    if (oldact != 0)
+        x64_sig_write_oldact(oldact, &prev);
+    return 0;
 }
 
 static i64 sys_rt_sigprocmask(i64 how, i64 set, i64 oldset, i64 size)
@@ -5078,8 +5262,8 @@ static i64 sys_clone3(i64 args, i64 size)
 
 #endif /* X64_LINUX_ABI */
 
-X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
-                                i64 a5, i64 a6)
+static i64 x64_syscall_inner(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+                             i64 a5, i64 a6)
 {
     switch (nr) {
     case X64_NR_READ:
@@ -5429,6 +5613,61 @@ X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4
     /* exit must never return; a host that lets it return lands here. */
     __builtin_trap();
     return X64_ENOSYS;
+}
+
+/* The public dispatch door.  On the delivery provider the inner dispatch
+ * runs, pending signals are delivered on this context, and an interrupted
+ * call whose handler asked for SA_RESTART is re-issued -- except the
+ * never-restart interfaces below.  Linux never restarts poll/ppoll,
+ * select/pselect6, epoll_wait/epoll_pwait and nanosleep/clock_nanosleep
+ * even under SA_RESTART (signal(7): the call returns -EINTR and the caller
+ * re-issues it itself if it wants to wait again); re-issuing them here
+ * would swallow the EINTR a guest main loop uses to notice its handler ran
+ * (the sigx SIGWINCH flag check lives exactly there).  futex(202) is NOT in
+ * the list: the kernel restarts futex waits via the restart block, so
+ * re-issuing here is its faithful mirror (the relative-timeout recompute
+ * is the only approximation, shared with every re-issued relative timeout;
+ * the value registers are untouched because the interrupted %x64.state is
+ * restored wholesale).  No lock or global "delivering" flag: a handler's
+ * own syscalls re-enter here and nest on their own stack. */
+static int x64_nr_never_restart(i64 nr)
+{
+    switch (nr) {
+    case X64_NR_POLL:       /* 7 */
+    case X64_NR_PPOLL:      /* 271 */
+    case 23:                /* select */
+    case 270:               /* pselect6 */
+    case X64_NR_EPOLL_WAIT: /* 232 epoll_wait */
+    case 281:               /* epoll_pwait */
+    case X64_NR_NANOSLEEP:  /* 35 */
+    case 230:               /* clock_nanosleep */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+X64_ENTRY_API i64 __x64_syscall(void *st, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4,
+                                i64 a5, i64 a6)
+{
+#if X64_SIG_DELIVER
+    i64 r = x64_syscall_inner(st, nr, a1, a2, a3, a4, a5, a6);
+
+    if (st == 0)
+        return r; /* no lifted context to deliver on; pending stays pending */
+    for (;;) {
+        int any_restart = 0;
+
+        x64_deliver_pending(st, &any_restart);
+        if (r == X64_EINTR && any_restart && !x64_nr_never_restart(nr)) {
+            r = x64_syscall_inner(st, nr, a1, a2, a3, a4, a5, a6);
+            continue;
+        }
+        return r;
+    }
+#else
+    return x64_syscall_inner(st, nr, a1, a2, a3, a4, a5, a6);
+#endif
 }
 
 #if defined(__wasm32__)

@@ -27,7 +27,9 @@
 #     which is the difference between a forwarded number and the old table.
 #   - rt_sigaction(13): SIG_IGN install + oldact read-back, query-only,
 #     DFL round-trip, bad-window -EFAULT, bad size/signum -EINVAL, and a real
-#     guest handler refused -ENOSYS (no delivery trampoline exists yet);
+#     guest handler accepted via the shadow table + host trampoline
+#     (docs/semantics.md §7.1; delivery itself is tested end-to-end by
+#     tests/sigdeliver.sh against a real lifted dispatcher);
 #   - rt_sigprocmask(14): block/read-back/unblock through the guest window.
 #   - eventfd2(290): a real fd that epoll(232/233) reports, drains to the
 #     written counter, then reads -EAGAIN nonblock; bad flags are -EINVAL;
@@ -506,19 +508,34 @@ int main(int argc, char **argv)
                 old[3] == 0x1234ULL;
         check("rt_sigaction(13) DFL read-back carries flags/restorer/mask verbatim",
               valid, (long long)r, 0);
-        /* A real guest handler must be refused -ENOSYS, never fake-accepted:
-         * the kernel cannot jump to guest-window code (see the runtime
-         * comment), so the bridge installs nothing.  Verify by querying. */
-        act[0] = (u64)(GUEST_BASE + OFF_SIGA); act[1] = 0x04000000ULL;
+        /* A real guest handler is accepted on native_linux: the kernel gets
+         * a runtime trampoline (never the guest VA), the shadow table holds
+         * the guest words, and queries synthesise oldact from the shadow so
+         * the trampoline address never leaks (docs/semantics.md §7.1).  The
+         * driver has no lifted dispatcher (__x64_call weak == NULL), so this
+         * asserts install+query only; delivery is sigdeliver.sh's job. */
+        act[0] = (u64)(GUEST_BASE + OFF_SIGA); act[1] = 0x10000000ULL | 0x04000000ULL;
         act[2] = (u64)(GUEST_BASE + OFF_SIGA + 0x10); act[3] = 0;
         r = sys(NR_RT_SIGACTION, SIGUSR1, guest_buf(OFF_SIGA), 0, 8, 0, 0);
-        check("rt_sigaction(13) real guest handler is -ENOSYS (no delivery)",
-              r == -ENOSYS, (long long)r, -ENOSYS);
+        check("rt_sigaction(13) real guest handler accepted (trampoline)",
+              r == 0, (long long)r, 0);
         old[0] = old[1] = old[2] = old[3] = 0xAAAAAAAAAAAAAAAAULL;
         r2 = sys(NR_RT_SIGACTION, SIGUSR1, 0, guest_buf(OFF_SIGB), 8, 0, 0);
-        valid = (r2 == 0) && old[0] == 1; /* still the IGN from above */
-        check("rt_sigaction(13) refused handler left SIGUSR1 at SIG_IGN", valid,
-              (long long)r2, 0);
+        valid = (r2 == 0) && old[0] == (u64)(GUEST_BASE + OFF_SIGA) &&
+                old[1] == (0x10000000ULL | 0x04000000ULL) &&
+                old[2] == (u64)(GUEST_BASE + OFF_SIGA + 0x10) && old[3] == 0;
+        check("rt_sigaction(13) query synthesises guest handler from shadow",
+              valid, (long long)r2, 0);
+        /* Host side: the kernel holds the trampoline, never the guest VA. */
+        qp = (u64 *)(g_mem + OFF_TERM);
+        {
+            extern long syscall(long, ...);
+            long hr = syscall(NR_RT_SIGACTION, SIGUSR1, 0L, (long)qp, 8L);
+            valid = (hr == 0) && qp[0] != (u64)(GUEST_BASE + OFF_SIGA) &&
+                    qp[0] != 0 && qp[0] != 1;
+            check("host kernel holds trampoline, not the guest VA", valid,
+                  (long long)hr, 0);
+        }
         /* Validation: bad size/signum is the kernel's -EINVAL; an
          * out-of-window act/oldact is -EFAULT, not a trap or a crash. */
         act[0] = 1; act[1] = 0; act[2] = 0; act[3] = 0;
