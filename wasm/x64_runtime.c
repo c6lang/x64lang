@@ -1012,11 +1012,18 @@ int __x64_host_net_getsockopt(int fd, int level, int optname, void *optval,
 
 /* The lifted IR may reference memcpy/memset (image loading, block copies).
  * LLVM lowers the i64 intrinsic on wasm32 through a 32-bit size_t libcall, so
- * the size type is the platform's, not a hard-coded 64-bit one. */
+ * the size type is the platform's, not a hard-coded 64-bit one.
+ *
+ * The stores go through volatile pointers on purpose. -O2 recognizes a plain
+ * byte-copy/byte-fill loop as the very libcall it is written to implement and
+ * replaces the body with `call memset` -- a self-call that recurses until the
+ * stack is gone. Volatile stores cannot be merged into a libcall, so the loop
+ * stays the loop. (Found the hard way: sys_mmap zeroes a reused mmap-window
+ * range through memset, which was the first caller this file ever had.) */
 X64_ENTRY_API void *memcpy(void *dst, const void *src, x64_size n)
 {
-    unsigned char *d = (unsigned char *)dst;
-    const unsigned char *s = (const unsigned char *)src;
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    const volatile unsigned char *s = (const volatile unsigned char *)src;
     for (x64_size i = 0; i < n; i++)
         d[i] = s[i];
     return dst;
@@ -1024,7 +1031,7 @@ X64_ENTRY_API void *memcpy(void *dst, const void *src, x64_size n)
 
 X64_ENTRY_API void *memset(void *dst, int c, x64_size n)
 {
-    unsigned char *d = (unsigned char *)dst;
+    volatile unsigned char *d = (volatile unsigned char *)dst;
     for (x64_size i = 0; i < n; i++)
         d[i] = (unsigned char)c;
     return dst;
@@ -2614,10 +2621,15 @@ static i64 sys_brk(i64 new_break)
     return (i64)X64_BREAK;
 }
 
-/* mmap(2): anonymous private mappings only, bump-allocated inside
- * [mmap_base, mmap_base + mmap_size). The hint is ignored: the sandbox owns
- * the layout. A fixed table records the live mappings so munmap can release
- * them; freed address space is never reused (docs/wasm.md). */
+/* mmap(2): anonymous private mappings only, inside [mmap_base,
+ * mmap_base + mmap_size). The hint is ignored: the sandbox owns the layout.
+ * A fixed table records the live mappings so munmap can release them, and a
+ * released range goes back into the free list the next mmap allocates from --
+ * Linux hands address space out again after munmap, and a guest whose
+ * allocator trims (uya's heap munmaps whole regions) is entitled to the same
+ * answer. Without the reuse the window is a one-way counter: the guest burns
+ * 16 MiB of address space it never held at once and then gets -ENOMEM from
+ * malloc with a heap that is all but empty (docs/wasm.md). */
 #define X64_PAGE_SIZE   4096ULL
 #define X64_MAP_PRIVATE 0x02ULL
 #define X64_MAP_ANON    0x20ULL
@@ -2647,6 +2659,104 @@ static u64 g_map_prot[X64_MAX_MAPS];
 #define X64_MAP_LEN g_map_len
 #define X64_MAP_PROT g_map_prot
 #endif
+
+#ifndef X64_SOFT_MMU
+/* Released mmap-window ranges, kept address-ordered and coalesced so sys_mmap
+ * can allocate from them again. This is the whole difference between "the
+ * window is a high-water mark of everything ever mapped" and "the window is
+ * the live address space", and it is what a trimming allocator depends on.
+ *
+ * Why not in the soft-MMU build: there the window is 128 MiB and the frames
+ * behind a range come from x64_mmu_map's page table, so a reuse contract
+ * would have to be argued against that allocator too. This list exists for
+ * the native window (16 MiB), which is the one a real allocator exhausts. */
+#define X64_MMAP_HOLES 64
+typedef struct X64MmapHole {
+    u64 addr;
+    u64 len;
+} X64MmapHole;
+
+static X64MmapHole g_mmap_holes[X64_MMAP_HOLES];
+static u32 g_mmap_hole_count;
+
+/* Record [addr, addr+len) as free again. Neighbours are merged, so a
+ * trim/remap loop keeps one hole instead of growing the list; when the table
+ * is full the range is simply not recorded, which is the old bump behaviour
+ * (the space stays burned) and never a new failure mode. */
+static void x64_mmap_hole_add(u64 addr, u64 len)
+{
+    u32 i;
+
+    if (len == 0)
+        return;
+    for (i = 0; i < g_mmap_hole_count; i++) {
+        X64MmapHole *h = &g_mmap_holes[i];
+
+        if (h->addr == addr + len) { /* free range right above this hole */
+            h->addr = addr;
+            h->len += len;
+            if (i > 0
+                && g_mmap_holes[i - 1].addr + g_mmap_holes[i - 1].len
+                       == h->addr) {
+                /* the merge closed the gap to the hole below: fold us in */
+                g_mmap_holes[i - 1].len += h->len;
+                g_mmap_hole_count--;
+                for (; i < g_mmap_hole_count; i++)
+                    g_mmap_holes[i] = g_mmap_holes[i + 1];
+            }
+            return;
+        }
+        if (addr == h->addr + h->len) { /* free range right below this hole */
+            h->len += len;
+            if (i + 1 < g_mmap_hole_count
+                && h->addr + h->len == g_mmap_holes[i + 1].addr) {
+                /* the merge closed the gap to the hole above: fold it in */
+                h->len += g_mmap_holes[i + 1].len;
+                g_mmap_hole_count--;
+                for (i = i + 1; i < g_mmap_hole_count; i++)
+                    g_mmap_holes[i] = g_mmap_holes[i + 1];
+            }
+            return;
+        }
+    }
+    if (g_mmap_hole_count >= X64_MMAP_HOLES)
+        return;
+    i = g_mmap_hole_count;
+    while (i > 0 && g_mmap_holes[i - 1].addr > addr) {
+        g_mmap_holes[i] = g_mmap_holes[i - 1];
+        i--;
+    }
+    g_mmap_holes[i].addr = addr;
+    g_mmap_holes[i].len = len;
+    g_mmap_hole_count++;
+}
+
+/* First hole that fits takes the request; 0 means "nothing free, bump". A
+ * reused range is never handed out twice: the hole is advanced or dropped
+ * before the address is returned. */
+static u64 x64_mmap_hole_take(u64 len)
+{
+    u32 i;
+
+    for (i = 0; i < g_mmap_hole_count; i++) {
+        X64MmapHole *h = &g_mmap_holes[i];
+        u64 base;
+
+        if (h->len < len)
+            continue;
+        base = h->addr;
+        h->addr += len;
+        h->len -= len;
+        if (h->len == 0) {
+            g_mmap_hole_count--;
+            for (; i < g_mmap_hole_count; i++)
+                g_mmap_holes[i] = g_mmap_holes[i + 1];
+        }
+        return base;
+    }
+    return 0;
+}
+#endif /* !X64_SOFT_MMU */
 
 /* ---- software page permissions ------------------------------------------
  *
@@ -2844,18 +2954,27 @@ static inline int x64_page_in_mmap_window(u64 page)
  *     state, which the map-slot table owns.
  * x64_page_perm_for consults the byte only for pages inside the mmap
  * window, so permanent-window pages -- the idle hot path -- never touch
- * this array at all. */
+ * this array at all.
+ *
+ * The array is sized for the largest window a layout can name
+ * (MMAP_SIZE_NATIVE, 256 MiB = 65536 pages): the native C99 host gets that
+ * window, and a window it could not index directly would silently fall back
+ * to the hash + linear slot scan on every access. A smaller window (the
+ * wasm32 layouts keep 16 MiB) simply uses a prefix -- x64_mmap_page_index
+ * bounds the index by both x64_mmap_size and this array. */
 #define X64_PERM_NO_ENTRY 0xFFU
-static unsigned char g_mmap_perm[4096];
+#define X64_MMAP_PERM_PAGES (256U * 1024U * 1024U / 4096U)
+static unsigned char g_mmap_perm[X64_MMAP_PERM_PAGES];
 
 /* One live mapping slot's page count, for the bump-allocator walk in
  * x64_mmap_perm_seed. Indexed by X64_MAP_* slot. */
 static u32 g_mmap_pages_by_slot[X64_MAX_MAPS];
 
 /* Page index of a guest page inside the mmap window, or -1 outside it.
- * The window is 16 MiB (4096 pages) by construction in every layout the
- * lifter emits; x64_mmap_size is still consulted so a hand-written module
- * with a smaller window keeps its tail out of bounds. */
+ * The window is at most MMAP_SIZE_NATIVE (65536 pages) by construction in
+ * every layout the lifter emits; x64_mmap_size and the array bound are still
+ * consulted so a hand-written module with a smaller window keeps its tail out
+ * of bounds. */
 static inline int x64_mmap_page_index(u64 page)
 {
     u64 off;
@@ -3176,8 +3295,10 @@ static i64 sys_mmap(i64 hint, i64 len, i64 prot, i64 flags, i64 fd, i64 off)
 #ifdef X64_SOFT_MMU
     /* Item 3: the kind-3 window keeps its top page as an unmapped guard, so
      * the bump allocator stops one page early.  A mapping may never reach the
-     * guard: MMAP_BASE + MMAP_SIZE is exactly RT_BASE, so an accounting
-     * overflow here would alias the runtime window instead of faulting.
+     * guard: the soft-MMU window ends at the guard page the window table
+     * reserves, so an accounting overflow here would alias the next window
+     * instead of faulting.  (The native C99 layout has the same rule with a
+     * different neighbour: its window ends exactly at TLS_BASE.)
      * x64_mmu_mmap_limit() returns 0 for a module without a window table, and
      * the old full-window limit stays in force then. */
     {
@@ -3186,10 +3307,6 @@ static i64 sys_mmap(i64 hint, i64 len, i64 prot, i64 flags, i64 fd, i64 off)
             size = limit;
     }
 #endif
-    used = X64_MMAP_USED;
-    if (used > size || rounded > size - used)
-        return X64_ENOMEM;
-
     for (i = 0; i < X64_MAX_MAPS; i++) {
         if (X64_MAP_LEN[i] == 0) {
             slot = i;
@@ -3199,21 +3316,41 @@ static i64 sys_mmap(i64 hint, i64 len, i64 prot, i64 flags, i64 fd, i64 off)
     if (slot < 0)
         return X64_ENOMEM; /* mapping table exhausted */
 
-    base = x64_mmap_base + used;
-#ifdef X64_SOFT_MMU
-    /* X2d: a live anonymous mapping owns real page-table entries. */
-    if (x64_mmu_map((u32)x64_mmu_current_pid(), (u64)base, rounded,
-                    (u32)((u64)prot & X64_PROT_MASK)) != 0)
-        return X64_ENOMEM;
+    /* Address space released by munmap comes back before the bump pointer
+     * moves: the window then holds the *live* address space instead of the
+     * total ever mapped. The mapping-table slot is already reserved, so no
+     * failure below can leave a hole consumed and unrecorded. */
+    base = 0;
+#ifndef X64_SOFT_MMU
+    base = x64_mmap_hole_take(rounded);
+    if (base != 0) {
+        /* A fresh anonymous mapping reads as zeros, so a reused range has to
+         * as well -- the guest cannot tell the two apart. */
+        memset(x64_addr((i64)base, (i64)rounded), 0, (x64_size)rounded);
+    }
 #endif
+    if (base == 0) {
+        used = X64_MMAP_USED;
+        if (used > size || rounded > size - used)
+            return X64_ENOMEM;
+        base = x64_mmap_base + used;
+#ifdef X64_SOFT_MMU
+        /* X2d: a live anonymous mapping owns real page-table entries. */
+        if (x64_mmu_map((u32)x64_mmu_current_pid(), (u64)base, rounded,
+                        (u32)((u64)prot & X64_PROT_MASK)) != 0)
+            return X64_ENOMEM;
+#endif
+        X64_MMAP_USED = used + rounded;
+    }
     X64_MAP_ADDR[slot] = base;
     X64_MAP_LEN[slot] = rounded;
     X64_MAP_PROT[slot] = (u64)prot & X64_PROT_MASK;
     /* Seed the direct perm bytes with this mapping's prot so later
-     * accesses in the window answer from the byte alone. The bump
-     * allocator never reuses an address, so no stale override can survive
-     * into the fresh range; seeding also replaces the clear_range below
-     * for these bytes (hash tombstones may still be dropped there). */
+     * accesses in the window answer from the byte alone. Every page of the
+     * range is written here, so a range reused from the free list cannot
+     * carry a stale mprotect override into its new life; seeding also
+     * replaces the clear_range below for these bytes (hash tombstones may
+     * still be dropped there). */
     {
         u64 first = base & ~(u64)X64_PAGE_MASK;
         u64 npages = rounded >> X64_PAGE_SHIFT;
@@ -3232,11 +3369,9 @@ static i64 sys_mmap(i64 hint, i64 len, i64 prot, i64 flags, i64 fd, i64 off)
     /* The mmap window needs the table even for a plain RW mapping: an address
      * in that window with no live mapping is PROT_NONE, so the lookup cannot
      * be skipped once any anonymous mapping exists. */
-    X64_MMAP_USED = used + rounded;
-    /* The windows start zero-initialized and are never reused, so a fresh
-     * mapping needs no explicit clearing; dropping any stale software
-     * permission entries keeps the invariant even if a caller reuses the
-     * table slot after a failed run. */
+    /* Dropping any stale software permission entries keeps the invariant even
+     * when a caller reuses a table slot or the range came from the free list
+     * after a failed run. */
     x64_page_clear_range(base, rounded);
     return (i64)base;
 }
@@ -3262,7 +3397,7 @@ static i64 sys_munmap(i64 addr, i64 len)
                               (u64)len) != 0)
                 return X64_EINVAL;
 #endif
-            X64_MAP_LEN[i] = 0; /* the address range stays burned */
+            X64_MAP_LEN[i] = 0;
             X64_MAP_PROT[i] = 0;
             {
                 u64 npages = g_mmap_pages_by_slot[i];
@@ -3270,8 +3405,8 @@ static i64 sys_munmap(i64 addr, i64 len)
 
                 /* g_mmap_pages_by_slot was recorded at sys_mmap; fall back
                  * to the length argument when a tombstoned slot reused an
-                 * address the counter never saw (cannot happen with the
-                 * bump allocator, but the length form is always safe). */
+                 * address the counter never saw (the length form is always
+                 * safe). */
                 if (npages == 0)
                     npages = (u64)len >> X64_PAGE_SHIFT;
                 for (pi = 0; pi < npages; pi++) {
@@ -3285,6 +3420,11 @@ static i64 sys_munmap(i64 addr, i64 len)
             }
             g_prot_any = 1;
             x64_page_clear_range((u64)addr, (u64)len);
+#ifndef X64_SOFT_MMU
+            /* The range is free address space again: a later mmap may take
+             * it, which is what Linux does after munmap. */
+            x64_mmap_hole_add((u64)addr, (u64)len);
+#endif
             return 0;
         }
     }

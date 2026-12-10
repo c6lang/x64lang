@@ -144,7 +144,9 @@ static void lf_skip_bytes(char *out, usize cap, SkipFunc *s)
  * That turns a window overrun into a trap.  It matters for the mmap window in
  * particular: MMAP_BASE + MMAP_SIZE is exactly RT_BASE, so before this change
  * the byte past the mmap window was the runtime window -- a bump-allocator
- * overflow would have aliased it instead of faulting.
+ * overflow would have aliased it instead of faulting.  The native C99 window
+ * (x64.machine.mmap_window_base()) keeps the same rule against its own
+ * neighbour: MMAP_BASE_NATIVE + MMAP_SIZE_NATIVE is exactly TLS_BASE.
  *
  * The stack keeps its base and the STACK_SIZE + LF_STACK_PAD mapped span: the
  * top (0x7fffff810000) is pinned by the M2 legacy rsp and the pad above it is
@@ -404,10 +406,10 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
      * table) and costs nothing.  Window mode is unchanged: there the global
      * *is* the memory. */
     u64 heap_glob = (u64)HEAP_SIZE;
-    u64 mmap_glob = (u64)MMAP_SIZE;
+    u64 mmap_glob = x64.machine.mmap_window_size();
     u64 heap_size = (u64)HEAP_SIZE;
-    u64 mmap_base_g = (u64)MMAP_BASE;
-    u64 mmap_size = (u64)MMAP_SIZE;
+    u64 mmap_base_g = x64.machine.mmap_window_base();
+    u64 mmap_size = x64.machine.mmap_window_size();
     if (lf_soft_mmu_mode) {
         heap_glob = LF_WIN_PAGE;
         mmap_glob = LF_WIN_PAGE;
@@ -417,7 +419,7 @@ static void!error lf_emit_globals(Prog *p, LiftMod *mod, const char *path)
     }
     if (dso) {
         try x64.machine.line(l, f"@x64_heap = external global [{(int)HEAP_SIZE} x i8], align 16");
-        try x64.machine.line(l, f"@x64_mmap = external global [{(int)MMAP_SIZE} x i8], align 16");
+        try x64.machine.line(l, f"@x64_mmap = external global [{(int)mmap_glob} x i8], align 16");
         try x64.machine.line(l, "");
         try ir.put(l->out, f"@x64_rt = external global [{(int)RT_SIZE} x i8], align 16");
     } else {

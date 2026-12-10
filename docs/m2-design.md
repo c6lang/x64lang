@@ -1693,7 +1693,8 @@ main_add: COPY relocation for 'x' has st_size 0
 | `RT_DLERROR_OFF` | `0x2000` | `dlerror` 缓冲 |
 | `RT_RANDOM_OFF` | `0x2100` | M3：`AT_RANDOM` 的 16 个字节（确定性，非密码学随机） |
 | `HEAP_BASE`/`HEAP_SIZE` | `0x04000000` / 4 MiB | 沿用 |
-| `MMAP_BASE`/`MMAP_SIZE` | `0x05000000` / 16 MiB | 沿用 |
+| `MMAP_BASE`/`MMAP_SIZE` | `0x05000000` / 16 MiB | 沿用；`--backend=direct`、`--c99-target=c6os` 的线性内存窗口 |
+| `MMAP_BASE_NATIVE`/`MMAP_SIZE_NATIVE` | `0x40000000` / 256 MiB | 仅 `--backend=c99 --c99-target=native`：窗口是 `.bss` 预留；**不能**压模块区 `[0x10000000, 0x20000000)`，否则所有 `--lib`/`--rtld` 程序链接期失败（`docs/wasm.md` §4） |
 | `TLS_BASE`/`TLS_SIZE` | `0x20000000` / 1 MiB | 静态 TLS 窗口，§13 |
 | `TLS_TCB_SIZE` | 256 | `TP` 之后的 TCB：`%fs:0`/`%fs:0x28` 落在其中 |
 | `STACK_BASE`/`STACK_SIZE` | `0x7fffff010000` / 8 MiB | 沿用 `x64.machine.stack_base()` |

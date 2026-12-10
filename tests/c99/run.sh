@@ -1236,6 +1236,29 @@ if [ "$RUN_DIFF" -eq 1 ] && [ -z "$ONLY" ]; then
     proc_leg
 fi
 
+# The differential and slice-invariance legs never pass --lib, so the
+# program+DSO pair is lifted nowhere else in the default run (the --elf leg
+# covers it with its two dso rows). This is the case that catches a guest
+# window placed over the module area [0x10000000, 0x20000000): such a layout
+# refuses every DSO program at link time ("module 'libx.so' at 0x11000000
+# overlaps the mmap window") and no other leg in this file notices.
+LEGS_DSO=
+if [ "$RUN_DIFF" -eq 1 ] || [ "$RUN_SLICE" -eq 1 ]; then
+    say "--lib multi-DSO under --backend=c99"
+    dso_rc=0
+    sh "$ROOT/tests/c99/dso_lib.sh" >"$WORK/dso_lib.log" 2>&1 || dso_rc=$?
+    if [ "$dso_rc" -eq 0 ]; then
+        ok "c99 --lib multi-DSO: $(sed -n 's/^DETAIL: //p' "$WORK/dso_lib.log" | tail -1)"
+        LEGS_DSO=" + dso"
+    elif [ "$dso_rc" -eq 3 ]; then
+        printf 'note: c99 --lib multi-DSO: skipped (%s)\n' \
+            "$(head -1 "$WORK/dso_lib.log")"
+    else
+        bad "c99 --lib multi-DSO: $(tail -3 "$WORK/dso_lib.log" | tr '\n' ' ')"
+        LEGS_DSO=" + dso"
+    fi
+fi
+
 # --all also covers the ELF areas (task: --all = core + slice-invariance + elf).
 # Its failures land in the same NFAIL, so the verdict below still covers the
 # whole run; --elf alone ends in elf_finish instead.
@@ -1245,11 +1268,11 @@ fi
 
 say "summary"
 if [ "$RUN_DIFF" -eq 1 ] && [ "$RUN_SLICE" -eq 1 ]; then
-    legs="differential + slice-invariance"
+    legs="differential + slice-invariance$LEGS_DSO"
 elif [ "$RUN_DIFF" -eq 1 ]; then
-    legs="differential"
+    legs="differential$LEGS_DSO"
 else
-    legs="slice-invariance"
+    legs="slice-invariance$LEGS_DSO"
 fi
 printf '%s fixture(s) selected, %s attempted, %s ok line(s), %s failure(s); legs: %s\n' \
     "$NSEL" "$ATTEMPTED" "$OKS" "$NFAIL" "$legs"
