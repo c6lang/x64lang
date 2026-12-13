@@ -380,6 +380,28 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
   `/5../7` 是 fence 行，解不出来就是硬错误，不会被整组记成 CPU-feature
   skip。uya-agent 的 `__memmove_sse2_unaligned_erms` 首条 `sfence`
   （`0f ae f8`）现在正常提升，不再出现在 skipped 列表里。
+- **`--skip-undecodable`（opt-in，默认关闭）**：把 seed 阶段**任何**解不出来的
+  函数都变成记录并跳过，而不是让整次提升 abort。这是测量用的开关——Chrome 的
+  `.text` 会停在第一条解不出的指令上，于是 `total_funcs`、块数、产物大小这三个
+  数一个都读不到（§2.33 记的 `0f 13` 就是这么被发现的）。打开后：
+  - 每个跳过的 seed 一行 `skipped <name> at 0x<addr> (module <id> <name>):
+    undecodable: <解码器原文> at 0x<where> [<原始字节>]`，IR 头里同时是
+    `; skipped ...` 行，`--stats` 追加 `skipped=N`；
+  - 产物**明确标记不完整**：stderr 打印
+    `x64lang: incomplete: --skip-undecodable left N seeded function(s) out of
+    this artifact; it does not implement them, and a call to one traps (reason 4)`。
+    direct 后端不产 IR，`lift_plan` 因此把同样的行文本放进 `Plan.skip_rows`
+    （`nskip_rows`），由 CLI 打印——两个后端对同一个洞的描述不能有两种说法；
+  - 条目函数（entry）仍然**永不跳过**：入口是洞就没有诚实的回退行为；
+  - 默认行为逐字节不变：不开开关时没有任何 skip 行，`--backend=ir` 与
+    `--backend=direct` 的产物 sha256 与 main 完全相同（用 `tests/fixtures/movlps`
+    这类没有洞的程序验证过）；
+  - 与 `--cache-dir` 互斥：缓存键里没有这个开关，命中的条目会把「完整」和
+    「不完整」互相顶替，所以直接按名字拒绝。
+  `tests/fixtures/holey.c` 是它的 fixture（`rdrand`，`0f c7 /6`，不属于任何
+  CPU-feature 类，正是原先会 abort 的形状），`tests/insns.sh` 的
+  `skip_undecodable` 腿要求：不开开关必须 abort 且报出解码器的原文、开了必须
+  成功并打印行与 incomplete 标记、产出的程序 stdout 与退出码与原生 ELF 一致。
 - `lock xadd` 是**一条** `atomicrmw add ... seq_cst`：它返回的旧值同时喂给
   源寄存器的写回（`src = 旧值`，且在目的地的写之前发射）和 ADD flags 的加法，
   因此这条形式的 flags 与源寄存器都描述原子指令真正看到的那一次读改写，而不是
@@ -1668,6 +1690,42 @@ SIMD 窄化码是 `i8x16.narrow_i16x8_s` = `fd 65`、`i8x16.narrow_i16x8_u` = `f
 `src/x64/lower/sse_forms.c6`（饱和钳位的 IR 形状：界值、比较符号、窄化截断、拼半，
 以及 pack 里不得出现车道加法）；`tests/fixtures/sse2pack.c` + `tests/insns.sh`（原生差分，
 逐字节 stdout 相等）；`tests/run.sh` 的 `d2_case sse2pack`（direct 后端产物与原生 stdout 相等）。
+
+### 2.33 `0f 13`：`movlps m64, xmm`（低半存储）
+
+`0f 17`（`movhps m64, xmm`，§2.28 之前的半块搬移组）存的是源 XMM 的**高** 64 位，`0f 13`
+是它的镜像：存**低** 64 位，其余什么都不写。Chrome 停在这条上（`0f 13 43 40`，
+`objdump` 读作 `movlps %xmm0,0x40(%rbx)`）。
+
+真值先在本机跑原生 ELF 得到（`tests/fixtures/movlps.c`，目的地 16 字节先灌 `0xee`，
+`%xmm0` = `11..18 21..28`、`%xmm1` = `a1..a8 b1..b8`）：
+
+| 编码 | 助记符 | 记录（存储后 16 字节） |
+| --- | --- | --- |
+| `0f 13 07` | movlps `%xmm0,(%rdi)` | `1112131415161718` + `eeeeeeeeeeeeeeee` |
+| `0f 13 43 40` | movlps `%xmm0,0x40(%rbx)` | 同上（Chrome 的原字节） |
+| `0f 13 87 80…` | movlps `%xmm0,0x80(%rdi)`（disp32） | 同上 |
+| `41 0f 13 00` | movlps `%xmm0,(%r8)`（REX.B） | 同上 |
+| `0f 13 46 03` | movlps `%xmm0,0x3(%rsi)`（**未对齐** m64） | 同上：不 #GP |
+| `0f 13 0f` | movlps `%xmm1,(%rdi)` | `a1a2a3a4a5a6a7a8` + `ee…` |
+| `0f 17 07` | movhps `%xmm0,(%rdi)`（对照） | `2122232425262728` + `ee…` |
+
+三条规则因此被钉住：**写哪一半**（低半，取 `trunc i128 → i64`；`lshr i128, 64` 是 `0f 17`）、
+**写多少**（正好 8 字节，16 字节 store 会把后 8 个 `0xee` 抹掉）、**对齐**（`movlps` 不是对齐搬移，
+`+3` 的 m64 不 fault）。
+
+**`0f 13` 的 mod=3 不是「寄存器形式」**：本机实测 `0f 13 c1` 与 `0f 17 c1` 都是 `#UD`（SIGILL，退出 132），
+Intel SDM 对 `0F 13 /r` 也只列 `m64, xmm1`。所以解码器按名字拒绝它
+（`0f 13 with a register operand is #UD on hardware`），和 `0f 17` 的处理一致——这不是本模型的
+subset 缺口，是硬件事实。
+
+**id**：`SS_MOVLPS_ST = 165` / `WS_MOVLPS_ST = 165`（逐值相等，`wm_view` 原样搬运 `sse_op`）。
+不与 `SS_MOVHPS_ST = 22` 合并：两条编码只差「哪半」，合并后不会报错、只会静默写错 8 字节。
+
+**测试**：`src/x64/decode/sse_forms.c6`（disp8/disp32/REX.B/reg 字段选源 + mod=3 具名拒绝）；
+`src/x64/lower/sse_forms.c6`（必须是 `trunc i128 → i64`，且不得出现 `lshr i128`）；
+`src/x64/wasm/module.c6`（两个 id 与解码器一致且互不相等）；`tests/fixtures/movlps.c` +
+`tests/insns.sh`（原生差分逐字节）；`tests/run.sh` 的 `d2_case movlps`（direct 后端，退出码 68）。
 
 ## 3. flags
 

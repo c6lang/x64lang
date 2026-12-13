@@ -485,6 +485,18 @@ test "SSE 的标量搬移：内存形式清高半，寄存器形式保留目标�
     rc = sse_case(hv, "= insertelement <2 x i64> %t", "load volatile i64", "i32 1", 30);
     if (rc != 0)
         return err(rc, "movhps 写高 64 位，低 64 位保留");
+    /* movlps m64, xmm (0f 13) is the mirror: it stores the *low* 64 bits, so the
+     * IR must take `trunc i128 -> i64` (low64) and not the `lshr i128, 64` that
+     * high64 emits for 0f 17. A test that only saw "a store" would let the two
+     * halves swap silently, which is what tests/fixtures/movlps.c prints. */
+    u8 ls[3] = {0x0f, 0x13, 0x00};              /* movlps %xmm0,(%rax) */
+    u8[:] lsv = {ls, 3};
+    rc = sse_case(lsv, "= trunc i128 %t", "store volatile i64", "0, 8", 40);
+    if (rc != 0)
+        return err(rc, "movlps 写低 64 位：必须是 trunc i128 -> i64 再 8 字节 store");
+    rc = sse_absent(lsv, "lshr i128", 50);
+    if (rc != 0)
+        return err(rc, "movlps 不能取高半：lshr i128, 64 是 0f 17 的 movhps");
     return 0;
 }
 

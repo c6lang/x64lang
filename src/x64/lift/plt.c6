@@ -526,15 +526,23 @@ static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
          * reachable lift needs it: a candidate seeded from an address
          * materialisation or an IFUNC resolver. The entry function is never
          * skipped, and every error that is not a CPU-feature encoding stays
-         * hard (lf_skip_scan says so). */
-        if ((!p->lift_all && !cand) || (m->id == 0 && f->addr == l->entry))
+         * hard (lf_skip_scan says so) -- unless --skip-undecodable asked for
+         * every failure to be recorded, in which case the row carries the
+         * decoder's own refusal text and the seed is left out (see
+         * lf_undecodable_feature). */
+        if ((!p->skip_undecodable && !p->lift_all && !cand)
+            || (m->id == 0 && f->addr == l->entry))
             return err(ex.id, msg);
         u64 where = 0;
         u8 bytes[8] = {0};
         u8 nbytes = 0;
         const char *feature = lf_skip_scan(m, f, &where, bytes, &nbytes);
-        if (feature == 0)
-            return err(ex.id, msg);
+        if (feature == 0) {
+            if (!p->skip_undecodable)
+                return err(ex.id, msg);
+            lf_undecodable_at(m, f, &where, bytes, &nbytes);
+            feature = lf_undecodable_feature(msg);
+        }
         try lf_record_skip(p, m, f, where, feature, bytes, nbytes);
         return 0;
     };
