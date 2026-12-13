@@ -422,6 +422,72 @@ test "SSE 的 imm8 形式、0f 73 组与 pmovmskb" {
         return err(10, "pslldq imm8 must be in aux");
 }
 
+/* The word-lane pair. Both pin the operand *file*, which is the whole
+ * distinction this family can get wrong: pinsrw writes the XMM named by the
+ * ModRM reg field and reads r/m as m16, pextrw writes the GPR named by the reg
+ * field and reads the XMM named by r/m. The lane index is three bits wide
+ * (probed on hardware: `66 0f c5 f8 07` returns word 7, `66 0f c4 d0 06` writes
+ * word 6), and the imm8 is carried verbatim in aux so the lowering owns the
+ * mask. */
+test "SSE 的 pinsrw/pextrw：字车道对与它们的寄存器文件" {
+    /* 66 0f c4 d2 01 = pinsrw $1,%edx,%xmm2. */
+    if (check_sse((const u8[]){0x66, 0x0f, 0xc4, 0xd2, 0x01}, 5,
+                  (int)x64.decode.SS_PINSRW, 5,
+                  (int)x64.decode.K_REG, 1, 2, 16,
+                  (int)x64.decode.K_REG, 0, (int)RDX, 2) != 0)
+        return err(1, "pinsrw 的目标必须是 reg 字段的 XMM，源是 r/m 的低 16 位");
+    /* 66 0f c4 56 08 03 = pinsrw $3,0x8(%rsi),%xmm2: the memory source is m16,
+     * not the 16 bytes a packed form would read. */
+    if (check_sse((const u8[]){0x66, 0x0f, 0xc4, 0x56, 0x08, 0x03}, 6,
+                  (int)x64.decode.SS_PINSRW, 6,
+                  (int)x64.decode.K_REG, 1, 2, 16,
+                  (int)x64.decode.K_MEM, -1, -1, 2) != 0)
+        return err(2, "pinsrw 的内存源必须按 m16 记");
+    /* 66 0f c5 f8 07 = pextrw $7,%xmm0,%rdi: reg field is the GPR destination,
+     * a 32-bit write. */
+    if (check_sse((const u8[]){0x66, 0x0f, 0xc5, 0xf8, 0x07}, 5,
+                  (int)x64.decode.SS_PEXTRW, 5,
+                  (int)x64.decode.K_REG, 0, (int)RDI, 4,
+                  (int)x64.decode.K_REG, 1, 0, 16) != 0)
+        return err(3, "pextrw 必须写 reg 字段的 GPR、读 r/m 字段的 XMM");
+    /* 66 41 0f c5 f9 02 = pextrw $2,%xmm9,%edi: REX.B extends the r/m field, so
+     * the source is xmm9 while the destination stays edi. */
+    u8 rx[6] = {0x66, 0x41, 0x0f, 0xc5, 0xf9, 0x02};
+    if (check_sse(rx, 6, (int)x64.decode.SS_PEXTRW, 6,
+                  (int)x64.decode.K_REG, 0, (int)RDI, 4,
+                  (int)x64.decode.K_REG, 1, 9, 16) != 0)
+        return err(4, "pextrw 的 REX.B 必须扩 r/m 字段的源 XMM");
+    u8[:] rv = {rx, 6};
+    Insn ri = {0};
+    decode(rv, 0, 0x401000, &ri) catch ex {
+        return err(5, "pextrw 必须解码");
+    };
+    if (ri.aux.kind != (int)x64.decode.K_IMM || ri.aux.imm != 2 || ri.aux.size != 1)
+        return err(6, "pextrw 的 imm8 必须原样进 aux，车道掩码是提升侧的事");
+}
+
+/* What the pair must refuse. Every one of these is a hardware fact, not a
+ * scope choice: the unprefixed bytes are the MMX forms (no MMX register file in
+ * this model), and `66 0f c5` with a memory operand takes #UD -- only the VEX
+ * spelling (0f 3a 15) can store to m16, which is why gas encodes
+ * `pextrw word ptr [rbx+16], xmm7, 2` as VEX. A refused encoding stays a hard
+ * error naming the instruction, so an unmodelled form can never be lifted as a
+ * plausible neighbour. */
+test "SSE 的 pinsrw/pextrw 拒绝硬件没有的形式" {
+    u8[:] k1 = {(const u8[]){0x0f, 0xc5, 0xf8, 0x00}, 4};
+    if (expect_msg(k1, 0x401000, (int)x64.decode.OPCODE, "MMX pextrw") != 0)
+        return err(1, "0f c5 不带 66 必须按 MMX pextrw 拒绝");
+    u8[:] k2 = {(const u8[]){0x0f, 0xc4, 0xd0, 0x00}, 4};
+    if (expect_msg(k2, 0x401000, (int)x64.decode.OPCODE, "MMX pinsrw") != 0)
+        return err(2, "0f c4 不带 66 必须按 MMX pinsrw 拒绝");
+    u8[:] k3 = {(const u8[]){0x66, 0x0f, 0xc5, 0x07, 0x00}, 5};
+    if (expect_msg(k3, 0x401000, (int)x64.decode.OPCODE, "no memory form") != 0)
+        return err(3, "66 0f c5 的内存目的必须按名字拒绝，不能当成 m32 存储");
+    u8[:] k4 = {(const u8[]){0xf2, 0x0f, 0xc5, 0xf8, 0x00}, 5};
+    if (expect_msg(k4, 0x401000, (int)x64.decode.OPCODE, "MMX pextrw") != 0)
+        return err(4, "f2 0f c5 也必须拒绝");
+}
+
 test "SSE 标量浮点：单双精度由前缀选择" {
     if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x58, 0xc1}, 4,
                      (int)x64.decode.SS_ADDSS, 4, 0, 1) != 0)

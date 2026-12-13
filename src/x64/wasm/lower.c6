@@ -5509,10 +5509,22 @@ enum WSse {
     WS_MAXSS = 126,
     WS_MAXSD = 127,
     WS_SHUFPS = 128,
-    WS_PINSRW = 129,
-    WS_PALIGNR = 130,
-    WS_MOVNTPS_ST = 131,
-    WS_MOVNTPD_ST = 132,};
+    /* Above 128 these are the decoder's own numbers again, which they had
+     * stopped being: the block appended to enum SseOp (src/x64/decode.c6) put
+     * the VEX-only operations at 129..135 and pinned palignr, movntps and
+     * pinsrw at 136, 139 and 152, so the rows once keyed on 129..132 here were
+     * in fact the lowering that ran for vpbroadcastb, vpbroadcastd and
+     * vbroadcastss, while legacy pinsrw fell through to the refusal.
+     * `wl_sse` reads `ins->sse_op` straight through -- wm_view in
+     * src/x64/wasm/module.c6 copies it with no translation -- so an id is a
+     * wire value: a mismatch is a silently wrong module, never a compile
+     * error. The VEX-only ids are deliberately absent; they now reach the
+     * default branch and refuse by name, which is what they always should have
+     * done. */
+    WS_PALIGNR = 136,
+    WS_MOVNTPS_ST = 139,  /* one id covers both 0f 2b (movntps) and 66 0f 2b (movntpd) */
+    WS_PINSRW = 152,
+    WS_PEXTRW = 153,};
 
 static u32 wl_xmm(u8 reg) { return (u32)WL_XMM_BASE + (u32)reg; }
 
@@ -6308,8 +6320,7 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         return wl_xmm_put(m, dreg);
     case WS_MOVUPS_ST:
     case WS_MOVDQU_ST:
-    case WS_MOVNTPS_ST:
-    case WS_MOVNTPD_ST:
+    case WS_MOVNTPS_ST:  /* the decoder gives movntps and movntpd one id */
     case WS_MOVAPS_ST:
     case WS_MOVAPD_ST:
     case WS_MOVDQA_ST:
@@ -6605,14 +6616,15 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         return wl_xmm_put(m, dreg);
     }
     case WS_PINSRW: {
-        /* pinsrw xmm, r/m16, imm8: word lane (imm8 & 3) takes the low word of a
+        /* pinsrw xmm, r/m16, imm8: word lane (imm8 & 7) takes the low word of a
          * GPR or of two guest bytes and every other bit is preserved.
          * i16x8.replace_lane is exactly that with a constant lane number, so
-         * no 128-bit constant and no mask arithmetic is needed. The scalar
-         * arrives as i64 and is wrapped to the i32 the instruction takes; its
-         * low 16 bits are what the lane stores, so the width above is
-         * irrelevant. */
-        u32 lane = (u32)(ins->aux.imm & 3);
+         * no 128-bit constant and no mask arithmetic is needed. The lane index
+         * is three bits wide -- probed, `66 0f c4 d0 07` writes the seventh
+         * word -- and the scalar arrives as i64 and is wrapped to the i32 the
+         * instruction takes; its low 16 bits are what the lane stores, so the
+         * width above is irrelevant. */
+        u32 lane = (u32)(ins->aux.imm & 7);
         try wl_sse_first(m, ins);
         if (ins->src.kind == (int)WKO_REG) {
             if (ins->src.file != 0)
@@ -6628,6 +6640,26 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         try w_op(m, WOP_I32_WRAP_I64);
         try w_op_simd_lane(m, (u32)WS_I16X8_REPLACE_LANE, lane);
         return wl_xmm_put(m, dreg);
+    }
+    case WS_PEXTRW: {
+        /* pextrw r32, xmm, imm8: the word lane (imm8 & 7) of the source,
+         * zero-extended into a 32-bit destination. i16x8.extract_lane_u already
+         * hands back the lane as an i32 in [0,65535] -- the unsigned spelling,
+         * so bit 15 never sign-extends -- and one i64.extend_i32_u widens it to
+         * the shape wl_int_dst stores. The 32-bit GPR write is the zero
+         * extension hardware performs (probed: the destination's upper half
+         * clears), and the lane index is three bits wide like pinsrw's. The
+         * decoder refused both the unprefixed MMX form and a memory
+         * destination, so the source is an XMM register by construction; the
+         * test is here because a wrong id reaching this row must not read the
+         * GPR file. */
+        if (ins->src.kind != (int)WKO_REG || ins->src.file == 0)
+            return err(SHAPE, wl_unsupported(ins));
+        u32 lane = (u32)(ins->aux.imm & 7);
+        try wl_xmm_get(m, ins->src.reg);
+        try w_op_simd_lane(m, (u32)WS_I16X8_EXTRACT_LANE_U, lane);
+        try w_op(m, WOP_I64_EXTEND_I32_U);
+        return wl_int_dst(m, l, ins, &ins->dst);
     }
     case WS_PSHUFB: {
         /* The mask is the source. Hardware uses (byte & 0x0f) unless bit 7 is

@@ -487,14 +487,50 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         out->sse_op = px == SP_66 ? SS_SHUFPD : SS_SHUFPS;
         return 1;
     case 0xc4:
-        /* 66 0f c4: pinsrw xmm, r/m16, imm8 (264). */
+        /* 66 0f c4: pinsrw xmm, r/m16, imm8 (264). The destination is the ModRM
+         * reg field and the source is r/m, so a GPR source contributes its low
+         * word and a memory source is read as exactly two bytes. Without 0x66
+         * the bytes are the MMX pinsrw, whose register file this model does not
+         * have; 0f c4 is not LES here, because long mode has no LES/LDS. */
         if (px != SP_66)
-            return 0;
+            return err(OPCODE, diag.at_insn("0f c4 without a 0x66 prefix is the MMX "
+                                            "pinsrw (#UD: no MMX file in this "
+                                            "model)", out->addr, consumed(c)));
         try read_rm(c, rex, 2, &out->src, &reg);
         op_xmm(&out->dst, reg);
         op_imm(&out->aux, try cur_byte(c), 1);
         out->sse_op = SS_PINSRW;
         return 1;
+    case 0xc5:
+        /* 66 0f c5: pextrw r32, xmm, imm8 (265). This is pmovmskb's operand
+         * shape -- the destination GPR is the ModRM reg field, the source XMM is
+         * the r/m field -- and the whole 32-bit write takes the zero-extended
+         * word lane imm8 & 7. Probed on the CPU (`66 48 0f c5 f8 01` leaves the
+         * upper 32 bits of RDI clear), so REX.W names no 64-bit destination
+         * even though REX.R/REX.B still extend both registers; the 64-bit
+         * register file is fed the zero extension through the 32-bit write
+         * rule.
+         *
+         * The two forms the SDM sketch suggests but hardware does not have are
+         * refused by name rather than guessed: a non-register ModRM is #UD (only
+         * the VEX spelling, 0f 3a 15, stores to m16) and the unprefixed bytes are
+         * the MMX pextrw. */
+        if (px != SP_66)
+            return err(OPCODE, diag.at_insn("0f c5 without a 0x66 prefix is the MMX "
+                                            "pextrw (#UD: no MMX file in this "
+                                            "model)", out->addr, consumed(c)));
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) != 3)
+                return err(OPCODE, diag.at_insn("66 0f c5 needs a register operand "
+                                                "(pextrw has no memory form)",
+                                                out->addr, consumed(c)));
+            try read_rm_xmm(c, rex, &out->src, &reg);
+            op_reg(&out->dst, reg, 4);
+            op_imm(&out->aux, try cur_byte(c), 1);
+            out->sse_op = SS_PEXTRW;
+            return 1;
+        }
     case 0x71:
     case 0x72: {
         /* The word and dword shift-by-immediate groups: 66 0f 71 /2,/4,/6 ib

@@ -1271,15 +1271,18 @@ void!error emit_sse(Lifter *l, Insn *ins)
         return 0;
     }
     case SS_PINSRW: {
-        /* pinsrw xmm, r/m16, imm8: word lane (imm8 & 3) of the destination is
+        /* pinsrw xmm, r/m16, imm8: word lane (imm8 & 7) of the destination is
          * replaced and every other bit of the 128 is left alone. That is one
          * insertelement on the <8 x i16> view of the register, so the lane
-         * order cannot drift. The source is a GPR's low word or two guest
-         * bytes; sse_ld_uint returns either zero-extended to i64, hence the
-         * explicit trunc (hardware reads exactly the 16 bits). */
+         * order cannot drift. The lane index is three bits wide, not two:
+         * probed, `66 0f c4 d0 07` writes the *seventh* word (the two-bit rule
+         * is the MMX form's, where only the low 64 bits exist). The source is a
+         * GPR's low word or two guest bytes; sse_ld_uint returns either
+         * zero-extended to i64, hence the explicit trunc (hardware reads exactly
+         * the 16 bits). */
         u32 base = try sse_reg128(l, &ins->dst);
         u32 v = try sse_ld_uint(l, ins, &ins->src);
-        u32 lane = (u32)(ins->aux.imm & 3);
+        u32 lane = (u32)(ins->aux.imm & 7);
         u32 v8 = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(v8)} = bitcast i128 {r_tmp(base)} to <8 x i16>");
         u32 tr = x64.machine.tnew(l);
@@ -1290,6 +1293,26 @@ void!error emit_sse(Lifter *l, Insn *ins)
         u32 t = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(t)} = bitcast <8 x i16> {r_tmp(n8)} to i128");
         try x64.machine.store_xmm(l, ins->dst.reg, t);
+        return 0;
+    }
+    case SS_PEXTRW: {
+        /* pextrw r32, xmm, imm8: the word lane (imm8 & 7) of the source,
+         * zero-extended into the 32-bit GPR destination. pmovmskb's shape
+         * again: one extractelement on the <8 x i16> view keeps the lane order
+         * fixed, and the i16 -> i64 zext is the whole zero extension -- the
+         * GPR store takes it from there (hardware leaves RDI's upper half
+         * clear, probed, which is what a 32-bit write in long mode does).
+         * The decoder has already refused the two forms hardware does not
+         * have, so the source is always an XMM register and the destination
+         * always a GPR. */
+        u32 v = try sse_reg128(l, &ins->src);
+        u32 v8 = try bits_to(l, v, "<8 x i16>");
+        u32 t = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(t)} = extractelement <8 x i16> {r_tmp(v8)},");
+        try x64.machine.line(l, f" i32 {r_u64((u64)(ins->aux.imm & 7))}");
+        u32 z = x64.machine.tnew(l);
+        try x64.machine.line(l, f"  {r_tmp(z)} = zext i16 {r_tmp(t)} to i64");
+        try sse_st_uint(l, ins, &ins->dst, z);
         return 0;
     }
     case SS_MOVD_RM: {
