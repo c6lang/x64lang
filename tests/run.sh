@@ -6192,6 +6192,73 @@ d6_trap jmpind_bad "$FIXTURES/jmpind_bad" 139 4 "unknown control-flow target"
 # root frame and report it, never resume at a stale pc.
 d6_trap ljmp_bad "$FIXTURES/ljmp_bad" 139 4 "unknown control-flow target"
 
+# d6_model_trap <tag> <elf> <want status> [reason text]
+# The direct backend's counterpart of tests/insns.sh's `model_trap_check`: for
+# an encoding whose *native* behaviour depends on the host CPU there is nothing
+# to compare, so the native run is recorded and the assertions are the module:
+# it has to be emitted at all (unsupported_insns=0 in the stats line), run to
+# the wanted status, and -- when a reason is given -- report that reason with
+# the guest address. That is "it lifts, and the model's answer holds", never
+# "the output equals the native one".
+d6_model_trap() {
+    local tag=$1
+    local elf=$2
+    local want=$3
+    local text=${4:-}
+    local native_rc=0
+    lock "$elf" >/dev/null 2>/dev/null || native_rc=$?
+    ok "$tag: the native run exits $native_rc (host CPU dependent, not asserted)"
+    if ! lock ./"$BUILD/x64lang" "$elf" -o "$D2OUT/$tag.wasm" \
+            --backend=direct --soft-mmu --stats >"$D2OUT/$tag.emit.out" \
+            2>"$D2OUT/$tag.emit.err"; then
+        cat "$D2OUT/$tag.emit.err"
+        bad "$tag: --backend=direct --soft-mmu failed"
+        return 1
+    fi
+    if grep -qE "$d2_stats_re" "$D2OUT/$tag.emit.err"; then
+        ok "$tag: $(grep -E '^x64lang: stats backend=' "$D2OUT/$tag.emit.err" | tail -1)"
+    else
+        cat "$D2OUT/$tag.emit.err"
+        bad "$tag: the direct stats line does not report unsupported_insns=0"
+    fi
+    if [ -n "$text" ]; then
+        if ! lock "$NODE" tests/direct_host.mjs "$D2OUT/$tag.wasm" \
+                --expect-exit "$want" --save-err "$D2OUT/$tag.direct.err" \
+                >"$D2OUT/$tag.host.log" 2>&1; then
+            cat "$D2OUT/$tag.host.log"
+            bad "$tag: the direct module did not exit $want"
+        fi
+        if grep -q "reason 3 ($text)" "$D2OUT/$tag.direct.err"; then
+            ok "$tag: the diagnostic names reason 3 ($text)"
+        else
+            cat "$D2OUT/$tag.direct.err" 2>/dev/null
+            bad "$tag: no 'reason 3 ($text)' in the trap report"
+        fi
+    else
+        if lock "$NODE" tests/direct_host.mjs "$D2OUT/$tag.wasm" \
+                --expect-exit "$want" >"$D2OUT/$tag.host.log" 2>&1; then
+            ok "$tag: the direct module exits $want (the model's arm ran, no trap)"
+        else
+            cat "$D2OUT/$tag.host.log"
+            bad "$tag: the direct module did not exit $want"
+        fi
+    fi
+    return 0
+}
+
+say "D6: rdpkru/wrpkru lift and trap through the direct backend (reason 3)"
+# 0f 01 ee/ef are in chromium's pkey path. The model CPUID reports neither PKU
+# nor OSPKE (tests/expected/cpuid.out's leaf 7 row is all zero), so both are
+# #UD: they must decode and lower to the reason-3 trap, and the CPUID-gated
+# fixture must never reach its rdpkru arm. Native behaviour is host dependent
+# (SIGILL without PKU, a real rights read with it), hence d6_model_trap.
+build_fixture pku.c rdpkru -DUSE_RDPKRU
+build_fixture pku.c wrpkru -DUSE_WRPKRU
+build_fixture pku_gate.c pku_gate
+d6_model_trap rdpkru "$FIXTURES/rdpkru" 132 "undefined instruction"
+d6_model_trap wrpkru "$FIXTURES/wrpkru" 132 "undefined instruction"
+d6_model_trap pku_gate "$FIXTURES/pku_gate" 0
+
 say "D6: a misaligned packed SSE operand traps through the direct backend"
 # The native run dies with SIGSEGV (139); the lifted module must exit 132 with
 # reason 6 and name the guest address, exactly like the IR chain's trap leg.

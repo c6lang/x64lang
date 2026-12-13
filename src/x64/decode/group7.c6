@@ -3,13 +3,16 @@ module x64.decode;
 
 /* ---- group 7 (0f 01) ----------------------------------------------------- */
 
-/* The binary contains exactly xgetbv, xend and xtest from 0f 01. xend and
- * xtest are #UD for the modelled CPU (docs/semantics.md 2.10); xgetbv is
- * defined there (XCR0 = x87|SSE). All three decode to their own mnemonics so a
- * dead function does not block a lift, and the lifter then either executes
- * xgetbv or emits the deterministic reason-3 trap. Anything else in the group
- * -- the privileged system forms user mode cannot execute -- stays a hard
- * error naming the group, never a guessed operand encoding. */
+/* The surveyed binaries contain xgetbv, xend and xtest from 0f 01 (busybox,
+ * glibc) plus rdpkru and wrpkru (chromium's pkey path, tested separately
+ * below). xend and xtest are #UD for the modelled CPU (docs/semantics.md 2.10),
+ * and so are the two pkru forms because leaf 7 reports neither PKU nor OSPKE
+ * (2.31); xgetbv is defined there (XCR0 = x87|SSE). All five decode to their own
+ * mnemonics so a dead function does not block a lift, and the lifter then either
+ * executes xgetbv or emits the deterministic reason-3 trap. Anything else in the
+ * group -- the privileged system forms user mode cannot execute, and the
+ * non-instruction `0f 01 ea` -- stays a hard error naming the group, never a
+ * guessed operand encoding. */
 test "0f 01 group 7：xgetbv/xend/xtest 解码，其余成员硬错误" {
     u8 code[17] = {
         0x0f, 0x01, 0xd0,                        /* xgetbv                  */
@@ -59,6 +62,98 @@ test "0f 01 group 7：xgetbv/xend/xtest 解码，其余成员硬错误" {
     if (expect_msg(lview, 0x401bdc, (int)x64.decode.PREFIX,
                    "lock prefix on a non-lockable form") != 0)
         return err(8, "lock xgetbv must be the non-lockable prefix error");
+}
+
+/* rdpkru (0f 01 ee) and wrpkru (0f 01 ef) are the two 0f 01 members chromium's
+ * pkey path contributes, and the lift stops on them: the function at
+ * 0xaa61fa0 calls pkey_alloc@plt and then reads PKRU. They decode as *themselves*
+ * -- not as xend/xtest, not as the 0f 31 rdtsc row, and not with a fabricated
+ * operand -- because the diagnostic and the survey have to be able to say which
+ * encoding a binary contains. The length is the whole point of the arm: the
+ * following byte (`ba 02 00 00 00` = mov edx, 2, the value wrpkru would want)
+ * is not part of the instruction, so a decoder that read a ModRM here would
+ * mis-align every later instruction in the function.
+ *
+ * The modelled CPU reports neither PKU nor OSPKE (cpuid leaf 7 is all zero:
+ * docs/semantics.md 2.10, pinned by tests/expected/cpuid.out), so both are #UD
+ * and the lifter's answer is the reason-3 trap; the ECX bank selector is
+ * architectural and is therefore *not* an operand of the decode (an Insn with
+ * all three operand slots empty), and no selector check is reachable because
+ * #UD wins first. `0f 01 ea`, the byte below them, names nothing and must keep
+ * the group's hard error with the exact consumed length. */
+test "0f 01 ee/ef：rdpkru/wrpkru 具名解码、长度精确，0f 01 ea 仍是 group-7 硬错误" {
+    u8 code[18] = {
+        0x0f, 0x01, 0xee,                        /* rdpkru               */
+        0x0f, 0x01, 0xef,                        /* wrpkru               */
+        0x66, 0x0f, 0x01, 0xee,                  /* 66 rdpkru (ignored)  */
+        0x48, 0x0f, 0x01, 0xef,                  /* REX.W wrpkru         */
+        0x67, 0x0f, 0x01, 0xee,                  /* addr32 rdpkru        */
+    };
+    u8[:] view = {code, 18};
+    int want_mnem[5] = {(int)x64.decode.M_RDPKRU, (int)x64.decode.M_WRPKRU,
+                        (int)x64.decode.M_RDPKRU, (int)x64.decode.M_WRPKRU,
+                        (int)x64.decode.M_RDPKRU};
+    u32 want_len[5] = {3, 3, 4, 4, 4};
+    u64 pos = 0;
+    u32 i = 0;
+    while (i < 5) {
+        Insn ins = {0};
+        decode(view, pos, 0xaa62097 + pos, &ins) catch ex {
+            return err(1, "rdpkru/wrpkru must decode, not error");
+        };
+        if (ins.mnem != want_mnem[i])
+            return err(2, "0f 01 ee/ef must map to rdpkru/wrpkru by name");
+        if (ins.len != want_len[i])
+            return err(3, "the consumed length must include only the ignored prefix");
+        /* No encoded operand: ECX (the bank selector) and EAX/EDX (wrpkru's
+         * rights halves) are architectural, like cpuid's four outputs. */
+        if (ins.dst.kind != (int)x64.decode.K_NONE
+            || ins.src.kind != (int)x64.decode.K_NONE
+            || ins.aux.kind != (int)x64.decode.K_NONE)
+            return err(4, "the pkru forms have no encoded operands");
+        pos += (u64)ins.len;
+        i++;
+    }
+    if (pos != 18)
+        return err(5, "rdpkru/wrpkru must consume exactly their own bytes");
+    /* The real chromium sequence: `0f 01 ee ba 02 00 00 00`. The second
+     * instruction has to start at the fourth byte, so an accidental ModRM read
+     * inside the pkru arm cannot shift the whole function. */
+    u8 chrome[8] = {0x0f, 0x01, 0xee, 0xba, 0x02, 0x00, 0x00, 0x00};
+    u8[:] cview = {chrome, 8};
+    Insn first = {0};
+    decode(cview, 0, 0xaa62097, &first) catch ex {
+        return err(6, "the chromium byte pattern must decode");
+    };
+    if (first.mnem != (int)x64.decode.M_RDPKRU || first.len != 3)
+        return err(7, "rdpkru must be three bytes inside the real sequence");
+    Insn second = {0};
+    decode(cview, 3, 0xaa6209a, &second) catch ex {
+        return err(8, "the byte after rdpkru must still decode");
+    };
+    if (second.mnem != (int)x64.decode.M_MOV || second.dst.reg != 2
+        || second.src.kind != (int)x64.decode.K_IMM)
+        return err(9, "ba 02000000 must stay the mov edx, imm32 that follows");
+    /* `0f 01 ea` is no instruction (objdump says "(bad)"): the group's error,
+     * with the three consumed bytes named. Modelling a neighbour must not
+     * widen the accepted range. */
+    u8 bad[3] = {0x0f, 0x01, 0xea};
+    u8[:] badview = {bad, 3};
+    if (expect_msg(badview, 0xaa620a0, (int)x64.decode.OPCODE,
+                   "0f 01 group-7") != 0)
+        return err(10, "0f 01 ea must stay the group-7 hard error");
+    /* LOCK on a no-operand form is still non-lockable, and f3 is not a pkru
+     * prefix: the two arms are named by their own bytes, never by a prefix. */
+    u8 lock[4] = {0xf0, 0x0f, 0x01, 0xee};
+    u8[:] lview = {lock, 4};
+    if (expect_msg(lview, 0xaa620a4, (int)x64.decode.PREFIX,
+                   "lock prefix on a non-lockable form") != 0)
+        return err(11, "lock rdpkru must be the non-lockable prefix error");
+    u8 rep[4] = {0xf3, 0x0f, 0x01, 0xee};
+    u8[:] rview = {rep, 4};
+    if (expect_msg(rview, 0xaa620a8, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(12, "f3 rdpkru must stay the unsupported-prefix error");
 }
 
 /* 8-bit register codes 4..7 are AH/CH/DH/BH when no REX prefix is present, and

@@ -1775,20 +1775,28 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
             goto finish;
         }
         if (op2 == 0x01) {
-            /* The 0f 01 group. The binary surveyed for this subset contains
-             * exactly three members -- xgetbv (d0), xend (d5) and xtest (d6) --
-             * and the fixed CPUID model advertises neither XSAVE/OSXSAVE nor
-             * RTM, so all three are #UD for it. They still decode (a dead
-             * function must not block a lift); the lifter emits the
-             * deterministic reason-3 trap and never reads host state. The
-             * privileged group-7 forms user mode cannot execute (sgdt/sidt/
-             * lgdt/lidt/smsw/lmsw/invlpg/...) are *not* in the binary and stay
-             * hard errors with the exact consumed bytes instead of being
-             * guessed at or faked. rdtscp (`0f 01 f9`) is refused the same
-             * way: it writes an AUX register this model does not define, so
-             * aliasing it to the 0f 31 rdtsc semantics would hide a real
-             * difference. REX/0x66/0x67 are ignored by hardware on these
-             * no-operand forms, like cpuid, so the generic prefix scan
+            /* The 0f 01 group, by modrm. The binaries surveyed for this subset
+             * contain five members: xgetbv (d0), xend (d5) and xtest (d6) from
+             * busybox/glibc, plus rdpkru (ee) and wrpkru (ef), which chromium's
+             * pkey path contributes. The CPUID model is fixed and leaf 7
+             * answers zero in both backends (src/x64/lower/m1.c6 `case 7`,
+             * pinned by src/x64/lower/tests.c6; the direct backend's
+             * wl_cpuid_value has no `case 7` arm), so neither OSPKE (ECX bit 3)
+             * nor PKU (EDX bit 3) is advertised, CR4.PKE is always 0, and on
+             * this model's CPU both encodings are #UD. They still *decode*,
+             * because a refusal inside a linearly scanned seed aborts the whole
+             * lift: the lifter emits the deterministic reason-3 trap
+             * (docs/semantics.md 2.31) and invents no PKRU value. xgetbv is the
+             * member that executes, because leaf 1 does advertise
+             * XSAVE|OSXSAVE -- without the AVX state bit -- which is what the
+             * IFUNC resolver needs (2.10). rdtscp (`0f 01 f9`) stays refused:
+             * hardware defines it, but it writes a TSC_AUX this model has no
+             * register for, so aliasing it to the 0f 31 rdtsc semantics would
+             * hide a real difference. The privileged members user mode cannot
+             * execute (sgdt/sidt/lgdt/lidt/smsw/lmsw/invlpg) and `0f 01 ea`,
+             * which is not an instruction at all, remain hard errors naming the
+             * exact consumed bytes. REX/0x66/0x67 are ignored by hardware on
+             * these no-operand forms, like cpuid, so the generic prefix scan
              * consuming them is exact. */
             u8 modrm = try cur_byte(&c);
             if (modrm == 0xd0) {
@@ -1797,6 +1805,22 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
                 out->mnem = M_XEND;
             } else if (modrm == 0xd6) {
                 out->mnem = M_XTEST;
+            } else if (modrm == 0xee) {
+                /* rdpkru (0f 01 ee): read PKRU, the protection-key rights
+                 * register, with the register bank selected *implicitly* by
+                 * ECX == 0. Only 0 names a bank, so any other selector is
+                 * #GP(0) -- but that check is architecturally later than the
+                 * #UD this model's CPUID gives the instruction (no PKU, no
+                 * OSPKE), so the lifter never has to look at ECX. Decoding it
+                 * here rather than refusing the group is what keeps a six-
+                 * byte-long pattern from aborting a 231 MB .text; nothing is
+                 * faked: reaching the instruction traps. `0f 01 ea`, the byte
+                 * just below, names no instruction and stays the error below. */
+                out->mnem = M_RDPKRU;
+            } else if (modrm == 0xef) {
+                /* wrpkru (0f 01 ef): write PKRU from EDX:EAX, ECX == 0
+                 * selected the same implicit way, same model answer. */
+                out->mnem = M_WRPKRU;
             } else if (modrm == 0xf9) {
                 /* rdtscp (0f 01 f9): named, not aliased. It is a third read of
                  * the timestamp counter and it also writes ECX with TSC_AUX --
