@@ -7,15 +7,24 @@ enum LiftConst {
     /* Program-wide bound on lifted functions (docs/m2-design.md 6.4). It is a
      * hard limit and an emission bound, not an allocation size: each module's
      * table is sized from the STT_FUNC symbols it actually carries, see
-     * lf_func_cap(). 65536 covers a static glibc binary with ~10k functions. */
-    LF_MAX_FUNCS_TOTAL = 65536,
+     * lf_func_cap(). 65536 covers a static glibc binary with ~10k functions.
+     *
+     * chrome-probe2: 1,048,576. This is the number the chromium probe was
+     * built to settle: 65,536 was a *推算* (50,874 STT_FUNC rows across the
+     * closure + 1,945 in the main image + at least 28,203 seeds from a 231 MB
+     * .text at the ideal granularity) and the measured answer is in the probe
+     * log. It stays a hard error, not a truncation. */
+    LF_MAX_FUNCS_TOTAL = 1048576,
     /* Program-wide bound on recorded block-level entries (one per basic-block
      * leader of a lifted function). An indirect branch may legitimately name
      * any block of any lifted function, so every leader becomes a dispatcher
      * case; the bound is a hard error instead of an unbounded allocation. A
      * static glibc image lifts to ~11k blocks, so 1M is comfortably above the
-     * real shape while keeping the raw record list bounded (24 bytes/row). */
-    LF_MAX_BLOCK_ENTRIES = 1048576,
+     * real shape while keeping the raw record list bounded (24 bytes/row).
+     *
+     * chrome-probe2: 8,388,608, raised together with LF_MAX_FUNCS_TOTAL so the
+     * function bound is what the probe measures first. */
+    LF_MAX_BLOCK_ENTRIES = 8388608,
     /* Bound on one data-section pointer scan, in bytes. Every parsed image is
      * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
      * keeps a hostile section header from making one pass unbounded. */
@@ -44,16 +53,26 @@ enum LiftConst {
      * speculative decode may be. 8 KiB / 2048 instructions are far above the
      * largest real function in a musl/busybox image and far below MAX_INSNS
      * (the asserts below pin that), so a runaway walk is an error instead of
-     * an allocation. */
-    LF_SEED_CAP_BYTES = 8192,
-    LF_SEED_CAP_INSNS = 2048,
+     * an allocation.
+     *
+     * chrome-probe2: 64 KiB / 65,536 instructions. A 231 MB .text with no
+     * .symtab is exactly the case these caps were never measured against: the
+     * walk has to be allowed to run far enough that a seed is bounded by the
+     * next symbol or the section end rather than by this number, so the probe
+     * can say which one actually stops it. Both stay under MAX_INSNS (the
+     * asserts below pin that). */
+    LF_SEED_CAP_BYTES = 65536,
+    LF_SEED_CAP_INSNS = 65536,
     /* The decode arrays are sized from the largest symbol body, and a stripped
      * module has no sized body at all (lf_insn_cap); this floor reserves enough
      * entries for any body the caps above can accept, so a synthesised walk can
      * never outrun them. 16 KiB is LF_SEED_CAP_BYTES worth of one-byte
      * instructions, rounded up, and is applied only when the module has no
-     * .symtab, so an unstripped image allocates exactly what it did before. */
-    LF_SYNTH_MAX_BYTES = 16 * 1024,
+     * .symtab, so an unstripped image allocates exactly what it did before.
+     *
+     * chrome-probe2: 64 KiB, i.e. LF_SEED_CAP_BYTES worth of one-byte
+     * instructions -- the floor still means what the paragraph above says. */
+    LF_SYNTH_MAX_BYTES = 64 * 1024,
     /* How far a direct branch may name a cold block of a synthesised entry. A
      * symbol gives the exact extent of a function without one; the closest
      * honest substitute is the layout convention every compiler follows: a
