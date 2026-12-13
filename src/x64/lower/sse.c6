@@ -337,6 +337,76 @@ static void!error sse_lane_bin(Lifter *l, Insn *ins, const char *ty, const char 
     try x64.machine.store_xmm(l, ins->dst.reg, out);
 }
 
+/* dst <- pack(dst, src) for the three SSE2 pack forms: clamp every source lane
+ * to the destination's range with *signed* compares, truncate, then put the
+ * first operand's lanes in the low half and the source's in the high half.
+ *
+ * Every part of that shape was measured rather than inferred, because two of
+ * the ways to get it wrong still produce plausible numbers:
+ *   - saturation, not truncation: the byte forms clamp, so 0x0100 (256) gives
+ *     255 and 0xffff (-1) gives 0 -- a plain trunc would print 0x00 for both;
+ *   - signed clamp for packuswb too: an *unsigned* reading of the source word
+ *     would send -1 to 255 instead of 0;
+ *   - half order: words/bytes 0..n/2-1 come from the destination operand, the
+ *     rest from the xmm2/m128 source (swapping them is silent for a symmetric
+ *     test vector, so tests/fixtures/sse2pack.c uses distinct ones).
+ * The bounds arrive as bare vector literals (`<i16 127, i16 127, ...>`): an
+ * `icmp` operand takes the constant without its type, a `select` operand with it,
+ * so one string serves both. No target intrinsic, no string building; the trunc
+ * goes to `nvec` (destination element at source lane count) and `dmask`
+ * concatenates the two halves. */
+static void!error sse_pack_sat(Lifter *l, Insn *ins, const char *sty,
+                              const char *mty, const char *nvec,
+                              const char *lo_lit, const char *hi_lit,
+                              const char *dty, const char *dmask)
+{
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, sty);
+    u32 bv = try bits_to(l, b, sty);
+    /* hi = min(v, HI); lo = max(hi, LO). The literals carry their own type, so
+     * the text after the comma is exactly what LLVM prints for the constant. */
+    u32 ah = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(ah)} = icmp sgt {sty} {r_tmp(av)},");
+    try x64.machine.line(l, f" {hi_lit}");
+    u32 ac = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(ac)} = select {mty} {r_tmp(ah)}, ");
+    try ir.put(l->out, f"{sty} {hi_lit}, {sty} {r_tmp(av)}");
+    try x64.machine.line(l, "");
+    u32 al = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(al)} = icmp slt {sty} {r_tmp(ac)},");
+    try x64.machine.line(l, f" {lo_lit}");
+    u32 an = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(an)} = select {mty} {r_tmp(al)}, ");
+    try ir.put(l->out, f"{sty} {lo_lit}, {sty} {r_tmp(ac)}");
+    try x64.machine.line(l, "");
+    u32 at = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(at)} = trunc {sty} {r_tmp(an)} to {nvec}");
+    /* the same four steps on the source operand */
+    u32 bh = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(bh)} = icmp sgt {sty} {r_tmp(bv)},");
+    try x64.machine.line(l, f" {hi_lit}");
+    u32 bc = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(bc)} = select {mty} {r_tmp(bh)}, ");
+    try ir.put(l->out, f"{sty} {hi_lit}, {sty} {r_tmp(bv)}");
+    try x64.machine.line(l, "");
+    u32 bl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(bl)} = icmp slt {sty} {r_tmp(bc)},");
+    try x64.machine.line(l, f" {lo_lit}");
+    u32 bn = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(bn)} = select {mty} {r_tmp(bl)}, ");
+    try ir.put(l->out, f"{sty} {lo_lit}, {sty} {r_tmp(bc)}");
+    try x64.machine.line(l, "");
+    u32 bt = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bt)} = trunc {sty} {r_tmp(bn)} to {nvec}");
+    u32 cat = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(cat)} = shufflevector {nvec} {r_tmp(at)},");
+    try ir.put(l->out, f" {nvec} {r_tmp(bt)}, {dmask}");
+    try x64.machine.line(l, "");
+    u32 out = try bits_from(l, cat, dty);
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
 /* 66 0f f4 pmuludq: multiply the low 32 bits of each even dword lane and
  * keep the full 64-bit products in the two qword lanes. */
 static void!error sse_pmuludq(Lifter *l, Insn *ins)
@@ -1589,6 +1659,36 @@ void!error emit_sse(Lifter *l, Insn *ins)
      * lowering predates the alignment probe, so this one passes aligned = 1
      * (see docs/semantics.md "psubd / unpcklpd / unpckhpd"). */
     case SS_PSUBD: try sse_lane_bin(l, ins, "<4 x i32>", "sub", 1); return 0;
+    /* paddw / psubw: eight word lanes, wrapping. Distinct from the pack family
+     * below, which saturates: 0x7fff + 1 is 0x8000 here, not 0x7fff. Measured in
+     * tests/fixtures/sse2pack.c against hardware. */
+    case SS_PADDW: try sse_lane_bin(l, ins, "<8 x i16>", "add", 1); return 0;
+    case SS_PSUBW: try sse_lane_bin(l, ins, "<8 x i16>", "sub", 1); return 0;
+    /* The three packs. Signed clamp at the destination's bounds, then truncate;
+     * destination operand first, so its lanes land in the low half. */
+    case SS_PACKSSDW:
+        try sse_pack_sat(l, ins, "<4 x i32>", "<4 x i1>", "<4 x i16>",
+                         "<i32 -32768, i32 -32768, i32 -32768, i32 -32768>",
+                         "<i32 32767, i32 32767, i32 32767, i32 32767>",
+                         "<8 x i16>",
+                         "<8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>");
+        return 0;
+    case SS_PACKSSWB:
+        try sse_pack_sat(l, ins, "<8 x i16>", "<8 x i1>", "<8 x i8>",
+                         "<i16 -128, i16 -128, i16 -128, i16 -128, i16 -128, i16 -128, i16 -128, i16 -128>",
+                         "<i16 127, i16 127, i16 127, i16 127, i16 127, i16 127, i16 127, i16 127>",
+                         "<16 x i8>",
+                         "<16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>");
+        return 0;
+    case SS_PACKUSWB:
+        /* The unsigned *destination* range, reached with signed compares: the
+         * source word is signed, so -1 clamps to 0 (not 255) and -32768 too. */
+        try sse_pack_sat(l, ins, "<8 x i16>", "<8 x i1>", "<8 x i8>",
+                         "<i16 0, i16 0, i16 0, i16 0, i16 0, i16 0, i16 0, i16 0>",
+                         "<i16 255, i16 255, i16 255, i16 255, i16 255, i16 255, i16 255, i16 255>",
+                         "<16 x i8>",
+                         "<16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>");
+        return 0;
     case SS_PCMPEQB: try sse_lane_cmp(l, ins, "<16 x i8>", "<16 x i1>", "eq", 0); return 0;
     case SS_PCMPGTD: try sse_lane_cmp(l, ins, "<4 x i32>", "<4 x i1>", "sgt", 0); return 0;
     case SS_PCMPEQW: try sse_lane_cmp(l, ins, "<8 x i16>", "<8 x i1>", "eq", 0); return 0;

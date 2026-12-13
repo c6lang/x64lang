@@ -5561,7 +5561,15 @@ enum WSse {
      * refusal by name, never a silently wrong module. */
     WS_PSHUFHW = 157,
     WS_MOVUPD_LD = 158,
-    WS_MOVUPD_ST = 159,};
+    WS_MOVUPD_ST = 159,
+    /* The SSE2 pack family and the two word-lane arithmetic forms, the decoder's
+     * numbers again (src/x64/decode.c6): a pack saturates into the narrow lane
+     * and paddw/psubw wrap, so they are five separate rows, not one. */
+    WS_PACKSSDW = 160,
+    WS_PACKUSWB = 161,
+    WS_PACKSSWB = 162,
+    WS_PADDW = 163,
+    WS_PSUBW = 164,};
 
 static u32 wl_xmm(u8 reg) { return (u32)WL_XMM_BASE + (u32)reg; }
 
@@ -6507,6 +6515,31 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
     case WS_PADDQ: return wl_packed_bin(m, l, ins, (u32)WS_I64X2_ADD, 0);
     case WS_PSUBB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_SUB, 0);
     case WS_PSUBD: return wl_packed_bin(m, l, ins, (u32)WS_I32X4_SUB, 1);
+    /* paddw / psubw: eight word lanes, wrapping (0x7fff + 1 = 0x8000, measured).
+     * The same two-operand shape as paddb/paddd, on the word lane type. */
+    case WS_PADDW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_ADD, 1);
+    case WS_PSUBW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_SUB, 1);
+    /* The three packs. `narrow` is the instruction with exactly this shape: two
+     * vectors in, one vector of half-width lanes out, the first operand's lanes
+     * in the low half -- which is what wl_sse_first + wl_sse_val128 push, so the
+     * half order needs no extra shuffle. Saturation is in the opcode: `_s`
+     * clamps to the signed narrow range, `_u` clamps a signed source lane to
+     * 0..255 (packuswb's -1 is 0, not 255). */
+    case WS_PACKSSDW:
+        try wl_sse_first(m, ins);
+        try wl_sse_val128(m, l, ins, &ins->src, 1);
+        try w_op_simd(m, (u32)WS_I16X8_NARROW_I32X4_S);
+        return wl_xmm_put(m, dreg);
+    case WS_PACKSSWB:
+        try wl_sse_first(m, ins);
+        try wl_sse_val128(m, l, ins, &ins->src, 1);
+        try w_op_simd(m, (u32)WS_I8X16_NARROW_I16X8_S);
+        return wl_xmm_put(m, dreg);
+    case WS_PACKUSWB:
+        try wl_sse_first(m, ins);
+        try wl_sse_val128(m, l, ins, &ins->src, 1);
+        try w_op_simd(m, (u32)WS_I8X16_NARROW_I16X8_U);
+        return wl_xmm_put(m, dreg);
     case WS_PSUBQ: return wl_packed_bin(m, l, ins, (u32)WS_I64X2_SUB, 0);
     case WS_PCMPEQB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_EQ, 0);
     case WS_PCMPEQW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_EQ, 0);

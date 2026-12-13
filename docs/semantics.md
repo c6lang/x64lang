@@ -1634,6 +1634,41 @@ trap 且带本指令地址、0 次 `load`/`store`、不碰 ECX 槽）；
 函数里，所以提升必须成功才谈得上这个退出码）；`tests/run.sh` 的
 `d6_model_trap rdpkru/wrpkru/pku_gate` 把同样三条钉在 direct 后端上。
 
+### 2.32 SSE2 的 pack 家族与字/双字车道算术（`66 0f 63/67/6b` + `fd/f9/fa`）
+
+Chrome 停在 `66 0f 6b`（packssdw）之后，这一节把该组里**能产出数据**的六条一次建模完。
+语义全部先在本机（AVX2，`/tmp/gt`）跑原生得到，再对照提升结果；`tests/fixtures/sse2pack.c`
+就是这个真值表，14 条记录、寄存器形式与 `m128` 形式各一份，退出码 168。
+
+| 编码 | 助记符 | 车道 | 数据规则（硬件实测） |
+| --- | --- | --- | --- |
+| `66 0f 6b /r` | packssdw | 4×i32 → 8×i16 | **有符号饱和**到 −32768..32767：`0x7fffffff`→`0x7fff`（截断会得 `0xffff`）、`0x80000000`→`0x8000`、`0xffff8000`→`0x8000` |
+| `66 0f 67 /r` | packuswb | 8×i16 → 16×i8 | **带符号源、无符号目的**：钳到 0..255。`0x0100`→`0xff`、`0xffff`(=−1)→`0x00`、`0xff7f`(=−129)→`0x00`。按无符号读源会把 −1 当成 65535 截成 `0xff`，值就错了 |
+| `66 0f 63 /r` | packsswb | 8×i16 → 16×i8 | 钳到 −128..127：`0xffff`→`0x80`、`0x8000`→`0x80`、`0x0100`→`0xff` |
+| `66 0f fd /r` | paddw | 8×i16 | **回绕**不加饱和：`0x7fff+0x0001`=`0x8000` |
+| `66 0f f9 /r` | psubw | 8×i16 | 回绕：`0x007f−0x8001`=`0x807e` |
+| `66 0f fa /r` | psubd | 4×i32 | 回绕（此前已建模，本 fixture 补上真值） |
+
+pack 的方向由硬件确认：ModRM.reg 目的地是**低半**的来源，r/m 操作数是**高半**的来源
+（`packssdw %xmm1,%xmm0` 里 dword0 来自 xmm0、dword3 来自 xmm1）。两条源拼一半的做法在
+IR 侧是 `shufflevector {n.., n..}`，在 direct 侧是 wasm 的窄化指令。
+
+**为什么每条一个 id、一行 dispatch**：这六条的差别只在**数据**（饱和/回绕、半序、车道宽度），
+合并进别的 case 不会报错、只会静默产出错字节。`SS_PACKSSDW..SS_PSUBW` = 160..164，与
+`WS_PACKSSDW..WS_PSUBW` 逐值相等（`wl_view` 原样搬运 `sse_op`，见 §9.1）。direct 侧用到的
+SIMD 窄化码是 `i8x16.narrow_i16x8_s` = `fd 65`、`i8x16.narrow_i16x8_u` = `fd 66`、
+`i16x8.narrow_i32x4_s` = `fd 85 01`，均由 `clang-19 -msimd128` + `llvm-objdump` 读出。
+
+**没有 0x66 的拼写**（`0f 63/65/67/68/69/6b/f9/fd`）是 MMX 同名指令，本模型没有 MMX 寄存器堆，
+一律按名字拒绝（`src/x64/decode/sse.c6` 的 `mmx_refusal` 表）。`0f 6b` 之前落的是通用
+「unsupported two-byte opcode」，现在按 `MMX packssdw` 拒绝——Chrome 停过的那六个字节仍会在这里
+被点名，只是名字更准。
+
+**测试**：`src/x64/decode/sse_forms.c6`（六条的 id/长度/操作数形状 + `m128` 形式 + 五条 MMX 拒绝）；
+`src/x64/lower/sse_forms.c6`（饱和钳位的 IR 形状：界值、比较符号、窄化截断、拼半，
+以及 pack 里不得出现车道加法）；`tests/fixtures/sse2pack.c` + `tests/insns.sh`（原生差分，
+逐字节 stdout 相等）；`tests/run.sh` 的 `d2_case sse2pack`（direct 后端产物与原生 stdout 相等）。
+
 ## 3. flags
 
 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的

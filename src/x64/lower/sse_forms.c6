@@ -337,6 +337,63 @@ test "SSE 的 punpck 与 pshufd/shufpd 用常量 shufflevector 掩码" {
     return 0;
 }
 
+/* The three packs saturate and the two word-lane forms wrap; a lowering that
+ * confused the two prints different bytes than the CPU does, so the shape of
+ * each is asserted here and the values in tests/fixtures/sse2pack.c. */
+test "SSE2 的 pack 饱和钳位再截断，paddw/psubw 是回绕的逐字加减" {
+    /* 66 0f 6b c1 = packssdw %xmm1,%xmm0: four signed dwords clamped to
+     * -32768..32767 on both sides, truncated to words, then the two operands'
+     * halves concatenated (destination first). */
+    u8 dw[4] = {0x66, 0x0f, 0x6b, 0xc1};
+    u8[:] dwv = {dw, 4};
+    int rc = sse_case(dwv, "= icmp sgt <4 x i32> %t",
+                      "<i32 -32768, i32 -32768, i32 -32768, i32 -32768>",
+                      "= shufflevector <4 x i16> %t", 10);
+    if (rc != 0)
+        return err(rc, "packssdw 必须先饱和到 16 位有符号界再截断");
+    /* 66 0f 67 c1 = packuswb: the *unsigned* byte range reached with signed
+     * compares, so -1 clamps to 0 -- an unsigned reading of the source word would
+     * lower to a different pair of bounds entirely. */
+    u8 uw[4] = {0x66, 0x0f, 0x67, 0xc1};
+    u8[:] uwv = {uw, 4};
+    rc = sse_case(uwv, "= icmp slt <8 x i16> %t", "<i16 0, i16 0, i16 0, i16 0",
+                  "= trunc <8 x i16> %t", 20);
+    if (rc != 0)
+        return err(rc, "packuswb 的下界是 0，且用有符号比较");
+    /* 66 0f 63 c1 = packsswb: same shape, -128..127. */
+    u8 sw[4] = {0x66, 0x0f, 0x63, 0xc1};
+    u8[:] swv = {sw, 4};
+    rc = sse_case(swv, "<i16 -128, i16 -128", "<i16 127, i16 127",
+                  "= shufflevector <8 x i8> %t", 30);
+    if (rc != 0)
+        return err(rc, "packsswb 钳到 -128..127 再拼成 16 个字节");
+    /* paddw and psubw are plain wrapping lane arithmetic: no saturating form, and
+     * they must be <8 x i16> rather than a 64-bit or i128 approximation. */
+    u8 ad[4] = {0x66, 0x0f, 0xfd, 0xc1};
+    u8[:] adv = {ad, 4};
+    rc = sse_case(adv, "= add <8 x i16> %t", "= bitcast <8 x i16>", "= bitcast i128", 40);
+    if (rc != 0)
+        return err(rc, "paddw 是逐字回绕加");
+    u8 sb[4] = {0x66, 0x0f, 0xf9, 0xc1};
+    u8[:] sbv = {sb, 4};
+    rc = sse_case(sbv, "= sub <8 x i16> %t", "= bitcast <8 x i16>", "= bitcast i128", 50);
+    if (rc != 0)
+        return err(rc, "psubw 是逐字回绕减");
+    /* A pack is not an add: the saturating forms must not emit a lane add. */
+    rc = sse_absent(dwv, "= add <4 x i32> ", 60);
+    if (rc != 0)
+        return err(rc, "packssdw 里不能出现逐双字加法");
+    /* The memory form of a pack reads 16 bytes through @x64_addr with the
+     * alignment check, like the rest of the legacy packed set. */
+    u8 dwm[4] = {0x66, 0x0f, 0x6b, 0x00};
+    u8[:] dwmv = {dwm, 4};
+    rc = sse_case(dwmv, "call ptr @x64_addr", "= and i64 %t",
+                  "= shufflevector <4 x i16> %t", 70);
+    if (rc != 0)
+        return err(rc, "packssdw 的内存形式必须读 16 字节并查对齐");
+    return 0;
+}
+
 test "SSE 的 pslldq/psrldq 是整寄存器位移动，计数越界得零" {
     u8 l[5] = {0x66, 0x0f, 0x73, 0xf8, 0x0f};   /* pslldq $0xf,%xmm0 */
     u8[:] lv = {l, 5};
