@@ -5426,6 +5426,92 @@ d2_case "$FIXTURES/callind" callind 0 "$D2OUT/stdin-empty.txt"
 d2_case "$d2_args" args 0 "$D2OUT/stdin-ping.txt" \
     "--argv prog,alpha,beta --env FOO=bar"
 
+# --- D3: --lib on the direct backend ---------------------------------------
+# The direct backend used to refuse --lib/--lib-path outright ("belong to the IR
+# path's program model"): run_direct never loaded the DSOs, resolved DT_NEEDED,
+# assigned the module bases or built the global scope, so a dynamic program died
+# with `needs symbol '__libc_start_main', which no module defines` before a byte
+# was emitted. run() now does the linker's whole program-model sequence before
+# the backend is chosen, and the direct branch keeps the IR path's order
+# (load_libs, link_resolve_needed, link_assign_bases, link_build_scope). These
+# legs pin the capability on the smallest program that needs it: one PIE whose
+# only undefined symbol lives in a --lib DSO, so the lifted module has to carry
+# two images and resolve the cross-module PLT call at run time.
+say "D3: the direct backend lifts a --lib program and runs it"
+D3OUT="$BUILD/d3"
+lock mkdir -p "$D3OUT"
+d3_lib_case() {
+    local elf=$1 lib=$2 name=$3 want=$4
+    local wasm="$D3OUT/$name.wasm"
+    if lock ./"$BUILD/x64lang" "$elf" --lib "$lib" --backend=direct \
+            --soft-mmu -o "$wasm" --stats >"$D3OUT/$name.out" \
+            2>"$D3OUT/$name.err"; then
+        ok "d3 $name: the direct backend lifted the --lib program ($(wc -c <"$wasm") bytes)"
+    else
+        cat "$D3OUT/$name.err"
+        bad "d3 $name: the direct backend refused a --lib program"
+        return 1
+    fi
+    if grep -qE '^x64lang: stats backend=direct modules=2 relocs=[0-9]+ copies=[0-9]+ plts=[0-9]+$' \
+            "$D3OUT/$name.err"; then
+        ok "d3 $name: $(grep -E '^x64lang: stats backend=direct modules=' "$D3OUT/$name.err" | tail -1)"
+    else
+        cat "$D3OUT/$name.err"
+        bad "d3 $name: --stats did not report the two-module program"
+    fi
+    if lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+            "$wasm"; then
+        ok "d3 $name: the emitted module passes WebAssembly.validate"
+    else
+        bad "d3 $name: WebAssembly.validate rejected the emitted module"
+    fi
+    if lock "$NODE" tests/direct_host.mjs "$wasm" --expect-exit "$want"; then
+        ok "d3 $name: the direct module made the cross-module call and exited $want"
+    else
+        bad "d3 $name: the direct module did not exit $want"
+    fi
+    return 0
+}
+d3_lib_case "$M2FIX/main_add" "$M2FIX/libadd.so" main_add 42
+# --lib-path is the other half of the pair: it finds the DSO by the DT_NEEDED
+# name instead of taking the file, and the two spellings have to agree byte for
+# byte -- the path string is not part of the artifact.
+if lock ./"$BUILD/x64lang" "$M2FIX/main_add" --lib-path "$M2FIX" \
+        --backend=direct --soft-mmu -o "$D3OUT/main_add_path.wasm" \
+        --stats >"$D3OUT/path.out" 2>"$D3OUT/path.err"; then
+    ok "d3 --lib-path: the direct backend found libadd.so by name"
+else
+    cat "$D3OUT/path.err"
+    bad "d3 --lib-path: the direct backend refused the search path"
+fi
+if cmp -s "$D3OUT/main_add.wasm" "$D3OUT/main_add_path.wasm"; then
+    ok "d3: --lib and --lib-path produce byte-identical modules"
+else
+    bad "d3: --lib and --lib-path produced different modules"
+fi
+lock ./"$BUILD/x64lang" "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+    --backend=direct --soft-mmu -o "$D3OUT/main_add2.wasm" >/dev/null 2>&1
+if cmp -s "$D3OUT/main_add.wasm" "$D3OUT/main_add2.wasm"; then
+    ok "d3: two lifts of the --lib program are byte-identical"
+else
+    bad "d3: the --lib program lifted to two different modules"
+fi
+# The one-module shape is still the one that needs no flag: a second module
+# outside the 1:1 window is refused by name, which is the same refusal the IR
+# path makes and the reason the D3 legs above pass --soft-mmu.
+if lock ./"$BUILD/x64lang" "$M2FIX/main_add" --lib "$M2FIX/libadd.so" \
+        --backend=direct -o "$D3OUT/main_add_11.wasm" \
+        >"$D3OUT/onemod.out" 2>"$D3OUT/onemod.err"; then
+    bad "d3: a two-module program was accepted without --soft-mmu"
+else
+    if grep -q 'needs --soft-mmu' "$D3OUT/onemod.err"; then
+        ok "d3: a two-module program without --soft-mmu is refused by name"
+    else
+        cat "$D3OUT/onemod.err"
+        bad "d3: the two-module refusal does not name --soft-mmu"
+    fi
+fi
+
 say "D2: hero fixture content and the guest's initial stack image"
 if [ -f "$D2OUT/hello.direct.out" ] && cmp -s "$D2OUT/hello.direct.out" "$EXPECTED/hello.out"; then
     ok "hello: the direct module printed the expected bytes"

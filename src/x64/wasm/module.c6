@@ -712,15 +712,24 @@ static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
             }
         }
         /* S5a: the TLS row, matched by the thread pointer the CLI passed in
-         * WSoft.tls_base -- the row's base *is* TP for a TCB-only layout (no
-         * module carries a PT_TLS, so no block is placed below it). Not "the
-         * row whose kind is 2": the stack and the reserved runtime window share
-         * that kind. A build with no TCB (tls_base == 0) matches nothing and
-         * the wrapper emits no store, which is the byte-identity guard for
-         * every one-module artifact. */
-        if (soft->tls_base != 0 && mem->win[i].base == soft->tls_base) {
-            mem->tls_host = mem->win[i].host;
-            mem->tls_base = mem->win[i].base;
+         * WSoft.tls_base. Not "the row whose kind is 2": the stack and the
+         * reserved runtime window share that kind. A build with no TCB
+         * (tls_base == 0) matches nothing and the wrapper emits no store, which
+         * is the byte-identity guard for every one-module artifact.
+         *
+         * The match is containment, not equality: TP is the *end* of the static
+         * TLS blocks, so it equals the row's base only for a TCB-only layout (no
+         * module carries a PT_TLS -- which is every loader-started program this
+         * libc produces). A closure with a real PT_TLS puts TP above the row's
+         * base, and the TCB still starts at TP: the row covers
+         * [window, window + TLS_SIZE) and the 256-byte TCB lives at
+         * [TP, TP + 256) inside it, so the linear offset the wrapper stores
+         * through is the row's host offset plus (TP - window). */
+        if (soft->tls_base != 0 && soft->tls_base >= mem->win[i].base
+                && soft->tls_base < mem->win[i].base + mem->win[i].size) {
+            mem->tls_host = mem->win[i].host
+                            + (soft->tls_base - mem->win[i].base);
+            mem->tls_base = soft->tls_base;
         }
         i++;
     }

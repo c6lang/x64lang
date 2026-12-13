@@ -1630,11 +1630,21 @@ static void direct_soft_windows(WSoft *soft, Linker *lk)
     soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
     n++;
     if (lk != 0 && lk->tls_any) {
-        soft->rows[n].base = (u64)TLS_BASE;
+        soft->rows[n].base = lk->tls_window != 0 ? lk->tls_window : (u64)TLS_BASE;
         soft->rows[n].size = (u64)TLS_SIZE;
         soft->rows[n].host = 0;
         soft->rows[n].kind = (u32)W_WIN_KIND_RAM;
         n++;
+        /* The thread pointer, for a program a loader had to start. A one-module
+         * program is its own loader: its musl `__init_tp` writes the TCB and
+         * `arch_prctl(ARCH_SET_FS)` sets %fs, so it needs nothing here -- and
+         * leaving WSoft.tls_base at 0 is what keeps every one-module artifact
+         * byte-identical. A multi-module closure is the other case: no module
+         * owns the TCB, so the wrapper publishes it (musl's `__libc_start_main`
+         * reads `%fs:0` for `td->self` before it does anything else, and a
+         * zero FS base is a load at address 0). */
+        if (lk->nmod > 1)
+            soft->tls_base = lk->tls_tp;
     }
     soft->nrows = n;
 }
@@ -1654,18 +1664,28 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         return cli_error("-o <out.wasm> is required with --backend=direct");
     if (c->dump_ir || c->dump)
         return cli_error("--dump-ir/--dump-symbols describe the LLVM IR path");
-    /* --lib/--lib-path stay refused here: this backend has no linker scope for
-     * a multi-module program yet. With the flag let through, the link dies one
-     * step in -- "relocation at 0x2d5828 (R_X86_64_JUMP_SLOT) needs symbol
-     * '__libc_start_main', which no module defines" -- while the same closure
-     * through --backend=ir resolves and decodes, because only the IR path's
-     * program model builds the global scope that puts musl's interpreter into
-     * it. The rest of run_direct already carries the per-module shape
-     * (set_force_tcb(lk->nmod > 1), PlanFunc.mod, the module-tagged COPY/RELOC
-     * rows), so the gate is the honest boundary today, not a leftover: lifting
-     * through it would not produce a runnable module. */
-    if (c->nlibs != 0 || c->nlib_paths != 0)
-        return cli_error("--lib/--lib-path belong to the IR path's program model (D3)");
+    /* --lib/--lib-path build the *program model* -- the DSOs and their
+     * DT_NEEDED closure -- and not IR loader metadata, so this backend accepts
+     * them: run() loads the DSOs before the backend is chosen, and the direct
+     * branch resolves DT_NEEDED, assigns the module bases and builds the global
+     * scope in the IR path's own order (load_libs, link_resolve_needed,
+     * link_assign_bases, link_build_scope). That global scope is exactly what
+     * used to be missing on this side, and it is what turns
+     *   relocation at 0x2d5828 (R_X86_64_JUMP_SLOT) needs symbol
+     *   '__libc_start_main', which no module defines
+     * into a resolved relocation: the definition lives in musl's interpreter,
+     * which is a module of the program only because --lib put it in the scope
+     * (and because link_build_scope's order is module 0 + the DT_NEEDED BFS,
+     * with a preloaded DSO searched as [self] + scope).
+     *
+     * Everything downstream already carries the per-module shape: the plan tags
+     * every body with PlanFunc.mod, the load-time rows carry their module ids
+     * (WReloc.mod, WCopy.dst_mod/src_mod, WPlt.mod, WIfunc.mod, WInit.mod), the
+     * TLS layout gets a TCB for a program a loader had to start
+     * (set_force_tcb(lk->nmod > 1)), and WImage is keyed per module
+     * (mod[]/modbase[]/nmod, D3 S2). A program with no --lib and no DT_NEEDED
+     * loads nothing and resolves nothing, which is what keeps a static
+     * single-module artifact byte-identical. */
     if (c->module || c->rtld || c->table_base_set)
         return cli_error("--module/--rtld/--table-base describe IR loader metadata (D3)");
     /* --program-module is the IR path's link shape (imported Memory+Table, the
@@ -1962,6 +1982,25 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         }
     }
     if (c->stats) {
+        /* The program model gets a line of its own: the `stats backend=direct
+         * funcs=...` line below is the default shape's contract (tests/run.sh
+         * pins it with a `$`-anchored regex) and must not grow. `modules=` is
+         * the plan's module count, `relocs=` the load-time relocation rows the
+         * lifter counted across the whole program (Plan.relocs is
+         * lf_count_rows' answer, i.e. the IR chain's own relocs=), `copies=` the
+         * COPY second pass and `plts=` the .plt aliases: the three tables the
+         * emitted image applies before the guest entry. A static one-module
+         * program says modules=1 relocs=0 copies=0 plts=0.
+         *
+         * It is printed *first* on purpose: the block-model legs in tests/run.sh
+         * select the shape line with `grep -E '^x64lang: stats backend=' | tail
+         * -1`, so the frozen `funcs=...` line has to stay the last line carrying
+         * that prefix. */
+        fprintf(stderr,
+                "x64lang: stats backend=direct modules=%u relocs=%llu "
+                "copies=%u plts=%u\n", (unsigned)plan.nmod,
+                (unsigned long long)plan.relocs, (unsigned)plan.ncopies,
+                (unsigned)plan.nplts);
         /* The direct backend's stats line is its own: the IR line's fields
          * (functions/instructions/syscalls/traps/...) describe the lifted IR,
          * and none of them would be true of this artifact. backend=direct is
@@ -2080,12 +2119,30 @@ static int run(Cli *c)
     x64.link.link_add_input(&lk, &e, c->input, 0) catch ex {
         return fail_input(c->input, "cannot add the main module", ex.msg);
     };
+    /* The --lib DSOs and their DT_NEEDED closure are part of the *program
+     * model*, not of one backend: the direct backend accepts them too (see
+     * run_direct), so they are loaded before the backend is chosen and resolved
+     * in the order the IR path always used -- load_libs, link_resolve_needed,
+     * link_assign_bases, link_build_scope. A program with no --lib and no
+     * DT_NEEDED loads nothing and resolves nothing, which is what keeps the
+     * static direct artifact byte-identical. */
+    Elf libs[MODULE_MAX] = {0};
+    u32 nlib = 0;
+    defer release_libs(libs, nlib);
+    if (load_libs(c, &lk, libs, &nlib) != 0)
+        return 1;
     /* The direct backend shares the linker and the lifter's *discovery* (so its
      * function and block split is the IR chain's own split) and nothing else: no
      * IR is built, no cache is read and clang is never run. An absent --backend
      * keeps BACKEND_IR and the bytes it always wrote. The bases are assigned here
      * because every absolute address the plan reports is module-base relative. */
     if (c->backend == BACKEND_DIRECT) {
+        /* DT_NEEDED before the bases: a dependency reached from disk adds a
+         * module, and a module added after link_assign_bases would have no base
+         * and no slot in the scope. */
+        x64.link.link_resolve_needed(&lk) catch ex {
+            return fail_input(c->input, "cannot resolve DT_NEEDED", ex.msg);
+        };
         x64.link.link_assign_bases(&lk) catch ex {
             return fail_input(c->input, "cannot assign module bases", ex.msg);
         };
@@ -2094,12 +2151,6 @@ static int run(Cli *c)
         };
         return run_direct(c, &lk, &e);
     }
-
-    Elf libs[MODULE_MAX] = {0};
-    u32 nlib = 0;
-    defer release_libs(libs, nlib);
-    if (load_libs(c, &lk, libs, &nlib) != 0)
-        return 1;
 
     if (c->output == 0 && !c->dump_ir && !c->dump)
         return cli_error("-o <out.ll> is required (try --help)");
