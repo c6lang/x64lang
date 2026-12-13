@@ -5524,7 +5524,12 @@ enum WSse {
     WS_PALIGNR = 136,
     WS_MOVNTPS_ST = 139,  /* one id covers both 0f 2b (movntps) and 66 0f 2b (movntpd) */
     WS_PINSRW = 152,
-    WS_PEXTRW = 153,};
+    WS_PEXTRW = 153,
+    /* The high-half interleave pair and the word compare, appended to enum
+     * SseOp with these same ids (src/x64/decode.c6). */
+    WS_PUNPCKHBW = 154,
+    WS_PUNPCKHWD = 155,
+    WS_PCMPGTW = 156,};
 
 static u32 wl_xmm(u8 reg) { return (u32)WL_XMM_BASE + (u32)reg; }
 
@@ -6472,6 +6477,7 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
     case WS_PCMPEQW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_EQ, 0);
     case WS_PCMPEQD: return wl_packed_bin(m, l, ins, (u32)WS_I32X4_EQ, 0);
     case WS_PCMPGTB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_GT_S, 0);
+    case WS_PCMPGTW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_GT_S, 1);
     case WS_PCMPGTD: return wl_packed_bin(m, l, ins, (u32)WS_I32X4_GT_S, 0);
     case WS_PMINUB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_MIN_U, 0);
     case WS_PMAXUB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_MAX_U, 0);
@@ -6494,13 +6500,18 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
     case WS_PUNPCKLBW:
     case WS_PUNPCKLWD:
     case WS_PUNPCKLDQ:
+    case WS_PUNPCKHBW:
+    case WS_PUNPCKHWD:
     case WS_PUNPCKHDQ:
     case WS_PUNPCKLQDQ:
     case WS_PUNPCKHQDQ:
     case WS_UNPCKLPD:
     case WS_UNPCKHPD: {
         u8 msk[16] = {0};
-        bool al = op == (u32)WS_UNPCKLPD || op == (u32)WS_UNPCKHPD;
+        /* The high halves read the upper half of each operand, so their legacy
+         * m128 form carries the alignment rule like unpcklpd/unpckhpd do. */
+        bool al = op == (u32)WS_UNPCKLPD || op == (u32)WS_UNPCKHPD
+               || op == (u32)WS_PUNPCKHBW || op == (u32)WS_PUNPCKHWD;
         if (op == (u32)WS_PUNPCKLBW) {
             u8 k[16] = {0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23};
             u32 i = 0;
@@ -6511,6 +6522,15 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
             while (i < 16) { msk[i] = k[i]; i++; }
         } else if (op == (u32)WS_PUNPCKLDQ) {
             u8 k[16] = {0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23};
+            u32 i = 0;
+            while (i < 16) { msk[i] = k[i]; i++; }
+        } else if (op == (u32)WS_PUNPCKHBW) {
+            u8 k[16] = {8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
+            u32 i = 0;
+            while (i < 16) { msk[i] = k[i]; i++; }
+        } else if (op == (u32)WS_PUNPCKHWD) {
+            u8 k[16] = {8, 9, 24, 25, 10, 11, 26, 27,
+                        12, 13, 28, 29, 14, 15, 30, 31};
             u32 i = 0;
             while (i < 16) { msk[i] = k[i]; i++; }
         } else if (op == (u32)WS_PUNPCKHDQ) {

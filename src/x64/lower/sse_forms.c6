@@ -264,6 +264,40 @@ test "SSE 的 punpck 与 pshufd/shufpd 用常量 shufflevector 掩码" {
     rc = sse_case(fv, "= shufflevector <2 x i64> %t", "<2 x i32> <i32 1, i32 3>", "= bitcast <2 x i64>", 30);
     if (rc != 0)
         return err(rc, "shufpd 的第二个源从车道 2 起选");
+    /* The two high halves: 66 0f 68 c1 = punpckhbw %xmm1,%xmm0 and
+     * 66 0f 69 c1 = punpckhwd %xmm1,%xmm0. The mask reads the upper half of
+     * each operand -- byte lanes 8..15 against 24..31, word lanes 4..7 against
+     * 12..15 -- which is what the host probe returned (docs/semantics.md 2.30). */
+    u8 hb[4] = {0x66, 0x0f, 0x68, 0xc1};        /* punpckhbw %xmm1,%xmm0 */
+    u8[:] hbv = {hb, 4};
+    rc = sse_case(hbv, "= shufflevector <16 x i8> %t",
+                  "<16 x i32> <i32 8, i32 24, i32 9, i32 25", "= bitcast <16 x i8>", 34);
+    if (rc != 0)
+        return err(rc, "punpckhbw 交错的是两个操作数的高 8 个字节");
+    u8 hw[4] = {0x66, 0x0f, 0x69, 0xc1};        /* punpckhwd %xmm1,%xmm0 */
+    u8[:] hwv = {hw, 4};
+    rc = sse_case(hwv, "= shufflevector <8 x i16> %t",
+                  "<i32 4, i32 12, i32 5, i32 13", "= bitcast <8 x i16>", 36);
+    if (rc != 0)
+        return err(rc, "punpckhwd 交错的是两个操作数的高 4 个字");
+    /* The memory form is the legacy packed one, so it carries the 16-byte
+     * alignment check the host probe confirmed (#GP on a misaligned operand). */
+    u8 hm[4] = {0x66, 0x0f, 0x68, 0x00};        /* punpckhbw (%rax),%xmm0 */
+    u8[:] hmv = {hm, 4};
+    rc = sse_case(hmv, "= and i64 %t", ", 15", "i64 6)", 38);
+    if (rc != 0)
+        return err(rc, "punpckhbw 的内存形式必须先查 16 字节对齐再 trap");
+    /* 66 0f 65 c1 = pcmpgtw %xmm1,%xmm0: the word compare, signed per lane. */
+    u8 cw[4] = {0x66, 0x0f, 0x65, 0xc1};        /* pcmpgtw %xmm1,%xmm0 */
+    u8[:] cwv = {cw, 4};
+    rc = sse_case(cwv, "= icmp sgt <8 x i16> %t", "= sext <8 x i1> %t", "= bitcast <8 x i16>", 40);
+    if (rc != 0)
+        return err(rc, "pcmpgtw 是带符号逐字比较，掩码是逐字的 0xff");
+    u8 cm[4] = {0x66, 0x0f, 0x65, 0x00};        /* pcmpgtw (%rax),%xmm0 */
+    u8[:] cmv = {cm, 4};
+    rc = sse_case(cmv, "= and i64 %t", "call ptr @x64_addr", "i64 6)", 42);
+    if (rc != 0)
+        return err(rc, "pcmpgtw 的内存形式同样带对齐检查");
     return 0;
 }
 

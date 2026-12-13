@@ -125,6 +125,79 @@ static void psubd_m(void)
     rec_v("psubd_m", a);
 }
 
+/* ---- the high-half interleaves and the word compare ----------------------
+ *
+ * Byte- and word-valued data, one increasing run per operand, so every result
+ * byte names the lane it came from: punpckhbw has to answer 18 a8 19 a9 .. 1f af
+ * (the upper half of each operand) where the low-half form answers
+ * 10 a0 11 a1 .., and a mask that mixed the two halves or read the wrong side
+ * cannot print the same bytes. pcmpgtw is the signed word compare, with
+ * negative words (0xffff, 0x8000, 0xf000) against positive ones so an unsigned
+ * compare -- 0xffff > 0x0001 is true unsigned, false signed -- shows up. The
+ * values and the expected bytes are the host probe in docs/semantics.md 2.30.
+ */
+
+typedef unsigned char v16ub __attribute__((vector_size(16)));
+typedef unsigned short v8uw __attribute__((vector_size(16)));
+
+static v16ub PA __attribute__((aligned(16))) = {
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+static v16ub PB __attribute__((aligned(16))) = {
+    0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf};
+static v8uw WA __attribute__((aligned(16))) = {
+    0x0007, 0xffff, 0x8000, 0x7fff, 0x0001, 0x0000, 0xf000, 0x0100};
+static v8uw WB __attribute__((aligned(16))) = {
+    0x0007, 0x0001, 0x7fff, 0x8000, 0xffff, 0x0000, 0x1000, 0xffff};
+static v16ub PR __attribute__((aligned(16)));
+
+static void rec_b(const char *tag, v16ub r) { PR = r; obytes(tag, &PR, 16); }
+static void rec_w(const char *tag, v8uw r) { PR = (v16ub)r; obytes(tag, &PR, 16); }
+
+static void punpcklbw_r(void)
+{
+    v16ub a = PA, b = PB;
+    __asm__ volatile ("punpcklbw %1, %0" : "+x"(a) : "x"(b));
+    rec_b("punpcklbw_r", a);
+}
+static void punpckhbw_r(void)
+{
+    v16ub a = PA, b = PB;
+    __asm__ volatile ("punpckhbw %1, %0" : "+x"(a) : "x"(b));
+    rec_b("punpckhbw_r", a);
+}
+static void punpckhbw_m(void)
+{
+    v16ub a = PA;
+    __asm__ volatile ("punpckhbw %1, %0" : "+x"(a) : "m"(PB));
+    rec_b("punpckhbw_m", a);
+}
+static void punpckhwd_r(void)
+{
+    v16ub a = PA, b = PB;
+    __asm__ volatile ("punpckhwd %1, %0" : "+x"(a) : "x"(b));
+    rec_b("punpckhwd_r", a);
+}
+static void punpckhwd_m(void)
+{
+    v16ub a = PA;
+    __asm__ volatile ("punpckhwd %1, %0" : "+x"(a) : "m"(PB));
+    rec_b("punpckhwd_m", a);
+}
+static void pcmpgtw_r(void)
+{
+    v8uw a = WA, b = WB;
+    __asm__ volatile ("pcmpgtw %1, %0" : "+x"(a) : "x"(b));
+    rec_w("pcmpgtw_r", a);
+}
+static void pcmpgtw_m(void)
+{
+    v8uw a = WA;
+    __asm__ volatile ("pcmpgtw %1, %0" : "+x"(a) : "m"(WB));
+    rec_w("pcmpgtw_m", a);
+}
+
 /* ---- the packed bitwise forms -------------------------------------------- */
 
 #define BITOPS(fn, insn)                                                      \
@@ -220,6 +293,9 @@ void _start(void)
     __asm__ volatile ("andq $-16, %%rsp" : : : "memory");
     unpcklpd_r(); unpckhpd_r(); unpcklpd_m(); unpckhpd_m();
     psubd_r(); psubd_m();
+    punpcklbw_r(); punpckhbw_r(); punpckhbw_m();
+    punpckhwd_r(); punpckhwd_m();
+    pcmpgtw_r(); pcmpgtw_m();
     andps_r(); andps_m(); andpd_r(); andpd_m();
     andnps_r(); andnps_m(); andnpd_r(); andnpd_m();
     orps_r(); orps_m(); orpd_r(); orpd_m();

@@ -229,6 +229,19 @@ test "SSE 位运算与按 lane 比较" {
     if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0x64, 0xc6}, 5,
                      (int)x64.decode.SS_PCMPGTB, 5, 8, 6) != 0)
         return err(8, "pcmpgtb with REX");
+    /* 66 0f 65 c1 = pcmpgtw %xmm1,%xmm0, and the REX-extended spelling
+     * 66 44 0f 65 ca = pcmpgtw %xmm2,%xmm9 that libpcre2-8's UTF-8 loop
+     * actually executes: REX.R names the destination, REX.B the source. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x65, 0xc1}, 4,
+                     (int)x64.decode.SS_PCMPGTW, 4, 0, 1) != 0)
+        return err(9, "pcmpgtw");
+    if (check_sse_xr((const u8[]){0x66, 0x44, 0x0f, 0x65, 0xca}, 5,
+                     (int)x64.decode.SS_PCMPGTW, 5, 9, 2) != 0)
+        return err(10, "pcmpgtw with REX.R/REX.B");
+    /* The memory source is the legacy packed one: a full 16-byte m128. */
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x65, 0x00}, 4,
+                     (int)x64.decode.SS_PCMPGTW, 4, 0, 16) != 0)
+        return err(11, "pcmpgtw m128");
 }
 
 /* xorps (no prefix) and xorpd (0x66) are the same bitwise operation but two
@@ -371,6 +384,48 @@ test "SSE 按 lane 的整数算术、min/max 与交织" {
     if (check_sse_xr((const u8[]){0x66, 0x0f, 0x6d, 0xc0}, 4,
                      (int)x64.decode.SS_PUNPCKHQDQ, 4, 0, 0) != 0)
         return err(14, "punpckhqdq");
+    /* 66 0f 68 c1 = punpckhbw %xmm1,%xmm0 and 66 41 0f 69 d1 =
+     * punpckhwd %xmm9,%xmm2 -- the two high-half interleaves libpcre2-8
+     * reaches in the same loop, with the destination in ModRM.reg and the
+     * source in the r/m field (REX.B extends it to xmm9). */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x68, 0xc1}, 4,
+                     (int)x64.decode.SS_PUNPCKHBW, 4, 0, 1) != 0)
+        return err(15, "punpckhbw");
+    if (check_sse_xr((const u8[]){0x66, 0x41, 0x0f, 0x69, 0xd1}, 5,
+                     (int)x64.decode.SS_PUNPCKHWD, 5, 2, 9) != 0)
+        return err(16, "punpckhwd with REX.B");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x68, 0x00}, 4,
+                     (int)x64.decode.SS_PUNPCKHBW, 4, 0, 16) != 0)
+        return err(17, "punpckhbw m128");
+}
+
+/* The three new members are SSE2: without the 0x66 the same bytes spell the
+ * MMX punpckhbw/punpckhwd/pcmpgtw, whose register file this model does not
+ * have, so they are refused by name instead of falling through to the
+ * neighbour. f2/f3 spell nothing at these bytes: they keep the generic
+ * "unsupported two-byte opcode" error, which still names the address and the
+ * consumed bytes. */
+test "SSE 的高位交织与字比较按名字拒绝 MMX 拼写" {
+    u8[:] k1 = {(const u8[]){0x0f, 0x68, 0xc1}, 3};
+    if (expect_msg(k1, 0x401000, (int)x64.decode.OPCODE, "MMX punpckhbw") != 0)
+        return err(1, "0f 68 不带 66 必须按 MMX punpckhbw 拒绝");
+    u8[:] k2 = {(const u8[]){0x0f, 0x69, 0xd1}, 3};
+    if (expect_msg(k2, 0x401000, (int)x64.decode.OPCODE, "MMX punpckhwd") != 0)
+        return err(2, "0f 69 不带 66 必须按 MMX punpckhwd 拒绝");
+    u8[:] k3 = {(const u8[]){0x0f, 0x65, 0xca}, 3};
+    if (expect_msg(k3, 0x401000, (int)x64.decode.OPCODE, "MMX pcmpgtw") != 0)
+        return err(3, "0f 65 不带 66 必须按 MMX pcmpgtw 拒绝");
+    /* f3/f2 in front of these bytes never reaches the SSE arm's own message:
+     * the prefix scan refuses an unmodelled mandatory prefix outright, which is
+     * still a hard error carrying the address and the consumed bytes. */
+    u8[:] k4 = {(const u8[]){0xf3, 0x0f, 0x68, 0xc1}, 4};
+    if (expect_msg(k4, 0x401000, (int)x64.decode.PREFIX,
+                   "unsupported 0xf3 prefix") != 0)
+        return err(4, "f3 0f 68 不是 pshufhw，必须按未建模的前缀硬失败");
+    u8[:] k5 = {(const u8[]){0xf2, 0x0f, 0x65, 0xc1}, 4};
+    if (expect_msg(k5, 0x401000, (int)x64.decode.PREFIX,
+                   "unsupported 0xf2 prefix") != 0)
+        return err(5, "f2 0f 65 必须按未建模的前缀硬失败");
 }
 
 test "SSE 的 imm8 形式、0f 73 组与 pmovmskb" {

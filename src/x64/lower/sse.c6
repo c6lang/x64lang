@@ -376,12 +376,14 @@ static const char *sse_cmp_pred(u64 imm)
     }
 }
 
-/* dst = (dst PRED src) ? all-ones : all-zeros per lane. */
+/* dst = (dst PRED src) ? all-ones : all-zeros per lane. `aligned` is the
+ * legacy m128 alignment rule (see sse_lane_bin): the compare family that was
+ * lowered before the probe passes 0, the members added after it pass 1. */
 static void!error sse_lane_cmp(Lifter *l, Insn *ins, const char *ty, const char *mty,
-                               const char *pred)
+                               const char *pred, bool aligned)
 {
     u32 a = try sse_first(l, ins);
-    u32 b = try sse_ld128(l, ins, &ins->src, 0);
+    u32 b = try sse_ld128(l, ins, &ins->src, aligned);
     u32 av = try bits_to(l, a, ty);
     u32 bv = try bits_to(l, b, ty);
     u32 c = x64.machine.tnew(l);
@@ -1241,6 +1243,16 @@ static const char *const MASK_PUNPCKLDQ = "<i32 0, i32 4, i32 1, i32 5>";
 static const char *const MASK_PUNPCKHDQ = "<i32 2, i32 6, i32 3, i32 7>";
 static const char *const MASK_PUNPCKLQDQ = "<i32 0, i32 2>";
 static const char *const MASK_PUNPCKHQDQ = "<i32 1, i32 3>";
+/* The high halves: the second source starts at lane N/2 of each vector, so the
+ * mask interleaves N/2..N-1 with 3N/2..2N-1. Both were read back from the host
+ * (docs/semantics.md 2.30): with A = 10 11 .. 1f and B = a0 a1 .. af,
+ * `punpckhbw` gives 18 a8 19 a9 .. 1f af and `punpckhwd` the word pairs
+ * 1918 a9a8 1b1a abaa 1d1c adac 1f1e afae. */
+static const char *const MASK_PUNPCKHBW =
+    "<i32 8, i32 24, i32 9, i32 25, i32 10, i32 26, i32 11, i32 27,"
+    " i32 12, i32 28, i32 13, i32 29, i32 14, i32 30, i32 15, i32 31>";
+static const char *const MASK_PUNPCKHWD =
+    "<i32 4, i32 12, i32 5, i32 13, i32 6, i32 14, i32 7, i32 15>";
 
 void!error emit_sse(Lifter *l, Insn *ins)
 {
@@ -1570,11 +1582,17 @@ void!error emit_sse(Lifter *l, Insn *ins)
      * lowering predates the alignment probe, so this one passes aligned = 1
      * (see docs/semantics.md "psubd / unpcklpd / unpckhpd"). */
     case SS_PSUBD: try sse_lane_bin(l, ins, "<4 x i32>", "sub", 1); return 0;
-    case SS_PCMPEQB: try sse_lane_cmp(l, ins, "<16 x i8>", "<16 x i1>", "eq"); return 0;
-    case SS_PCMPGTD: try sse_lane_cmp(l, ins, "<4 x i32>", "<4 x i1>", "sgt"); return 0;
-    case SS_PCMPEQW: try sse_lane_cmp(l, ins, "<8 x i16>", "<8 x i1>", "eq"); return 0;
-    case SS_PCMPEQD: try sse_lane_cmp(l, ins, "<4 x i32>", "<4 x i1>", "eq"); return 0;
-    case SS_PCMPGTB: try sse_lane_cmp(l, ins, "<16 x i8>", "<16 x i1>", "sgt"); return 0;
+    case SS_PCMPEQB: try sse_lane_cmp(l, ins, "<16 x i8>", "<16 x i1>", "eq", 0); return 0;
+    case SS_PCMPGTD: try sse_lane_cmp(l, ins, "<4 x i32>", "<4 x i1>", "sgt", 0); return 0;
+    case SS_PCMPEQW: try sse_lane_cmp(l, ins, "<8 x i16>", "<8 x i1>", "eq", 0); return 0;
+    case SS_PCMPEQD: try sse_lane_cmp(l, ins, "<4 x i32>", "<4 x i1>", "eq", 0); return 0;
+    case SS_PCMPGTB: try sse_lane_cmp(l, ins, "<16 x i8>", "<16 x i1>", "sgt", 0); return 0;
+    /* pcmpgtw: signed word compare, the third member of the compare group
+     * (docs/semantics.md 2.30 has the host probe: 0x7fff > 0x8000 and 0x0100 >
+     * 0xffff are true, 0x8000 > 0x7fff is false). Its memory form is the
+     * legacy aligned m128, so unlike its older siblings it carries the
+     * alignment check. */
+    case SS_PCMPGTW: try sse_lane_cmp(l, ins, "<8 x i16>", "<8 x i1>", "sgt", 1); return 0;
     case SS_PMINUB: try sse_lane_minmax(l, ins, "<16 x i8>", "<16 x i1>", "ult", 1); return 0;
     case SS_PMAXUB: try sse_lane_minmax(l, ins, "<16 x i8>", "<16 x i1>", "ugt", 1); return 0;
     case SS_PMINUD: try sse_lane_minmax(l, ins, "<4 x i32>", "<4 x i1>", "ult", 1); return 0;
@@ -1606,6 +1624,19 @@ void!error emit_sse(Lifter *l, Insn *ins)
         return 0;
     case SS_PUNPCKHQDQ:
         try sse_unpack(l, ins, "<2 x i64>", "<2 x i32>", MASK_PUNPCKHQDQ, 0);
+        return 0;
+    /* The two high-half members of the interleave family: the same
+     * shufflevector shape as the six above, reading the upper half of each
+     * operand instead of the lower one (docs/semantics.md 2.30 carries the host
+     * bytes: 18 a8 19 a9 .. 1f af for the byte form, the four high word pairs
+     * for the word form). Their memory form is the legacy aligned m128 -- the
+     * probe faults on a misaligned operand -- so they pass `aligned`, where the
+     * older six predate that probe. */
+    case SS_PUNPCKHBW:
+        try sse_unpack(l, ins, "<16 x i8>", "<16 x i32>", MASK_PUNPCKHBW, 1);
+        return 0;
+    case SS_PUNPCKHWD:
+        try sse_unpack(l, ins, "<8 x i16>", "<8 x i32>", MASK_PUNPCKHWD, 1);
         return 0;
 
     /* ---- The packed-double interleaves. The data movement is exactly the

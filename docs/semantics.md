@@ -1527,6 +1527,41 @@ direct 后端自己的解码里做**（`x64/wasm/module.c6` 的 `wm_decode`）�
 程序等长——函数体在末尾物化"最后一条指令之后"的客户地址），这一条就是拆分
 合法性的全部理由。`docs/x64lang-direct-d3-plan.md` §9f.12 是实测账。
 
+### 2.30 `66 0f 68` / `66 0f 69` / `66 0f 65`：`punpckhbw` / `punpckhwd` / `pcmpgtw`
+
+三条都是 SSE2 打包形式，来源是 libpcre2-8.so.0 的 UTF-8 校验循环：`0x238fa`、
+`0x246f8`、`0x25d15` 三处的 `66 0f 68`（`punpckhbw %xmm1,%xmm0`），以及紧随其后的
+`66 44/45/41 0f 65` 与 `66 45/41 0f 69`（REX.R/REX.B 把目的地/源扩到 xmm8..xmm10）。
+
+- `66 0f 68 /r` `punpckhbw xmm, xmm/m128`：两个操作数的**高 8 个字节**逐字节
+  交错，各自的低半不参与。下降成 `<16 x i8>` 上的 `shufflevector`，掩码
+  `{8,24,9,25,10,26,11,27,12,28,13,29,14,30,15,31}`。
+- `66 0f 69 /r` `punpckhwd`：同一条交错，车道宽换成 16 位，掩码
+  `{4,12,5,13,6,14,7,15}`。
+- `66 0f 65 /r` `pcmpgtw`：逐字**带符号**比较，真则全 1 假则全 0，下降成
+  `icmp sgt <8 x i16>` 再 `sext`。
+
+实测（宿主 `gcc -O2` 探针，`/tmp/probe-hl/probe.c`、`probe2.c`）：A =
+`10 11 .. 1f`、B = `a0 a1 .. af` 时 `punpckhbw` 得 `18 a8 19 a9 .. 1f af`、
+`punpckhwd` 得字序列 `1918 a9a8 1b1a abaa 1d1c adac 1f1e afae`；`pcmpgtw` 对
+`0007 ffff 8000 7fff 0001 0000 f000 0100` 与 `0007 0001 7fff 8000 ffff 0000
+1000 ffff` 得 `0000 0000 0000 ffff ffff 0000 0000 ffff`——只有带符号解释成立
+（`0xffff > 0x0001` 无符号为真、带符号为假），所以是 `sgt` 而不是 `ugt`。
+三条的内存形式都把**非 16 字节对齐**的 m128 操作数打成 `#GP`（同探针里
+`punpcklbw`、`punpckhqdq` 同样），因此本轮新增的三条都带对齐检查（`aligned = 1`，
+与 §2.21/§2.22 同一规则）。同族更早的成员（`punpckl*`、`punpckh*dq`、四条既有
+`cmp`）在对齐探针之前下降，仍传 0——改它们会连带改变现有 guest 的可观测行为，
+不在本轮范围内。
+
+不带 `0x66` 的同一字节是 MMX 的 `punpckhbw` / `punpckhwd` / `pcmpgtw`，本模型没有
+MMX 寄存器堆，按名字拒绝（`#UD`）；`f2`/`f3` 在这三个字节上不拼任何指令，落回
+调用方那条带地址与字节的通用错误。
+
+**测试**：`src/x64/decode/sse_forms.c6` 钉编码与两条拒绝，
+`src/x64/lower/sse_forms.c6` 钉 IR 形状（shufflevector 掩码、`icmp sgt <8 x i16>`、
+对齐 trap），`tests/fixtures/ssepack.c` 的 `punpcklbw_r`、`punpckhbw_r/_m`、
+`punpckhwd_r/_m`、`pcmpgtw_r/_m` 与宿主原生输出逐字节对比。
+
 ## 3. flags
 
 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的
