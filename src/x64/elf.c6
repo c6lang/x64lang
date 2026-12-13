@@ -95,7 +95,12 @@ enum ElfConst {
     /* R_X86_64_IRELATIVE: the one relocation a static executable's own
      * startup applies (see parse_static_irelocs below). */
     IRELATIVE = 37,
-    FILE_MAX = 256 * 1024 * 1024,
+    /* chrome-probe2: 1 GiB. The Debian Chromium PIE is 282,245,896 B = 1.05x
+     * the old 256 MiB ceiling, so the file was refused at read time before
+     * anything else in this chain could be measured. Still a bound (a hostile
+     * file cannot ask for unbounded memory) and not an allocation: parse_into()
+     * reads exactly st_size bytes. */
+    FILE_MAX = 1024 * 1024 * 1024,
     /* One image's loadable span. S6b replaced the old 16 MiB bound (which was
      * exactly one MODULE_SLOT) with a bound that covers real DSOs: node's ELF
      * is 54 MB by itself. 256 MiB is a quarter of one wasm32 address space, so
@@ -103,8 +108,13 @@ enum ElfConst {
      * *sum* of a closure's images is what the resolver's closure budget and
      * x64.wasm.module's `does not fit wasm32 memory` check bound. An image
      * larger than this is a named TOO_BIG at parse time, before a module is
-     * placed. ET_EXEC main images share the bound. */
-    IMAGE_MAX = 256 * 1024 * 1024,
+     * placed. ET_EXEC main images share the bound.
+     *
+     * chrome-probe2: 1 GiB. Chromium's own loadable span is 0x11b6b000+ =
+     * 282 MiB (see the readelf -lW numbers in the probe log), 1.05x the old
+     * ceiling. The *sum* over the closure is what still bounds linear memory;
+     * x64.machine's MAX_BLOB follows this number, so both move together. */
+    IMAGE_MAX = 1024 * 1024 * 1024,
     PHDR_MAX = 32,
     SHDR_MAX = 256,
     /* Documented hard bound on .symtab/.dynsym entries, not an allocation:
@@ -297,8 +307,16 @@ enum DynFlagBit {
  * numbers (reloc_too_many below); neither truncates. */
 enum DynConst {
     DYN_MAX = 512,
-    NEEDED_MAX = 64,
-    RELOC_MAX = 262144,
+    /* chrome-probe2: 256. Chromium's closure is 110 DSOs, so the old 64 --
+     * which is x64.link's MODULE_MAX, kept equal by a _Static_assert -- could
+     * not even hold the DT_NEEDED list of one module, let alone the closure. */
+    NEEDED_MAX = 256,
+    /* chrome-probe2: 2,097,152. Chromium's own file carries 925,951 relocation
+     * rows (readelf -rW count), 3.5x the old 262,144 ceiling; 2^21 is the
+     * smallest power of two above it and leaves 2.3x headroom. The per-row cost
+     * is unchanged, so a module that really has that many rows asks for
+     * 2,097,152 x 40 B = 80 MiB of Reloc rows. */
+    RELOC_MAX = 2097152,
     EXPORT_MAX = 16384,
 };
 
@@ -2196,11 +2214,26 @@ void!error load(Elf *e, const char *path)
  * readable and makes each negative case differ in exactly one field. */
 enum FakeOff {
     /* 0x6000 was enough for every shape until S6i needed a DT_RELR table that
-     * expands past RELOC_MAX: that table is 65,568 B of file (see
-     * FK_RELR_MAX_OFF) and it lives *inside* the one PT_LOAD, so the image has
-     * to be bigger than the table. Nothing below is a fixed offset past
-     * FK_SHDR_OFF, so growing the image moves no other field. */
-    FK_SIZE = 0x17000,
+     * expands past RELOC_MAX: that table lives *inside* the one PT_LOAD (see
+     * FK_RELR_MAX_OFF), so the image has to be bigger than the table. Nothing
+     * below is a fixed offset past FK_SHDR_OFF, so growing the image moves no
+     * other field.
+     *
+     * chrome-probe2: the image is now *derived* from the ceiling instead of
+     * restating it. The over-bound DT_RELR table is 16 B of file per 64 rows
+     * (4 rows per byte), so a table that asks for RELOC_MAX + 1 rows is
+     * 16 * (RELOC_MAX / 64 + 2) bytes and the old fixed 0x17000 could only
+     * carry the 262,144-row ceiling: with RELOC_MAX raised to 2^21 the table
+     * ran off the end of the calloc'd image, so the leg stopped testing the
+     * row budget at all. FK_RELR_MAX_OFF and FK_RELR_MAX_PAIRS move up into
+     * this enum because FK_SIZE needs them. */
+    FK_RELR_MAX_OFF = 0x6000,
+    FK_RELR_MAX_PAIRS = RELOC_MAX / 64 + 2,
+    /* Page-aligned: the reader rounds a PT_LOAD's span up to a page before it
+     * becomes image_size, and the FK_RELOC_OFFSET leg puts an r_offset at
+     * FK_BASE + FK_SIZE and requires it to be *outside* the image -- so FK_SIZE
+     * has to sit exactly on that rounded boundary. */
+    FK_SIZE = (FK_RELR_MAX_OFF + 16 * (RELOC_MAX / 64 + 2) + 0x1000 + 0xFFF) & ~0xFFF,
     FK_BASE = 0x1000,
     FK_PH_OFF = 0x40,
     FK_TEXT_OFF = 0x200,
@@ -2220,10 +2253,8 @@ enum FakeOff {
      * parser can address it exactly like .dynstr or .rela.dyn. */
     FK_TLS_OFF = 0x2800,
     FK_SHDR_OFF = 0x5000,
-    /* The over-RELOC_MAX DT_RELR table: above the section headers (7 x 64 B at
-     * 0x5000) so it clobbers nothing, and inside PT_LOAD so every slot it
-     * names is addressable. */
-    FK_RELR_MAX_OFF = 0x6000,
+    /* FK_RELR_MAX_OFF (the over-RELOC_MAX DT_RELR table) lives above this
+     * enum, in FakeOff, because FK_SIZE is derived from it. */
     FK_NSEC = 7,
     FK_SHSTR_SZ = 61,
     FK_DYN_ENTRIES = 38,
@@ -2239,8 +2270,9 @@ enum FakeOff {
      * (1 row, and it re-bases `where` at FK_RELR_SLOT) plus one all-ones bitmap
      * word (63 rows), i.e. 64 rows out of 16 bytes of file -- 4 rows per byte,
      * which is the packing ratio that makes a row budget necessary at all.
-     * RELOC_MAX / 64 + 2 pairs is the first pair count past the ceiling. */
-    FK_RELR_MAX_PAIRS = RELOC_MAX / 64 + 2,
+     * RELOC_MAX / 64 + 2 pairs is the first pair count past the ceiling; the
+     * constant itself is FK_RELR_MAX_PAIRS in FakeOff, next to FK_SIZE, which
+     * is derived from it. */
     FK_DYNSYM_N = 3,
     FK_RELA_N = 2,
     FK_JMPREL_N = 1,
