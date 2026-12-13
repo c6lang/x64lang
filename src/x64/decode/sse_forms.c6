@@ -412,6 +412,37 @@ test "SSE 按 lane 的整数算术、min/max 与交织" {
     if (check_sse_xm((const u8[]){0x66, 0x0f, 0x68, 0x00}, 4,
                      (int)x64.decode.SS_PUNPCKHBW, 4, 0, 16) != 0)
         return err(17, "punpckhbw m128");
+    /* The three packs and the two word-lane arithmetic forms decode like the
+     * rest of this group: destination in ModRM.reg, xmm2/m128 source in the r/m
+     * field, no immediate. Each keeps its own id because each has its own data
+     * result -- a pack saturates, paddw/psubw wrap (see
+     * tests/fixtures/sse2pack.c for the hardware values). */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x63, 0xc1}, 4,
+                     (int)x64.decode.SS_PACKSSWB, 4, 0, 1) != 0)
+        return err(18, "66 0f 63 c1 must be packsswb %xmm1,%xmm0");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x67, 0xc1}, 4,
+                     (int)x64.decode.SS_PACKUSWB, 4, 0, 1) != 0)
+        return err(19, "66 0f 67 c1 must be packuswb %xmm1,%xmm0");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x6b, 0xc1}, 4,
+                     (int)x64.decode.SS_PACKSSDW, 4, 0, 1) != 0)
+        return err(20, "66 0f 6b c1 must be packssdw %xmm1,%xmm0");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xfd, 0xc1}, 4,
+                     (int)x64.decode.SS_PADDW, 4, 0, 1) != 0)
+        return err(21, "66 0f fd c1 must be paddw %xmm1,%xmm0");
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xf9, 0xc1}, 4,
+                     (int)x64.decode.SS_PSUBW, 4, 0, 1) != 0)
+        return err(22, "66 0f f9 c1 must be psubw %xmm1,%xmm0");
+    /* psubd is the sibling that was already modelled, decoded the same way. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0xfa, 0xc1}, 4,
+                     (int)x64.decode.SS_PSUBD, 4, 0, 1) != 0)
+        return err(23, "66 0f fa c1 must be psubd %xmm1,%xmm0");
+    /* ... and the memory form is a real 16-byte read for all of them. */
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0x6b, 0x07}, 4,
+                     (int)x64.decode.SS_PACKSSDW, 4, 0, 16) != 0)
+        return err(24, "66 0f 6b 07 must read 16 bytes at (%rdi)");
+    if (check_sse_xm((const u8[]){0x66, 0x0f, 0xfd, 0x07}, 4,
+                     (int)x64.decode.SS_PADDW, 4, 0, 16) != 0)
+        return err(25, "66 0f fd 07 must read 16 bytes at (%rdi)");
 }
 
 /* The three new members are SSE2: without the 0x66 the same bytes spell the
@@ -430,6 +461,27 @@ test "SSE 的高位交织与字比较按名字拒绝 MMX 拼写" {
     u8[:] k3 = {(const u8[]){0x0f, 0x65, 0xca}, 3};
     if (expect_msg(k3, 0x401000, (int)x64.decode.OPCODE, "MMX pcmpgtw") != 0)
         return err(3, "0f 65 不带 66 必须按 MMX pcmpgtw 拒绝");
+    /* The five new rows of the same table: without 0x66 the bytes are the MMX
+     * packsswb / packuswb / packssdw / psubw / paddw. Dropping the prefix would
+     * read an XMM instruction as one over a register file this model does not
+     * have, so each is refused under its own name. `0f 6b` is the exact byte
+     * Chrome stopped the lift on, and `0f 63` used to be refused as the generic
+     * two-byte gap -- both now name the MMX instruction instead. */
+    u8[:] p1 = {(const u8[]){0x0f, 0x63, 0xc1}, 3};
+    if (expect_msg(p1, 0x401000, (int)x64.decode.OPCODE, "MMX packsswb") != 0)
+        return err(6, "0f 63 不带 66 必须按 MMX packsswb 拒绝");
+    u8[:] p2 = {(const u8[]){0x0f, 0x67, 0xc1}, 3};
+    if (expect_msg(p2, 0x401000, (int)x64.decode.OPCODE, "MMX packuswb") != 0)
+        return err(7, "0f 67 不带 66 必须按 MMX packuswb 拒绝");
+    u8[:] p3 = {(const u8[]){0x0f, 0x6b, 0xc1}, 3};
+    if (expect_msg(p3, 0x401000, (int)x64.decode.OPCODE, "MMX packssdw") != 0)
+        return err(8, "0f 6b 不带 66 必须按 MMX packssdw 拒绝");
+    u8[:] p4 = {(const u8[]){0x0f, 0xf9, 0xc1}, 3};
+    if (expect_msg(p4, 0x401000, (int)x64.decode.OPCODE, "MMX psubw") != 0)
+        return err(9, "0f f9 不带 66 必须按 MMX psubw 拒绝");
+    u8[:] p5 = {(const u8[]){0x0f, 0xfd, 0xc1}, 3};
+    if (expect_msg(p5, 0x401000, (int)x64.decode.OPCODE, "MMX paddw") != 0)
+        return err(10, "0f fd 不带 66 必须按 MMX paddw 拒绝");
     /* f3/f2 in front of these bytes never reaches the SSE arm's own message:
      * the prefix scan refuses an unmodelled mandatory prefix outright, which is
      * still a hard error carrying the address and the consumed bytes. */

@@ -63,6 +63,34 @@ static u8!error sse_modrm(Cur *c)
     return try cur_peek(c);
 }
 
+/* The refusal for an opcode byte whose 66-less spelling is a real MMX
+ * instruction. Naming the instruction is the point: `0f 6b` is not an unknown
+ * three-byte sequence, it is packssdw over the MMX register file, and the lift
+ * has to say which one it is declining. A row missing here still refuses, just
+ * with a weaker sentence. */
+static const char *mmx_refusal(u8 op2)
+{
+    switch (op2) {
+    case 0x63: return "0f 63 without 66 is the MMX packsswb (#UD: no MMX file in "
+                      "this model)";
+    case 0x65: return "0f 65 without 66 is the MMX pcmpgtw (#UD: no MMX file in "
+                      "this model)";
+    case 0x67: return "0f 67 without 66 is the MMX packuswb (#UD: no MMX file in "
+                      "this model)";
+    case 0x68: return "0f 68 without 66 is the MMX punpckhbw (#UD: no MMX file in "
+                      "this model)";
+    case 0x69: return "0f 69 without 66 is the MMX punpckhwd (#UD: no MMX file in "
+                      "this model)";
+    case 0x6b: return "0f 6b without 66 is the MMX packssdw (#UD: no MMX file in "
+                      "this model)";
+    case 0xf9: return "0f f9 without 66 is the MMX psubw (#UD: no MMX file in "
+                      "this model)";
+    case 0xfd: return "0f fd without 66 is the MMX paddw (#UD: no MMX file in "
+                      "this model)";
+    default: return "unsupported MMX opcode without 66";
+    }
+}
+
 static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
 {
     u8 px = sse_prefid(p66, rep);
@@ -415,6 +443,8 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     case 0x66:
     case 0xfc:
     case 0xfe:
+    case 0xfd:
+    case 0xf9:
     case 0xd4:
     case 0xf8:
     case 0xfb:
@@ -427,9 +457,12 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     case 0x60:
     case 0x61:
     case 0x62:
+    case 0x63:
+    case 0x67:
     case 0x68:
     case 0x69:
     case 0x6a:
+    case 0x6b:
     case 0x6c:
     case 0x6d: {
         /* The two-operand integer SIMD set: dst is both the first source and
@@ -451,6 +484,12 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         case 0x66: op = SS_PCMPGTD; break;
         case 0xfc: op = SS_PADDB; break;
         case 0xfe: op = SS_PADDD; break;
+        /* paddw / psubw: the word-lane members of the same family, wrapping
+         * rather than saturating -- 0x7fff + 1 is 0x8000 (measured, see
+         * tests/fixtures/sse2pack.c). Their 66-less spellings are the MMX
+         * paddw/psubw, so both are `named`. */
+        case 0xfd: op = SS_PADDW; named = 1; break;
+        case 0xf9: op = SS_PSUBW; named = 1; break;
         case 0xd4: op = SS_PADDQ; break;
         case 0xf8: op = SS_PSUBB; break;
         case 0xfb: op = SS_PSUBQ; break;
@@ -463,9 +502,16 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         case 0x60: op = SS_PUNPCKLBW; break;
         case 0x61: op = SS_PUNPCKLWD; break;
         case 0x62: op = SS_PUNPCKLDQ; break;
+        /* The three pack forms: two sources, one narrower destination, with
+         * saturation at the narrow bound. Which side each half comes from and
+         * which bound applies were measured on hardware, not read off the
+         * mnemonic (see enum SseOp and tests/fixtures/sse2pack.c). */
+        case 0x63: op = SS_PACKSSWB; named = 1; break;
+        case 0x67: op = SS_PACKUSWB; named = 1; break;
         case 0x68: op = SS_PUNPCKHBW; named = 1; break;
         case 0x69: op = SS_PUNPCKHWD; named = 1; break;
         case 0x6a: op = SS_PUNPCKHDQ; break;
+        case 0x6b: op = SS_PACKSSDW; named = 1; break;
         case 0x6c: op = SS_PUNPCKLQDQ; break;
         case 0x6d: op = SS_PUNPCKHQDQ; break;
         default: return 0;
@@ -478,18 +524,8 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
              * it). F2/F3 spell nothing at these three bytes, so they keep the
              * caller's generic error naming the consumed bytes. */
             if (px == SP_NONE && named)
-                return err(OPCODE, diag.at_insn(op2 == 0x65
-                                                ? "0f 65 without 66 is the MMX "
-                                                  "pcmpgtw (#UD: no MMX file in "
-                                                  "this model)"
-                                                : op2 == 0x68
-                                                      ? "0f 68 without 66 is the "
-                                                        "MMX punpckhbw (#UD: no "
-                                                        "MMX file in this model)"
-                                                      : "0f 69 without 66 is the "
-                                                        "MMX punpckhwd (#UD: no "
-                                                        "MMX file in this model)",
-                                                out->addr, consumed(c)));
+                return err(OPCODE, diag.at_insn(mmx_refusal(op2), out->addr,
+                                                consumed(c)));
             return 0;
         }
         try read_rm_xmm(c, rex, &out->src, &reg);

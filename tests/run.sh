@@ -5524,6 +5524,11 @@ d2_case "$FIXTURES/widen" widen 0 "$D2OUT/stdin-empty.txt"
 # The indirect-call fixture is the one leg that exercises the module's funcref
 # table: every call in it goes through a runtime guest address.
 d2_case "$FIXTURES/callind" callind 0 "$D2OUT/stdin-empty.txt"
+# The SSE2 pack family and the word/dword lanes (tests/insns.sh builds the ELF,
+# which runs earlier in this suite): these six produce data, so the direct
+# backend's saturated narrow (i16x8.narrow_i32x4_s and friends) has to agree with
+# the IR chain's clamp-and-trunc *and* with hardware, not just with itself.
+d2_case "$FIXTURES/sse2pack" sse2pack 168 "$D2OUT/stdin-empty.txt"
 # The direct module carries the process-mode initial stack inside its own data
 # section; the IR module gets it from the loader, so the reference run needs the
 # same argv and env spelled out or it would see argc=0.

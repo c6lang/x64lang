@@ -326,6 +326,20 @@ differential pshufhw "SSE 0f 70 pshufd/pshuflw/pshufhw" tests/fixtures/pshufhw.c
 # an aligned helper, breaks the printed canaries.
 differential movupd "SSE2 66 0f 10/11 movupd" tests/fixtures/movupd.c
 
+# --- the SSE2 pack family and the word/dword lane arithmetic ----------------
+# 66 0f 63 / 67 / 6b are packsswb / packuswb / packssdw: two sources, one
+# destination of half-width lanes, and the clamp is *saturation* -- the word
+# 0x0100 (256) becomes the byte 255 and 0x7ffe becomes 127, where a plain trunc
+# would print 0x00 and 0xfe. The unsigned form clamps a *signed* source, so -1
+# gives 0 and not 255. The destination operand's lanes land in the low half and
+# the source's in the high half; the two operand sets are deliberately
+# asymmetric, so a swapped pair changes the bytes. 66 0f fd / f9 / fa (paddw,
+# psubw, psubd) are the opposite rule on the same lane shape: they wrap, so
+# 0x7fff + 1 is 0x8000 and 0x007f - 0x8001 is 0x807e. Every case runs once in the
+# register form and once through (%rdi) with %xmm1 poisoned first, so a memory
+# form that read a register instead of 16 bytes cannot pass.
+differential sse2pack "SSE2 66 0f 63/67/6b packs + fd/f9/fa word and dword lanes" tests/fixtures/sse2pack.c
+
 # --- 1b0b. the packed floating-point arithmetic differential --------------
 # add/sub/mul/div in all four widths (0f 58/59/5c/5e and 66 0f ...), the
 # square roots (0f 51 in all four widths, lowered with llvm.sqrt because the
