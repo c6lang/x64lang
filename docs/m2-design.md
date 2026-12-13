@@ -1674,7 +1674,8 @@ libundef.so: relocation at 0x… (R_X86_64_GLOB_DAT) needs symbol 'undefined_her
   which no module defines
 libadd.so: unsupported relocation R_X86_64_TLSGD at 0x… (general-dynamic TLS needs
   __tls_get_addr, which M2 does not provide)
-libadd.so: symbol 'foo' is STT_GNU_IFUNC; IFUNC is not supported in M2
+libadd.so: COPY relocation for 'foo', an STT_GNU_IFUNC symbol: a byte copy cannot
+  hold a resolver's answer
 main_add: init_array entry 0x… is not a lifted function
 main_add: COPY relocation for 'x' has st_size 0
 ```

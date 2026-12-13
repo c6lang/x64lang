@@ -497,10 +497,14 @@ void!error link_build_scope(Linker *lk)
 }
 
 /* First strong STB_GLOBAL default-visibility definition in scope order, weak as
- * a fallback (4.3). Returns 1 and fills `out` when found. IFUNC definitions are
- * a hard error, which is why this is `bool!error`. `skip_set` excludes one
- * module from the search; COPY relocations need the definition *outside* the
- * referencing module, whose own .bss placeholder is a defined symbol too. */
+ * a fallback (4.3). Returns 1 and fills `out` when found. An STT_GNU_IFUNC
+ * definition wins here exactly like a function: `out->sym->type` carries that
+ * to the caller, and reloc_value is the only place allowed to turn it into a
+ * value (an IFUNC slot, never the resolver address). The function is still
+ * `bool!error` because a symbol's address can fail to compute. `skip_set`
+ * excludes one module from the search; COPY relocations need the definition
+ * *outside* the referencing module, whose own .bss placeholder is a defined
+ * symbol too. */
 static bool!error lk_find_global(Linker *lk, const char *name, u32 skip,
                                  bool skip_set, SymbolView *out)
 {
@@ -537,12 +541,6 @@ static bool!error lk_find_global(Linker *lk, const char *name, u32 skip,
                 continue;
             if (lk_vis(m->elf, idx) != (u8)STV_DEFAULT)
                 continue;
-            if (s->type == (u8)STT_GNU_IFUNC) {
-                snprintf(g_msg, sizeof(g_msg),
-                         "%s: symbol '%s' is STT_GNU_IFUNC; IFUNC is not supported in M2",
-                         m->name, name);
-                return err(IFUNC, g_msg);
-            }
             if (s->bind == (u8)STB_WEAK) {
                 if (wsym == 0) {
                     wsym = s;

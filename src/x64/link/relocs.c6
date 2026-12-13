@@ -40,12 +40,11 @@ static bool!error lk_own_global(Module *m, const char *name, SymbolView *out)
             k++;
             continue;
         }
-        if (s->type == (u8)STT_GNU_IFUNC) {
-            snprintf(g_msg, sizeof(g_msg),
-                     "%s: symbol '%s' is STT_GNU_IFUNC; IFUNC is not supported in M2",
-                     m->name, name);
-            return err(IFUNC, g_msg);
-        }
+        /* An IFUNC definition is a definition: its st_value is the *resolver*,
+         * and reloc_value turns every site that names it into an IFUNC slot
+         * filled by running that resolver. Nothing here may hand the resolver
+         * address out as the symbol's value; the caller sees the type in
+         * out->sym and the slot path owns the site. */
         out->mod = m->id;
         out->sym = s;
         out->addr = 0;
@@ -73,12 +72,11 @@ static void!error lk_symbol(Linker *lk, u32 mid, Reloc *r, SymbolView *view, u64
     if (s == 0)
         return;
     sname = s->name == 0 ? "" : s->name;
-    if (s->type == (u8)STT_GNU_IFUNC) {
-        snprintf(g_msg, sizeof(g_msg),
-                 "%s: symbol '%s' is STT_GNU_IFUNC; IFUNC is not supported in M2",
-                 m->name, sname);
-        return err(IFUNC, g_msg);
-    }
+    /* STT_GNU_IFUNC resolves like a function *definition* -- the same scope
+     * rules, the same st_value mapping -- and the IFUNC-ness travels in
+     * view->sym->type. reloc_value is the one place that decides what a *site*
+     * naming it holds (an IFUNC slot, never the resolver address), so this
+     * cannot leak the resolver into a call target. */
     if (s->shndx == (u16)SHN_UNDEF) {
         SymbolView g = {0};
         bool found = 0;
@@ -530,6 +528,32 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
             view->addr = v.addr;
         }
     }
+    /* STT_GNU_IFUNC: the definition's st_value is a *resolver*, and what the
+     * site must eventually hold is the address that resolver returns -- the
+     * implementation the CPU's own features select. No link-time expression can
+     * produce it, so the site is written by the step that runs the resolver:
+     * x64.lift collects it as an IFUNC slot (lf_collect_ifuncs) and
+     * @x64_apply_ifuncs / the direct backend's resolver pass store the answer
+     * there, after @x64_apply_relocs and before the guest entry. RK_NONE is the
+     * existing "this pass writes nothing" answer, and `view->ifunc` is what
+     * tells the caller that view->addr is the resolver and not a call target.
+     *
+     * Treating the site as an ordinary S (RK_DATA with the resolver address)
+     * would be wrong in a way no run could reveal: the guest would call the
+     * resolver, get a function pointer back in %rax, and use that as the callee's
+     * result. A code relocation answers the same way -- nothing is written --
+     * because the displacement the bytes already hold names the linker's .plt
+     * stub, and it is *that* stub's slot the startup step fills; x64.lift turns
+     * the call into an indirect branch through it (lf_build_code_fixup), and
+     * refuses any other shape rather than inventing a value. */
+    if (v.sym->type == (u8)STT_GNU_IFUNC) {
+        if (view != 0)
+            view->ifunc = 1;
+        *value = 0;
+        *width = type == (u32)LR_PC32 || type == (u32)LR_PLT32 ? 4 : 8;
+        *kind = (u8)RK_NONE;
+        return;
+    }
     addend = (u64)r->addend;
     switch (type) {
     case LR_64:
@@ -608,11 +632,16 @@ void!error reloc_value(Linker *lk, u32 mod_id, Reloc *r, u64 *value, u8 *width,
             return err(RELOC, g_msg);
         }
         if (type == (u32)LR_IRELATIVE) {
-            snprintf(g_msg, sizeof(g_msg),
-                     "%s: unsupported relocation %s at 0x%016llx "
-                     "(IFUNC is not supported in M2)",
-                     m->name, lk_type_name(type), r->offset);
-            return err(RELOC, g_msg);
+            /* The static spelling of the same fact as the STT_GNU_IFUNC branch
+             * above: the addend is a resolver and the slot holds its return
+             * value, so the relocation pass writes nothing and the startup step
+             * that runs the resolver owns the site (lf_collect_ifuncs seeds it,
+             * @x64_apply_ifuncs / the direct backend's resolver pass stores the
+             * answer -- the pair the static IFUNC fixtures already pin). */
+            *value = 0;
+            *width = 8;
+            *kind = (u8)RK_NONE;
+            return;
         }
         if (type == (u32)LR_GOTPC32_TLSDESC || type == (u32)LR_TLSDESC_CALL ||
             type == (u32)LR_TLSDESC) {
@@ -662,6 +691,21 @@ void!error link_copy_plan(Linker *lk, Copy *out, u32 cap, u32 *n)
             if (!found || v.sym == 0) {
                 lk_undef_msg(m, r, name);
                 return err(UNDEF, g_msg);
+            }
+            if (v.sym->type == (u8)STT_GNU_IFUNC) {
+                /* A COPY of an IFUNC has no meaning to copy: st_value names a
+                 * resolver function, and what the destination should hold is the
+                 * resolver's *return value* -- but a COPY's destination is a
+                 * .bss placeholder filled by a byte copy, with no slot and no
+                 * startup step that could run anything. ld refuses this shape
+                 * rather than picking an answer, and so does M2: guessing the
+                 * implementation here would be exactly the error the rest of the
+                 * IFUNC support exists to avoid. */
+                snprintf(g_msg, sizeof(g_msg),
+                         "%s: COPY relocation for '%s', an STT_GNU_IFUNC symbol: "
+                         "a byte copy cannot hold a resolver's answer", m->name,
+                         name);
+                return err(IFUNC, g_msg);
             }
             if (v.sym->size == 0) {
                 snprintf(g_msg, sizeof(g_msg),
