@@ -4648,6 +4648,12 @@ m2_gcc smc_ok smc_ok.c "$M2_MAIN_FLAGS" "" || true
 m2_gcc smc_trap smc_trap.c "$M2_MAIN_FLAGS" "" || true
 m2_gcc badcall badcall.c "$M2_MAIN_FLAGS" "" || true
 m2_gcc libundef.so libundef.c "$M2_DSO_FLAGS" "" || true
+# The dynamic-IFUNC pair (M2 L12e): a DSO that *exports* an STT_GNU_IFUNC -- the
+# shape glibc's libc.so.6 uses for memset/memcpy/strcmp -- reached from the
+# executable both as `call ifunc_add@plt` (R_X86_64_JUMP_SLOT) and as a function
+# pointer initialised from the same symbol (R_X86_64_GLOB_DAT in .data.rel.ro).
+m2_gcc libif.so libif.c "$M2_DSO_FLAGS" "-Wl,-soname,libif.so" || true
+m2_gcc main_if main_if.c "$M2_MAIN_FLAGS" "-Wl,--emit-relocs -lif" || true
 
 # The optional negative fixtures: a build failure only skips that one leg.
 m2_have_libtls=0
@@ -5254,6 +5260,104 @@ else
     else
         bad "the duplicate-SONAME error is wrong: $(cat "$M2OUT/dup.err")"
     fi
+fi
+
+# --- M2 L12e: a DSO's STT_GNU_IFUNC is resolved by running its resolver -----
+# The dynamic half of IFUNC. libc.so.6 exports memset/memcpy as STT_GNU_IFUNC, so
+# every glibc-linked input used to stop here with "IFUNC is not supported in M2".
+# An IFUNC symbol's st_value is a *resolver*, and the slot must end up holding the
+# address that resolver returns -- so the lift must (a) keep the call indirect
+# through the slot, (b) seed the resolver and the implementations its body names,
+# and (c) run the resolver at startup (@x64_apply_ifuncs) instead of treating the
+# resolver as the callee. All three are checked below, and the slot/resolver
+# numbers are derived from readelf/nm rather than hardcoded.
+say "M2 L12e: main_if resolves libif.so's IFUNC through its resolver"
+if [ -s "$M2FIX/libif.so" ] && [ -x "$M2FIX/main_if" ]; then
+    if lock ./"$BUILD/x64lang" --backend=ir "$M2FIX/main_if" \
+            --lib "$M2FIX/libif.so" --lift-all -o "$M2OUT/main_if.ll" --stats \
+            >"$M2OUT/main_if.lift.out" 2>"$M2OUT/main_if.lift.err"; then
+        ok "lifted main_if --lib libif.so (a dynamic STT_GNU_IFUNC)"
+    else
+        bad "x64lang failed on main_if: $(tail -1 "$M2OUT/main_if.lift.err")"
+    fi
+    # The relocation and the symbol, as the files state them: main's JUMP_SLOT
+    # offset, and libif.so's IFUNC st_value (the resolver, not an implementation).
+    if_jmp=$(readelf -rW "$M2FIX/main_if" | awk '
+        $3 == "R_X86_64_JUMP_SLOT" && /ifunc_add/ { print $1; exit }')
+    if_val=$(nm -D --defined-only "$M2FIX/libif.so" | awk '$3=="ifunc_add"{print $1}')
+    if_base=$(nm "$M2FIX/libif.so" | awk '$3=="ifunc_base"{print $1}')
+    if_alt=$(nm "$M2FIX/libif.so" | awk '$3=="ifunc_alt"{print $1}')
+    if [ -n "$if_jmp" ] && [ -n "$if_val" ] && [ -n "$if_base" ] \
+            && [ -n "$if_alt" ]; then
+        ok "main_if has JUMP_SLOT 0x$if_jmp; libif.so's IFUNC st_value is 0x$if_val"
+    else
+        bad "cannot read the IFUNC relocation/symbol addresses from the fixtures"
+    fi
+    # The module layout x64.link gives the closure: module 0 at MODULE_BASE, the
+    # --lib input one MODULE_SLOT later (both are written-down constants).
+    want_slot=$((0x10000000 + 0x${if_jmp:-0}))
+    want_res=$((0x11000000 + 0x${if_val:-0}))
+    if grep -q "@x64_ifunc_slot = private constant \[1 x i64\] \[i64 $want_slot\]" \
+            "$M2OUT/main_if.ll" 2>/dev/null; then
+        ok "the IFUNC row's slot is main_if's GOT word 0x$if_jmp ($want_slot)"
+    else
+        bad "no IFUNC row for slot $want_slot: $(grep -m1 '@x64_ifunc_slot' \
+            "$M2OUT/main_if.ll" 2>/dev/null)"
+    fi
+    # This is the "implementation, not resolver" evidence in the table itself: the
+    # row names st_value (the resolver) -- which must never become a call target --
+    # and the two candidate implementations the resolver can return are dispatcher
+    # rows, so the slot's value lands inside .text on a lifted implementation.
+    if grep -q "@x64_ifunc_resolver = private constant \[1 x i64\] \[i64 $want_res\]" \
+            "$M2OUT/main_if.ll" 2>/dev/null; then
+        ok "the row's resolver is libif.so's st_value 0x$if_val ($want_res)"
+    else
+        bad "no IFUNC resolver row for $want_res: $(grep -m1 '@x64_ifunc_resolver' \
+            "$M2OUT/main_if.ll" 2>/dev/null)"
+    fi
+    if dispatch_has "$M2OUT/main_if.ll" "$((0x11000000 + 0x$if_base))" \
+            && dispatch_has "$M2OUT/main_if.ll" "$((0x11000000 + 0x$if_alt))"; then
+        ok "both implementations the resolver can return are dispatcher rows"
+    else
+        bad "an IFUNC implementation is not reachable: ifunc_base 0x$if_base, \
+ifunc_alt 0x$if_alt"
+    fi
+    if grep -q 'load volatile i64, ptr' "$M2OUT/main_if.ll" 2>/dev/null \
+            && grep -q 'call void @__x64_call(i64 ' "$M2OUT/main_if.ll" 2>/dev/null; then
+        ok "the IFUNC call is an indirect dispatch through the slot"
+    else
+        bad "the IFUNC call was not lowered to a slot dispatch"
+    fi
+    if lock opt -passes=verify -S "$M2OUT/main_if.ll" -o /dev/null \
+            2>"$M2OUT/main_if-verify.log"; then
+        ok "LLVM verifier accepts main_if.ll"
+    else
+        cat "$M2OUT/main_if-verify.log"
+        bad "main_if.ll does not verify"
+    fi
+    # The oracle is the same ELF run by the kernel's loader: stdout byte for byte.
+    m2_run "$M2FIX/main_if" "$M2OUT/main_if.gcc"
+    if m2_build_target native "$M2OUT/main_if.ll" "$M2OUT/main_if.native"; then
+        m2_run "$M2OUT/main_if.native" "$M2OUT/main_if.native"
+        if [ "$m2_rc" -eq 0 ] && cmp -s "$M2OUT/main_if.gcc.out" \
+                "$M2OUT/main_if.native.out"; then
+            ok "lifted main_if printed $(cat "$M2OUT/main_if.native.out") \
+byte-identical to the native ELF ($(cat "$M2OUT/main_if.gcc.out"))"
+        else
+            bad "lifted main_if differs from the native ELF: rc=$m2_rc \
+lifted=$(cat "$M2OUT/main_if.native.out" 2>/dev/null) \
+native=$(cat "$M2OUT/main_if.gcc.out" 2>/dev/null) \
+$(head -1 "$M2OUT/main_if.native.err" 2>/dev/null)"
+        fi
+    else
+        bad "build-wasm.sh --native failed on main_if"
+    fi
+    if m2_build_target wasm "$M2OUT/main_if.ll" "$M2OUT/main_if.wasm"; then
+        m2_wasm_run "$M2OUT/main_if.wasm" "$M2OUT/main_if.wasm" 0 \
+            "$M2OUT/main_if.gcc.out"
+    fi
+else
+    skip "main_if/libif.so: this toolchain cannot build the dynamic IFUNC fixture"
 fi
 
 # --- M2 L13: a deterministic wasm build ------------------------------------

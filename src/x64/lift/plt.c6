@@ -210,6 +210,23 @@ static void!error lf_plt_lookup(Prog *p, LiftMod *m, u64 target, PltHit *out)
     u8 k = 0;
     SymbolView view = {0};
     try x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view);
+    if (view.ifunc) {
+        /* Dynamic IFUNC: the slot's symbol is STT_GNU_IFUNC, so the word this
+         * stub jumps through holds the resolver's *return value* -- a fact only
+         * the guest resolver can produce (docs/semantics.md 12.9). The call
+         * therefore stays an indirect branch through `slot`, exactly like the
+         * static IRELATIVE case above: lf_collect_ifuncs seeds the resolver and
+         * the implementations its body names, and @x64_apply_ifuncs stores the
+         * answer here before the entry. view.addr is the resolver's address and
+         * must not become an FX_FUNC target: calling the resolver hands the
+         * guest an implementation pointer in %rax instead of running the
+         * implementation. */
+        out->hit = 1;
+        out->ifunc = 1;
+        out->slot = lf_abs(m, slot);
+        x64.machine.sanitize(out->name, name, MAX_NAME);
+        return 0;
+    }
     if (view.sym != 0) {
         if (view.sym->type != (u8)LF_STT_FUNC) {
             snprintf(lf_msg, sizeof(lf_msg),

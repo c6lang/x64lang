@@ -825,9 +825,41 @@ test "link 未定义符号、弱未定义与 IFUNC" {
     ms[1].bind = (u8)STB_GLOBAL;
     ls[1].shndx = 1;
     ls[1].type = (u8)STT_GNU_IFUNC;
-    if (!t_fail_reloc(&lk, 0, &r, (int)IFUNC, "libworld.so: symbol 'obj' is STT_GNU_IFUNC",
-                      "IFUNC is not supported in M2"))
-        return err(5, "an IFUNC definition is IFUNC");
+    /* An IFUNC-named *slot* is no longer a refusal: the definition resolves, the
+     * view says it is an IFUNC, and the relocation pass writes nothing at the
+     * site (RK_NONE) because the value is the resolver's answer, which only the
+     * startup step can produce. The address the view carries is the resolver's --
+     * asserted as *not* the site's value, which is the whole point. */
+    u64 iv = 0;
+    u8 iw = 0;
+    u8 ik = 0;
+    SymbolView iview = {0};
+    reloc_value(&lk, 0, &r, &iv, &iw, &ik, &iview) catch ex {
+        return err(5, "an IFUNC slot must resolve, not be refused");
+    };
+    if (ik != (u8)RK_NONE || iv != 0 || iw != 8)
+        return err(6, "an IFUNC site writes nothing and no constant");
+    if (iview.sym != &ls[1] || !iview.ifunc)
+        return err(7, "the view must say this is an IFUNC definition");
+    if (iview.addr == 0)
+        return err(8, "the view names the resolver's address");
+    /* A *code* site answers the same way -- the relocation pass writes nothing --
+     * because the displacement the bytes hold already names the linker's .plt
+     * stub, and it is that stub's slot the startup step fills. x64.lift turns the
+     * call into an indirect branch through it (lf_build_code_fixup), so the link
+     * layer must not refuse it: that is where every glibc-linked program died. */
+    Reloc cr = r;
+    cr.type = (u32)LR_PLT32;
+    cr.offset = 0x401100;
+    u64 cv = 99;
+    u8 cw = 0;
+    u8 ck = 0;
+    SymbolView cview = {0};
+    reloc_value(&lk, 0, &cr, &cv, &cw, &ck, &cview) catch ex {
+        return err(9, "a code relocation against an IFUNC must not be refused");
+    };
+    if (ck != (u8)RK_NONE || cv != 0 || !cview.ifunc)
+        return err(10, "an IFUNC code site writes nothing and says why");
 }
 
 test "link 重定位公式 S+A、S+A-P、B+A" {
@@ -940,7 +972,7 @@ test "link 重定位公式 S+A、S+A-P、B+A" {
         return err(26, "a relocation outside the image is RELOC");
 }
 
-test "link 不支持的 TLS 与 IRELATIVE" {
+test "link 不支持的 TLS 与 IRELATIVE 的槽语义" {
     Linker lk = {0};
     Elf me = {0};
     Elf le = {0};
@@ -963,10 +995,18 @@ test "link 不支持的 TLS 与 IRELATIVE" {
     if (!t_fail_reloc(&lk, 0, &r, (int)RELOC, "R_X86_64_TPOFF32",
                       "32-bit TLS relocations are not supported"))
         return err(2, "TPOFF32 is an unsupported TLS relocation");
+    /* R_X86_64_IRELATIVE is the static spelling of an IFUNC slot: the addend is a
+     * resolver and the slot holds its answer, so the relocation pass writes
+     * nothing here and the startup step that runs the resolver owns the site
+     * (lf_collect_ifuncs / @x64_apply_ifuncs). It used to be a refusal. */
     r.type = (u32)LR_IRELATIVE;
-    if (!t_fail_reloc(&lk, 0, &r, (int)RELOC, "R_X86_64_IRELATIVE",
-                      "(IFUNC is not supported in M2)"))
-        return err(3, "IRELATIVE is unsupported");
+    u64 iv = 0;
+    u8 iw = 0;
+    u8 ik = 0;
+    if (!t_reloc_ok(&lk, 0, &r, &iv, &iw, &ik))
+        return err(3, "IRELATIVE resolves to a slot the startup step fills");
+    if (ik != (u8)RK_NONE || iv != 0 || iw != 8)
+        return err(31, "IRELATIVE stores nothing in the relocation pass");
     r.type = (u32)LR_SIZE32;
     if (!t_fail_reloc(&lk, 0, &r, (int)RELOC, "unsupported relocation R_X86_64_SIZE32", 0))
         return err(4, "other relocation types are named in the error");

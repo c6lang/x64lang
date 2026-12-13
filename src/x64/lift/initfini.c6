@@ -59,6 +59,24 @@ static void!error lf_resolve_array(Prog *p, LiftMod *m, u64 vaddr, u64 bytes,
             u8 k = 0;
             SymbolView view = {0};
             try x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view);
+            if (view.ifunc) {
+                /* The entry names an STT_GNU_IFUNC, so what the slot holds at run
+                 * time is that symbol's resolver *answer* -- an address no pass
+                 * here can name. The constructor table is a compile-time list of
+                 * addresses, so it cannot wait for @x64_apply_ifuncs the way a
+                 * `call *slot(%rip)` can, and taking v (0, because the relocation
+                 * pass writes nothing) would drop the constructor with no word
+                 * said. Naming it is the honest answer: a real loader solves this
+                 * by doing relocation before the table is read. */
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: %s entry at 0x%016llx names the STT_GNU_IFUNC symbol"
+                         " '%s'; a constructor list cannot hold a resolver's"
+                         " answer",
+                         m->mod->name, what, slot,
+                         view.sym != 0 && view.sym->name != 0 ? view.sym->name
+                                                              : "");
+                return err(x64.machine.PROGRAM, lf_msg);
+            }
             val = v;
         } else {
             val = try lf_read_u64(e, slot);
@@ -400,6 +418,55 @@ static void lf_free_ifuncs(Prog *p)
     p->nifunc = 0;
 }
 
+/* A dynamically linked IFUNC slot: the second spelling of the same fact.
+ *
+ * `r` is a JUMP_SLOT, GLOB_DAT or R_X86_64_64 whose symbol resolves to an
+ * STT_GNU_IFUNC definition. On success *slot is the absolute GOT/data slot the
+ * guest reads and *resolver the absolute address the definition's st_value
+ * names. Returns 0 for every other relocation, including a symbol that resolves
+ * to an ordinary function, so the caller's loop keeps the static case as its
+ * own business.
+ *
+ * The link layer, not this pass, decides the winner: `memset` in a program that
+ * also loads a library redefining memset resolves to *that* module's symbol, and
+ * whose resolver runs follows from the scope order x64.link already implements.
+ * So this asks reloc_value() and reads the SymbolView's `ifunc` flag instead of
+ * matching symbol types here -- and it never guesses: reloc_value() answers the
+ * site with RK_NONE precisely because no link-time value exists.
+ *
+ * A reloc_value() error (an import in --module mode, an unsupported TLS form) is
+ * not this pass's to report: the pass that resolves the same relocation for the
+ * artifact raises the authoritative diagnostic.
+ *
+ * The two addresses name different modules on purpose, which is why the row
+ * carries the slot's module and the resolver is looked up by address: the slot
+ * lives in the *referencing* module's GOT, the resolver is code in whichever
+ * module won the lookup. */
+static bool lf_ifunc_dyn_slot(Prog *p, LiftMod *m, Reloc *r, u64 *slot,
+                              u64 *resolver)
+{
+    if (p->lk == 0)
+        return 0;
+    if (r->type != (u32)LF_R_JUMP_SLOT && r->type != (u32)LF_R_GLOB_DAT
+        && r->type != (u32)LF_R_64)
+        return 0;
+    u64 v = 0;
+    u8 w = 0;
+    u8 k = 0;
+    SymbolView view = {0};
+    x64.link.reloc_value(p->lk, m->id, r, &v, &w, &k, &view) catch ex {
+        return 0;
+    };
+    if (!view.ifunc || view.addr == 0)
+        return 0;
+    u64 s = 0;
+    if (!lf_reloc_abs(m, r, &s))
+        return 0;
+    *slot = s;
+    *resolver = view.addr;
+    return 1;
+}
+
 static void!error lf_collect_ifuncs(Prog *p)
 {
     u64 total = 0;
@@ -408,7 +475,11 @@ static void!error lf_collect_ifuncs(Prog *p)
         Elf *e = p->mods[mid].elf;
         u32 ri = 0;
         while (ri < e->nreloc) {
-            if (e->relocs[ri].type == (u32)LF_R_IRELATIVE)
+            u64 slot = 0;
+            u64 resolver = 0;
+            if (e->relocs[ri].type == (u32)LF_R_IRELATIVE
+                || lf_ifunc_dyn_slot(p, &p->mods[mid], &e->relocs[ri], &slot,
+                                     &resolver))
                 total++;
             ri++;
         }
@@ -432,57 +503,78 @@ static void!error lf_collect_ifuncs(Prog *p)
         while (ri < e->nreloc) {
             Reloc *r = &e->relocs[ri];
             ri++;
-            if (r->type != (u32)LF_R_IRELATIVE)
-                continue;
             u64 slot = 0;
-            if (!lf_reloc_abs(m, r, &slot)) {
-                snprintf(lf_msg, sizeof(lf_msg),
-                         "%s: R_X86_64_IRELATIVE slot 0x%016llx is outside the image",
-                         m->mod->name, r->offset);
-                return err(x64.machine.FIXUP, lf_msg);
-            }
-            u64 resolver = lf_abs(m, (u64)r->addend);
-            if (!lf_has_abs(m, resolver)) {
-                snprintf(lf_msg, sizeof(lf_msg),
-                         "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
-                         "0x%016llx, outside the image",
-                         m->mod->name, slot, resolver);
-                return err(x64.machine.FIXUP, lf_msg);
+            u64 resolver = 0;
+            bool dyn = 0;
+            if (r->type == (u32)LF_R_IRELATIVE) {
+                if (!lf_reloc_abs(m, r, &slot)) {
+                    snprintf(lf_msg, sizeof(lf_msg),
+                             "%s: R_X86_64_IRELATIVE slot 0x%016llx is outside the image",
+                             m->mod->name, r->offset);
+                    return err(x64.machine.FIXUP, lf_msg);
+                }
+                resolver = lf_abs(m, (u64)r->addend);
+                if (!lf_has_abs(m, resolver)) {
+                    snprintf(lf_msg, sizeof(lf_msg),
+                             "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
+                             "0x%016llx, outside the image",
+                             m->mod->name, slot, resolver);
+                    return err(x64.machine.FIXUP, lf_msg);
+                }
+            } else if (lf_ifunc_dyn_slot(p, m, r, &slot, &resolver)) {
+                dyn = 1;
+            } else {
+                continue;
             }
             u32 k = 0;
             while (k < p->nifunc) {
                 if (p->ifuncs[k].slot == slot) {
                     snprintf(lf_msg, sizeof(lf_msg),
-                             "%s: two R_X86_64_IRELATIVE relocations fill the "
+                             "%s: two IFUNC relocations fill the "
                              "same slot 0x%016llx", m->mod->name, slot);
                     return err(x64.machine.FIXUP, lf_msg);
                 }
                 k++;
             }
+            /* The resolver is code in the module that won the lookup. For the
+             * static spelling that is always this module (the addend is its own
+             * address), which is why the old code could assume `m`. */
+            LiftMod *dm = dyn ? lf_module_of(p, resolver) : m;
+            if (dm == 0) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: IFUNC slot 0x%016llx names resolver 0x%016llx, "
+                         "outside every loaded image", m->mod->name, slot,
+                         resolver);
+                return err(x64.machine.FIXUP, lf_msg);
+            }
             /* A stripped resolver has no sized symbol to check: lf_seed_at
              * synthesises its entry from the code at the addend, and
              * lf_synth_bounds is what decides whether its bytes can be bounded
              * at all (a hard error naming the address when they cannot). */
-            if (lf_sized_func(m, resolver) == 0 && !lf_symtab_stripped(m)) {
+            if (lf_sized_func(dm, resolver) == 0 && !lf_symtab_stripped(dm)) {
                 snprintf(lf_msg, sizeof(lf_msg),
-                         "%s: R_X86_64_IRELATIVE slot 0x%016llx names resolver "
+                         "%s: %s slot 0x%016llx names resolver "
                          "0x%016llx, which is not a sized function symbol",
-                         m->mod->name, slot, resolver);
+                         m->mod->name,
+                         dyn ? "STT_GNU_IFUNC" : "R_X86_64_IRELATIVE", slot,
+                         resolver);
                 return err(x64.machine.FIXUP, lf_msg);
             }
-            try lf_seed_at(p, m->id, resolver, "IFUNC resolver", x64.machine.FIXUP,
-                           0, 0);
+            try lf_seed_at(p, dm->id, resolver, "IFUNC resolver",
+                           x64.machine.FIXUP, 0, 0);
             /* The row exists before the candidate walk so the walk can record
              * what it seeds on it (D3 S6): the IR chain only needs the seeds to
              * exist, the direct backend needs to name them in its reachability
-             * walk, and both read the same list here. */
+             * walk, and both read the same list here. `mod` is the slot's module
+             * (that is the image the store targets); the resolver is reached by
+             * address through the global function table. */
             p->ifuncs[p->nifunc].mod = m->id;
             p->ifuncs[p->nifunc].slot = slot;
             p->ifuncs[p->nifunc].resolver = resolver;
             p->ifuncs[p->nifunc].cands = 0;
             p->ifuncs[p->nifunc].ncands = 0;
             p->ifuncs[p->nifunc].capcands = 0;
-            try lf_ifunc_candidates(p, m, resolver, &p->ifuncs[p->nifunc]);
+            try lf_ifunc_candidates(p, dm, resolver, &p->ifuncs[p->nifunc]);
             /* A function pointer may name this slot's PLT stub instead of the
              * IFUNC symbol; record those stubs as dispatcher aliases so the
              * pointer keeps its guest address and still follows the slot. */

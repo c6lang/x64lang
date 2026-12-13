@@ -53,6 +53,44 @@ static void!error lf_build_code_fixup(Prog *p, LiftMod *m, Reloc *r, Insn *ins,
     bool call = (ins->mnem == M_CALL || ins->mnem == M_JMP)
                 && ins->dst.kind == K_REL;
     bool is_func = view.sym != 0 && view.sym->type == (u8)LF_STT_FUNC;
+    if (view.ifunc && !call) {
+        /* The bytes at this site name an IFUNC symbol but are not a call through
+         * its .plt stub: there is no 8-byte slot for the resolver's answer to
+         * land in, and the file's own displacement cannot be patched into one.
+         * Guessing the resolver address, or the first implementation its body
+         * names, would both write a value the guest reads as data -- so this
+         * stays a named refusal. */
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: code relocation at 0x%016llx names the STT_GNU_IFUNC symbol "
+                 "'%s' in a non-call site; an IFUNC's answer only exists in a GOT "
+                 "slot", m->mod->name, r->offset,
+                 view.sym != 0 && view.sym->name != 0 ? view.sym->name : "");
+        return err(x64.machine.FIXUP, lf_msg);
+    }
+    if (view.ifunc) {
+        /* A call whose code relocation names an IFUNC. The displacement the file
+         * holds already points at the linker's .plt stub for it -- that is what a
+         * linked image leaves -- and the stub's GOT slot is an IFUNC slot, so
+         * this takes the identical route the relocation-free case takes in
+         * lf_plt_lookup: an indirect branch through the slot
+         * (x64.machine.FX_SLOT), whose word @x64_apply_ifuncs stores after
+         * running the resolver. FX_FUNC with view.addr would call the resolver
+         * instead of the implementation it returns. */
+        PltHit hit = {0};
+        try lf_plt_lookup(p, m, (u64)ins->dst.disp, &hit);
+        if (!hit.hit || !hit.ifunc || hit.slot == 0) {
+            snprintf(lf_msg, sizeof(lf_msg),
+                     "%s: call at 0x%016llx names the STT_GNU_IFUNC symbol '%s' "
+                     "without reaching its GOT slot", m->mod->name, ins->addr,
+                     view.sym != 0 && view.sym->name != 0 ? view.sym->name : "");
+            return err(x64.machine.CALL, lf_msg);
+        }
+        fx->kind = x64.machine.FX_SLOT;
+        fx->mod = m->id;
+        fx->value = hit.slot;
+        x64.machine.sanitize(fx->name, hit.name, MAX_NAME);
+        return 0;
+    }
     if (call) {
         /* --module: an undefined callee is an import. The row was recorded by
          * reloc_value() above, so the index is looked up, never invented; the
