@@ -1055,6 +1055,32 @@ static void!error lf_emit_declares(Prog *p)
         try x64.machine.line(l, "declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)");
         try x64.machine.line(l, "declare <2 x double> @llvm.sqrt.v2f64(<2 x double>)");
     }
+    /* --func-range (prototype, tests/split_proto.sh): a lifted function of
+     * *another* module's slice of this same program is declared here instead of
+     * defined, so `call void @<name>(ptr %st)` -- which the call site already
+     * emits, with %st.rip set to the target, exactly as for a local body --
+     * becomes a wasm import of this module. The host that instantiates the
+     * module supplies it and forwards the call to the slice that carries the
+     * body, which is what makes a second slice loadable on first use. Emitted
+     * only in that mode, so every existing artifact keeps its bytes; an unused
+     * declaration is dropped by wasm-ld and never becomes an import. */
+    if (func_range_active()) {
+        u32 mid = 0;
+        while (mid < p->nmod) {
+            u32 fi = 0;
+            while (fi < p->mods[mid].nfunc) {
+                Func *f = &p->mods[mid].funcs[fi];
+                if (f->ext) {
+                    char nm[MAX_NAME] = {0};
+                    x64.machine.func_ir_name(nm, MAX_NAME, f->mod, p->nmod,
+                                             f->addr, f->name);
+                    try x64.machine.line(l, f"declare void @{nm}(ptr)");
+                }
+                fi++;
+            }
+            mid++;
+        }
+    }
     return 0;
 }
 

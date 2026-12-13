@@ -96,6 +96,9 @@ MAX_MEM=67108864
 # runtime-loader link, so passing one without --module/--rtld is refused
 # instead of silently doing nothing.
 LOADER_TUNED=0
+# --func-range: the "<lo>,<hi>" guest-address slice of a --program-module lift
+# (empty = the whole program, which is every existing invocation).
+FUNC_RANGE=
 # Whether a --lib/--lib-path was given: those are program-model flags and need a
 # real ELF input, which is the only reason a pre-lifted .ll is refused.
 LIB_ARGS=0
@@ -301,6 +304,14 @@ while [ $# -gt 0 ]; do
         LIB_ARGS=1
         shift 2
         ;;
+    --func-range)
+        if [ $# -lt 2 ]; then
+            echo "build-wasm.sh: --func-range needs <lo>,<hi>" >&2
+            exit 2
+        fi
+        FUNC_RANGE=$2
+        shift 2
+        ;;
     *)
         if [ "$NPOS" -lt 2 ]; then
             if [ "$NPOS" -eq 0 ]; then
@@ -391,6 +402,16 @@ fi
 if [ "$RTLD" -eq 1 ]; then
     LIFT_ARGS="$LIFT_ARGS--rtld
 "
+fi
+# --func-range (prototype, tests/split_proto.sh): lift only the functions of this
+# module's slice and declare the rest. It is a --program-module partition -- the
+# pieces share one Memory and one Table -- so anything else is refused by name.
+if [ -n "$FUNC_RANGE" ]; then
+    if [ "$PROG_MODULE" -ne 1 ]; then
+        echo "build-wasm.sh: --func-range needs --program-module" >&2
+        exit 2
+    fi
+    add_lift --func-range "$FUNC_RANGE"
 fi
 if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     # The lifter records the window in @x64_module_table_base; wasm-ld places
