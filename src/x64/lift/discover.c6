@@ -553,11 +553,23 @@ typedef struct SkipGap {
     u64 where;                      /* guest address of the opcode bytes */
     u8 nbytes;
     u8 bytes[8];
+    /* --skip-undecodable: hand back *any* decode failure, not only the named
+     * classes, so the caller records the seed instead of raising. Set by the
+     * caller from Prog.skip_undecodable; 0 (the default) keeps the
+     * classification rule exactly as it was. */
+    u8 want_undecodable;
 } SkipGap;
 
 /* Defined with the skip classification far below; a synthesised seed consults it
  * while bounding its body, which happens long before that section. */
 static const char *lf_skip_feature(u8[:] code, u64 op, int eid);
+/* The generic (unclassified) refusal text --skip-undecodable puts in a row, and
+ * the policy flag itself; both live with the skip classification far below. */
+static const char *lf_undecodable_feature(const char *msg);
+static bool lf_undecodable;
+/* The "this seed cannot be bounded either" gap, used by lf_bound_linear's own
+ * refusals; defined with the classification below. */
+static bool lf_gap_unbounded(SkipGap *gap, u64 where, const char *what, u64 *size);
 static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
                                  const char *feature, u8 *bytes, u8 nbytes);
 
@@ -634,6 +646,9 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
     u32 ninsn = 0;
     while (pos < limit) {
         if (insn_max != 0 && ninsn >= insn_max) {
+            if (lf_gap_unbounded(gap, start + pos,
+                                 "no terminator within the instruction cap", size))
+                return 0;
             snprintf(lf_msg, sizeof(lf_msg),
                      "%s: %s in %s has no ret/hlt/jmp terminator within %u "
                      "instructions (%s 0x%016llx); refusing to guess its size",
@@ -643,15 +658,23 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
         Insn ins = {0};
         ins.fixup = x64.machine.fixup_none();
         decode(code, off + pos, start + pos, &ins) catch ex {
-            if (gap != 0 && lf_skip_error(ex.id)) {
+            if (gap != 0 && (lf_skip_error(ex.id) || gap->want_undecodable)) {
                 /* A class the --lift-all survey may leave out: hand it back
                  * instead of failing the walk. The opcode offset skips the
                  * legacy prefixes the decoder already consumed, exactly like
-                 * lf_skip_scan does, so the row points at the encoding byte. */
+                 * lf_skip_scan does, so the row points at the encoding byte.
+                 *
+                 * Under --skip-undecodable (gap->want_undecodable) a failure
+                 * that no class names is handed back too, with the decoder's
+                 * own refusal text as the feature: the caller records the seed
+                 * and prints that text, so the hole is named and never silent. */
                 u64 op = off + pos;
                 while (op < code.len && lf_legacy_prefix(code[op]))
                     op++;
-                const char *feat = op < code.len ? lf_skip_feature(code, op, ex.id) : 0;
+                const char *feat = op < code.len && lf_skip_error(ex.id)
+                    ? lf_skip_feature(code, op, ex.id) : 0;
+                if (feat == 0 && gap->want_undecodable != 0)
+                    feat = lf_undecodable_feature(ex.msg);
                 if (feat != 0) {
                     snprintf(gap->feature, sizeof(gap->feature), "%s", feat);
                     gap->where = start + (op - off);
@@ -674,6 +697,9 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
             return err(ex.id, lf_msg);
         };
         if (ins.len == 0) {
+            if (lf_gap_unbounded(gap, start + pos,
+                                 "a zero-length instruction ended the walk", size))
+                return 0;
             snprintf(lf_msg, sizeof(lf_msg),
                      "%s: %s in %s decoded a zero-length instruction",
                      m->mod->name, desc, sec->name);
@@ -681,6 +707,9 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
         }
         u64 nextpos = pos + (u64)ins.len;
         if (nextpos > limit) {
+            if (lf_gap_unbounded(gap, start + pos,
+                                 "the body runs past its bound", size))
+                return 0;
             char bytes[32] = {0};
             lf_fmt_bytes(bytes, sizeof(bytes), code, off + pos);
             snprintf(lf_msg, sizeof(lf_msg),
@@ -754,6 +783,10 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
         *size = pos;
         return 0;
     }
+    u64 stop_at = pos < limit ? pos : limit;
+    if (lf_gap_unbounded(gap, start + stop_at,
+                         "no ret/hlt/jmp terminator before its bound", size))
+        return 0;
     snprintf(lf_msg, sizeof(lf_msg),
              "%s: %s in %s has no ret/hlt/jmp terminator before its bound "
              "0x%016llx; refusing to guess its size",
@@ -1466,6 +1499,7 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
         byte_cap = (u64)p->l->insn_cap;
     u64 size = 0;
     SkipGap gap = {0};
+    gap.want_undecodable = p->skip_undecodable ? 1 : 0;
     try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
                         p->l->insn_cap, &size, &gap);
     char name[MAX_NAME] = {0};
@@ -1477,8 +1511,16 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
          * error, so re-walk without the classification and let it raise. Under
          * --lift-all the seed itself becomes a skipped row: the address is
          * registered so no later pass retries it, and a call to it is the
-         * reason-4 trap a skipped function always is. */
-        if ((!p->lift_all && !cand) || (m->id == 0 && abs == p->l->entry)) {
+         * reason-4 trap a skipped function always is.
+         *
+         * --skip-undecodable widens the same rule to every failure, not only a
+         * named class, and to a reachable lift's hard seeds as well: that is
+         * the flag's whole purpose (a seed that cannot be decoded is recorded
+         * and reported instead of aborting the run). The entry keeps its hard
+         * error either way -- a module whose entry is a hole has no honest
+         * behaviour to fall back on. */
+        if ((!p->skip_undecodable && !p->lift_all && !cand)
+            || (m->id == 0 && abs == p->l->entry)) {
             try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
                                 p->l->insn_cap, &size, 0);
             return 0;
@@ -2944,6 +2986,108 @@ static const char *lf_skip_feature(u8[:] code, u64 op, int eid)
  * which keeps the
  * caller's original hard error authoritative. The walk only runs after a
  * failure, so a successful lift pays nothing for it. */
+/* ---- --skip-undecodable: the opt-in "record and leave out" policy ---------
+ *
+ * Everything above is a *rule* about which encodings may be left out: only the
+ * named CPU-feature/x87/SSE-FP classes, only under --lift-all (or for a
+ * candidate), never the entry. That is the right default -- an instruction the
+ * decoder does not model is a hole in the guest's own code, and a lift that
+ * dropped it would execute something the guest never wrote.
+ *
+ * It is the wrong default for *measuring* an image: Chromium's .text stops at
+ * the first refusal, so the seed count, the block count and the artifact size
+ * -- the three numbers that say whether this front end scales to it -- cannot
+ * be read at all. `--skip-undecodable` is the opt-in that trades the hard stop
+ * for a recorded, reported hole:
+ *
+ *   - every seed whose body does not decode becomes a skip row (address, the
+ *     opcode bytes, and the decoder's own refusal text as the feature name),
+ *     whether or not the encoding is one of the classes above;
+ *   - the artifact says it is incomplete: the rows are printed, the count is in
+ *     the stats (skipped=/`x64lang: incomplete:`), and a call to a skipped
+ *     function is the dispatcher's reason-4 trap, exactly as for a CPU-feature
+ *     skip. Nothing is invented and no skipped function is ever executed;
+ *   - the entry function is still never skipped, and with the flag off the
+ *     lift is byte-for-byte the default one (no row is added, no diagnostic
+ *     changes).
+ *
+ * The flag itself lives in one static because it is a policy for the whole run
+ * and the lifter is single threaded (lf_feat above is the same shape); the CLI
+ * sets it once, before any lift, through set_skip_undecodable. */
+void set_skip_undecodable(bool enabled) { lf_undecodable = enabled ? 1 : 0; }
+
+/* The text of the last generic (non-classified) refusal, formatted once. The
+ * caller copies it at once into SkipGap.feature or the skip row, exactly like
+ * lf_feat. */
+static char lf_undec_feat[96];
+
+static const char *lf_undecodable_feature(const char *msg)
+{
+    snprintf(lf_undec_feat, sizeof(lf_undec_feat), "undecodable: %s",
+             msg == 0 ? "decode failed" : msg);
+    return lf_undec_feat;
+}
+
+/* --skip-undecodable also covers a seed that cannot be *bounded*: a synthesised
+ * body with no terminator inside LF_SEED_CAP_BYTES, or one that walks past its
+ * bound. That is not a decode failure -- every instruction in it decodes -- but
+ * it is the same kind of hole for the same purpose, and it is the very next
+ * thing a whole-image measurement hits (Chromium's first such seed is at
+ * 0x7512c70). Returns 1 when the gap was filled and the caller must return 0
+ * instead of raising. */
+static bool lf_gap_unbounded(SkipGap *gap, u64 where, const char *what, u64 *size)
+{
+    if (gap == 0 || gap->want_undecodable == 0)
+        return 0;
+    snprintf(gap->feature, sizeof(gap->feature), "unbounded: %s", what);
+    gap->where = where;
+    gap->nbytes = 0;
+    *size = 0;
+    return 1;
+}
+
+/* The guest address and first bytes of the first instruction of `f` that does
+ * not decode, whatever the reason. lf_skip_scan is the same walk with the
+ * classification attached; this one is only reached under --skip-undecodable,
+ * where the refusal text itself is the row's feature name. */
+static void lf_undecodable_at(LiftMod *m, Func *f, u64 *where, u8 *bytes,
+                              u8 *nbytes)
+{
+    *nbytes = 0;
+    *where = f->addr;
+    if (!lf_has_abs(m, f->addr))
+        return;
+    u64 vaddr = m->elf->image_base + (f->addr - m->mod->base);
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0)
+        return;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 off = vaddr - sec->addr;
+    if (f->size == 0 || off + f->size > code.len)
+        return;
+    u64 pos = 0;
+    while (pos < f->size) {
+        Insn ins = {0};
+        ins.fixup = x64.machine.fixup_none();
+        decode(code, off + pos, f->addr + pos, &ins) catch ex {
+            u64 op = off + pos;
+            while (op < code.len && lf_legacy_prefix(code[op]))
+                op++;
+            *where = f->addr + (op - off);
+            u8 n = 0;
+            while (n < 8 && op + (u64)n < code.len) {
+                bytes[n] = code[op + (u64)n];
+                n++;
+            }
+            *nbytes = n;
+            return;
+        };
+        if (ins.len == 0)
+            return;
+        pos += (u64)ins.len;
+    }
+}
+
 static const char *lf_skip_scan(LiftMod *m, Func *f, u64 *where, u8 *bytes,
                                 u8 *nbytes)
 {

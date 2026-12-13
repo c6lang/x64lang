@@ -65,6 +65,11 @@ struct Cli {
     bool dump_ir;
     bool stats;
     bool lift_all;
+    /* --skip-undecodable: record and leave out every seed whose body does not
+     * decode, instead of aborting the lift. Opt-in, and it marks the artifact
+     * incomplete on stderr: the default path is untouched (no row, no line,
+     * same bytes). See lf_undecodable_feature in src/x64/lift/discover.c6. */
+    bool skip_undecodable;
     /* --module: lift one DSO on its own instead of a whole program. Undefined
      * symbols and missing DT_NEEDED become loader rows, no entry function is
      * required and no @_start is emitted. Off by default, so the whole-program
@@ -277,6 +282,9 @@ static void usage(void)
     printf("  --stats          print one lift-statistics line to stderr\n");
     printf("  --survey         with --backend=direct: analyse every function and\n");
     printf("                   report the block-model buckets, writing no artifact\n");
+    printf("  --skip-undecodable  record and leave out every seed whose body does\n");
+    printf("                   not decode instead of aborting; the artifact is\n");
+    printf("                   reported as incomplete (off by default)\n");
     printf("  --dump-symbols   print each module's header, sections and symbols\n");
     printf("  --cache-dir <dir> enable the on-disk lift cache under <dir> (off by default)\n");
     printf("  --no-cache       never read, write or delete lift-cache entries\n");
@@ -720,6 +728,11 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--lift-all") == 0) {
             c->lift_all = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--skip-undecodable") == 0) {
+            c->skip_undecodable = 1;
             i++;
             continue;
         }
@@ -1765,6 +1778,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * lift_program hunks the IR-side tls-tcb patch adds cannot be reused, as
      * the direct backend never goes through lift_program. */
     x64.link.set_force_tcb(lk->nmod > 1);
+    x64.lift.set_skip_undecodable(c->skip_undecodable);
     lift_plan(lk, c->input, 0, &plan) catch ex {
         return fail_input(c->input, "cannot plan the program", ex.msg);
     };
@@ -1772,6 +1786,30 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     if (plan.nfunc == 0)
         return fail_input(c->input, "cannot emit wasm directly",
                           "the program has no functions");
+    /* --skip-undecodable left holes in this artifact, and the direct backend
+     * emits no IR for report_skips() to read them out of: print the plan's rows
+     * (same text as the IR header's `; skipped ...` lines) and then say, in one
+     * line, that what follows is not the whole program. Without this the only
+     * trace of a skipped seed would be `skipped=<n>` -- a number a reader could
+     * easily take for a CPU-feature detail. Nothing is printed when nothing was
+     * skipped, so the default run's stderr is unchanged. */
+    if (c->skip_undecodable && plan.nskip_rows != 0) {
+        const char *row = plan.skip_rows;
+        while (row != 0 && *row != 0) {
+            const char *end = row;
+            while (*end != 0 && *end != '\n')
+                end++;
+            fprintf(stderr, "x64lang: ");
+            fwrite(row, 1, (usize)(end - row), stderr);
+            fputc('\n', stderr);
+            row = *end == 0 ? end : end + 1;
+        }
+        fprintf(stderr,
+                "x64lang: incomplete: --skip-undecodable left %u seeded "
+                "function(s) out of this artifact; it does not implement them, "
+                "and a call to one traps (reason 4)\n",
+                (unsigned)plan.nskip_rows);
+    }
     /* The plan crosses into x64.wasm.module as plain arrays: no lifter type is
      * visible on the other side of the backend boundary. The block table rides
      * along because the direct backend needs the lifter's own answer to "which
@@ -2249,6 +2287,14 @@ static int run(Cli *c)
      * always addresses one entry. */
     struct Cache cc = {0};
     defer cache_release(&cc);
+    /* The cache key carries --lift-all, --soft-mmu, --mmu-outline and
+     * --win-fast because each of them changes the IR. --skip-undecodable does
+     * too (it decides whether a seed is a hard error or a skip row, and the
+     * rows are in the IR header), so a key without it would serve a complete
+     * entry to an incomplete run or the reverse. Refusing by name is the only
+     * honest answer short of a key change. */
+    if (c->skip_undecodable && c->cache_dir != 0 && !c->no_cache)
+        return cli_error("--skip-undecodable changes the lifted IR and the lift cache key does not carry it; drop one of the two");
     bool cache_on = c->cache_dir != 0 && !c->no_cache && !c->module
                     && !c->program_module;
     int state = CACHE_OFF;
@@ -2266,6 +2312,7 @@ static int run(Cli *c)
             cache_discard(&cc);
     }
 
+    x64.lift.set_skip_undecodable(c->skip_undecodable);
     const char *ir_text = 0;
     u64 ir_len = 0;
     if (state == CACHE_HIT) {
@@ -2285,6 +2332,17 @@ static int run(Cli *c)
     /* The skip report comes first: it says what the lifted module does NOT
      * contain before the run reports the artifact it did produce. */
     u64 nskipped = report_skips(ir_text, ir_len);
+    /* The rows above name each hole; this line says what they add up to when
+     * --skip-undecodable asked for holes to be tolerated at all. The default
+     * run (flag off) never reaches it: without the flag a decode failure is a
+     * hard error, so nskipped can only be nonzero for the CPU-feature classes
+     * --lift-all already documented. */
+    if (c->skip_undecodable && nskipped != 0)
+        fprintf(stderr,
+                "x64lang: incomplete: --skip-undecodable left %llu seeded "
+                "function(s) out of this artifact; it does not implement them, "
+                "and a call to one traps (reason 4)\n",
+                (unsigned long long)nskipped);
     if (c->dump_ir) {
         usize n = (usize)ir_len;
         if (n != 0 && fwrite(ir_text, 1, n, stdout) != n) {

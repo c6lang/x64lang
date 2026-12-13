@@ -217,6 +217,47 @@ test "SSE 的半块移动：movlpd/movhpd/movhps/movhlps 的宽度" {
         return err(6, "0f 16 da must be movlhps xmm2 -> xmm3");
 }
 
+test "SSE 0f 13 movlps: 低半存储,目标 m64,寄存器形式是 #UD" {
+    /* 0f 13 43 40 = movlps %xmm0,0x40(%rbx) -- the exact bytes Chromium
+     * stopped on. The destination is memory (8 bytes) and the source is an
+     * XMM register; the halves are a lowering detail, the decoder only has to
+     * name the operand files and the width. */
+    u8 a1[] = {0x0f, 0x13, 0x43, 0x40};
+    if (check_sse_mx(a1, 4, (int)x64.decode.SS_MOVLPS_ST, 4, 8, 0) != 0)
+        return err(1, "0f 13 43 40 must be movlps xmm0 -> m64");
+    /* 0f 13 0f = movlps %xmm1,(%rdi): the reg field names the source. */
+    u8 a2[] = {0x0f, 0x13, 0x0f};
+    if (check_sse_mx(a2, 3, (int)x64.decode.SS_MOVLPS_ST, 3, 8, 1) != 0)
+        return err(2, "0f 13 must read the source from the reg field");
+    /* 41 0f 13 00 = movlps %xmm0,(%r8): REX.B extends the base, not the XMM. */
+    u8 a3[] = {0x41, 0x0f, 0x13, 0x00};
+    if (check_sse_mx(a3, 4, (int)x64.decode.SS_MOVLPS_ST, 4, 8, 0) != 0)
+        return err(3, "41 0f 13 must keep the base under REX.B");
+    /* 0f 13 87 80 00 00 00 = movlps %xmm0,0x80(%rdi): disp32 form. */
+    u8 a4[] = {0x0f, 0x13, 0x87, 0x80, 0x00, 0x00, 0x00};
+    if (check_sse_mx(a4, 7, (int)x64.decode.SS_MOVLPS_ST, 7, 8, 0) != 0)
+        return err(4, "0f 13 with a disp32");
+    /* The id must not be the 0f 17 one: the two encodings store opposite
+     * halves of the same source, and merging them is exactly the bug the
+     * fixture would print. */
+    Insn in = {0};
+    u8[:] va1 = {a1, 4};
+    decode(va1, 0, 0x401000, &in) catch ex {
+        return err(5, "0f 13 must decode");
+    };
+    if (in.sse_op == (u8)x64.decode.SS_MOVHPS_ST
+            || in.sse_op != (u8)x64.decode.SS_MOVLPS_ST)
+        return err(6, "0f 13 keeps its own id, not 0f 17's");
+    /* mod = 3 is not a register form of this move: the CPU raises #UD (probed
+     * on the host, docs/semantics.md 2.32), so the decoder refuses it by name
+     * instead of decoding a move hardware does not have. */
+    u8 a5[] = {0x0f, 0x13, 0xc1};
+    u8[:] va5 = {a5, 3};
+    if (expect_msg(va5, 0x401000, (int)x64.decode.OPCODE,
+                   "0f 13 with a register operand") != 0)
+        return err(7, "0f 13 with a register must be refused by name");
+}
+
 test "SSE 位运算与按 lane 比较" {
     if (check_sse_xr((const u8[]){0x66, 0x0f, 0xef, 0xc0}, 4,
                      (int)x64.decode.SS_PXOR, 4, 0, 0) != 0)

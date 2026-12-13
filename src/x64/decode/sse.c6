@@ -172,6 +172,28 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         out->sse_op = high ? SS_MOVHPD : SS_MOVLPD;
         return 1;
     }
+    case 0x13:
+        /* m64 <- *low* 64 bits of the XMM: the mirror image of 0f 17, which
+         * stores the high half. Nothing outside the 8 stored bytes is written,
+         * so the destination is a plain m64 and not a read-modify-write of a
+         * vector. mod = 3 is not a register form of this move -- the CPU raises
+         * #UD (probed on the host, docs/semantics.md 2.32) -- so it is refused
+         * by name, the same way 0f 17 refuses it, instead of being decoded as
+         * a move that hardware does not have. */
+        if (px != SP_NONE)
+            return 0;
+        {
+            u8 modrm = try sse_modrm(c);
+            if ((modrm >> 6) == 3)
+                return err(OPCODE, diag.at_insn("0f 13 with a register operand "
+                                                "is #UD on hardware (there is no "
+                                                "movlps xmm,xmm)",
+                                                out->addr, consumed(c)));
+            try read_rm(c, rex, 8, &out->dst, &reg);
+            op_xmm(&out->src, reg);
+            out->sse_op = SS_MOVLPS_ST;
+            return 1;
+        }
     case 0x17:
         /* m64 <- high 64 bits of the XMM. The register form is a different
          * instruction (movhps xmm,xmm) that this subset does not carry. */

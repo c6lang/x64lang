@@ -284,6 +284,108 @@ lifted_only() {
     sed 's/^/     /' "$BUILD/$tag.out" | tail -8
 }
 
+# skip_undecodable <tag> <fixture.c> <bad function> <opcode bytes> <want status>
+# The --skip-undecodable contract, which is a *policy* test and not a value
+# differential: the fixture has one function whose body does not decode (rdrand,
+# 0f c7 /6 -- no skip class covers it) reached by a direct call that never
+# happens at run time. Three things are required:
+#   1. without the flag the lift still aborts, with the decoder's own named
+#      refusal on stderr -- the default path is untouched, and a program with a
+#      hole in it is still a hard error;
+#   2. with the flag the lift succeeds, names the skipped function, its address
+#      and its raw bytes, and says the artifact is incomplete;
+#   3. the artifact that comes out still runs the rest of the program: stdout
+#      and exit status equal to the native ELF. A skip that broke the program it
+#      was supposed to leave alone would fail here.
+skip_undecodable() {
+    local tag=$1
+    local src=$2
+    local fn=$3
+    local opbytes=$4
+    local want=$5
+    local native_rc=0
+    local lifted_rc=0
+    say "building the $tag policy fixture"
+    rm -f "$FIXTURES/$tag"
+    if ! lock "$GCC" $FIXTURE_FLAGS "$src" -o "$FIXTURES/$tag"; then
+        bad "cannot build the $tag fixture"
+        return
+    fi
+    lock "$FIXTURES/$tag" >"$BUILD/$tag.native.out" 2>&1 || native_rc=$?
+    ok "built $FIXTURES/$tag (native exit $native_rc)"
+    say "$tag: the default lift must still refuse the undecodable seed"
+    if lock "$X64LANG" --backend=ir "$FIXTURES/$tag" -o "$BUILD/$tag.refused.ll"             >"$BUILD/$tag.refused.log" 2>&1; then
+        bad "$tag: the default lift accepted an undecodable seed"
+    else
+        ok "$tag: the default lift refuses it (exit non-zero)"
+    fi
+    if grep -q "rdrand (0f c7 /6) is not in this subset" "$BUILD/$tag.refused.log"; then
+        ok "$tag: the refusal is the decoder's own, by name"
+    else
+        bad "$tag: the refusal does not name the encoding"
+        tail -3 "$BUILD/$tag.refused.log" | sed 's/^/     /'
+    fi
+    say "$tag: --skip-undecodable records the seed and reports the artifact as incomplete"
+    if ! lock "$X64LANG" --backend=ir "$FIXTURES/$tag" -o "$BUILD/$tag.ll"             --skip-undecodable >"$BUILD/$tag.lift.log" 2>&1; then
+        bad "$tag: --skip-undecodable could not lift the program"
+        tail -5 "$BUILD/$tag.lift.log" | sed 's/^/     /'
+        return
+    fi
+    ok "$tag: lifted with the flag"
+    if grep -q "skipped $fn at 0x" "$BUILD/$tag.lift.log"; then
+        ok "$tag: the skip row names $fn and its address"
+    else
+        bad "$tag: no skip row for $fn"
+    fi
+    if grep -q "\[$opbytes\]" "$BUILD/$tag.lift.log"; then
+        ok "$tag: the row carries the raw opcode bytes [$opbytes]"
+    else
+        bad "$tag: the row does not carry the opcode bytes"
+        grep "skipped" "$BUILD/$tag.lift.log" | sed 's/^/     /'
+    fi
+    if grep -q "^x64lang: incomplete: --skip-undecodable left [0-9]* seeded function"             "$BUILD/$tag.lift.log"; then
+        ok "$tag: the artifact is marked incomplete on stderr"
+    else
+        bad "$tag: the artifact was not marked incomplete"
+    fi
+    say "$tag: the incomplete artifact still runs the rest of the program"
+    # lift_and_link cannot be used here: it lifts without the flag, which is the
+    # leg above (the default must refuse). Same three steps, with the flag.
+    if ! lock "$X64LANG" --backend=ir "$FIXTURES/$tag" -o "$BUILD/$tag.run.ll" \
+            --skip-undecodable >"$BUILD/$tag.run.lift.log" 2>&1; then
+        bad "$tag: cannot lift the run artifact"
+        tail -3 "$BUILD/$tag.run.lift.log" | sed 's/^/     /'
+        return
+    fi
+    if ! lock "$OPT" -passes=verify "$BUILD/$tag.run.ll" -o /dev/null \
+            2>"$BUILD/$tag.run.verify.log"; then
+        bad "$tag: the LLVM verifier rejected the incomplete artifact"
+        tail -2 "$BUILD/$tag.run.verify.log" | sed 's/^/     /'
+        return
+    fi
+    ok "$tag: the LLVM verifier accepts the incomplete artifact"
+    if ! lock ./scripts/build-wasm.sh --native "$BUILD/$tag.run.ll" \
+            "$BUILD/$tag.run.native" >"$BUILD/$tag.run.link.log" 2>&1; then
+        bad "$tag: cannot link the incomplete artifact"
+        tail -3 "$BUILD/$tag.run.link.log" | sed 's/^/     /'
+        return
+    fi
+    ok "$tag: linked the incomplete artifact"
+    lock "$BUILD/$tag.run.native" >"$BUILD/$tag.lifted.out" 2>&1 || lifted_rc=$?
+    if cmp -s "$BUILD/$tag.native.out" "$BUILD/$tag.lifted.out" \
+            && [ "$lifted_rc" -eq "$native_rc" ]; then
+        ok "$tag: stdout and exit $lifted_rc match the native reference"
+    else
+        bad "$tag: the lifted run differs from native (exit $lifted_rc vs $native_rc)"
+        diff -u "$BUILD/$tag.native.out" "$BUILD/$tag.lifted.out" | head -20
+    fi
+    if [ "$want" -eq "$native_rc" ]; then
+        ok "$tag: the native program exits $want as the fixture documents"
+    else
+        bad "$tag: native exit $native_rc, the fixture documents $want"
+    fi
+}
+
 # --- 1. the instruction differential --------------------------------------
 differential insns "M1" tests/fixtures/insns.c
 
@@ -339,6 +441,27 @@ differential movupd "SSE2 66 0f 10/11 movupd" tests/fixtures/movupd.c
 # register form and once through (%rdi) with %xmm1 poisoned first, so a memory
 # form that read a register instead of 16 bytes cannot pass.
 differential sse2pack "SSE2 66 0f 63/67/6b packs + fd/f9/fa word and dword lanes" tests/fixtures/sse2pack.c
+
+# --- 0f 13 movlps m64, xmm: the low-half store ------------------------------
+# The mirror of 0f 17 (movhps m64, xmm), which was already modelled, and the
+# encoding Chromium stops on (`0f 13 43 40` = movlps %xmm0,0x40(%rbx)). The
+# destination buffer is pre-filled with 0xee before every record, so the bytes
+# the store must write and the bytes it must leave alone are both visible: the
+# low qword of the source goes out (11..18) and the eight bytes after it stay
+# 0xee. A lowering that reused the 0f 17 case prints 21..28 instead, and a
+# 16-byte store cannot pass either. The records also cover the disp8 form with
+# the exact Chrome bytes, disp32, base %rsi, base %r8 under REX.B, an *unaligned*
+# m64 at +3 (movlps is not an aligned move and must not fault), and a source of
+# %xmm1 via ModRM.reg -- with every base register holding the same buffer
+# address, so a decoder that read the rm field as an XMM number cannot pass.
+differential movlps "SSE 0f 13 movlps m64, xmm (low-half store)" tests/fixtures/movlps.c
+
+# --- the seed-stage skip policy -------------------------------------------
+# rdrand (0f c7 /6) is refused by name and is *not* one of the CPU-feature
+# classes --lift-all may leave out, so this is the encoding shape that used to
+# abort a whole-image lift during seed discovery. --skip-undecodable turns it
+# into a recorded, printed hole; the default must keep refusing.
+skip_undecodable holey tests/fixtures/holey.c bad "48 0f c7 f0" 0
 
 # --- 1b0b. the packed floating-point arithmetic differential --------------
 # add/sub/mul/div in all four widths (0f 58/59/5c/5e and 66 0f ...), the

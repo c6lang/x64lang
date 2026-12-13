@@ -5569,7 +5569,10 @@ enum WSse {
     WS_PACKUSWB = 161,
     WS_PACKSSWB = 162,
     WS_PADDW = 163,
-    WS_PSUBW = 164,};
+    WS_PSUBW = 164,
+    /* movlps m64, xmm -- the low-half store; WS_MOVHPS_ST above is the high
+     * half of the same pair, so the two cases must not be merged. */
+    WS_MOVLPS_ST = 165,};
 
 static u32 wl_xmm(u8 reg) { return (u32)WL_XMM_BASE + (u32)reg; }
 
@@ -6470,6 +6473,15 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         try wl_sse_mem(m, l, ins, &ins->src, 8, 0);
         try wl_ld_tmp(m, 8, 0);
         return wl_xmm_put_hi(m, dreg);
+    case WS_MOVLPS_ST:
+        /* The low qword of the source, stored as 8 bytes; the neighbouring
+         * WS_MOVHPS_ST case takes the high one instead. Both store exactly 8
+         * bytes -- the qword after the destination keeps whatever the guest
+         * put there. */
+        try wl_sse_mem(m, l, ins, &ins->dst, 8, 0);
+        try wl_push_tmp(m);
+        try wl_xmm_lo(m, ins->src.reg);
+        return w_op_store(m, WOP_I64_STORE, 3, 0);
     case WS_MOVHPS_ST:
         try wl_sse_mem(m, l, ins, &ins->dst, 8, 0);
         try wl_push_tmp(m);

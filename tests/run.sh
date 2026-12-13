@@ -5529,6 +5529,11 @@ d2_case "$FIXTURES/callind" callind 0 "$D2OUT/stdin-empty.txt"
 # backend's saturated narrow (i16x8.narrow_i32x4_s and friends) has to agree with
 # the IR chain's clamp-and-trunc *and* with hardware, not just with itself.
 d2_case "$FIXTURES/sse2pack" sse2pack 168 "$D2OUT/stdin-empty.txt"
+# 0f 13 movlps m64, xmm -- the low-half store and the encoding Chromium stops on.
+# The fixture poisons the destination with 0xee before every record, so the direct
+# backend has to store the *low* qword and exactly 8 bytes: a 16-byte store, the
+# 0f 17 high half, or an aligned-move fault all change the printed bytes.
+d2_case "$FIXTURES/movlps" movlps 68 "$D2OUT/stdin-empty.txt"
 # The direct module carries the process-mode initial stack inside its own data
 # section; the IR module gets it from the loader, so the reference run needs the
 # same argv and env spelled out or it would see argc=0.

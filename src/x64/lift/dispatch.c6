@@ -1235,6 +1235,10 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     Lifter l = {0};
     try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
     p->lift_all = lift_all;
+    /* The --skip-undecodable policy is a CLI-wide decision (one static in
+     * discover.c6, set once before any lift), copied onto the Prog so every
+     * pass below reads one field instead of the global. */
+    p->skip_undecodable = lf_undecodable;
     /* --module: a DSO has no process entry (e_entry is 0 for a shared object)
      * and must not be required to have one. Discovery starts from the
      * exported/symbol-table functions instead, and no @_start is emitted:
@@ -1371,6 +1375,10 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
     ir.Buf scratch = {0};
     try lf_init_prog(p, lk, &scratch, &l, insns, leaders, fixups);
     p->lift_all = lift_all;
+    /* The --skip-undecodable policy is a CLI-wide decision (one static in
+     * discover.c6, set once before any lift), copied onto the Prog so every
+     * pass below reads one field instead of the global. */
+    p->skip_undecodable = lf_undecodable;
     if (x64.link.module_mode())
         p->l->entry = 0;
     else
@@ -1409,6 +1417,42 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
     out->nmod = p->nmod;
     out->dispatcher = (u64)p->ndisp;
     out->skips = (u32)p->nskips;
+    /* The rows themselves, in the IR header's own format. The direct backend
+     * emits no IR, so this is the only way its caller can see which functions
+     * were left out and why; the formatting is deliberately the same string the
+     * IR chain writes, so the two backends cannot describe the same hole two
+     * ways. One allocation for all rows (each line is at most ~300 bytes) keeps
+     * a 3,000-skip survey to one malloc. */
+    if (p->nskips != 0) {
+        u64 need = (u64)p->nskips * 320 + 1;
+        char *rows = malloc((usize)need);
+        if (rows == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the skipped-function report"));
+        u64 at = 0;
+        rows[0] = 0;
+        u32 si = 0;
+        while (si < p->nskips) {
+            SkipFunc *sk = &p->skips[si];
+            char bytes[32] = {0};
+            char buf[512] = {0};
+            lf_skip_bytes(bytes, sizeof(bytes), sk);
+            snprintf(buf, sizeof(buf),
+                     "skipped %s at 0x%016llx (module %u %s): %s at 0x%016llx [%s]\n",
+                     sk->name, (unsigned long long)sk->addr, (unsigned)sk->mod,
+                     p->mods[sk->mod].mod->name, sk->feature,
+                     (unsigned long long)sk->where, bytes);
+            usize n = strlen(buf);
+            if (at + n + 1 > need)
+                break;
+            memcpy(rows + at, buf, n);
+            at += (u64)n;
+            rows[at] = 0;
+            si++;
+        }
+        out->skip_rows = rows;
+        out->nskip_rows = si;
+    }
     /* The relocation rows this program needs at load time: counted, not
      * emitted, by the same lf_count_rows/lf_reloc_row pair that fills
      * @x64_reloc_* in the IR chain (lift/relocs.c6), so a backend that cannot
@@ -1473,6 +1517,9 @@ void lift_plan_free(Plan *plan)
         return;
     free(plan->funcs);
     free(plan->blocks);
+    free(plan->skip_rows);
+    plan->skip_rows = 0;
+    plan->nskip_rows = 0;
     /* D3 S3's load-time tables. A plan that refused mid-way carries whichever of
      * them was already filled, so every one of them is released
      * unconditionally. */

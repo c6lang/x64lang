@@ -1074,6 +1074,23 @@ enum SseOp {
     SS_PACKSSWB = 162,    /* 66 0f 63 /r  packsswb xmm, xmm/m128 */
     SS_PADDW = 163,       /* 66 0f fd /r  paddw xmm, xmm/m128 */
     SS_PSUBW = 164,       /* 66 0f f9 /r  psubw xmm, xmm/m128 */
+    /* The store half of the 0f 12/0f 13 pair: movlps m64, xmm writes the
+     * *low* qword of the source XMM to memory, where the already-modelled
+     * 0f 17 (SS_MOVHPS_ST) writes the high one. The two encodings differ only
+     * in which half is read -- the memory operand is m64 either way and
+     * nothing outside those 8 bytes is touched -- but a lowering that merged
+     * them would store the wrong half of every operand, so each keeps its own
+     * id. Measured on the host CPU before the lowering was written, with the
+     * 16 bytes at the destination pre-filled with 0xee (docs/semantics.md
+     * 2.32, tests/fixtures/movlps.c):
+     *   0f 13 07  movlps %xmm0,(%rdi)  with xmm0 = 11..18 21..28
+     *             -> 1112131415161718 eeeeeeeeeeeeeeee
+     *   0f 17 07  movhps %xmm0,(%rdi)  -> 2122232425262728 eeeeeeeeeeeeeeee
+     * so the half that is not named really does stay untouched. 0f 13 with
+     * mod = 3 is not the register form of this move: the CPU raises #UD for
+     * it (probed, exactly as for 0f 17 mod = 3), so it is refused by name
+     * rather than decoded. */
+    SS_MOVLPS_ST = 165,   /* 0f 13 /r (mem)  movlps m64, xmm */
 };
 
 /* `Insn.vreg` value for a form that does not use VEX.vvvv (2-operand
