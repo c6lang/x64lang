@@ -85,6 +85,25 @@ MMU_OUTLINE=0
 MODULE=0
 RTLD=0
 PROG_MODULE=0
+# --runtime-core / --no-runtime (prototype, tests/split_proto.sh): the wasm
+# runtime is linked ONCE, into a core module, instead of once per slice.
+#   --runtime-core  link wasm/x64_runtime.c + wasm/x64_rtld.c against a
+#                   *body-less* skeleton IR (--func-range with an empty slice),
+#                   so the runtime's guest-side dependencies (@x64_addr,
+#                   @x64_check_range, @x64_probe, @x64_image_base, ...) still
+#                   resolve, and export everything the slices import.
+#   --no-runtime    link the slice's IR alone: every runtime symbol it names
+#                   becomes an `env` import (--allow-undefined) that the host
+#                   binds to the core module's exports.
+CORE=0
+NO_RUNTIME=0
+# --strip-zero-data: run scripts/wasm-strip-zero-data.mjs on the artifact, so a
+# module that reserves a big zero arena does not ship the zeros. Opt-in: the
+# default link stays byte-identical for every existing caller.
+STRIP_ZERO=0
+# The runtime translation unit(s) of this link. --no-runtime empties it.
+RUNTIME_C="$ROOT/wasm/x64_runtime.c
+"
 # Tuning for that link. The defaults are the documented values in
 # docs/wasm.md §2.6: a 1 MiB data window, a table window starting at slot 4096,
 # and a 64 MiB shared image (the --rtld map alone costs 256 KiB).
@@ -134,6 +153,9 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
        scripts/build-wasm.sh --program-module <input.elf> <output.wasm>
                              [--table-base <n>] [--global-base <n>]
                              [--initial-memory <n>] [--max-memory <n>]
+                             [--func-range <lo>,<hi>]
+                             [--runtime-core | --no-runtime]
+                             [--strip-zero-data]
 
   <input.elf>   static ET_EXEC/ET_DYN to lift, or a pre-lifted .ll file (the
                 loader modes take a .ll too: the IR is linked with this script's
@@ -167,6 +189,20 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
   --initial-memory <n>, --max-memory <n>
                 the shared image size every module declares (decimal bytes,
                 default 67108864); all modules must declare the same pair
+  --func-range <lo>,<hi>
+                lift only the bodies of the functions whose guest address is in
+                [lo, hi) and declare the rest, so a call that leaves the slice
+                is an import the host can route (prototype, tests/split_proto.sh)
+  --runtime-core
+                link wasm/x64_runtime.c + wasm/x64_rtld.c over a body-less
+                skeleton IR and export the runtime ABI: the ONE module that
+                carries the runtime for a set of --no-runtime slices
+  --no-runtime  link this slice's IR alone; every runtime symbol it names
+                becomes an `env` import to bind to the --runtime-core module
+  --strip-zero-data
+                drop the all-zero data segments wasm-ld emits for .bss (memory
+                starts zeroed); a 31 MB artifact with a 29 MB zero arena
+                becomes a few KiB. Opt-in, so the default link is unchanged
   --target <triple>
                 cross-link the native reference (needs --native), e.g.
                 aarch64-linux-gnu or riscv64-linux-gnu
@@ -217,7 +253,7 @@ run_lift() {
 run_clang() {
     split_bucket
     # shellcheck disable=SC2086
-    "$CLANG" "$@" $CC_ARGS "$LL" "$ROOT/wasm/x64_runtime.c" $EXTRA_C -o "$OUTPUT"
+    "$CLANG" "$@" $CC_ARGS "$LL" $RUNTIME_C $EXTRA_C -o "$OUTPUT"
     join_bucket
 }
 
@@ -250,6 +286,18 @@ while [ $# -gt 0 ]; do
         ;;
     --program-module)
         PROG_MODULE=1
+        shift
+        ;;
+    --runtime-core)
+        CORE=1
+        shift
+        ;;
+    --no-runtime)
+        NO_RUNTIME=1
+        shift
+        ;;
+    --strip-zero-data)
+        STRIP_ZERO=1
         shift
         ;;
     --table-base|--global-base|--initial-memory|--max-memory)
@@ -403,6 +451,23 @@ if [ "$RTLD" -eq 1 ]; then
     LIFT_ARGS="$LIFT_ARGS--rtld
 "
 fi
+# --runtime-core / --no-runtime: the two halves of "the runtime is linked once".
+# Both are --program-module partitions of one program, so both are refused
+# without --program-module and refused together: a core is the module that
+# *carries* the runtime, a slice is the module that *imports* it.
+if [ "$CORE" -eq 1 ] && [ "$NO_RUNTIME" -eq 1 ]; then
+    echo "build-wasm.sh: --runtime-core carries the runtime, --no-runtime imports it; they cannot be combined" >&2
+    exit 2
+fi
+if { [ "$CORE" -eq 1 ] || [ "$NO_RUNTIME" -eq 1 ]; } && [ "$PROG_MODULE" -ne 1 ]; then
+    echo "build-wasm.sh: --runtime-core/--no-runtime need --program-module" >&2
+    exit 2
+fi
+if [ "$CORE" -eq 1 ] && [ -n "$FUNC_RANGE" ]; then
+    echo "build-wasm.sh: --runtime-core emits no lifted bodies; drop --func-range" >&2
+    exit 2
+fi
+
 # --func-range (prototype, tests/split_proto.sh): lift only the functions of this
 # module's slice and declare the rest. It is a --program-module partition -- the
 # pieces share one Memory and one Table -- so anything else is refused by name.
@@ -439,6 +504,38 @@ if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     add_cc "-Wl,--export-if-defined=x64_rtld_at_base"
     add_cc "-Wl,--export-if-defined=x64_slot_lookup"
     add_cc "-Wl,--export-if-defined=__x64_rtld_import"
+fi
+
+if [ "$CORE" -eq 1 ]; then
+    # The core carries the runtime, not a body: the skeleton IR is lifted with
+    # an empty --func-range ([0,1) is below every lifted function), which is
+    # exactly the module the whole-program lift emits minus the bodies. Its
+    # @x64_addr / @x64_check_range / @x64_probe / @x64_image_base ... are what
+    # wasm/x64_runtime.c calls back into, so the runtime links here unchanged.
+    add_lift --func-range 0,1
+    # The core's export list is the runtime ABI the lifted IR names: exactly the
+    # symbols in an `x64lang --backend=ir` module's `declare` block. Naming them
+    # (rather than --export-all) keeps dead runtime code out of the core and the
+    # export section small.
+    for sym in __x64_syscall __x64_bad_addr __x64_trap __x64_smc \
+        __x64_rtld_import __x64_perm_read __x64_perm_write __x64_dlopen \
+        __x64_dlsym __x64_dlclose __x64_dlerror __x64_rdtsc x64_init_stack \
+        memcpy memset memmove memcmp \
+        x64_mmu_read x64_mmu_write x64_mmu_probe x64_mmu_check_read \
+        x64_mmu_check_write x64_mmu_map x64_mmu_unmap x64_mmu_protect \
+        x64_mmu_current_pid x64_mmu_mmap_limit x64_mmu_probe_range \
+        x64_check_range_write; do
+        add_cc "-Wl,--export-if-defined=$sym"
+    done
+fi
+if [ "$NO_RUNTIME" -eq 1 ]; then
+    # The slice links its IR and nothing else. --allow-undefined (already on
+    # every loader link) turns each runtime symbol the IR names into an
+    # `env` import; the host binds those to the core module's exports. The
+    # rtld translation unit goes with the runtime: @__x64_rtld_import is one of
+    # the imports now.
+    RUNTIME_C=
+    EXTRA_C=
 fi
 
 if [ "$NPOS" -lt 2 ]; then
@@ -590,6 +687,13 @@ run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
     -Wl,--export-if-defined=x64_program_abi \
     -Wl,--export-if-defined=x64_mod_names \
     -Wl,--allow-undefined
+fi
+
+if [ "$STRIP_ZERO" -eq 1 ]; then
+    NODE=${NODE:-node}
+    command -v "$NODE" >/dev/null 2>&1 \
+        || { echo "build-wasm.sh: --strip-zero-data needs node (set NODE=...)" >&2; exit 1; }
+    "$NODE" "$ROOT/scripts/wasm-strip-zero-data.mjs" "$OUTPUT" >&2
 fi
 
 if ! command -v sha256sum >/dev/null 2>&1; then

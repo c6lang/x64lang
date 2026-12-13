@@ -17,9 +17,14 @@
  *     callee's guest `ret` pops the frame the caller pushed);
  *   - later calls go straight to the already-instantiated slice.
  *
+ * --core <core.wasm> names the module that carries the wasm runtime once
+ * (scripts/build-wasm.sh --runtime-core): slices are built with --no-runtime,
+ * so every runtime symbol they name is an import the host binds to the core's
+ * export. Without --core each slice links its own copy of the runtime.
+ *
  * usage:
  *   node tests/split_proto.mjs run <partA.wasm> [--second <partB.wasm>]
- *        [--eager] [--expect-out <path>] [--expect-exit N]
+ *        [--core <core.wasm>] [--eager] [--expect-out <path>] [--expect-exit N]
  *
  * --eager instantiates the second slice up front (the "both slices loaded"
  * leg); without it the second slice is loaded on first use (the "on demand"
@@ -70,6 +75,10 @@ const envServices = {
     __x64_host_envc: () => 0,
     __x64_host_arg: () => -1,
     __x64_host_env: () => -1,
+    /* Only the core module (which carries wasm/x64_rtld.c) imports these two:
+     * nothing in this prototype loads a DSO, so they are honest "no module". */
+    __x64_host_load_module: () => -1,
+    __x64_host_unload_module: () => -1,
 };
 
 let oks = 0;
@@ -145,8 +154,57 @@ function shareWindows(from, to) {
     return { patched, rows: dst.length };
 }
 
+/* The core module carries the wasm runtime once for every slice. It is
+ * instantiated before any slice, and every import a slice names that the core
+ * exports is bound straight to the core's export: no JS in the call path. The
+ * runtime reaches guest memory through its own copy of @x64_addr, which reads
+ * the *core's* window table, so that table has to be pointed at the loader
+ * slice's bytes before the first runtime call. That is one 5-row patch, done
+ * once, on the first call that crosses into the core. */
+let corePath = null;
+let core = null;
+let corePatched = 0;
+function patchCoreWindows() {
+    if (core === null || corePatched !== 0) return;
+    const first = slices.get(firstPath);
+    if (first === undefined) return;
+    corePatched = shareWindows(first, core).patched;
+    console.log(`info: core: ${corePatched} window row(s) now point at the loader slice's bytes`);
+}
+
+function instantiateCore() {
+    if (core !== null) return core;
+    const mod = new WebAssembly.Module(readFileSync(corePath));
+    const env = { memory, __indirect_function_table: table, ...envServices };
+    const unresolved = [];
+    for (const imp of WebAssembly.Module.imports(mod)) {
+        if (imp.module !== 'env') continue;
+        if (imp.name === 'memory' || imp.name === '__indirect_function_table') continue;
+        if (Object.prototype.hasOwnProperty.call(envServices, imp.name)) continue;
+        /* A core that needs a lifted body would be a different design (the
+         * bodies live in the slices); record it instead of guessing. */
+        unresolved.push(imp.name);
+        /* A lifted body the skeleton still names (the core defines no body).
+         * Nothing in this prototype reaches it, but binding it by name to
+         * whichever slice exports it keeps a stray call honest. */
+        env[imp.name] = (...args) => {
+            for (const slice of slices.values()) {
+                if (Object.prototype.hasOwnProperty.call(slice.exports, imp.name)) {
+                    return slice.exports[imp.name](...args);
+                }
+            }
+            throw new Error(`core: no slice exports ${imp.name}`);
+        };
+    }
+    core = new WebAssembly.Instance(mod, { env });
+    console.log(`info: core instantiated (${unresolved.length} lifted-body import(s) unresolved: ` +
+        `${unresolved.join(' ') || 'none'})`);
+    return core;
+}
+
 function instantiate(path) {
     if (slices.has(path)) return slices.get(path);
+    if (corePath !== null) instantiateCore();
     const mod = new WebAssembly.Module(readFileSync(path));
     const imports = WebAssembly.Module.imports(mod);
     const env = { memory, __indirect_function_table: table, ...envServices };
@@ -157,7 +215,21 @@ function instantiate(path) {
         if (imp.module !== 'env') continue;
         if (imp.name === 'memory' || imp.name === '__indirect_function_table') continue;
         if (Object.prototype.hasOwnProperty.call(envServices, imp.name)) continue;
+        if (core !== null && Object.prototype.hasOwnProperty.call(core.exports, imp.name)) {
+            /* A runtime symbol: call the one shared instance. */
+            const runtime = core.exports[imp.name];
+            env[imp.name] = (...args) => {
+                patchCoreWindows();
+                runtimeForwarded += 1;
+                return runtime(...args);
+            };
+            continue;
+        }
         const addr = addrOfName(imp.name);
+        if (addr === null) {
+            throw new Error(`split_proto: ${path} imports ${imp.name}, which is ` +
+                'neither a host service nor a core export');
+        }
         env[imp.name] = (st) => {
             const target = instantiate(secondPath);
             loadedByForwarder += 1;
@@ -188,12 +260,13 @@ function instantiate(path) {
 
 let secondPath = null;
 let loadedByForwarder = 0;
+let runtimeForwarded = 0;
 let sharedRows = 0;
 
 /* ---- CLI ---------------------------------------------------------------- */
 const argv = process.argv.slice(2);
 const usage = `usage: node tests/split_proto.mjs run <partA.wasm> [--second <partB.wasm>]
-       [--eager] [--expect-out <path>] [--expect-exit N]`;
+       [--core <core.wasm>] [--eager] [--expect-out <path>] [--expect-exit N]`;
 if (argv.length < 2 || argv[0] !== 'run') {
     console.error(usage);
     process.exit(2);
@@ -211,6 +284,7 @@ for (let i = 2; i < argv.length; i += 1) {
     }
     const value = argv[++i];
     if (flag === '--second') secondPath = value;
+    else if (flag === '--core') corePath = value;
     else if (flag === '--expect-out') expectOut = value;
     else if (flag === '--expect-exit') expectExit = Number(value);
     else {
@@ -232,7 +306,8 @@ const extraImports = WebAssembly.Module.imports(firstMod)
         && !Object.prototype.hasOwnProperty.call(envServices, i.name))
     .map((i) => i.name);
 check(extraImports.length > 0,
-    `the first slice imports ${extraImports.length} function(s) of the second slice ` +
+    `the first slice imports ${extraImports.length} function(s) it does not carry ` +
+    `(the core's runtime, or the second slice's bodies) ` +
     `(${extraImports.slice(0, 3).join(' ')}${extraImports.length > 3 ? ' ..' : ''})`);
 
 /* The first slice owns the process windows, so it is always the first one
@@ -264,6 +339,9 @@ console.log(`info: modules instantiated before _start: ${loadedBeforeRun}, ` +
     `after: ${loadOrder.length} (${loadOrder.length - loadedBeforeRun} loaded on demand)`);
 console.log(`info: load order: ${loadOrder.map((p) => p.split('/').pop()).join(' -> ')}`);
 console.log(`info: forwarded calls into the second slice: ${loadedByForwarder}`);
+if (corePath !== null) {
+    console.log(`info: calls into the shared core runtime: ${runtimeForwarded}`);
+}
 check(loadOrder.length === (secondPath === null ? 1 : 2),
     `exactly ${secondPath === null ? 1 : 2} module(s) instantiated`);
 if (eager) {
