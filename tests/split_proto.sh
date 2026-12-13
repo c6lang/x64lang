@@ -19,6 +19,16 @@
 #                                    dispatcher, and instantiate slice 2 on the
 #                                    first such call.
 #
+# The runtime is linked ONCE, into a core module (--runtime-core): the slices are
+# built with --no-runtime, so each runtime symbol they name is an `env` import
+# the host binds to the core's export. The core is the same skeleton IR with no
+# lifted body, so it is the module that already had the runtime in it.
+#
+# Every artifact is also linked with --strip-zero-data: wasm-ld emits .bss as an
+# all-zero data segment, which is what made each slice ~31 MB (99.99% of those
+# bytes were zeros -- see scripts/wasm-strip-zero-data.mjs). Applying it to the
+# monolithic reference as well is what keeps the byte comparison honest.
+#
 # The three legs, all compared byte for byte with the same program's native run:
 #   1. one module (--program-module, whole program): the differential reference
 #   2. two slices, second loaded up front   (--eager)
@@ -45,15 +55,25 @@ MEM=${MEM:-268435456}
 # Slice 1 at the historic 1 MiB window, slice 2 far enough above it that the two
 # data windows cannot overlap.
 BASE_A=${BASE_A:-1048576}
+# The core module (the one shared runtime) sits between the two slices: its data
+# window has to be disjoint from both.
+BASE_C=${BASE_C:-67108864}
 BASE_B=${BASE_B:-134217728}
 # Function windows in the shared table.
 TABLE_A=${TABLE_A:-1}
+# The core carries no lifted body, so its table window is empty; it only needs a
+# slot range of its own in case a future core does.
+TABLE_C=${TABLE_C:-8192}
 TABLE_B=${TABLE_B:-4096}
 
 say() { printf '\n== %s\n' "$*"; }
 ok() { printf 'ok: %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
 FAILED=0
+# Pinned by measurement: see the report in tests/split_proto.sh's history. The
+# split may cost the core module's bookkeeping, but it must not cost a second
+# copy of the runtime.
+RATIO_LIMIT=${RATIO_LIMIT:-1.85}
 
 for tool in "$GCC" "$NODE" "$READELF"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "split_proto.sh: missing $tool" >&2; exit 1; }
@@ -89,7 +109,7 @@ LOWEST=$("$READELF" -sW "$WORK/split" \
 
 # --- 2. the monolithic reference: one module, whole program ----------------
 say "split prototype: the monolithic program module (the reference)"
-./scripts/build-wasm.sh --program-module --table-base "$TABLE_A" \
+./scripts/build-wasm.sh --program-module --strip-zero-data --table-base "$TABLE_A" \
     --global-base "$BASE_A" --initial-memory "$MEM" --max-memory "$MEM" \
     "$WORK/split" "$WORK/mono.wasm" >/dev/null \
     || { echo "FAIL: the monolithic program module failed"; exit 1; }
@@ -98,15 +118,26 @@ PM_IMAGE_BYTES=$MEM "$NODE" tests/program_module.mjs run "$WORK/mono.wasm" \
     || { echo "FAIL: the monolithic module disagrees with the native run"; exit 1; }
 ok "one module for the whole program prints the native bytes and exits $NATIVE_EXIT"
 
-# --- 3. the two slices ----------------------------------------------------
+# --- 3. the core module: the wasm runtime, linked once ---------------------
+say "split prototype: the core module (one shared runtime for every slice)"
+./scripts/build-wasm.sh --program-module --runtime-core --strip-zero-data \
+    --table-base "$TABLE_C" --global-base "$BASE_C" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split" "$WORK/core.wasm" >/dev/null \
+    || { echo "FAIL: the runtime core failed"; exit 1; }
+ok "core.wasm = wasm/x64_runtime.c + x64_rtld.c over a body-less skeleton IR"
+
+# --- 4. the two slices ----------------------------------------------------
 say "split prototype: lift the same ELF twice, one slice each"
-./scripts/build-wasm.sh --program-module --func-range "$SPLIT_DEC,18446744073709551615" \
+./scripts/build-wasm.sh --program-module --no-runtime --strip-zero-data \
+    --func-range "$SPLIT_DEC,18446744073709551615" \
     --table-base "$TABLE_A" --global-base "$BASE_A" \
     --initial-memory "$MEM" --max-memory "$MEM" \
     "$WORK/split" "$WORK/partA.wasm" >/dev/null \
     || { echo "FAIL: slice 1 (the _start half) failed"; exit 1; }
 ok "partA.wasm = functions [$SPLIT_DEC, max), table window $TABLE_A, data window $BASE_A"
-./scripts/build-wasm.sh --program-module --func-range "0,$SPLIT_DEC" \
+./scripts/build-wasm.sh --program-module --no-runtime --strip-zero-data \
+    --func-range "0,$SPLIT_DEC" \
     --table-base "$TABLE_B" --global-base "$BASE_B" \
     --initial-memory "$MEM" --max-memory "$MEM" \
     "$WORK/split" "$WORK/partB.wasm" >/dev/null \
@@ -116,14 +147,14 @@ ok "partB.wasm = functions [0, $SPLIT_DEC), table window $TABLE_B, data window $
 # --- 4. the three legs, byte for byte -------------------------------------
 say "split prototype: leg 1 -- both slices, second loaded up front"
 PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/partA.wasm" \
-    --second "$WORK/partB.wasm" --eager \
+    --second "$WORK/partB.wasm" --core "$WORK/core.wasm" --eager \
     --expect-out "$WORK/native.out" --expect-exit "$NATIVE_EXIT" \
     || { echo "FAIL: the eager two-slice leg disagrees"; exit 1; }
 ok "two slices, both loaded before _start: native bytes and exit status"
 
 say "split prototype: leg 2 -- only slice 1 loaded, slice 2 on first use"
 PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/partA.wasm" \
-    --second "$WORK/partB.wasm" \
+    --second "$WORK/partB.wasm" --core "$WORK/core.wasm" \
     --expect-out "$WORK/native.out" --expect-exit "$NATIVE_EXIT" \
     || { echo "FAIL: the on-demand two-slice leg disagrees"; exit 1; }
 ok "two slices, slice 2 instantiated during the run: native bytes and exit status"
@@ -139,11 +170,39 @@ printf '    partB.wasm %9d bytes (slice 2: split_second)\n' "$SIZE_B"
 printf '    A + B      %9d bytes (%.2fx the one-module link)\n' \
     "$((SIZE_A + SIZE_B))" \
     "$(awk -v a="$SIZE_A" -v b="$SIZE_B" -v m="$SIZE_MONO" 'BEGIN { printf "%.2f", (a + b) / m }')"
-printf '    lifted bodies: A+B is %d bytes %s than the whole-program module\n' \
-    "$(awk -v a="$SIZE_A" -v b="$SIZE_B" -v m="$SIZE_MONO" 'BEGIN { d = (a + b) - m; printf "%d", d < 0 ? -d : d }')" \
-    "$(awk -v a="$SIZE_A" -v b="$SIZE_B" -v m="$SIZE_MONO" 'BEGIN { print ((a + b) < m) ? "smaller" : "larger" }')"
-echo "    (both slices link the same ~31 MB wasm runtime, so the sum is ~2x:"
-echo "     what a split actually removes is the other slice's lifted bodies)"
+SIZE_C=$(wc -c < "$WORK/core.wasm")
+printf '    core.wasm  %9d bytes (the one shared wasm runtime)\n' "$SIZE_C"
+TOTAL=$((SIZE_C + SIZE_A + SIZE_B))
+printf '    core+A+B   %9d bytes (%.2fx the one-module link)\n' "$TOTAL" \
+    "$(awk -v t="$TOTAL" -v m="$SIZE_MONO" 'BEGIN { printf "%.2f", t / m }')"
+printf '    A+B alone  %9d bytes (%.2fx mono: the runtime is no longer per slice)\n' \
+    "$((SIZE_A + SIZE_B))" \
+    "$(awk -v a="$SIZE_A" -v b="$SIZE_B" -v m="$SIZE_MONO" 'BEGIN { printf "%.2f", (a + b) / m }')"
+
+# --- 6. the ratio is a gate -----------------------------------------------
+say "split prototype: the split has to pay for itself"
+# Every artifact above is linked with --strip-zero-data, so the comparison is
+# module bytes to module bytes: the monolithic link and the split links differ
+# only in how many times the runtime and the lifted bodies appear.
+RATIO=$(awk -v t="$TOTAL" -v m="$SIZE_MONO" 'BEGIN { printf "%.4f", t / m }')
+if awk -v r="$RATIO" -v limit="$RATIO_LIMIT" 'BEGIN { exit !(r <= limit) }'; then
+    ok "core+A+B is ${RATIO}x mono (<= ${RATIO_LIMIT}x): the runtime is linked once"
+else
+    bad "core+A+B is ${RATIO}x mono, over the ${RATIO_LIMIT}x limit"
+fi
+# The runtime has to be linked exactly once: the core is the only module that
+# may carry it, so a slice that still defines it is a regression the ratio alone
+# could hide.
+for part in partA partB; do
+    if "$NODE" -e '
+        const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        const names = new Set(WebAssembly.Module.imports(m).map((i) => i.name));
+        process.exit(names.has("__x64_syscall") ? 0 : 1);' "$WORK/$part.wasm"; then
+        ok "$part.wasm imports __x64_syscall from the core instead of defining it"
+    else
+        bad "$part.wasm still carries its own copy of the runtime"
+    fi
+done
 
 echo
 if [ "$FAILED" -ne 0 ]; then
