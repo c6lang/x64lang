@@ -379,6 +379,28 @@ build_fixture callseed_cap.c callseed_cap
 # instruction and must stay a reason-4 trap. See section 8r.
 build_fixture jumptable.c jumptable
 build_fixture jumptable_bad.c jumptable_bad
+# jumptable_cold is the same relative-32 table in a module with no .symtab, where
+# one case label sits *behind the terminator that ends the synthesised body*.
+# With no symbol to state a size, lf_bound_linear stops at the first dominating
+# ret, so the cold label is decoded by nobody: lf_seed_rel32_tables records it,
+# lf_mark_leaders finds no instruction to promote, and the indirect jump traps
+# reason 4 on the target. That is Alpine's /usr/bin/git (stripped with
+# `strip --strip-all`) at wt_status_print 0x2bd450 / table 0x3673a8 / cold labels
+# 0x2bd5a0, 0x2bd8c8 and 0x2bd900 -- the firmware's `git status --porcelain` exit
+# 132. Keep both spellings: the unstripped binary only to read the label
+# addresses (strip does not move code), the stripped one as the lift input. See
+# section 8r2.
+build_fixture jumptable_cold.c jumptable_cold
+if command -v objcopy >/dev/null; then
+    lock cp "$FIXTURES/jumptable_cold" "$FIXTURES/jumptable_cold_stripped"
+    if lock objcopy --strip-all "$FIXTURES/jumptable_cold_stripped"; then
+        ok "built $FIXTURES/jumptable_cold_stripped (no .symtab, the git shape)"
+    else
+        bad "cannot strip the jumptable_cold fixture"
+    fi
+else
+    bad "objcopy is missing: cannot build the stripped jumptable_cold fixture"
+fi
 if command -v objcopy >/dev/null; then
     lock cp "$FIXTURES/callseed" "$FIXTURES/callseed_stripped"
     if lock objcopy --strip-symbol=callseed_inner "$FIXTURES/callseed_stripped"; then
@@ -4359,6 +4381,93 @@ if lock ./scripts/build-wasm.sh "$BUILD/jumptable_bad.ll" \
 else
     cat "$BUILD/jumptable_bad-wasm.log"
     bad "build-wasm.sh could not build jumptable_bad.wasm"
+fi
+
+# --- 8r2. jumptable_cold: a table label beyond a synthesised body ----------
+# The stripped shape: no .symtab, so the function that owns the switch is a
+# synthesised entry and its body ends at the first terminator that dominates
+# every pending branch target -- here the `ret` after .Ldone, which the `ja`
+# reaches. jt2_cold sits behind it and is named by nothing but the table, so
+# the body walk has to learn about it from lf_note_table_target; without that
+# the label is never decoded, the dispatcher has no row, and the indirect jump
+# traps reason 4 on the target (the firmware git's exit 132). The label
+# addresses come from the unstripped build; strip does not move code.
+say "jumptable_cold: a stripped table label behind the body end is decoded"
+jt2_cold=$(readelf -sW "$FIXTURES/jumptable_cold" \
+    | awk '$4=="NOTYPE" && $8=="jt2_cold" {print $2; exit}')
+jt2_cold_dec=""
+[ -n "$jt2_cold" ] && jt2_cold_dec=$((16#$jt2_cold))
+if lock ./"$BUILD/x64lang" --backend=ir "$FIXTURES/jumptable_cold_stripped" \
+        -o "$BUILD/jumptable_cold.ll" --stats >"$BUILD/jumptable_cold.out" \
+        2>"$BUILD/jumptable_cold.err"; then
+    ok "lifted the stripped relative-32 table: $(tail -1 "$BUILD/jumptable_cold.err")"
+else
+    bad "x64lang refused the stripped relative-32 table: \
+$(head -1 "$BUILD/jumptable_cold.err")"
+fi
+if [ -n "$jt2_cold_dec" ] && dispatch_has "$BUILD/jumptable_cold.ll" \
+        "$jt2_cold_dec" \
+        && grep -q "^L$jt2_cold_dec:" "$BUILD/jumptable_cold.ll"; then
+    ok "the cold label 0x$jt2_cold is a dispatcher row *and* decoded code"
+else
+    bad "the cold table label 0x${jt2_cold:-?} was never decoded"
+fi
+jt_cold_native_rc=0
+"$FIXTURES/jumptable_cold_stripped" || jt_cold_native_rc=$?
+if lock ./scripts/build-wasm.sh --native "$BUILD/jumptable_cold.ll" \
+        "$BUILD/jumptable_cold.native" >"$BUILD/jumptable_cold-link.log" 2>&1; then
+    jt_cold_lifted_rc=0
+    lock "$BUILD/jumptable_cold.native" || jt_cold_lifted_rc=$?
+    if [ "$jt_cold_native_rc" -eq "$jt_cold_lifted_rc" ] \
+            && [ "$jt_cold_lifted_rc" -eq 48 ]; then
+        ok "native and lifted both exit 48: the cold case ran in its own frame"
+    else
+        bad "jumptable_cold exit codes differ or are not 48: \
+native=$jt_cold_native_rc lifted=$jt_cold_lifted_rc"
+    fi
+else
+    cat "$BUILD/jumptable_cold-link.log"
+    bad "build-wasm.sh --native failed on jumptable_cold"
+fi
+if lock ./scripts/build-wasm.sh "$BUILD/jumptable_cold.ll" \
+        "$BUILD/jumptable_cold.wasm" >"$BUILD/jumptable_cold-wasm.log" 2>&1; then
+    if lock "$NODE" tests/run_host.mjs "$BUILD/jumptable_cold.wasm" \
+            --expect-exit 48 --expect-out "$EXPECTED/empty.out" \
+            --save-out "$BUILD/jumptable_cold.wasm.out" \
+            >"$BUILD/jumptable_cold.host.log" 2>&1; then
+        ok "wasm32 ran the cold case and exited 48"
+    else
+        cat "$BUILD/jumptable_cold.host.log"
+        bad "wasm32 jumptable_cold did not exit 48"
+    fi
+else
+    cat "$BUILD/jumptable_cold-wasm.log"
+    bad "build-wasm.sh could not build jumptable_cold.wasm"
+fi
+if [ -f "$BUILD/jumptable_cold.ll" ] && command -v opt >/dev/null; then
+    if lock opt -passes=verify -disable-output "$BUILD/jumptable_cold.ll" \
+            2>"$BUILD/jumptable_cold.verify"; then
+        ok "LLVM verifier accepts jumptable_cold.ll"
+    else
+        cat "$BUILD/jumptable_cold.verify"
+        bad "jumptable_cold.ll does not verify"
+    fi
+fi
+jt_cold_direct="$BUILD/jumptable_cold.direct.wasm"
+if lock ./"$BUILD/x64lang" "$FIXTURES/jumptable_cold_stripped" -o "$jt_cold_direct" \
+        --backend=direct --stats >"$BUILD/jumptable_cold.d2.out" \
+        2>"$BUILD/jumptable_cold.d2.err"; then
+    ok "the direct backend emitted the stripped table: $(wc -c <"$jt_cold_direct") bytes"
+    if lock "$NODE" tests/direct_host.mjs "$jt_cold_direct" --expect-exit 48 \
+            >"$BUILD/jumptable_cold.direct.log" 2>&1; then
+        ok "the direct module ran the cold case and exited 48"
+    else
+        cat "$BUILD/jumptable_cold.direct.log"
+        bad "the direct module trapped on the cold table label (expected 48)"
+    fi
+else
+    cat "$BUILD/jumptable_cold.d2.err"
+    bad "the direct backend refused the stripped relative-32 table"
 fi
 
 # --- 9. unsupported input is refused, with an address ---------------------

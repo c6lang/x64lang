@@ -522,7 +522,12 @@ enum LfBoundMode {
  *     treating it as a terminator is what keeps the walk from reading the
  *     *next* function's bytes when the current one ends with a backward `jmp`
  *     instead of a `ret` (the shape that otherwise runs a 16 KiB window
- *     through every function in the section).
+ *     through every function in the section). A data-table case label counts
+ *     as pending too (`tneed` below), with the same LF_SYNTH_NEAR_MAX limit a
+ *     conditional branch gets: a switch whose cases only an entry of .rodata's
+ *     jump table names has no branch to extend `need`, and a body that stops
+ *     before its own case labels leaves the indirect jump with nothing to
+ *     dispatch to.
  *
  * `insn_max` is an additional cap on how many instructions one speculative body
  * may hold (0 = no extra bound). It exists for a bound that came from a byte
@@ -555,6 +560,11 @@ typedef struct SkipGap {
 static const char *lf_skip_feature(u8[:] code, u64 op, int eid);
 static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
                                  const char *feature, u8 *bytes, u8 nbytes);
+
+/* Defined beside lf_add_extra_block, far below. A body bound walk needs the
+ * data-table case labels of its own module while it runs, which is long before
+ * the prescan that turns a leader into a dispatcher case. */
+static void lf_note_table_target(LiftMod *m, u64 vaddr);
 
 /* Errors the classification may look at: an unknown opcode (the CPU-feature and
  * x87 classes), or the mandatory-prefix gate the SSE FP arithmetic opcodes
@@ -599,6 +609,28 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
     u64 limit = end - start;
     u64 pos = 0;
     u64 need = 0;
+    /* How far this module's jump tables ask the body to reach, as an offset from
+     * `start`. A switch whose cases are only reachable through `jmp *rax` names
+     * them from .rodata, not with a branch, so the `need` the decode walk builds
+     * from direct branches knows nothing about them: the body stops at its first
+     * dominating terminator and the case labels above it are decoded by nobody.
+     * lf_seed_rel32_entries still records them as extra blocks, lf_mark_leaders
+     * finds no instruction to promote, and the run-time dispatch -- which only
+     * carries addresses the lifter named -- traps with reason 4 on the target.
+     * Feeding the same addresses into the pending set keeps the body open until
+     * they are decoded, which is what the compiler's own layout says they are:
+     * cold blocks of this function. */
+    u64 tneed = 0;
+    if (mode == (u32)LF_BOUND_SYNTH) {
+        u32 ti = 0;
+        while (ti < m->ntablock) {
+            u64 tv = m->tablocks[ti];
+            if (tv > start && tv < end && tv - start <= (u64)LF_SYNTH_NEAR_MAX
+                && tv - start > tneed)
+                tneed = tv - start;
+            ti++;
+        }
+    }
     u32 ninsn = 0;
     while (pos < limit) {
         if (insn_max != 0 && ninsn >= insn_max) {
@@ -704,7 +736,7 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
                 need = toff;
         }
         pos = nextpos;
-        if (term && pos > need) {
+        if (term && pos > need && pos > tneed) {
             *size = pos;
             return 0;
         }
@@ -1570,6 +1602,28 @@ static bool lf_has_extra_block(Prog *p, u64 addr)
     return 0;
 }
 
+/* Keep the case label's module vaddr for lf_bound_linear, which sizes bodies
+ * before any of them exists as a leader and reasons in vaddrs (the extra-block
+ * list holds guest-absolute addresses, and a synthesised body's `start`/`end`
+ * are the section-relative numbers lf_decode_function later re-bases). Nothing
+ * else consumes this list: the dispatcher's rows still come from the extra-block
+ * promotion in lf_mark_leaders, so a target this list fills past
+ * LF_TABLOCK_MAX only loses the body extension -- the lift behaves as it did
+ * before the list existed. */
+static void lf_note_table_target(LiftMod *m, u64 vaddr)
+{
+    u32 i = 0;
+    while (i < m->ntablock) {
+        if (m->tablocks[i] == vaddr)
+            return;
+        i++;
+    }
+    if (m->ntablock >= (u32)LF_TABLOCK_MAX)
+        return;
+    m->tablocks[m->ntablock] = vaddr;
+    m->ntablock++;
+}
+
 /* The per-module function tables are owned by x64.lift and grow during
  * discovery, so lift_program frees them at the end through this helper: a
  * `defer free(m->funcs)` would capture the pointer before the first growth and
@@ -2147,6 +2201,13 @@ static void!error lf_seed_rel32_entries(Prog *p, LiftMod *m, struct LfBases *b,
                 vaddr += 4;
                 continue;
             }
+            /* The only destination left is a case label with nothing but the
+             * executable-section test to vouch for it, in a module whose
+             * synthesised bodies have no size to stop them: tell the body walk
+             * so the function that owns the switch decodes its own cases. A
+             * target that a symbol does vouch for needs nothing here -- its
+             * sized body already covers it. */
+            lf_note_table_target(m, target);
             try lf_add_extra_block(p, abs);
         } else if (s->value == target) {
             try lf_add_func_sized(p, m, s, abs, s->size);
