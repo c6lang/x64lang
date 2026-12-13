@@ -97,6 +97,9 @@ struct Cli {
     u64 func_range_lo;
     u64 func_range_hi;
     bool func_range_set;
+    /* --skeleton-import (prototype, tests/split_proto.sh): import the skeleton
+     * helpers from the core module instead of defining them here. */
+    bool skeleton_import;
     /* Code generator: BACKEND_DIRECT (the default) or BACKEND_IR. backend_set
      * records an explicit --backend, so X64LANG_BACKEND only ever fills in the
      * default it is documented to override. */
@@ -740,6 +743,16 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--program-module") == 0) {
             c->program_module = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--skeleton-import") == 0) {
+            /* Prototype, tests/split_proto.sh: the address-translation and
+             * dispatch helpers the emitted code calls into are declared here
+             * and defined once in the core module, like the runtime is with
+             * --no-runtime. Read by the IR chain only, so it is set next to
+             * --func-range and refused elsewhere. */
+            c->skeleton_import = 1;
             i++;
             continue;
         }
@@ -2159,6 +2172,8 @@ static int run(Cli *c)
      * the pre-scan's fixup kinds all read the one flag. */
     if (c->func_range_set)
         x64.lift.set_func_range(c->func_range_lo, c->func_range_hi);
+    if (c->skeleton_import)
+        x64.lift.set_skeleton_import(1);
     defer x64.link.link_release(&lk);
     u32 i = 0;
     while (i < c->nlib_paths) {
@@ -2474,6 +2489,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "x64lang: --func-range is only meaningful with "
                         "--program-module (it cuts one program into modules that "
                         "share one Memory and one Table)\n");
+        return 2;
+    }
+    /* --skeleton-import moves the skeleton into the module that also carries the
+     * runtime, which only exists for the one-program-many-modules link. */
+    if (c.skeleton_import && !c.program_module) {
+        fprintf(stderr, "x64lang: --skeleton-import is only meaningful with "
+                        "--program-module (the skeleton moves to the core module "
+                        "the slices import)\n");
         return 2;
     }
     return run(&c);

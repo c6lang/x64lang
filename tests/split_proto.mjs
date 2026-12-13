@@ -154,6 +154,32 @@ function shareWindows(from, to) {
     return { patched, rows: dst.length };
 }
 
+/* Enter the lifted body at `addr` of an instantiated slice. With --no-skeleton a
+ * slice exports no dispatcher of its own and no body names, so the host uses the
+ * same rows the dispatcher does: @x64_module_table_addrs/_slots are the slice's
+ * (guest address -> shared-table slot) window, published by its elem segment.
+ * Returns true when the call was made. A kind-1 row is a runtime trampoline,
+ * which pops the guest frame itself -- the host cannot do that, so it refuses. */
+function enterBody(instance, addr, st) {
+    const countAt = addressOf(instance, 'x64_module_table_count');
+    const addrs = addressOf(instance, 'x64_module_table_addrs');
+    const slots = addressOf(instance, 'x64_module_table_slots');
+    const kinds = addressOf(instance, 'x64_module_table_kinds');
+    if (countAt === undefined || addrs === undefined || slots === undefined) {
+        return false;
+    }
+    const n = Number(dv().getBigUint64(countAt, true));
+    for (let i = 0; i < n; i += 1) {
+        if (dv().getBigUint64(addrs + 8 * i, true) !== addr) continue;
+        if (kinds !== undefined && dv().getUint8(kinds + i) !== 0) return false;
+        const fn = table.get(dv().getUint32(slots + 4 * i, true));
+        if (typeof fn !== 'function') return false;
+        fn(st);
+        return true;
+    }
+    return false;
+}
+
 /* The core module carries the wasm runtime once for every slice. It is
  * instantiated before any slice, and every import a slice names that the core
  * exports is bound straight to the core's export: no JS in the call path. The
@@ -185,12 +211,26 @@ function instantiateCore() {
          * bodies live in the slices); record it instead of guessing. */
         unresolved.push(imp.name);
         /* A lifted body the skeleton still names (the core defines no body).
-         * Nothing in this prototype reaches it, but binding it by name to
-         * whichever slice exports it keeps a stray call honest. */
-        env[imp.name] = (...args) => {
-            for (const slice of slices.values()) {
-                if (Object.prototype.hasOwnProperty.call(slice.exports, imp.name)) {
-                    return slice.exports[imp.name](...args);
+         * With --no-skeleton the core's @__x64_call is the one dispatcher for
+         * the whole program, so every row of its table lands here: resolve the
+         * address out of the name, instantiate the slice that carries it, and
+         * call that slice's exported body. */
+        env[imp.name] = (st) => {
+            const addr = addrOfName(imp.name) ?? -1n;
+            const guess = instantiate(slicePathFor(addr));
+            dispatcherInto += 1;
+            if (enterBody(guess, addr, st)) return undefined;
+            for (const slice of [guess, ...slices.values()]) {
+                if (enterBody(slice, addr, st)) return undefined;
+            }
+            /* The row is not in any slice's dispatch table (a slice's table only
+             * covers the addresses ITS lift saw a reason to dispatch at), but the
+             * body is exported by name: --export-file publishes exactly the names
+             * of the functions in that slice's range. %st.rip was already set by
+             * the core's dispatcher before it called this import. */
+            for (const slice of [guess, ...slices.values()]) {
+                if (typeof slice.exports[imp.name] === 'function') {
+                    return slice.exports[imp.name](st);
                 }
             }
             throw new Error(`core: no slice exports ${imp.name}`);
@@ -231,16 +271,19 @@ function instantiate(path) {
                 'neither a host service nor a core export');
         }
         env[imp.name] = (st) => {
-            const target = instantiate(secondPath);
+            const target = instantiate(slicePathFor(addr));
             loadedByForwarder += 1;
-            const dbg = process.env.SPLIT_DEBUG === '1';
-            if (dbg) {
-                const g = (i) => dv().getBigUint64(st + i * 8, true);
-                console.log(`  [fwd] st=0x${st.toString(16)} rax=${g(0)} rcx=${g(1)} rdx=${g(2)} rsp=${g(4)} rsi=${g(6)} rdi=${g(7)} r8=${g(8)} rip=${dv().getBigUint64(st + 128, true)} expected=${g(11)}`);
+            if (enterBody(target, addr, st)) return undefined;
+            /* A slice that does export the body by name (no --no-skeleton: its
+             * own @__x64_call and body names are in its export section). */
+            if (typeof target.exports[imp.name] === 'function') {
+                return target.exports[imp.name](st);
             }
-            const r = target.exports.__x64_call(addr, st);
-            if (dbg) console.log(`  [fwd] rax_after=${dv().getBigUint64(st, true)}`);
-            return r;
+            if (typeof target.exports.__x64_call === 'function') {
+                return target.exports.__x64_call(addr, st);
+            }
+            throw new Error(`split_proto: slice ${target} carries no row for ` +
+                `${imp.name}`);
         };
     }
     const instance = new WebAssembly.Instance(mod, { env });
@@ -258,15 +301,35 @@ function instantiate(path) {
     return instance;
 }
 
+/* The slices of one program beyond the first, each with the guest-address range
+ * its --func-range covers: `--slice <path>,<lo>,<hi>`. The range is what lets a
+ * forwarder (and the core's dispatcher) instantiate exactly the module that
+ * carries a body instead of guessing or loading everything. */
+const extras = [];
 let secondPath = null;
 let loadedByForwarder = 0;
+let dispatcherInto = 0;
 let runtimeForwarded = 0;
 let sharedRows = 0;
+
+/* Which module carries the body at this guest address: the slice whose range
+ * contains it, the loader slice if it owns the address, and otherwise the first
+ * slice that was named at all (a --second without a range, or the whole program
+ * in one module). */
+function slicePathFor(addr) {
+    for (const e of extras) {
+        if (addr >= e.lo && addr < e.hi) return e.path;
+    }
+    if (secondPath !== null) return secondPath;
+    return extras.length > 0 ? extras[0].path : firstPath;
+}
 
 /* ---- CLI ---------------------------------------------------------------- */
 const argv = process.argv.slice(2);
 const usage = `usage: node tests/split_proto.mjs run <partA.wasm> [--second <partB.wasm>]
-       [--core <core.wasm>] [--eager] [--expect-out <path>] [--expect-exit N]`;
+       [--slice <part.wasm>,<lo>,<hi>]... [--core <core.wasm>] [--eager]
+       [--expect-loaded N] [--expect-order a.wasm,b.wasm,...]
+       [--expect-out <path>] [--expect-exit N]`;
 if (argv.length < 2 || argv[0] !== 'run') {
     console.error(usage);
     process.exit(2);
@@ -274,6 +337,8 @@ if (argv.length < 2 || argv[0] !== 'run') {
 const firstPath = argv[1];
 let expectOut = null;
 let expectExit = null;
+let expectLoaded = null;
+let expectOrder = null;
 let eager = false;
 for (let i = 2; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -284,6 +349,16 @@ for (let i = 2; i < argv.length; i += 1) {
     }
     const value = argv[++i];
     if (flag === '--second') secondPath = value;
+    else if (flag === '--slice') {
+        const p = value.split(',');
+        if (p.length !== 3) {
+            console.error(`split_proto.mjs: --slice wants <path>,<lo>,<hi>, got ${value}`);
+            process.exit(2);
+        }
+        extras.push({ path: p[0], lo: BigInt(p[1]), hi: BigInt(p[2]) });
+    }
+    else if (flag === '--expect-loaded') expectLoaded = Number(value);
+    else if (flag === '--expect-order') expectOrder = value.split(',');
     else if (flag === '--core') corePath = value;
     else if (flag === '--expect-out') expectOut = value;
     else if (flag === '--expect-exit') expectExit = Number(value);
@@ -314,7 +389,10 @@ check(extraImports.length > 0,
  * instantiated; --eager then loads the second slice up front instead of on the
  * first call that leaves the first slice. */
 const a = instantiate(firstPath);
-if (eager && secondPath !== null) instantiate(secondPath);
+if (eager) {
+    if (secondPath !== null) instantiate(secondPath);
+    for (const e of extras) instantiate(e.path);
+}
 const loadedBeforeRun = loadOrder.length;
 
 const exitNow = (() => {
@@ -338,18 +416,30 @@ if (want !== null) {
 console.log(`info: modules instantiated before _start: ${loadedBeforeRun}, ` +
     `after: ${loadOrder.length} (${loadOrder.length - loadedBeforeRun} loaded on demand)`);
 console.log(`info: load order: ${loadOrder.map((p) => p.split('/').pop()).join(' -> ')}`);
-console.log(`info: forwarded calls into the second slice: ${loadedByForwarder}`);
+console.log(`info: forwarded calls into another slice: ${loadedByForwarder}`);
+console.log(`info: core-dispatcher calls into a slice body: ${dispatcherInto}`);
 if (corePath !== null) {
     console.log(`info: calls into the shared core runtime: ${runtimeForwarded}`);
 }
-check(loadOrder.length === (secondPath === null ? 1 : 2),
-    `exactly ${secondPath === null ? 1 : 2} module(s) instantiated`);
+const named = 1 + (secondPath === null ? 0 : 1) + extras.length;
+const wantLoaded = expectLoaded === null ? named : expectLoaded;
+check(loadOrder.length === wantLoaded,
+    `${wantLoaded} of ${named} module(s) instantiated (load order: ` +
+    `${loadOrder.map((p) => p.split('/').pop()).join(' ')})`);
+if (expectOrder !== null) {
+    check(loadOrder.map((p) => p.split('/').pop()).join(',') === expectOrder.join(','),
+        `the load order is exactly ${expectOrder.join(',')}`);
+}
 if (eager) {
+    check(loadedBeforeRun === named,
+        `the eager leg had all ${named} module(s) up before _start ran`);
     check(loadOrder.length - loadedBeforeRun === 0,
-        'the eager leg loaded no module during the run (both slices were up already)');
-} else if (secondPath !== null) {
-    check(loadOrder.length - loadedBeforeRun === 1,
-        'the on-demand leg loaded exactly the second slice, and only while _start was running');
+        'the eager leg loaded no module during the run (all slices were up already)');
+} else if (named > 1) {
+    check(loadedBeforeRun === 1,
+        'the on-demand leg had only the loader slice up before _start ran');
+    check(loadOrder.length - loadedBeforeRun >= 1,
+        `the on-demand leg loaded ${loadOrder.length - 1} slice(s) while _start was running`);
 }
 
 console.log(failed === 0 ? `ok: ${oks} split-prototype checks` : 'FAIL: split-prototype checks failed');
