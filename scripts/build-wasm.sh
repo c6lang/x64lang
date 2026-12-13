@@ -97,6 +97,32 @@ PROG_MODULE=0
 #                   binds to the core module's exports.
 CORE=0
 NO_RUNTIME=0
+# --no-skeleton: the slice also *imports* the skeleton -- @x64_addr, @x64_probe,
+# @x64_store_addr, @x64_smc_check, @x64_check_range(_write), the segment-base
+# accessors, @x64_win_add and @__x64_call -- instead of carrying its own copy
+# (x64lang --skeleton-import). Only the core defines them, so a slice's cost
+# drops to its bodies, its tables and its module metadata.
+SKEL=0
+# --no-loader-export: a slice that is *not* the module the host starts. @_start
+# is what pulls in @x64_load_image, the PT_LOAD image blobs and the relocation
+# tables, and only the loader slice ever runs it -- the others are entered
+# through a lifted body or @__x64_call. Dropping the export lets wasm-ld collect
+# all of that instead of shipping a second copy of the program's bytes.
+NO_LOADER=0
+# --no-loader-meta: export only the window rows, not the runtime loader's module
+# header. See $META_EXPORTS below.
+NO_LOADER_META=0
+# --core-export-list <file>: the ONE module's export list, one symbol per line.
+# Without it --runtime-core exports a fixed superset of the runtime ABI, which
+# roots runtime code no slice calls (a body-less core has nothing to call it);
+# with it the core exports exactly what its slices import.
+CORE_EXPORTS=
+# --export-file <path>: export every symbol named in the file (one per line),
+# if the link defines it. A slice's lifted bodies are otherwise anonymous to the
+# host: they are address-taken (so they survive in the shared Table) but nothing
+# exports their names, and with --no-skeleton the slice has no @__x64_call of its
+# own to enter them through.
+EXPORT_FILE=
 # --strip-zero-data: run scripts/wasm-strip-zero-data.mjs on the artifact, so a
 # module that reserves a big zero arena does not ship the zeros. Opt-in: the
 # default link stays byte-identical for every existing caller.
@@ -199,6 +225,27 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
                 carries the runtime for a set of --no-runtime slices
   --no-runtime  link this slice's IR alone; every runtime symbol it names
                 becomes an `env` import to bind to the --runtime-core module
+  --no-skeleton that slice also imports the skeleton (@x64_addr, @x64_probe,
+                @x64_store_addr, the range/SMC/segment helpers, @x64_win_add and
+                @__x64_call) from the core instead of defining its own copy;
+                passes x64lang --skeleton-import
+  --no-loader-export
+                do not export @_start from a slice that never runs it: _start is
+                what pulls in @x64_load_image, the PT_LOAD blobs and the reloc
+                rows, so dropping it collects a full copy of the program's bytes
+  --no-loader-meta
+                export only the four @x64_win_* rows, not the runtime loader's
+                module header (@x64_module_*, @x64_import_*, @x64_sym_*,
+                @x64_dispatch_*, @x64_rtld_slot_*): each of those exports roots
+                the table it names, which a slice of one program does not need
+  --export-file <path>
+                also export every symbol listed in the file, one per line (a
+                slice's lifted bodies are anonymous otherwise: address-taken in
+                the shared table, never named)
+  --core-export-list <path>
+                with --runtime-core, export exactly the symbols listed instead of
+                the fixed runtime-ABI superset -- an export nothing imports only
+                roots code nothing can reach
   --strip-zero-data
                 drop the all-zero data segments wasm-ld emits for .bss (memory
                 starts zeroed); a 31 MB artifact with a 29 MB zero arena
@@ -295,6 +342,28 @@ while [ $# -gt 0 ]; do
     --no-runtime)
         NO_RUNTIME=1
         shift
+        ;;
+    --no-skeleton)
+        SKEL=1
+        shift
+        ;;
+    --no-loader-export)
+        NO_LOADER=1
+        shift
+        ;;
+    --no-loader-meta)
+        NO_LOADER_META=1
+        shift
+        ;;
+    --core-export-list)
+        CORE_EXPORTS=${2:-}
+        [ -n "$CORE_EXPORTS" ] || { echo "build-wasm.sh: --core-export-list needs a file" >&2; exit 2; }
+        shift 2
+        ;;
+    --export-file)
+        EXPORT_FILE=${2:-}
+        [ -n "$EXPORT_FILE" ] || { echo "build-wasm.sh: --export-file needs a file" >&2; exit 2; }
+        shift 2
         ;;
     --strip-zero-data)
         STRIP_ZERO=1
@@ -467,6 +536,29 @@ if [ "$CORE" -eq 1 ] && [ -n "$FUNC_RANGE" ]; then
     echo "build-wasm.sh: --runtime-core emits no lifted bodies; drop --func-range" >&2
     exit 2
 fi
+# The skeleton moves to the module that *carries* the runtime: a core defines it
+# (it has no --skeleton-import to pass on), a slice imports it.
+if [ "$CORE" -eq 1 ] && [ "$SKEL" -eq 1 ]; then
+    echo "build-wasm.sh: --runtime-core defines the skeleton, --no-skeleton imports it; they cannot be combined" >&2
+    exit 2
+fi
+if [ "$SKEL" -eq 1 ] && [ "$NO_RUNTIME" -ne 1 ]; then
+    echo "build-wasm.sh: --no-skeleton needs --no-runtime (the slice imports the skeleton from the core)" >&2
+    exit 2
+fi
+if [ -n "$CORE_EXPORTS" ] && [ "$CORE" -ne 1 ]; then
+    echo "build-wasm.sh: --core-export-list only names the exports of --runtime-core" >&2
+    exit 2
+fi
+# --no-loader-export drops the one export that roots the whole image copy.
+START_XFLAG="-Wl,--export-if-defined=_start"
+if [ "$NO_LOADER" -eq 1 ]; then
+    START_XFLAG=
+fi
+if { [ "$NO_LOADER" -eq 1 ] || [ "$NO_LOADER_META" -eq 1 ]; } && [ "$PROG_MODULE" -ne 1 ]; then
+    echo "build-wasm.sh: --no-loader-export/--no-loader-meta need --program-module" >&2
+    exit 2
+fi
 
 # --func-range (prototype, tests/split_proto.sh): lift only the functions of this
 # module's slice and declare the rest. It is a --program-module partition -- the
@@ -477,6 +569,18 @@ if [ -n "$FUNC_RANGE" ]; then
         exit 2
     fi
     add_lift --func-range "$FUNC_RANGE"
+fi
+if [ "$SKEL" -eq 1 ]; then
+    LIFT_ARGS="$LIFT_ARGS--skeleton-import
+"
+fi
+if [ -n "$EXPORT_FILE" ]; then
+    [ -r "$EXPORT_FILE" ] \
+        || { echo "build-wasm.sh: --export-file '$EXPORT_FILE' is not readable" >&2; exit 2; }
+    while IFS= read -r sym; do
+        [ -n "$sym" ] || continue
+        add_cc "-Wl,--export-if-defined=$sym"
+    done < "$EXPORT_FILE"
 fi
 if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     # The lifter records the window in @x64_module_table_base; wasm-ld places
@@ -516,7 +620,20 @@ if [ "$CORE" -eq 1 ]; then
     # The core's export list is the runtime ABI the lifted IR names: exactly the
     # symbols in an `x64lang --backend=ir` module's `declare` block. Naming them
     # (rather than --export-all) keeps dead runtime code out of the core and the
-    # export section small.
+    # export section small. --core-export-list replaces it with the symbols the
+    # slices were actually measured to import, which is the smaller and the
+    # honest set: an export no slice names only roots code nothing can reach.
+    if [ -n "$CORE_EXPORTS" ]; then
+        while IFS= read -r sym; do
+            [ -n "$sym" ] || continue
+            case "$sym" in
+                memory|__indirect_function_table) continue ;;
+            esac
+            # --export-if-defined: a name the core does not define (a lifted
+            # body, which the core *imports*) costs nothing.
+            add_cc "-Wl,--export-if-defined=$sym"
+        done < "$CORE_EXPORTS"
+    else
     for sym in __x64_syscall __x64_bad_addr __x64_trap __x64_smc \
         __x64_rtld_import __x64_perm_read __x64_perm_write __x64_dlopen \
         __x64_dlsym __x64_dlclose __x64_dlerror __x64_rdtsc x64_init_stack \
@@ -525,6 +642,17 @@ if [ "$CORE" -eq 1 ]; then
         x64_mmu_check_write x64_mmu_map x64_mmu_unmap x64_mmu_protect \
         x64_mmu_current_pid x64_mmu_mmap_limit x64_mmu_probe_range \
         x64_check_range_write; do
+        add_cc "-Wl,--export-if-defined=$sym"
+    done
+    fi
+    # --no-skeleton: the slice's second import namespace is the skeleton. Naming
+    # these is what roots them in the core -- the core has no lifted body that
+    # calls them, so without an export wasm-ld would GC the very code the slices
+    # import. @x64_win_find is `internal` and reaches the core through
+    # @x64_addr, so it needs no entry of its own.
+    for sym in x64_addr x64_probe x64_store_addr x64_smc_check \
+        x64_check_range x64_win_add x64_state_seg_base \
+        x64_state_set_seg_base __x64_call; do
         add_cc "-Wl,--export-if-defined=$sym"
     done
 fi
@@ -612,6 +740,53 @@ fi
 # the frozen trap record (docs/m3-design.md §1.3, §6.2); M1/M2 inputs simply
 # do not reference them. X64_WASM_OPT carries the optimisation level exactly as
 # one argument: the default is -Oz, and an explicit value is never re-split.
+#
+# $META_EXPORTS is the runtime loader's view of one module: the @x64_module_* /
+# @x64_import_* / @x64_sym_* header, the published dispatch rows and the loader
+# entry points. The list below is the one this script has always passed, in the
+# same order, so every existing artifact is byte-identical. --no-loader-meta
+# replaces it with the four window rows the split host actually reads: a slice of
+# one program is not a module another loader inspects, and each of these exports
+# roots the table it names -- the import rows, the dlsym table and a second copy
+# of the dispatch address list the core already carries.
+META_EXPORTS="-Wl,--export-if-defined=x64_module_soname
+-Wl,--export-if-defined=x64_module_text_size
+-Wl,--export-if-defined=x64_module_data_size
+-Wl,--export-if-defined=x64_module_bss_size
+-Wl,--export-if-defined=x64_module_needed_count
+-Wl,--export-if-defined=x64_module_needed
+-Wl,--export-if-defined=x64_module_needed_missing_count
+-Wl,--export-if-defined=x64_module_needed_missing
+-Wl,--export-if-defined=x64_module_init_count
+-Wl,--export-if-defined=x64_module_init_array
+-Wl,--export-if-defined=x64_module_fini_count
+-Wl,--export-if-defined=x64_module_fini_array
+-Wl,--export-if-defined=x64_import_count
+-Wl,--export-if-defined=x64_import_names
+-Wl,--export-if-defined=x64_import_sym
+-Wl,--export-if-defined=x64_import_offset
+-Wl,--export-if-defined=x64_import_addend
+-Wl,--export-if-defined=x64_import_type
+-Wl,--export-if-defined=x64_import_bind
+-Wl,--export-if-defined=x64_sym_count
+-Wl,--export-if-defined=x64_sym_names
+-Wl,--export-if-defined=x64_sym_addr
+-Wl,--export-if-defined=x64_sym_mod
+-Wl,--export-if-defined=x64_sym_kind
+-Wl,--export-if-defined=x64_win_base
+-Wl,--export-if-defined=x64_win_size
+-Wl,--export-if-defined=x64_win_ptr
+-Wl,--export-if-defined=x64_win_count
+-Wl,--export-if-defined=x64_win_add
+-Wl,--export-if-defined=x64_probe
+-Wl,--export-if-defined=x64_init_module
+-Wl,--export-if-defined=x64_fini_module"
+if [ "$NO_LOADER_META" -eq 1 ]; then
+    META_EXPORTS="-Wl,--export-if-defined=x64_win_base
+-Wl,--export-if-defined=x64_win_size
+-Wl,--export-if-defined=x64_win_ptr
+-Wl,--export-if-defined=x64_win_count"
+fi
 if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     # The runtime-loader link (docs/wasm.md §2.6): the host owns the one Memory
     # and the one Table, so both are imported and neither is exported; this
@@ -626,7 +801,7 @@ if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
         -Wl,--initial-memory="$INIT_MEM" -Wl,--max-memory="$MAX_MEM" \
         -Wl,--global-base="$GLOBAL_BASE" -Wl,--table-base="$TABLE_BASE" \
         -Wl,--allow-undefined \
-        -Wl,--export-if-defined=_start \
+        $START_XFLAG \
         -Wl,--export-if-defined=__x64_call \
         -Wl,--export-if-defined=x64_runtime_abi \
         -Wl,--export-if-defined=x64_last_trap \
@@ -647,38 +822,7 @@ if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
         -Wl,--export-if-defined=x64_module_table_addrs \
         -Wl,--export-if-defined=x64_module_table_slots \
         -Wl,--export-if-defined=x64_module_table_kinds \
-        -Wl,--export-if-defined=x64_module_soname \
-        -Wl,--export-if-defined=x64_module_text_size \
-        -Wl,--export-if-defined=x64_module_data_size \
-        -Wl,--export-if-defined=x64_module_bss_size \
-        -Wl,--export-if-defined=x64_module_needed_count \
-        -Wl,--export-if-defined=x64_module_needed \
-        -Wl,--export-if-defined=x64_module_needed_missing_count \
-        -Wl,--export-if-defined=x64_module_needed_missing \
-        -Wl,--export-if-defined=x64_module_init_count \
-        -Wl,--export-if-defined=x64_module_init_array \
-        -Wl,--export-if-defined=x64_module_fini_count \
-        -Wl,--export-if-defined=x64_module_fini_array \
-        -Wl,--export-if-defined=x64_import_count \
-        -Wl,--export-if-defined=x64_import_names \
-        -Wl,--export-if-defined=x64_import_sym \
-        -Wl,--export-if-defined=x64_import_offset \
-        -Wl,--export-if-defined=x64_import_addend \
-        -Wl,--export-if-defined=x64_import_type \
-        -Wl,--export-if-defined=x64_import_bind \
-        -Wl,--export-if-defined=x64_sym_count \
-        -Wl,--export-if-defined=x64_sym_names \
-        -Wl,--export-if-defined=x64_sym_addr \
-        -Wl,--export-if-defined=x64_sym_mod \
-        -Wl,--export-if-defined=x64_sym_kind \
-        -Wl,--export-if-defined=x64_win_base \
-        -Wl,--export-if-defined=x64_win_size \
-        -Wl,--export-if-defined=x64_win_ptr \
-        -Wl,--export-if-defined=x64_win_count \
-        -Wl,--export-if-defined=x64_win_add \
-        -Wl,--export-if-defined=x64_probe \
-        -Wl,--export-if-defined=x64_init_module \
-        -Wl,--export-if-defined=x64_fini_module
+        $META_EXPORTS
 else
 run_clang --target=wasm32 "$X64_WASM_OPT" -Wno-override-module -nostdlib \
     -Wl,--no-entry -Wl,--export=_start -Wl,--export-memory \

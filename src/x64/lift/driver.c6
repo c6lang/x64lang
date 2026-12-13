@@ -629,6 +629,41 @@ bool func_in_range(u64 addr)
     return addr >= lf_range_lo && addr < lf_range_hi;
 }
 
+/* --skeleton-import (prototype, tests/split_proto.sh): the *skeleton* -- the
+ * address-translation and dispatch helpers the emitted code calls into, not a
+ * lifted body -- is declared here and defined once in the core module, exactly
+ * like the wasm runtime is with --no-runtime. Which skeleton functions may move
+ * is decided by what they touch, not by where they live in the source:
+ *
+ *   - @x64_addr / @x64_probe / @x64_store_addr / @x64_smc_check /
+ *     @x64_check_range(_write) / @x64_win_add / @x64_state_seg_base /
+ *     @x64_state_set_seg_base touch only the window table and %st, both of
+ *     which are per-*process*, so one copy serves every slice (the host points
+ *     the core's window rows at the slice that loaded the image);
+ *   - @__x64_call touches only @x64_dispatch_addr/_fn/_kind, and every module
+ *     of the program emits those tables from the same one-ELF lift, so the
+ *     core's copy has a row for every address the program dispatches at and a
+ *     row whose body is in another slice resolves through the shared Table to
+ *     the host's forwarder;
+ *   - @x64_load_image / @x64_load_tls / @x64_apply_relocs / @x64_apply_ifuncs /
+ *     @x64_init_module / @x64_fini_module / @x64_init_program / @_start GEP
+ *     *module-local* globals (@x64_mem, @x64_img_*, @x64_reloc_*, the init
+ *     arrays) -- a copy in the core would write the core's own data window, so
+ *     these stay with the slice that owns the window.
+ *
+ * Off by default: an artifact built without it is byte-identical. */
+static bool lf_skel_import;
+
+void set_skeleton_import(bool on)
+{
+    lf_skel_import = on;
+}
+
+bool skeleton_import(void)
+{
+    return lf_skel_import;
+}
+
 /* True when the program being lifted has a static TLS layout (docs/m2-design.md
  * 12). Set once per program by lift_program from the linker's layout and read by
  * every place that builds a %x64.state -- @_start and the scratch state a

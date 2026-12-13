@@ -15,14 +15,32 @@
 #                                    [lo, hi) and *declare* the rest, so a call
 #                                    that leaves the slice is a wasm import.
 #   tests/split_proto.mjs             the host: instantiate slice 1, forward
-#                                    each import into slice 2's own @__x64_call
-#                                    dispatcher, and instantiate slice 2 on the
-#                                    first such call.
+#                                    each import to the slice whose --func-range
+#                                    covers the address, and instantiate that
+#                                    slice on the first such call. --slice
+#                                    <path>,<lo>,<hi> names more than one further
+#                                    slice; --expect-loaded / --expect-order pin
+#                                    how many modules the run really brought up
+#                                    and in which order.
 #
-# The runtime is linked ONCE, into a core module (--runtime-core): the slices are
-# built with --no-runtime, so each runtime symbol they name is an `env` import
-# the host binds to the core's export. The core is the same skeleton IR with no
-# lifted body, so it is the module that already had the runtime in it.
+# The runtime AND the skeleton are linked ONCE, into a core module: the slices are
+# built with --no-runtime --no-skeleton --no-loader-meta, so each runtime *and*
+# each skeleton symbol they name is an `env` import the host binds to the core's
+# export. The core is the same skeleton IR with no lifted body, so it is the
+# module that already had the runtime in it; --skeleton-import (the lifter half of
+# --no-skeleton) decides which skeleton functions may move by what they touch --
+# the window-table helpers and @__x64_call can, the image/reloc/constructor
+# helpers that GEP module-local globals cannot.
+#
+# The core's export list is not hand-written: it is the union of the slices' env
+# imports, measured off the linked slices (--core-export-list). Every export the
+# core does not need roots runtime code nothing can reach, which is what made the
+# core bigger than the monolithic link it replaces.
+#
+# --export-file publishes one slice's lifted bodies by name (they are otherwise
+# anonymous: address-taken in the shared Table, but nothing exports them) and
+# --no-loader-export drops @_start from the slices that never run it, which is
+# what lets wasm-ld collect the second and third copies of the program's image.
 #
 # Every artifact is also linked with --strip-zero-data: wasm-ld emits .bss as an
 # all-zero data segment, which is what made each slice ~31 MB (99.99% of those
@@ -73,7 +91,34 @@ FAILED=0
 # Pinned by measurement: see the report in tests/split_proto.sh's history. The
 # split may cost the core module's bookkeeping, but it must not cost a second
 # copy of the runtime.
-RATIO_LIMIT=${RATIO_LIMIT:-1.85}
+# Pinned by measurement, and the ceiling IS this step's target. 1.28x is what the
+# split costs once the skeleton joins the runtime in the core (core 16,178 +
+# partA 3,421 + partB 2,029 = 21,628, against a 16,919 byte monolithic link),
+# down from 1.78x when every slice still defined its own skeleton. What the split
+# still pays for is the per-slice module metadata and the loader slice's one copy
+# of the image bytes: both name module-local globals, so neither can move to the
+# core. A regression above 1.30x fails here.
+RATIO_LIMIT=${RATIO_LIMIT:-1.30}
+# Four slices pay the per-slice floor four times over (measured 1.53x), so the
+# four-way leg is gated on its own number: what that leg proves is that four
+# slices of one program run byte-identically and load on demand.
+RATIO4_LIMIT=${RATIO4_LIMIT:-1.55}
+
+# The lifted-function names x64.machine.func_ir_name spells for one module:
+# `x64_<16 hex guest address>_<symbol>`. A slice exports exactly the ones whose
+# body it carries, which is how the host enters a slice that shares the core's
+# dispatcher instead of carrying its own (@__x64_call is --no-skeleton now).
+# awk's strtonum() is a gawk extension; this portable hex-to-decimal works on
+# mawk and BWK awk too. Guest addresses are far below 2^53, so a double is exact.
+HEX2DEC='function h2d(s,  i, c, n) { n = 0; s = toupper(s);
+    for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); n = n * 16 + index("0123456789ABCDEF", c) - 1 }
+    return n }'
+slice_names() {
+    "$READELF" -sW "$1" | awk -v lo="$2" -v hi="$3" "$HEX2DEC"'
+        $4 == "FUNC" { a = h2d($2); if (a >= lo && a < hi) printf "x64_%s_%s\n", $2, $8 }' \
+        > "$4"
+    [ -s "$4" ] || { echo "FAIL: no lifted function names for [$2, $3)"; exit 1; }
+}
 
 for tool in "$GCC" "$NODE" "$READELF"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "split_proto.sh: missing $tool" >&2; exit 1; }
@@ -118,31 +163,59 @@ PM_IMAGE_BYTES=$MEM "$NODE" tests/program_module.mjs run "$WORK/mono.wasm" \
     || { echo "FAIL: the monolithic module disagrees with the native run"; exit 1; }
 ok "one module for the whole program prints the native bytes and exits $NATIVE_EXIT"
 
-# --- 3. the core module: the wasm runtime, linked once ---------------------
-say "split prototype: the core module (one shared runtime for every slice)"
-./scripts/build-wasm.sh --program-module --runtime-core --strip-zero-data \
-    --table-base "$TABLE_C" --global-base "$BASE_C" \
-    --initial-memory "$MEM" --max-memory "$MEM" \
-    "$WORK/split" "$WORK/core.wasm" >/dev/null \
-    || { echo "FAIL: the runtime core failed"; exit 1; }
-ok "core.wasm = wasm/x64_runtime.c + x64_rtld.c over a body-less skeleton IR"
-
-# --- 4. the two slices ----------------------------------------------------
+# --- 3. the two slices ----------------------------------------------------
 say "split prototype: lift the same ELF twice, one slice each"
-./scripts/build-wasm.sh --program-module --no-runtime --strip-zero-data \
+# --no-skeleton: the address translation and the dispatcher are declared here and
+# defined once in the core (--runtime-core), like the runtime is with
+# --no-runtime. --no-loader-export on the slice that never runs @_start drops the
+# second copy of the program's image bytes, which only the loader needs.
+slice_names "$WORK/split" "$SPLIT_DEC" 18446744073709551615 "$WORK/partA.exports"
+slice_names "$WORK/split" 0 "$SPLIT_DEC" "$WORK/partB.exports"
+./scripts/build-wasm.sh --program-module --no-runtime --no-skeleton --no-loader-meta --strip-zero-data \
+    --export-file "$WORK/partA.exports" \
     --func-range "$SPLIT_DEC,18446744073709551615" \
     --table-base "$TABLE_A" --global-base "$BASE_A" \
     --initial-memory "$MEM" --max-memory "$MEM" \
     "$WORK/split" "$WORK/partA.wasm" >/dev/null \
     || { echo "FAIL: slice 1 (the _start half) failed"; exit 1; }
 ok "partA.wasm = functions [$SPLIT_DEC, max), table window $TABLE_A, data window $BASE_A"
-./scripts/build-wasm.sh --program-module --no-runtime --strip-zero-data \
+./scripts/build-wasm.sh --program-module --no-runtime --no-skeleton \
+    --no-loader-export --no-loader-meta --strip-zero-data \
+    --export-file "$WORK/partB.exports" \
     --func-range "0,$SPLIT_DEC" \
     --table-base "$TABLE_B" --global-base "$BASE_B" \
     --initial-memory "$MEM" --max-memory "$MEM" \
     "$WORK/split" "$WORK/partB.wasm" >/dev/null \
     || { echo "FAIL: slice 2 failed"; exit 1; }
 ok "partB.wasm = functions [0, $SPLIT_DEC), table window $TABLE_B, data window $BASE_B"
+
+# --- 4. the core module: the wasm runtime AND the skeleton, linked once ------
+say "split prototype: the core module (one shared runtime for every slice)"
+# The core exports exactly what its slices import -- measured off the slices
+# themselves, not from a hand-written superset. An export nothing names only
+# roots runtime code that nothing can reach, which is what made the core bigger
+# than the monolithic link it replaces.
+"$NODE" -e '
+    const fs = require("fs");
+    const names = new Set();
+    const out = process.argv[1];
+    for (const p of process.argv.slice(2)) {
+        for (const i of WebAssembly.Module.imports(new WebAssembly.Module(fs.readFileSync(p)))) {
+            if (i.module === "env") names.add(i.name);
+        }
+    }
+    fs.writeFileSync(out, [...names].sort().join("\n") + "\n");' \
+    "$WORK/core-exports.txt" "$WORK/partA.wasm" "$WORK/partB.wasm" \
+    || { echo "FAIL: cannot list the slices' imports"; exit 1; }
+[ -s "$WORK/core-exports.txt" ] || { echo "FAIL: no core export list"; exit 1; }
+ok "the core exports the $(wc -l < "$WORK/core-exports.txt") symbol(s) the slices import: $(tr '\n' ' ' < "$WORK/core-exports.txt")"
+./scripts/build-wasm.sh --program-module --runtime-core \
+    --core-export-list "$WORK/core-exports.txt" --strip-zero-data \
+    --table-base "$TABLE_C" --global-base "$BASE_C" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split" "$WORK/core.wasm" >/dev/null \
+    || { echo "FAIL: the runtime core failed"; exit 1; }
+ok "core.wasm = wasm/x64_runtime.c + x64_rtld.c over a body-less skeleton IR"
 
 # --- 4. the three legs, byte for byte -------------------------------------
 say "split prototype: leg 1 -- both slices, second loaded up front"
@@ -201,6 +274,127 @@ for part in partA partB; do
         ok "$part.wasm imports __x64_syscall from the core instead of defining it"
     else
         bad "$part.wasm still carries its own copy of the runtime"
+    fi
+done
+
+# --- 7. four slices, and the load counts they cost -------------------------
+say "split prototype: four slices of one program"
+# tests/fixtures/pm/split4.c has four lifted functions and two *indirect* calls,
+# so the shared @__x64_call in the core is on the path: its table row names a
+# body the core does not carry, and the host resolves that to the right slice.
+"$GCC" -O1 -nostdlib -static -no-pie -fcf-protection=none \
+    tests/fixtures/pm/split4.c -o "$WORK/split4" >/dev/null \
+    || { echo "FAIL: cannot build the four-slice fixture"; exit 1; }
+"$WORK/split4" > "$WORK/native4.out" || { echo "FAIL: split4 exits nonzero natively"; exit 1; }
+cmp -s "$WORK/native4.out" tests/expected/pm_split4.out \
+    || { echo "FAIL: the split4 native run disagrees with tests/expected/pm_split4.out"; exit 1; }
+ok "split4 runs natively: $(wc -c < "$WORK/native4.out") bytes, pinned expectation matches"
+S4=$("$READELF" -sW "$WORK/split4" \
+    | awk '$4 == "FUNC" && $8 == "_start" { print $2; exit }')
+[ -n "$S4" ] || { echo "FAIL: _start is not in split4's .symtab"; exit 1; }
+S4_DEC=$((0x$S4))
+# The three highest function addresses below the entry point are the cut points;
+# four ranges, one lifted function each.
+BELOW="$("$READELF" -sW "$WORK/split4" | awk -v s="$S4_DEC" "$HEX2DEC"'
+    $4 == "FUNC" { a = h2d($2); if (a < s) print a }' | sort -n | tail -3)"
+set -- $BELOW
+C1=${1:-}; C2=${2:-}; C3=${3:-}
+[ -n "$C3" ] || { echo "FAIL: split4 has fewer than four lifted functions"; exit 1; }
+ok "the four ranges are [$S4_DEC,max), [$C3,$S4_DEC), [$C2,$C3), [0,$C2)"
+./scripts/build-wasm.sh --program-module --strip-zero-data --table-base "$TABLE_A" \
+    --global-base "$BASE_A" --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split4" "$WORK/mono4.wasm" >/dev/null \
+    || { echo "FAIL: the split4 monolithic reference failed"; exit 1; }
+PM_IMAGE_BYTES=$MEM "$NODE" tests/program_module.mjs run "$WORK/mono4.wasm" \
+    --expect-out "$WORK/native4.out" --expect-exit 0 >/dev/null \
+    || { echo "FAIL: split4's one-module link disagrees with the native run"; exit 1; }
+ok "split4: one module prints the native bytes"
+i=1
+for base in "$BASE_A" "$BASE_B" 167772160 201326592; do
+    case "$i" in
+        1) lo="$S4_DEC"; hi=18446744073709551615; tb="$TABLE_A"; loader=1 ;;
+        2) lo="$C3"; hi="$S4_DEC";            tb=2048;  loader=0 ;;
+        3) lo="$C2"; hi="$C3";                tb=6144;  loader=0 ;;
+        4) lo=0;     hi="$C2";                tb=12288; loader=0 ;;
+    esac
+    rng="$lo,$hi"
+    extra=""
+    [ "$loader" -eq 1 ] || extra="--no-loader-export"
+    slice_names "$WORK/split4" "$lo" "$hi" "$WORK/part4_$i.exports"
+    ./scripts/build-wasm.sh --program-module --no-runtime --no-skeleton --no-loader-meta $extra \
+        --strip-zero-data --export-file "$WORK/part4_$i.exports" \
+        --func-range "$rng" --table-base "$tb" --global-base "$base" \
+        --initial-memory "$MEM" --max-memory "$MEM" \
+        "$WORK/split4" "$WORK/part4_$i.wasm" >/dev/null \
+        || { echo "FAIL: split4 slice $i (range $rng) failed"; exit 1; }
+    i=$((i + 1))
+done
+"$NODE" -e '
+    const fs = require("fs");
+    const names = new Set();
+    const out = process.argv[1];
+    for (const p of process.argv.slice(2)) {
+        for (const i of WebAssembly.Module.imports(new WebAssembly.Module(fs.readFileSync(p)))) {
+            if (i.module === "env") names.add(i.name);
+        }
+    }
+    fs.writeFileSync(out, [...names].sort().join("\n") + "\n");' \
+    "$WORK/core4-exports.txt" "$WORK/part4_1.wasm" "$WORK/part4_2.wasm" \
+    "$WORK/part4_3.wasm" "$WORK/part4_4.wasm" \
+    || { echo "FAIL: cannot list the split4 slices' imports"; exit 1; }
+./scripts/build-wasm.sh --program-module --runtime-core \
+    --core-export-list "$WORK/core4-exports.txt" --strip-zero-data \
+    --table-base "$TABLE_C" --global-base "$BASE_C" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split4" "$WORK/core4.wasm" >/dev/null \
+    || { echo "FAIL: split4's core failed"; exit 1; }
+ok "split4: core + four slices linked"
+say "split prototype: split4 leg 1 -- all four slices loaded up front"
+PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/part4_1.wasm" \
+    --core "$WORK/core4.wasm" --eager --expect-loaded 4 \
+    --slice "$WORK/part4_2.wasm,$C3,$S4_DEC" \
+    --slice "$WORK/part4_3.wasm,$C2,$C3" \
+    --slice "$WORK/part4_4.wasm,0,$C2" \
+    --expect-out "$WORK/native4.out" --expect-exit 0 \
+    || { echo "FAIL: the four-slice eager leg disagrees"; exit 1; }
+ok "split4: four slices, all loaded before _start: native bytes and exit 0"
+say "split prototype: split4 leg 2 -- only the entry slice loaded"
+PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/part4_1.wasm" \
+    --core "$WORK/core4.wasm" --expect-loaded 4 \
+    --expect-order part4_1.wasm,part4_2.wasm,part4_4.wasm,part4_3.wasm \
+    --slice "$WORK/part4_2.wasm,$C3,$S4_DEC" \
+    --slice "$WORK/part4_3.wasm,$C2,$C3" \
+    --slice "$WORK/part4_4.wasm,0,$C2" \
+    --expect-out "$WORK/native4.out" --expect-exit 0 \
+    || { echo "FAIL: the four-slice on-demand leg disagrees"; exit 1; }
+ok "split4: slices 2-4 instantiated during the run: native bytes and exit 0"
+SIZE_M4=$(wc -c < "$WORK/mono4.wasm")
+SIZE_41=$(wc -c < "$WORK/part4_1.wasm")
+SIZE_42=$(wc -c < "$WORK/part4_2.wasm")
+SIZE_43=$(wc -c < "$WORK/part4_3.wasm")
+SIZE_44=$(wc -c < "$WORK/part4_4.wasm")
+SIZE_C4=$(wc -c < "$WORK/core4.wasm")
+TOTAL4=$((SIZE_C4 + SIZE_41 + SIZE_42 + SIZE_43 + SIZE_44))
+printf '    mono4.wasm  %9d bytes (one module, whole program)\n' "$SIZE_M4"
+printf '    core4       %9d bytes (runtime + skeleton, shared)\n' "$SIZE_C4"
+printf '    slices 1-4  %9d + %9d + %9d + %9d bytes\n' \
+    "$SIZE_41" "$SIZE_42" "$SIZE_43" "$SIZE_44"
+printf '    core4+4     %9d bytes (%.2fx the one-module link)\n' "$TOTAL4" \
+    "$(awk -v t="$TOTAL4" -v m="$SIZE_M4" 'BEGIN { printf "%.2f", t / m }')"
+RATIO4=$(awk -v t="$TOTAL4" -v m="$SIZE_M4" 'BEGIN { printf "%.4f", t / m }')
+if awk -v r="$RATIO4" -v limit="$RATIO4_LIMIT" 'BEGIN { exit !(r <= limit) }'; then
+    ok "four slices: core+4 is ${RATIO4}x mono (<= ${RATIO4_LIMIT}x)"
+else
+    bad "four slices: core+4 is ${RATIO4}x mono, over the ${RATIO4_LIMIT}x limit"
+fi
+for n in 1 2 3 4; do
+    if "$NODE" -e '
+        const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        const names = new Set(WebAssembly.Module.imports(m).map((i) => i.name));
+        process.exit(names.has("x64_addr") ? 0 : 1);' "$WORK/part4_$n.wasm"; then
+        ok "split4 slice $n imports the skeleton from the core"
+    else
+        bad "split4 slice $n still defines its own @x64_addr"
     fi
 done
 
