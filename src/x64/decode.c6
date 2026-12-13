@@ -738,6 +738,35 @@ enum Mnem {
     M_LOOP = 129,        /* 0xe2 rel8: ... unconditional on flags */
     M_PUSHF = 130,       /* 0x9c: dst.size = 8 (2 under 0x66) */
     M_POPF = 131,        /* 0x9d: dst.size = 8 (2 under 0x66) */
+    /* The protection-key register pair, appended for the same reason as every
+     * block above.
+     *
+     * Operand conventions for the lifter (fields of `struct Insn`):
+     *   M_RDPKRU/M_WRPKRU
+     *                no encoded operands: `0f 01 ee` reads and `0f 01 ef`
+     *                writes PKRU, the one protection-key register, selected
+     *                implicitly by ECX == 0. ECX is architectural, not
+     *                decoded, so dst/src/aux stay K_NONE exactly like
+     *                xgetbv's ecx selector; no flag is defined.
+     *
+     * The fixed CPUID model (docs/semantics.md 2.10) advertises neither OSPKE
+     * (leaf 7 ECX bit 3) nor PKU (leaf 7 EDX bit 3) -- leaf 7 answers zero in
+     * both backends (src/x64/lower/m1.c6 `case 7`, pinned by
+     * src/x64/lower/tests.c6's cpuid test; the direct backend's
+     * wl_cpuid_value has no `case 7` at all), so on the modelled CPU CR4.PKE
+     * is clear and the ISA makes both encodings #UD before ECX is even
+     * looked at. The lifter therefore emits the deterministic reason-3 trap,
+     * like xend/xtest, and never models a PKRU register: a guest that follows
+     * the CPUID contract cannot reach these bytes (Chrome's pkey path gates
+     * rdpkru on its own leaf-7 probe), and a guest that ignores the contract
+     * gets the accurate #UD instead of a fabricated access-rights answer.
+     * They are still decoded so a dead function containing one does not block
+     * a lift of the whole .text. REX/0x66/0x67 are ignored by hardware on
+     * these no-operand forms (the generic prefix scan consumes them); LOCK
+     * and F2/F3 keep their usual hard-error rules. `0f 01 ea` is no
+     * instruction at all and stays the group's hard error. */
+    M_RDPKRU = 132,      /* 0f 01 ee: ECX selects (only 0 = PKRU) */
+    M_WRPKRU = 133,      /* 0f 01 ef: EAX/EDX are the new rights, ECX = 0 */
 };
 
 /* The SSE/SSE2 instructions this decoder models. The list is exactly what the

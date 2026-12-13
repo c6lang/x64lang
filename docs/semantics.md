@@ -218,6 +218,7 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
 | `ud2` | `call @__x64_trap(addr, 3)` + `unreachable` |
 | `int3` | 同 `ud2`，仍是 reason 3（不模拟任何信号处理器） |
 | `hlt` | `call @__x64_trap(addr, 5)` + `unreachable`（ring 3 的 `#GP`，不是 `#UD`；§8） |
+| `rdpkru`/`wrpkru` | `0f 01 ee`/`ef`。§2.10 的 CPUID 不报 PKU/OSPKE，`CR4.PKE` 因此为 0，两条在模型 CPU 上是 `#UD`：`call @__x64_trap(addr, 3)` + `unreachable`。**不建模 PKRU、不读 `ECX` 选择子**（`#UD` 先于 `#GP(0)`），也不伪造权利值（§2.31） |
 | `cpuid` | 按 §2.10 的固定虚拟 CPU 模型写 `EAX`/`EBX`/`ECX`/`EDX`，不读宿主 CPU |
 
 ### 2.5 `0x67`（地址大小覆盖，32 位有效地址）
@@ -547,7 +548,8 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
 - **前缀**：`0x66` 被消费（`66 0f a2` 仍是 `cpuid`），`f2`/`f3`/LOCK 仍是带
   地址与字节的硬错误（与 §2.4 的 `syscall` 同规则）；
 - **`xgetbv`（`0f 01 d0`）是建模的**，`xend`（d5）与 `xtest`（d6）不是：
-  扫描到的二进制里只有这三个 `0f 01` 成员。模型置 `XSAVE`/`OSXSAVE`，所以
+  busybox/glibc 的扫描里只有这三个 `0f 01` 成员，chromium 的 pkey 路径另外贡献
+  `rdpkru`（ee）与 `wrpkru`（ef），见下条与 §2.31。模型置 `XSAVE`/`OSXSAVE`，所以
   `xgetbv` 是合法指令，读 `ECX` 选选择子；`XCR0` 的答案是常量 **`0x3`** ——
   bit 0（x87 状态）| bit 1（SSE 状态），高半 `EDX` 恒 0，bit 2（AVX/YMM 状态）
   不置，与叶 1 不声明 `AVX` 一致。这个值是提升器写进代码的常量，**不读宿主的
@@ -565,9 +567,14 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
 - **`xend`/`xtest` 仍是 `#UD`**：模型不置 `RTM`，所以它们对模型 CPU 仍是
   reason 3 的确定性 trap，既不读宿主事务状态也不伪造"不在事务中"的返回值；
   `tests/fixtures/group7.c` 钉住这条 trap 路径。
+- **`rdpkru`/`wrpkru` 同样是 `#UD`**：`CPUID.(EAX=7,ECX=0)` 的 `ECX[3]`（OSPKE）
+  与 `EDX[3]`（PKU）都不置——本节叶 7 四个寄存器全是 0——所以 `CR4.PKE = 0`，
+  两条编码在模型 CPU 上未定义。答案是具名解码（§2.31）+ reason 3 trap，
+  **不建模 PKRU、不读 `ECX` 选择子、不伪造权利值**；`tests/fixtures/pku.c` 与
+  `tests/fixtures/pku_gate.c` 钉住。
 - **不做的事**：`cpuid` 的答案只让 `xgetbv` 这一条指令从"未支持"变成"支持"，
   其它未支持指令不变。`0f 01` 的其余成员（`sgdt`/`sidt`/`lgdt`/`lidt`/`smsw`/
-  `lmsw`/`invlpg` 等）仍是带组名的硬错误，不猜操作数编码。
+  `lmsw`/`invlpg` 等，以及不是指令的 `0f 01 ea`）仍是带组名的硬错误，不猜操作数编码。
 - **`xbegin` 是唯一的例外**：它**解码并执行**（`c7 f8`，§2.4），但按
   「没有事务内存」实现成确定性立即 abort——`EAX = 4`，控制流只去 fallback
   目标，从不进入事务体。这不等于在 `cpuid` 里声明 `RTM`：模型仍然不提供
@@ -1561,6 +1568,71 @@ MMX 寄存器堆，按名字拒绝（`#UD`）；`f2`/`f3` 在这三个字节上�
 `src/x64/lower/sse_forms.c6` 钉 IR 形状（shufflevector 掩码、`icmp sgt <8 x i16>`、
 对齐 trap），`tests/fixtures/ssepack.c` 的 `punpcklbw_r`、`punpckhbw_r/_m`、
 `punpckhwd_r/_m`、`pcmpgtw_r/_m` 与宿主原生输出逐字节对比。
+
+### 2.31 `0f 01 ee` / `0f 01 ef`：`rdpkru` / `wrpkru`（保护密钥寄存器）
+
+来源是 `/usr/lib/chromium/chromium`：`.text` 里 `0xaa62097` 等 6 处
+`0f 01 ee`，位于 `0xaa61fa0` 这个真函数内（`endbr64; push %rbp; …`，同函数先
+`call pkey_alloc@plt` 再读 PKRU）。`objdump -d` 确认 `0f 01 ee` = `rdpkru`、
+`0f 01 ef` = `wrpkru`、`0f 01 ea` = `(bad)`（不存在）。这是 Chrome 的 pkey
+内存隔离路径，与 §2.10 的 `xend`/`xtest` 同一形状：**字节在活函数里，但被
+程序自己的 CPUID 检查挡住**。
+
+架构语义（Intel SDM `RDPKRU`/`WRPKRU`）：`PKRU` 是一个 32 位寄存器，
+`ECX` 选寄存器组而**只有 0 有定义**（其他值 `#GP(0)`）；`rdpkru` 把 `PKRU` 写进
+`EAX`（`EDX` 置 0），`wrpkru` 从 `EDX:EAX` 取新值。两条都要求 `CR4.PKE = 1`，
+而内核只在 `CPUID.(EAX=7,ECX=0):ECX[bit 3] = OSPKE` 且 `EDX[bit 3] = PKU` 时才
+置这一位；否则这两条编码是 `#UD`。Ring 3 可以直接执行它们（不需要特权），所以
+真正决定可达性的是那份 CPUID 答案。
+
+**本模型不报 PKU**，所以两条都是 `#UD`，证据有三处：
+`src/x64/lower/m1.c6:321`（`case 7:` 返回 0）、
+`src/x64/wasm/lower.c6:4754` 的 `wl_cpuid_value`（**没有 `case 7` 分支**，leaf 7
+落到 4785 行的 `default: return 0`，而 `WL_CPUID_LEAVES`（4752）里确实列了 7）、
+以及钉住它的 `tests/expected/cpuid.out` 第 3 行
+`00000007: 00000000 00000000 00000000 00000000`（`src/x64/lower/tests.c6:91`
+的 cpuid 测试同样断言 leaf 7 四个寄存器全 0）。
+
+于是模型的答案是**具名解码 + reason 3 陷阱**，两条后端一致：
+
+- 解码：`M_RDPKRU`（132）/`M_WRPKRU`（133），三个字节，`dst`/`src`/`aux` 全空
+  —— `ECX` 是隐式的架构选择子，和 `cpuid` 的四个输出、`xgetbv` 的 `ECX` 同理，
+  不是编码里的操作数。`0x66`/`0x67`/REX 被硬件忽略（通用前缀扫描吃掉、长度照加），
+  `lock` 仍是「非可锁形式」错误，`f2`/`f3` 仍是「不支持的前缀」错误，而相邻的
+  `0f 01 ea` **继续报 group-7 硬错误**（长度与字节照旧精确）。
+- IR 链：`src/x64/lower/x87.c6` 里它们是**自己的 `case`**，发射
+  `call @__x64_trap(rip, 3)` + `unreachable`，与 `ud2` 同一具身；不并进
+  `M_RDTSC`、也不并进 `M_XEND`，更不给任何假值。
+- direct 后端：`WD_ROWS` 里两行 `WD_TRAP_UD`（trap body 共享、助记符各自独立），
+  所以它们永远不会成为 `wl_unsupported` 的拒绝项。
+
+**刻意没有做的两件事**：不建模 PKRU 寄存器，也不伪造一个权利值。伪造
+（`0xffffffff` 全拒绝或 `0` 全允许）会让一个跳过 CPUID 探测的客人相信它的写保护
+生效了，那是静默错值；而 **soft-MMU 根本不用 protection key 做页保护**（页权限在
+窗口表与 `--soft-mmu` 的地址翻译里，§6、§10），所以即便模型化了 PKRU 也不会真的
+拦住任何一次写。**这条臂不可达的前提就是 §2.10 的 CPUID 不报 PKU**：谁要把
+leaf 7 的 OSPKE/PKU 位置 1，就必须同时在这里补上 PKRU 寄存器与
+`ECX != 0 → #GP(0)`（reason 5）的选择子检查，并把「数值语义正确但安全语义缺失」
+这句话写进代码——不能只改 CPUID。
+
+和 `xend`/`xtest` 一样，这两条**不进 `is_term`**：陷阱之后的指令仍然被发射，
+`unreachable` 之后的死代码由优化器删除，LLVM 验证器接受（`tests/fixtures/group7.c`
+的 xend 腿就是这个形状，`opt -passes=verify` 通过）。让提升停下来不是目的——
+让 231 MB 的 `.text` 因为 6 个永不执行的字节整块丢掉才是，所以这里选的是
+「精确解码 + 精确陷阱」。
+
+**测试**：`src/x64/decode/group7.c6`（助记符、长度、前缀、无操作数、真实的
+`0f 01 ee ba 02 00 00 00` 序列里第二条仍从第 4 字节开始、`0f 01 ea` 仍是 group-7
+硬错误、`lock`/`f3` 两条前缀错误）；`src/x64/lower/group7.c6`（恰好一条 reason-3
+trap 且带本指令地址、0 次 `load`/`store`、不碰 ECX 槽）；
+`src/x64/wasm/module.c6`（两行覆盖存在、`WM_*` 与 `M_*` 取值相同、未被并到
+`M_XEND`）；`tests/fixtures/pku.c`（`-DUSE_RDPKRU`/`-DUSE_WRPKRU`，
+`tests/insns.sh` 用 `model_trap_check` 只钉提升侧：exit 132 + reason 3 + 客户地址；
+原生侧在有/无 PKU 的机器上分别是 SIGILL 与真读值，故只记录不断言）；
+`tests/fixtures/pku_gate.c`（`lifted_only` 性质腿：照 Chrome 的 CPUID gate 写，
+断言 leaf 7 两位都是 0 因此**不进入** rdpkru 分支，退出码 0；rdpkru 的字节仍在
+函数里，所以提升必须成功才谈得上这个退出码）；`tests/run.sh` 的
+`d6_model_trap rdpkru/wrpkru/pku_gate` 把同样三条钉在 direct 后端上。
 
 ## 3. flags
 

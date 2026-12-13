@@ -71,6 +71,59 @@ test "xgetbv 返回模型 XCR0，xend/xtest 仍是 #UD：都不读宿主状态" 
         return err(8, "every group-7 form must be consumed");
 }
 
+/* rdpkru/wrpkru (0f 01 ee/ef) get the group's other #UD answer, and this test
+ * is what keeps it the *right* one. The model CPUID reports neither PKU (leaf 7
+ * EDX bit 3) nor OSPKE (leaf 7 ECX bit 3), so the architecture leaves these
+ * encodings undefined: the lowering is exactly the ud2 body -- one trap naming
+ * the instruction's own address with reason 3, then `unreachable`. Nothing else
+ * may appear, and the two things a tempting shortcut would add are checked for
+ * by name:
+ *   - no load at all, so no ECX bank selector read (a #UD happens before the
+ *     selector is consulted) and no host state;
+ *   - no store, so no PKRU register is invented -- writing a plausible rights
+ *     mask (0xffffffff "all denied" or 0 "all allowed") would be a silent
+ *     wrong value for a guest that skipped its CPUID probe, and the soft MMU
+ *     would not enforce it either (docs/semantics.md 2.31).
+ * They are their own cases in the dispatcher, not folded into the rdtsc or
+ * xend rows, so a diagnostic can still tell the five encodings apart. */
+test "rdpkru/wrpkru 降成 reason 3 trap：不读 ECX、不造 PKRU" {
+    u8 code[6] = {
+        0x0f, 0x01, 0xee,                        /* rdpkru */
+        0x0f, 0x01, 0xef,                        /* wrpkru */
+    };
+    u32 pos = 0;
+    u32 i = 0;
+    while (i < 2) {
+        u8[:] one = {code + pos, 3};
+        Insn ins = {0};
+        Lifter l = {0};
+        ir.Buf b = {0};
+        if (lower_setup_cap(one, &ins, &l, &b, 4096) != 0)
+            return err(1, "0f 01 ee/ef must decode");
+        x64.lower.emit_insn(&l, &ins) catch ex {
+            x64.ir.release(&b);
+            return err(2, "the pkru form must lower to the model trap");
+        };
+        u32 traps = count_of(b.p, "@__x64_trap");
+        u32 at_insn = count_of(b.p, "@__x64_trap(i64 4198400, i64 3)");
+        u32 unreach = count_of(b.p, "unreachable");
+        u32 loads = count_of(b.p, "load ");
+        u32 stores = count_of(b.p, "store ");
+        u32 ecx_slot = count_of(b.p, "i32 0, i64 1");   /* the ECX slot */
+        x64.ir.release(&b);
+        if (traps != 1 || at_insn != 1 || unreach != 1)
+            return err(3, "the lowering is one reason-3 trap at the instruction's address");
+        if (loads != 0 || stores != 0)
+            return err(4, "no ECX read and no PKRU write: no state at all");
+        if (ecx_slot != 0)
+            return err(5, "the bank selector must not be consulted on a #UD");
+        pos += 3;
+        i++;
+    }
+    if (pos != 6)
+        return err(6, "both pkru forms must be lowered");
+}
+
 /* AH/CH/DH/BH are bits 8..15 of the legacy slots RAX..RBX, so the lowering
  * reads them with a 16-bit load and a shift and writes them by merging the
  * byte back. Without a REX prefix they are the only meaning of codes 4..7;

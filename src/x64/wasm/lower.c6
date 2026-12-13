@@ -353,6 +353,30 @@ enum WMnem {
     WM_LZCNT = 100,
     WM_RDSSP = 103,
     WM_INCSSP = 104,
+    /* rdpkru / wrpkru (0f 01 ee/ef, x64.decode.M_RDPKRU/M_WRPKRU). Same shape
+     * of answer as WM_XEND/WM_XTEST and for the same reason: the fixed CPUID
+     * model reports neither PKU (leaf 7 EDX bit 3) nor OSPKE (leaf 7 ECX bit
+     * 3) -- `wl_cpuid_value` has no `case 7` arm at all, so leaf 7 answers 0
+     * (see docs/semantics.md 2.10 and 2.31) -- therefore CR4.PKE is clear on
+     * the modelled CPU and both encodings are #UD there, before the implicit
+     * ECX selector is ever consulted. WD_TRAP_UD is exactly that: the same
+     * body ud2 gets, reason 3, rip set, no continuation.
+     *
+     * What this does *not* do, deliberately: it does not model a 32-bit PKRU
+     * register and it does not answer a plausible rights mask. A fabricated
+     * PKRU would make a guest that skipped its CPUID probe believe its
+     * write-protect keys took effect, which is worse than a trap. And the
+     * soft MMU does not use protection keys for page protection at all, so
+     * even a PKRU model would not enforce anything (docs/semantics.md 2.31).
+     *
+     * The values are the decoder's (132/133), because wm_view copies
+     * Insn.mnem unchanged -- which is what makes these two rows actually
+     * reachable, unlike the WM_LOOPNE..WM_POPF rows above, whose values
+     * predate the decoder's renumbering. No WL_MNEM_NAMES entry is needed:
+     * that table only spells the name a *refusal* carries, and a mnemonic
+     * with a row here is never refused. */
+    WM_RDPKRU = 132,
+    WM_WRPKRU = 133,
 };
 
 struct WOperand {
@@ -13317,6 +13341,13 @@ static const struct WDRow WD_ROWS[] = {
     {WM_RDTSC, WD_RDTSC, 0, 0, 0},
     {WM_XEND, WD_TRAP_UD, 0, 0, 0},
     {WM_XTEST, WD_TRAP_UD, 0, 0, 0},
+    /* rdpkru/wrpkru: their own decoder mnemonics (they are not RTM, and the
+     * refusal/diagnostic must be able to name them), but the same WD_TRAP_UD
+     * *kind*, because the emitted body is identical to ud2's: set rip, trap
+     * with reason 3, stop. The CPUID model reports no PKU/OSPKE, so for the
+     * modelled guest these are #UD -- not a PKRU read to be faked. */
+    {WM_RDPKRU, WD_TRAP_UD, 0, 0, 0},
+    {WM_WRPKRU, WD_TRAP_UD, 0, 0, 0},
     /* xabort outside a transaction is a no-op by definition, and this model is
      * never in one: WD_NOP is the exact answer, not a silent drop. */
     {WM_XABORT, WD_NOP, 0, 0, 0},

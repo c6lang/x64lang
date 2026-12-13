@@ -1503,6 +1503,24 @@ void!error emit_insn(Lifter *l, Insn *ins)
          * host's transaction state. Reason 3 is that #UD. */
         try trap_always(l, ins->addr, 3);
         return 0;
+    case M_RDPKRU:
+    case M_WRPKRU:
+        /* rdpkru/wrpkru (0f 01 ee/ef) are #UD on this model's CPU because the
+         * fixed CPUID model (docs/semantics.md 2.10, and 2.31 for these two)
+         * reports neither PKU (leaf 7 EDX bit 3) nor OSPKE (leaf 7 ECX bit 3):
+         * `cpuid_value(7, ...)` is 0 in every register, so CR4.PKE is clear
+         * and the architecture leaves both encodings undefined. Hence reason 3,
+         * the same #UD trap xend/xtest get, with two deliberate differences
+         * from a modelled PKRU: no ECX-selector check is emitted (the selector
+         * cannot be reached -- #UD wins before the #GP(0) for ECX != 0), and
+         * no register named PKRU is invented, because a fabricated rights
+         * value would turn an unreachable instruction into silent state.
+         * Chrome is the reason the *encoding* has to decode: it gates this
+         * path on its own leaf-7 probe, so the six sites are in .text but the
+         * arm never runs -- refusing the group would have thrown away the whole
+         * 231 MB section over six dead three-byte instructions. */
+        try trap_always(l, ins->addr, 3);
+        return 0;
     case M_SYSCALL:
         try emit_syscall(l, ins);
         return 0;

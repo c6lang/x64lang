@@ -628,6 +628,24 @@ say "trap paths: group-7 extensions are #UD for the modelled CPU (reason 3)"
 model_trap_check xend tests/fixtures/group7.c -DUSE_XEND 3
 model_trap_check xtest tests/fixtures/group7.c -DUSE_XTEST 3
 
+say "trap paths: rdpkru/wrpkru (0f 01 ee/ef) are #UD for the modelled CPU"
+# Protection keys are the other 0f 01 members a real binary contains: chromium
+# has six of them, in a function that first calls pkey_alloc@plt. The fixed
+# CPUID model reports neither PKU (leaf 7 EDX bit 3) nor OSPKE (leaf 7 ECX bit
+# 3) -- tests/expected/cpuid.out pins leaf 7 as all zero -- so CR4.PKE is clear
+# and both encodings are #UD: they decode (a named mnemonic, exact length) and
+# lift to the deterministic reason-3 trap. No PKRU register is modelled and no
+# rights value is fabricated, because the soft MMU does not use protection keys
+# for page protection at all (docs/semantics.md 2.31).
+model_trap_check rdpkru tests/fixtures/pku.c -DUSE_RDPKRU 3
+model_trap_check wrpkru tests/fixtures/pku.c -DUSE_WRPKRU 3
+# The property leg: the same bytes behind the CPUID gate chromium itself uses.
+# Lifting has to succeed (the rdpkru is in the function) and the run has to
+# exit 0, i.e. take the "no PKU" arm -- the trap exists but is never reached.
+# Entering the PKRU arm would exit 8 instead.
+lifted_only pku_gate "cpuid hides PKU, so the rdpkru arm is not taken" \
+    tests/fixtures/pku_gate.c 0
+
 say "semantics: xgetbv answers the model XCR0 (x87|SSE), not host state"
 # docs/semantics.md 2.10: the model advertises XSAVE|OSXSAVE and no AVX, so
 # xgetbv reads XCR0 = 0x3. The fixture prints only the fields a real Linux host
