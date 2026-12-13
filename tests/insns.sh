@@ -309,6 +309,23 @@ differential cvtround "SSE2 cvt-to-int" tests/fixtures/cvtround.c
 # are distinguishable from the ordered ones. Register and m128/m64/m32 forms.
 differential ssepack "SSE unpck/psubd/bitwise/cmp" tests/fixtures/ssepack.c
 
+# --- 1b0aa. the 0f 70 shuffle family and the 0x66 128-bit moves ------------
+# 66/f2/f3 0f 70 ib are three different instructions that share one opcode byte
+# and differ only in which half of the destination the immediate shuffles:
+# pshufd (four 32-bit lanes), pshuflw (words 0..3) and pshufhw (words 4..7),
+# each with the untouched half coming from the *source* -- the fixture poisons
+# the destination register so a destination-preserving lowering cannot pass.
+# Every imm8 group is covered, including one that selects all four lane
+# positions (0x4e), the reversed one (0x1b) and the degenerate 0x00/0xff, in the
+# register and the m128 form.
+differential pshufhw "SSE 0f 70 pshufd/pshuflw/pshufhw" tests/fixtures/pshufhw.c
+# 66 0f 10 / 66 0f 11 = movupd, the 0x66 spelling of the unaligned 128-bit move
+# (7,008 occurrences in the chromium .text, refused until now): load and store,
+# register and memory, and the memory cases deliberately at offset 8 so the
+# unaligned rule is the thing under test -- a 4-byte or 8-byte scalar access, or
+# an aligned helper, breaks the printed canaries.
+differential movupd "SSE2 66 0f 10/11 movupd" tests/fixtures/movupd.c
+
 # --- 1b0b. the packed floating-point arithmetic differential --------------
 # add/sub/mul/div in all four widths (0f 58/59/5c/5e and 66 0f ...), the
 # square roots (0f 51 in all four widths, lowered with llvm.sqrt because the

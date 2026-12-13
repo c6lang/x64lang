@@ -5529,7 +5529,14 @@ enum WSse {
      * SseOp with these same ids (src/x64/decode.c6). */
     WS_PUNPCKHBW = 154,
     WS_PUNPCKHWD = 155,
-    WS_PCMPGTW = 156,};
+    WS_PCMPGTW = 156,
+    /* The three forms above 156 are the (prefix, opcode) gaps the binary survey
+     * hit; they are the decoder's own numbers, and an id here is a wire value
+     * (wm_view copies `Insn.sse_op` with no translation), so a missing row is a
+     * refusal by name, never a silently wrong module. */
+    WS_PSHUFHW = 157,
+    WS_MOVUPD_LD = 158,
+    WS_MOVUPD_ST = 159,};
 
 static u32 wl_xmm(u8 reg) { return (u32)WL_XMM_BASE + (u32)reg; }
 
@@ -6315,6 +6322,7 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
     switch (op) {
     /* ---- the whole-register moves ------------------------------------ */
     case WS_MOVUPS_LD:
+    case WS_MOVUPD_LD:
     case WS_MOVDQU_LD:
         try wl_sse_val128(m, l, ins, &ins->src, 0);
         return wl_xmm_put(m, dreg);
@@ -6324,13 +6332,15 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         try wl_sse_val128(m, l, ins, &ins->src, 1);
         return wl_xmm_put(m, dreg);
     case WS_MOVUPS_ST:
+    case WS_MOVUPD_ST:
     case WS_MOVDQU_ST:
     case WS_MOVNTPS_ST:  /* the decoder gives movntps and movntpd one id */
     case WS_MOVAPS_ST:
     case WS_MOVAPD_ST:
     case WS_MOVDQA_ST:
     case WS_MOVNTDQ_ST: {
-        bool al = op != (u32)WS_MOVUPS_ST && op != (u32)WS_MOVDQU_ST;
+        bool al = op != (u32)WS_MOVUPS_ST && op != (u32)WS_MOVDQU_ST
+                  && op != (u32)WS_MOVUPD_ST;
         if (ins->dst.kind == (int)WKO_REG) {
             try wl_xmm_get(m, ins->src.reg);
             return wl_xmm_put(m, dreg);
@@ -6604,6 +6614,29 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         while (j < 16) { msk[j] = (u8)j; j++; }
         try wl_xmm_get(m, ins->src.reg);
         try wl_xmm_get(m, ins->src.reg);
+        try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
+        return wl_xmm_put(m, dreg);
+    }
+    case WS_PSHUFHW: {
+        /* pshuflw's high-half sibling: bytes 0..7 come from the source unchanged
+         * and each high word is one of source words 8..15, selected by the same
+         * two-bits-per-word imm8 groups. The source goes through wl_sse_val128
+         * -- the same operand shape as pshufd's, whose m128 form must not be
+         * read as "register number = XMM number" (see SS_PSHUFD's IR lowering)
+         * -- so a memory operand is read as 16 guest bytes here too. */
+        u32 imm = (u32)ins->aux.imm;
+        u8 msk[16] = {0};
+        u32 j = 0;
+        while (j < 8) { msk[j] = (u8)j; j++; }
+        j = 0;
+        while (j < 4) {
+            u32 lane = (imm >> (2u * j)) & 3u;
+            msk[8 + j * 2] = (u8)(8 + lane * 2);
+            msk[8 + j * 2 + 1] = (u8)(8 + lane * 2 + 1);
+            j++;
+        }
+        try wl_sse_val128(m, l, ins, &ins->src, 0);
+        try wl_sse_val128(m, l, ins, &ins->src, 0);
         try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
         return wl_xmm_put(m, dreg);
     }

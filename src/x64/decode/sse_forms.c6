@@ -146,6 +146,21 @@ test "SSE 的 128 位整块移动：对齐与不对齐形式" {
     u8 b10[] = {0x66, 0x0f, 0xe7, 0x07};
     if (check_sse_mx(b10, 4, (int)x64.decode.SS_MOVNTDQ_ST, 4, 16, 0) != 0)
         return err(10, "66 0f e7 must be movntdq xmm0 -> m128");
+    /* 66 0f 10 / 66 0f 11 = movupd: the 0x66 spelling of the same 16-byte
+     * unaligned move. The operand width is the point of this leg -- 16, not the
+     * 4/8 that f3/f2 select on the same two opcodes -- and the ids are the
+     * movupd ones, not the movups ones, so a refusal can still name the
+     * encoding that was lifted. */
+    u8 b11[] = {0x66, 0x0f, 0x10, 0x07};
+    if (check_sse_xm(b11, 4, (int)x64.decode.SS_MOVUPD_LD, 4, 0, 16) != 0)
+        return err(11, "66 0f 10 07 must be movupd (%rdi) -> xmm0, m128");
+    u8 b12[] = {0x66, 0x0f, 0x11, 0x07};
+    if (check_sse_mx(b12, 4, (int)x64.decode.SS_MOVUPD_ST, 4, 16, 0) != 0)
+        return err(12, "66 0f 11 07 must be movupd xmm0 -> m128");
+    /* 66 0f 10 d1 = movupd %xmm1,%xmm2: the register form is still 16 bytes. */
+    if (check_sse_xr((const u8[]){0x66, 0x0f, 0x10, 0xd1}, 4,
+                     (int)x64.decode.SS_MOVUPD_LD, 4, 2, 1) != 0)
+        return err(13, "66 0f 10 d1 must be movupd xmm1 -> xmm2");
 }
 
 test "SSE 标量移动：前缀决定 32 位、64 位与整块" {
@@ -433,6 +448,23 @@ test "SSE 的 imm8 形式、0f 73 组与 pmovmskb" {
     u8 f1[] = {0x66, 0x0f, 0x70, 0xc0, 0x00};
     if (check_sse_xr(f1, 5, (int)x64.decode.SS_PSHUFD, 5, 0, 0) != 0)
         return err(1, "pshufd");
+    /* The three prefixes on 0f 70 are three instructions, and the prefix -- not
+     * an operand-size rule -- is what picks which half the immediate shuffles:
+     * f2 is pshuflw, f3 is pshufhw. Both take the imm8 after the ModRM like
+     * pshufd, and each keeps its own id because the lowering differs. */
+    if (check_sse_xr((const u8[]){0xf3, 0x0f, 0x70, 0xd1, 0x4e}, 5,
+                     (int)x64.decode.SS_PSHUFHW, 5, 2, 1) != 0)
+        return err(10, "f3 0f 70 d1 4e must be pshufhw $0x4e,%xmm1,%xmm2");
+    if (check_sse_xr((const u8[]){0xf2, 0x0f, 0x70, 0xd1, 0x4e}, 5,
+                     (int)x64.decode.SS_PSHUFLW, 5, 2, 1) != 0)
+        return err(11, "f2 0f 70 d1 4e must be pshuflw $0x4e,%xmm1,%xmm2");
+    /* Without a prefix these bytes are the MMX pshufw: no MMX register file
+     * here, so it must stay outside the subset instead of borrowing one of the
+     * three XMM forms. */
+    u8[:] fnp = {(const u8[]){0x0f, 0x70, 0xd1, 0x4e}, 4};
+    if (expect_msg(fnp, 0x401000, (int)x64.decode.OPCODE,
+                   "unsupported two-byte opcode 0x0f") != 0)
+        return err(12, "0f 70 without a prefix must stay outside the subset");
     /* 66 0f c6 c1 02 = shufpd $2,%xmm1,%xmm0. */
     u8 f2[] = {0x66, 0x0f, 0xc6, 0xc1, 0x02};
     if (check_sse_xr(f2, 5, (int)x64.decode.SS_SHUFPD, 5, 0, 1) != 0)
@@ -468,6 +500,15 @@ test "SSE 的 imm8 形式、0f 73 组与 pmovmskb" {
     };
     if (fi.aux.kind != (int)x64.decode.K_IMM || fi.aux.imm != 0 || fi.aux.size != 1)
         return err(8, "pshufd imm8 must be in aux");
+    /* ... and so does pshufhw's, whose immediate selects the high words. */
+    u8[:] fv3 = {(const u8[]){0xf3, 0x0f, 0x70, 0xd1, 0x4e}, 5};
+    Insn fi3 = {0};
+    decode(fv3, 0, 0x401000, &fi3) catch ex {
+        return err(13, "pshufhw must decode");
+    };
+    if (fi3.aux.kind != (int)x64.decode.K_IMM || fi3.aux.imm != 0x4e
+        || fi3.aux.size != 1)
+        return err(14, "pshufhw imm8 must be 0x4e in aux");
     u8[:] fv2 = {f3, 5};
     Insn fi2 = {0};
     decode(fv2, 0, 0x401000, &fi2) catch ex {
@@ -696,12 +737,16 @@ test "SSE 的不支持形式是带字节的硬错误,而不是猜一个" {
     u8[:] vk1 = {k1, 4};
     if (expect_msg(vk1, 0x401000, (int)x64.decode.PREFIX, "unsupported 0xf2 prefix") != 0)
         return err(1, "f2 0f 6e must be refused");
-    /* 66 0f 10 is movupd, which the survey did not find. */
-    u8 k2[] = {0x66, 0x0f, 0x10, 0xc0};
+    /* 66 0f 10 / 66 0f 11 is movupd now (see the 128-bit moves test above).
+     * The still-absent sibling on the same opcode byte is the f2 spelling of
+     * 0f 6f: movdqa is the 0x66 one and movdqu the f3 one, so f2 0f 6f is a
+     * reserved encoding and must keep falling through to the caller's error
+     * rather than borrowing the f3 form's lowering. */
+    u8 k2[] = {0xf2, 0x0f, 0x6f, 0xc0};
     u8[:] vk2 = {k2, 4};
-    if (expect_msg(vk2, 0x401000, (int)x64.decode.OPCODE,
-                   "unsupported two-byte opcode 0x0f") != 0)
-        return err(2, "66 0f 10 must stay outside the subset");
+    if (expect_msg(vk2, 0x401000, (int)x64.decode.PREFIX,
+                   "unsupported 0xf2 prefix") != 0)
+        return err(2, "f2 0f 6f must stay outside the subset");
     /* 0f 6f without a prefix is the MMX movq, not movdqa. */
     u8 k3[] = {0x0f, 0x6f, 0xc0};
     u8[:] vk3 = {k3, 3};

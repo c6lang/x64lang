@@ -78,19 +78,26 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
          * written. */
         bool load = op2 == 0x10;
         u8 bits = px == SP_F3 ? 4 : 8;
-        if (px == SP_NONE) {
+        if (px == SP_NONE || px == SP_66) {
+            /* 66 0f 10 / 66 0f 11 is movupd, the 0x66 spelling of the same
+             * unaligned 128-bit move: an m128 operand exactly like movups, not
+             * the scalar access the f2/f3 forms take. It keeps its own ids --
+             * as xorps/xorpd and comiss/comisd do, so a diagnostic can still
+             * name the encoding that was lifted -- and shares the movups
+             * lowering, because a 128-bit move of a raw pattern has no
+             * single/double distinction to make. */
             try read_rm_xmm(c, rex, load ? &out->src : &out->dst, &reg);
             if (load) {
                 op_xmm(&out->dst, reg);
-                out->sse_op = SS_MOVUPS_LD;
+                out->sse_op = px == SP_66 ? SS_MOVUPD_LD : SS_MOVUPS_LD;
             } else {
                 op_xmm(&out->src, reg);
-                out->sse_op = SS_MOVUPS_ST;
+                out->sse_op = px == SP_66 ? SS_MOVUPD_ST : SS_MOVUPS_ST;
             }
             return 1;
         }
         if (px != SP_F3 && px != SP_F2)
-            return 0;                       /* 66 0f 10/11 = movupd */
+            return 0;
         try read_rm_xmm_or(c, rex, bits, load ? &out->src : &out->dst, &reg);
         if (load) {
             op_xmm(&out->dst, reg);
@@ -492,15 +499,23 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     }
     /* ---- imm8 forms ------------------------------------------------------ */
     case 0x70:
-        /* 66 0f 70: pshufd xmm, xmm/m128, imm8; f2 0f 70: pshuflw.
-         * Both read the source register and an imm8; only the lane-width
-         * interpretation differs, so they share this decode arm. */
-        if (px != SP_66 && px != SP_F2)
+        /* 66 0f 70: pshufd xmm, xmm/m128, imm8; f2 0f 70: pshuflw; f3 0f 70:
+         * pshufhw. All three read an xmm/m128 source plus an imm8 and write the
+         * reg field; only which half of the destination the immediate shuffles
+         * differs, so they share this decode arm. Hardware-probed (see
+         * enum SseOp): the immediate selects words two bits at a time for all
+         * of them, and the half that is not shuffled is taken from the *source*
+         * -- a zeroed destination does not appear in the result. Without a
+         * prefix these bytes are the MMX pshufw, which stays outside the subset
+         * (no MMX register file in this model), so SP_NONE keeps returning 0
+         * rather than being folded onto one of the three XMM forms. */
+        if (px != SP_66 && px != SP_F2 && px != SP_F3)
             return 0;
         try read_rm_xmm(c, rex, &out->src, &reg);
         op_xmm(&out->dst, reg);
         op_imm(&out->aux, try cur_byte(c), 1);
-        out->sse_op = px == SP_F2 ? SS_PSHUFLW : SS_PSHUFD;
+        out->sse_op = px == SP_66 ? SS_PSHUFD
+                    : px == SP_F2 ? SS_PSHUFLW : SS_PSHUFHW;
         return 1;
     case 0xc6:
         /* shufps (0f c6) and shufpd (66 0f c6): dst is also the first source
