@@ -1359,11 +1359,17 @@ void!error emit_sse(Lifter *l, Insn *ins)
         return 0;
     }
 
-    /* ---- 128-bit moves. movups/movdqu/movntdq are unaligned-safe; movaps,
-     * movapd and movdqa require 16-byte alignment and fault otherwise. Only
-     * the *memory* forms can fault: a mod = 3 operand is a register copy with
-     * no address, so it takes the alignment-free path in both helpers. */
+    /* ---- 128-bit moves. movups/movupd/movdqu/movntdq are unaligned-safe;
+     * movaps, movapd and movdqa require 16-byte alignment and fault otherwise.
+     * Only the *memory* forms can fault: a mod = 3 operand is a register copy
+     * with no address, so it takes the alignment-free path in both helpers.
+     * movupd joins the unaligned group because it is the 0x66 spelling of
+     * movups: a 128-bit move of a raw bit pattern, so the single/double
+     * distinction the prefix makes for the arithmetic forms says nothing here
+     * (and neither form checks alignment -- probed: `66 0f 10` from an address
+     * ending in 8 does not fault, see tests/fixtures/movupd.c). */
     case SS_MOVUPS_LD:
+    case SS_MOVUPD_LD:
     case SS_MOVDQU_LD: {
         u32 v = try sse_ld128(l, ins, &ins->src, 0);
         try x64.machine.store_xmm(l, ins->dst.reg, v);
@@ -1377,6 +1383,7 @@ void!error emit_sse(Lifter *l, Insn *ins)
         return 0;
     }
     case SS_MOVUPS_ST:
+    case SS_MOVUPD_ST:
     case SS_MOVDQU_ST: {
         u32 v = try sse_reg128(l, &ins->src);
         try sse_st128(l, ins, &ins->dst, v, 0);
@@ -1683,6 +1690,30 @@ void!error emit_sse(Lifter *l, Insn *ins)
         try ir.put(l->out, f" <8 x i16> zeroinitializer, <8 x i32> <i32 {r_u64(imm & 3)},");
         try ir.put(l->out, f" i32 {r_u64((imm >> 2) & 3)}, i32 {r_u64((imm >> 4) & 3)},");
         try ir.put(l->out, f" i32 {r_u64((imm >> 6) & 3)}, i32 4, i32 5, i32 6, i32 7>");
+        u32 out = try bits_from(l, rv, "<8 x i16>");
+        try x64.machine.store_xmm(l, ins->dst.reg, out);
+        return 0;
+    }
+    case SS_PSHUFHW: {
+        /* pshufhw is pshuflw's high-half sibling: words 4..7 of the result are
+         * selected by the same two-bits-per-word groups of the immediate
+         * (imm8[1:0] picks destination word 4), and words 0..3 are copied from
+         * the *source* -- not kept from the destination. Both halves are pinned
+         * by a hardware probe with a zeroed destination (imm8 0x4e on words
+         * 0..7 gives 0 1 2 3 | 6 7 4 5) and by tests/fixtures/pshufhw.c.
+         * Same xmm/m128 source as pshufd, so sse_ld128 again, never
+         * sse_reg128. */
+        u64 imm = ins->aux.imm;
+        u32 a = try sse_ld128(l, ins, &ins->src, 0);
+        u32 av = try bits_to(l, a, "<8 x i16>");
+        u32 rv = x64.machine.tnew(l);
+        try ir.put(l->out, f"  {r_tmp(rv)} = shufflevector <8 x i16> {r_tmp(av)},");
+        try ir.put(l->out, f" <8 x i16> zeroinitializer, <8 x i32> <i32 0,");
+        try ir.put(l->out, f" i32 1, i32 2, i32 3,");
+        try ir.put(l->out, f" i32 {r_u64(4 + (imm & 3))},");
+        try ir.put(l->out, f" i32 {r_u64(4 + ((imm >> 2) & 3))},");
+        try ir.put(l->out, f" i32 {r_u64(4 + ((imm >> 4) & 3))},");
+        try x64.machine.line(l, f" i32 {r_u64(4 + ((imm >> 6) & 3))}>");
         u32 out = try bits_from(l, rv, "<8 x i16>");
         try x64.machine.store_xmm(l, ins->dst.reg, out);
         return 0;
