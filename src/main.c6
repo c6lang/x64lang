@@ -89,6 +89,14 @@ struct Cli {
      * unused by the code generator. */
     u64 table_base;
     bool table_base_set;
+    /* --func-range <lo>,<hi> (prototype, tests/split_proto.sh): emit only the
+     * lifted functions whose guest address is in [lo, hi) and declare the rest,
+     * so one program can be cut into several wasm modules that share one Memory
+     * and one Table. Both numbers are decimal guest addresses. Off by default,
+     * so every existing artifact keeps its bytes. */
+    u64 func_range_lo;
+    u64 func_range_hi;
+    bool func_range_set;
     /* Code generator: BACKEND_DIRECT (the default) or BACKEND_IR. backend_set
      * records an explicit --backend, so X64LANG_BACKEND only ever fills in the
      * default it is documented to override. */
@@ -753,6 +761,39 @@ static int parse_args(int argc, char **argv, Cli *c)
         if (strcmp(arg, "--rtld") == 0) {
             c->rtld = 1;
             i++;
+            continue;
+        }
+        if (strcmp(arg, "--func-range") == 0) {
+            int rc = need_arg(argc, i, "--func-range", "<lo>,<hi> (decimal guest addresses)");
+            if (rc != 0)
+                return rc;
+            const char *v = argv[i + 1];
+            const char *comma = strchr(v, ',');
+            if (comma == 0) {
+                fprintf(stderr,
+                        "x64lang: --func-range needs <lo>,<hi>, got '%s'\n", v);
+                return 2;
+            }
+            char lo_text[32] = {0};
+            usize n = (usize)(comma - v);
+            if (n >= sizeof(lo_text)) {
+                fprintf(stderr, "x64lang: --func-range lo is too long\n");
+                return 2;
+            }
+            memcpy(lo_text, v, n);
+            if (parse_dec_u64(lo_text, &c->func_range_lo) != 0
+                || parse_dec_u64(comma + 1, &c->func_range_hi) != 0) {
+                fprintf(stderr,
+                        "x64lang: --func-range needs two decimal guest addresses, got '%s'\n", v);
+                return 2;
+            }
+            if (c->func_range_lo >= c->func_range_hi) {
+                fprintf(stderr,
+                        "x64lang: --func-range lo must be below hi, got '%s'\n", v);
+                return 2;
+            }
+            c->func_range_set = 1;
+            i += 2;
             continue;
         }
         if (strcmp(arg, "--table-base") == 0) {
@@ -1688,6 +1729,11 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * single-module artifact byte-identical. */
     if (c->module || c->rtld || c->table_base_set)
         return cli_error("--module/--rtld/--table-base describe IR loader metadata (D3)");
+    /* --func-range cuts one IR module into several by address; the direct
+     * backend emits a self-contained module and has no cross-module import path,
+     * so refuse by name instead of silently lifting the whole program. */
+    if (c->func_range_set)
+        return cli_error("--func-range is an IR-path partition; the direct backend emits a self-contained module");
     /* --program-module is the IR path's link shape (imported Memory+Table, the
      * module metadata block, a published table window). The direct backend
      * emits one self-contained module and carries none of that, so the two
@@ -2108,6 +2154,11 @@ static int run(Cli *c)
      * build recipe passed to wasm-ld. */
     x64.link.set_rtld_table(c->rtld);
     x64.link.set_table_base(c->table_base);
+    /* --func-range is read by the IR chain only, and it must be set before the
+     * first row of IR is emitted: the body emitter, the declaration emitter and
+     * the pre-scan's fixup kinds all read the one flag. */
+    if (c->func_range_set)
+        x64.lift.set_func_range(c->func_range_lo, c->func_range_hi);
     defer x64.link.link_release(&lk);
     u32 i = 0;
     while (i < c->nlib_paths) {
@@ -2412,6 +2463,17 @@ int main(int argc, char **argv)
     if (c.table_base_set && !c.module && !c.rtld && !c.program_module) {
         fprintf(stderr, "x64lang: --table-base is only meaningful with --module, "
                         "--program-module or --rtld\n");
+        return 2;
+    }
+    /* --func-range declares the functions of the other slices, which only makes
+     * sense for the one shape whose link imports Memory and Table instead of
+     * defining them: several program modules in one address space. Refusing it
+     * elsewhere keeps a whole-program lift from silently producing a module with
+     * unresolved calls in it. */
+    if (c.func_range_set && !c.program_module) {
+        fprintf(stderr, "x64lang: --func-range is only meaningful with "
+                        "--program-module (it cuts one program into modules that "
+                        "share one Memory and one Table)\n");
         return 2;
     }
     return run(&c);

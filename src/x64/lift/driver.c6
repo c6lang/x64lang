@@ -583,6 +583,45 @@ bool win_fast_enabled(void)
     return lf_win_fast_mode;
 }
 
+/* --func-range <lo>,<hi> (prototype, tests/split_proto.sh): emit the bodies of
+ * only the lifted functions whose guest address lies in [lo, hi), and turn every
+ * other lifted function of the same program into a *declaration* -- i.e. a wasm
+ * import of this module. Two modules built that way from one ELF share one
+ * Memory and one Table (--program-module already makes both imported), and the
+ * host that instantiates them is what connects the cut: a call that leaves this
+ * module's slice arrives at the host's import, which forwards it to the module
+ * that carries the body. That is what lets the second slice load on first use
+ * instead of at start-up.
+ *
+ * Process-wide and off by default, for the same reason as the flags above: the
+ * CLI sets it once before any IR is emitted, and an artifact built without it is
+ * byte-identical to what it was before the flag existed. */
+static bool lf_range_mode;
+static u64 lf_range_lo;
+static u64 lf_range_hi;
+
+void set_func_range(u64 lo, u64 hi)
+{
+    lf_range_mode = 1;
+    lf_range_lo = lo;
+    lf_range_hi = hi;
+}
+
+bool func_range_active(void)
+{
+    return lf_range_mode;
+}
+
+/* True when this guest address is in this module's own slice, i.e. its body is
+ * emitted here. False means the body belongs to another module of the same
+ * program, so only a declaration is emitted. */
+bool func_in_range(u64 addr)
+{
+    if (!lf_range_mode)
+        return 1;
+    return addr >= lf_range_lo && addr < lf_range_hi;
+}
+
 /* True when the program being lifted has a static TLS layout (docs/m2-design.md
  * 12). Set once per program by lift_program from the linker's layout and read by
  * every place that builds a %x64.state -- @_start and the scratch state a
