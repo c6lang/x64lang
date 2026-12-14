@@ -76,6 +76,10 @@ struct Cli {
      * chain instead of the delta table (the direct backend's pre-D5-step-2
      * shape). Negative control for the table form; off by default. */
     bool resume_chain;
+    /* --peephole / --no-peephole: the direct backend's emitter peephole
+     * (encode.c6's body pass + lower.c6's base-local spill/reload). On by
+     * default; --no-peephole reproduces the old artifact byte for byte. */
+    bool peephole;
     /* --skip-undecodable: record and leave out every seed whose body does not
      * decode, instead of aborting the lift. Opt-in, and it marks the artifact
      * incomplete on stderr: the default path is untouched (no row, no line,
@@ -240,6 +244,11 @@ static void usage(void)
     printf("  --resume-chain   encode the interior re-entry table as the inlined\n");
     printf("                   compare chain instead of the sorted delta table in\n");
     printf("                   linear memory (the old emitter, kept as the control).\n");
+    printf("  --no-peephole    direct backend: disable the emitter's peephole pass\n");
+    printf("                   (local.set/get merging, dead local and constant\n");
+    printf("                   folding, and base-local spill/reload addressing).\n");
+    printf("                   On by default; this flag reproduces the old bytes\n");
+    printf("                   exactly. --peephole is its explicit spelling.\n");
     printf("  --host-signals   (direct backend) deliver the host's pending signals at\n");
     printf("                   every linux.syscall boundary: import\n");
     printf("                   env.__x64_host_signal_take/_info/_pending, run the guest's\n");
@@ -685,6 +694,7 @@ static int parse_args(int argc, char **argv, Cli *c)
      * wasm32"). */
     c->backend = BACKEND_DIRECT;
     c->lift_jobs = 1;
+    c->peephole = 1;
     int i = 1;
     while (i < argc) {
         const char *arg = argv[i];
@@ -814,6 +824,16 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--resume-chain") == 0) {
             c->resume_chain = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--peephole") == 0) {
+            c->peephole = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--no-peephole") == 0) {
+            c->peephole = 0;
             i++;
             continue;
         }
@@ -2161,6 +2181,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     soft.resume_chain = c->resume_chain ? 1 : 0;
     soft.host_signals = c->host_signals ? 1 : 0;
     soft.direct_stack_guard = c->direct_stack_guard ? 1 : 0;
+    soft.peephole = c->peephole ? 1 : 0;
     if (c->soft_mmu)
         direct_soft_windows(&soft, lk);
     /* --argv: the module bakes the initial stack, so the process arguments are
