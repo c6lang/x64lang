@@ -283,6 +283,15 @@ struct PltHit {
      * becomes FX_IMPORT instead of a call to a guessed address. */
     bool has_import;
     u32 import;
+    /* --skip-undecodable: the stub's GOT slot names a symbol that is not a
+     * function -- an assembly symbol the linker left STT_NOTYPE, with no size to
+     * bound a body by. There is no definition to seed and no range to guess, so
+     * the stub is recorded as a skipped row (lf_record_plt_skip) and left
+     * unimplemented: `addr` stays 0, `name` is the symbol the slot names, and
+     * every caller must treat a branch to the stub as the dispatcher's reason-4
+     * trap, exactly as for a body --lift-all could not decode. Never set without
+     * the flag: the default lift keeps the named hard error. */
+    bool noimpl;
     char name[MAX_NAME];
 };
 
@@ -397,6 +406,13 @@ struct Prog {
     u32 capplt;
     SkipFunc *skips;                /* nskips rows, sorted by (module, address) */
     u32 nskips;
+    /* How many of those rows are .plt stubs (lf_record_plt_skip) rather than
+     * seeded functions. `nskips` is the artifact's hole count and must include
+     * both, but Prog.total_funcs counts *seeds*, so the IR chain's
+     * "functions = total_funcs - skipped" has to take the stub rows back out or
+     * it would understate the lifted module. 0 on every path that predates the
+     * --skip-undecodable .plt rule, so the default stats are untouched. */
+    u32 nstub_skips;
     u32 capskips;
     Fixup *fixups;                  /* insn_cap slots, one function's worth */
     u64 *xblocks;                   /* block labels named only by data tables */
@@ -469,6 +485,11 @@ struct PlanCopy {
  *           does not have.
  *   kind 3  an unresolved weak symbol: address 0, i.e. the reason-4 trap.
  *   kind 4  --module mode's import table: no definition in this link.
+ *   kind 5  --skip-undecodable only: the slot names a STT_NOTYPE symbol, so no
+ *           body was seeded for the stub and none is guessed. `target` stays 0
+ *           and a branch to the stub is the reason-4 trap, the same answer a
+ *           call to a --lift-all skipped function gets; the row is in Plan.skips
+ *           and Plan.skip_rows by name.
  *
  * `name` is the symbol the stub's slot names, for the refusal text; it is
  * empty when the slot has none. */
@@ -526,6 +547,27 @@ struct Plan {
      * --skip-undecodable can cause. */
     char *skip_rows;
     u32 nskip_rows;
+    /* Measurement snapshot for --skip-undecodable only, and only when the plan
+     * refused before it could report anything: the lifter's own counters as of
+     * the refusal. A Chromium-sized survey dies somewhere in the middle, and
+     * without these the run says nothing at all about the scale it reached --
+     * which is the one question --skip-undecodable exists to answer. Never
+     * filled with the flag off, so the default failure path is unchanged; a
+     * successful plan leaves `partial` 0 and reports its real tables. */
+    bool partial;
+    u32 partial_funcs;              /* seeds taken (Prog.total_funcs) */
+    u32 partial_blocks;             /* block leaders found */
+    u32 partial_skips;               /* rows recorded as skipped */
+    /* `partial_skips` counts *rows*, and a .plt stub row is not a skipped seed
+     * (the stub was never a function, so Prog.total_funcs does not hold it).
+     * Reporting one number for both would make "how many seeds were left out"
+     * unreadable, so the classes are counted apart: the plt-stub rows, and the
+     * seed rows split into the decoder's own refusal, an unbounded synthesised
+     * body, and the --lift-all CPU-feature classes. */
+    u32 partial_plt_skips;
+    u32 partial_undecodable;
+    u32 partial_unbounded;
+    u32 partial_feature_skips;
     u64 dispatcher;     /* rows the IR chain's dispatcher would hold */
     /* The load-time tables: `relocs` rows (PlanReloc) across every module, the
      * COPY second pass (`copies`), and the .plt aliases (`plts`). `relocs` is

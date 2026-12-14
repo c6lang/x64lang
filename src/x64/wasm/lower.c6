@@ -4917,6 +4917,11 @@ bool wl_in_skipped(WLower *l, u64 addr)
  *   kind 3  an unresolved weak function: slot 0, and 0 is this function's "not a
  *           lifted body" answer, so the caller's existing address-0 rule (the
  *           reason-4 trap at the branch) applies unchanged.
+ *   kind 5  --skip-undecodable left the stub unimplemented because its slot names
+ *           a STT_NOTYPE symbol (no type, no size, so no body to bound): again 0
+ *           with no error, so a `call` takes the table dispatch whose unknown arm
+ *           is the reason-4 trap, and a tail `jmp` is answered by wl_plt_unimpl at
+ *           the caller's miss path. Nothing is branched to a guessed address.
  *   kind 1/2/4  an IFUNC slot, a dlopen trampoline, an import: no compile-time
  *           target exists (the slot's value is the guest resolver's, the
  *           trampoline is not emitted, the import has no definition), so each is
@@ -4947,6 +4952,8 @@ u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
         }
         if (e->kind == 3)
             return 0;
+        if (e->kind == 5)
+            return 0;
         if (e->kind == 1) {
             snprintf(msg, nmsg,
                      "the .plt stub at 0x%016llx jumps through the IFUNC GOT "
@@ -4964,6 +4971,28 @@ u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
                  "the .plt stub at 0x%016llx names an import, which has no "
                  "definition in this link", addr);
         return err(UNSUPPORTED, msg);
+    }
+    return 0;
+}
+
+/* Is `addr` a .plt stub the plan left unimplemented (PlanPlt kind 5, i.e. the
+ * --skip-undecodable row for a slot whose symbol is not a function)?
+ *
+ * The tail-jump miss path asks, because it has to tell two "no lifted body here"
+ * answers apart: an address the plan never explained (a hard error -- this
+ * backend refuses to branch into a hole it cannot name) and an address the plan
+ * *did* explain and deliberately left out (the reason-4 trap, the same answer a
+ * tail jump into a --lift-all skipped body gets at x64.wasm.blocks' wb_tail).
+ * A call needs no helper: wl_branch_slot's 0 already routes it to the table
+ * dispatch, whose unknown arm is that same trap. */
+bool wl_plt_unimpl(WLower *l, u64 addr)
+{
+    u32 i = 0;
+    while (i < l->nplt) {
+        WPlt *e = &l->plt[i];
+        i++;
+        if (e->stub == addr && e->kind == 5)
+            return 1;
     }
     return 0;
 }

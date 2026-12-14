@@ -392,6 +392,24 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
     this artifact; it does not implement them, and a call to one traps (reason 4)`。
     direct 后端不产 IR，`lift_plan` 因此把同样的行文本放进 `Plan.skip_rows`
     （`nskip_rows`），由 CLI 打印——两个后端对同一个洞的描述不能有两种说法；
+  - **stub 的 GOT 槽指向非函数符号**（`STT_NOTYPE`、无 size：libopenh264 的
+    `WelsPrefetchZero_mmx` 就是这样一个汇编符号）属于同一类洞，记一行
+    `skipped <符号名> at 0x<stub> (module <id> <name>): plt stub names
+    non-function at 0x<stub> []`，然后**把 stub 本身留下不实现**：不合成 seed、
+    不猜函数体范围（那是本前端设计上拒绝的事），`call`/`jmp` 到该 stub 就是
+    dispatcher 的 reason 4 trap——IR 链发 `FX_SKIP`（值取 stub 地址），direct
+    后端在 `Plan.plts` 里拿到 kind 5，`wl_branch_slot` 据此回答「不是已提升的
+    函数体」，tail 位置由 `wl_plt_unimpl` 走同一个 trap。不开开关时这一句仍是
+    `PLT stub at 0x… names non-function '…'` 硬错误，一字未变；
+  - 调查**中途被拒**时（`lift_plan` 失败），带开关的 run 额外打印一行
+    `x64lang: partial: --skip-undecodable reached funcs=<total_funcs>
+    blocks=<nblocks> skipped=<nskips> (seeds=<nskips-plt>: undecodable=…
+    unbounded=… cpu-feature=…; plt-stub=…) before the refusal`，让 Chrome 的规模
+    至少有个下限数；`skipped` 是**行数**，而 .plt stub 行不是被跳过的 seed（stub
+    从来不是函数，`total_funcs` 里没有它），所以按类别分开计数，seed 类的跳过数
+    是 `skipped - plt-stub`。计划完成而产物没写出来（后端发射阶段拒绝）时是
+    `x64lang: partial: ... planned funcs=... blocks=... skipped=... but wrote no
+    artifact`。开关关闭时这两行都不存在，失败输出与原来逐字节相同。
   - 条目函数（entry）仍然**永不跳过**：入口是洞就没有诚实的回退行为；
   - 默认行为逐字节不变：不开开关时没有任何 skip 行，`--backend=ir` 与
     `--backend=direct` 的产物 sha256 与 main 完全相同（用 `tests/fixtures/movlps`
