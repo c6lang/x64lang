@@ -287,35 +287,54 @@ enum DynFlagBit {
  * 59,817 rows -- 2,287 DT_RELA + 1 DT_JMPREL + 57,529 DT_RELR, measured in
  * docs/x64lang-direct-d3-plan.md 9f.15 -- i.e. 7.3x the ceiling, so the whole
  * closure stopped at parse time. The largest library in the same closure
- * (libcrypto.so.3) needs 24,503. The ceiling is now 262144 rows:
+ * (libcrypto.so.3) needs 24,503. 262144 was the next ceiling; the Debian
+ * Chromium PIE needs 925,951 rows (22,178,040 B of .rela.dyn + 44,784 B of
+ * .rela.plt, both / 24) = 3.53x that, and was refused at parse time for it:
+ *   "925951 relocation rows at 0x... is more than RELOC_MAX (262144)".
+ * The ceiling is now 2^21 = 2,097,152 rows, the smallest power of two above
+ * 925,951 (2.27x headroom for one program):
  *
- *   cost  262144 x sizeof(Reloc) = 10,485,760 B (10 MiB) for a module that
- *         actually has that many rows, and *zero* for one that does not --
- *         parse_relocs() allocates exactly `nreloc` rows, so this number is a
- *         budget and never a fixed array. 262144 is 4.4x the largest real
- *         module measured and keeps one module's rows at 1/25 of IMAGE_MAX.
+ *   cost  RELOC_MAX x sizeof(Reloc) = 2,097,152 x 40 = 83,886,080 B (80 MiB)
+ *         for a module that actually has that many rows, and *zero* for one
+ *         that does not -- parse_relocs() callocs exactly `nreloc` rows, so
+ *         this number is a budget and never a fixed array. The _Static_assert
+ *         below pins the 40: a field added to Reloc moves the real cost and
+ *         the build fails rather than this arithmetic going stale.
  *         A closure that used the whole budget costs at most 88 B per row
  *         across the three live arrays at the peak (Reloc 40 + PlanReloc 24 +
- *         WReloc 24), i.e. 92,274,688 B (88 MiB) -- about what lifting static
- *         busybox costs today (docs/x64lang-patch-chain.md 3).
+ *         WReloc 24), i.e. 184,549,376 B (176 MiB).
+ *
+ * RELOC_MAX is deliberately NOT derived from IMAGE_MAX, and must not be. The
+ * old rule kept one module's rows at 1/25 of IMAGE_MAX; that proportionality
+ * does not exist. IMAGE_MAX bounds one image's loadable span in *bytes*, while
+ * a row count is decided by the relocation tables, and DT_RELR makes the two
+ * unrelated in both directions: 8 bytes of bitmap name up to 63 rows, so a
+ * 266,304 B (33,288-word) .relr.dyn expands to the entire 2^21-row budget while
+ * a 1 GiB image may carry zero rows. Raising one therefore no longer forces the
+ * other, and each is now decided by its own measurement.
  *
  * A per-module ceiling cannot bound the *program*, though: MODULE_MAX x
- * RELOC_MAX would allow 16,777,216 rows = 640 MiB of rows in one lift. So the
- * closure has its own budget, x64.link's RELOC_TOTAL_MAX (1,048,576 rows =
- * 40 MiB), checked where every module passes (link_add_input) and tied to this
- * number by a _Static_assert there. Both refusals name the bound and print the
- * numbers (reloc_too_many below); neither truncates. */
+ * RELOC_MAX would allow 536,870,912 rows = 21,474,836,480 B (20 GiB) of rows in
+ * one lift. So the closure has its own, independent budget, x64.link's
+ * RELOC_TOTAL_MAX (8,388,608 rows = 335,544,320 B = 320 MiB of Reloc rows),
+ * checked where every module passes (link_add_input). It is no longer a
+ * multiple of this number; the only invariant x64.link asserts is
+ * RELOC_TOTAL_MAX >= RELOC_MAX, i.e. a one-module closure at this ceiling must
+ * link. Both refusals name the bound and print the numbers (reloc_too_many
+ * below); neither truncates. */
 enum DynConst {
     DYN_MAX = 512,
     /* chrome-probe2: 256. Chromium's closure is 110 DSOs, so the old 64 --
      * which is x64.link's MODULE_MAX, kept equal by a _Static_assert -- could
      * not even hold the DT_NEEDED list of one module, let alone the closure. */
     NEEDED_MAX = 256,
-    /* chrome-probe2: 2,097,152. Chromium's own file carries 925,951 relocation
-     * rows (readelf -rW count), 3.5x the old 262,144 ceiling; 2^21 is the
-     * smallest power of two above it and leaves 2.3x headroom. The per-row cost
-     * is unchanged, so a module that really has that many rows asks for
-     * 2,097,152 x 40 B = 80 MiB of Reloc rows. */
+    /* 2,097,152 = 2^21 rows. Measured needs: the alpine:3.22 `node` main
+     * program is 59,817 (7.3x the original 8192), the Debian Chromium PIE is
+     * 925,951 (3.53x the 262,144 this replaced, and the refusal that made
+     * Chromium stop at parse time), and Chromium's whole 110-module closure is
+     * 1,011,840. 2^21 is the smallest power of two above the single largest
+     * file and costs 2,097,152 x sizeof(Reloc) = 83,886,080 B (80 MiB) for a
+     * file that really has that many rows -- nothing for one that does not. */
     RELOC_MAX = 2097152,
     EXPORT_MAX = 16384,
 };
@@ -412,6 +431,15 @@ struct Reloc {
     i64 addend;
     bool plt;
 };
+
+/* RELOC_MAX is a row *budget*, so the width of a row is part of what the
+ * ceiling means: RELOC_MAX x sizeof(Reloc) = 2,097,152 x 40 = 83,886,080 B.
+ * The array itself is allocated on demand (parse_relocs callocs nreloc rows),
+ * so this is the cost of a file that really has that many rows and not a fixed
+ * allocation -- but a field added to Reloc would make the arithmetic above
+ * wrong, and this refuses to keep describing the old width. */
+_Static_assert(sizeof(Reloc) == 40,
+               "Reloc is 40 B: RELOC_MAX x sizeof(Reloc) is the row budget's cost");
 
 /* S6n: the module's function-extent index, from PT_GNU_EH_FRAME. See
  * parse_unwind and unwind_extent below, and enum UnwindConst above for why a

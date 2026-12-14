@@ -295,11 +295,13 @@ test "link MODULE_MAX 与 TOO_MANY" {
 }
 
 /* S6i: the closure's relocation-row budget. x64.elf refuses one file with more
- * than RELOC_MAX (262144) rows; this is the other half -- a *program* whose
- * modules each fit and whose sum does not. Five modules at 200,000 rows are
- * 1,000,000 rows, still inside RELOC_TOTAL_MAX (1048576); the sixth is the one
- * that has to be refused, and every one of the six is a legal file on its own,
- * which is exactly what no per-module ceiling can catch.
+ * than RELOC_MAX (2097152) rows; this is the other half -- a *program* whose
+ * modules each fit and whose sum does not. The budget is independent of
+ * RELOC_MAX (no 4x ratio any more), so the test derives its rows from the two
+ * constants instead of hardcoding them: RELOC_TOTAL_MAX / RELOC_MAX whole
+ * modules at the per-module ceiling fit exactly, and the next one has to be
+ * refused -- every one of them is a legal file on its own, which is exactly
+ * what no per-module ceiling can catch.
  *
  * The refusal must come from link_add_input, before the row is appended, and
  * it must name the budget *and* both counts -- a refusal that says only "too
@@ -308,27 +310,39 @@ test "link MODULE_MAX 与 TOO_MANY" {
  * closure, i.e. the budget never truncates. */
 test "link 闭包的重定位行超过 RELOC_TOTAL_MAX 按名字拒绝" {
     Linker lk = {0};
-    Elf elfs[6] = {0};
-    char paths[6][40] = {0};
+    /* Room for up to 7 whole modules at the per-module ceiling plus the refused
+     * one. A larger ratio would need a different test, not a silently passing
+     * one, so the guard below refuses it by name. */
+    Elf elfs[8] = {0};
+    char paths[8][40] = {0};
+    char want_budget[64] = {0};
+    char want_rows[32] = {0};
     link_init(&lk);
+    u32 fit = (u32)((u64)RELOC_TOTAL_MAX / (u64)RELOC_MAX);
+    if (fit == 0 || fit > 7)
+        return err(1, "RELOC_TOTAL_MAX / RELOC_MAX must leave 1..7 modules here");
     u32 i = 0;
-    while (i < 5) {
+    while (i < fit) {
         t_elf(&elfs[i], i == 0 ? (u16)ET_EXEC : (u16)ET_DYN, 0x400000, 0x1000);
-        elfs[i].nreloc = 200000;
+        elfs[i].nreloc = (u32)RELOC_MAX;
         snprintf(paths[i], 40, "/x/rows%u", (unsigned)i);
         try t_add(&lk, &elfs[i], paths[i], 0);
         i++;
     }
-    if (lk.nmod != 5)
-        return err(1, "5 modules at 200000 rows each stay inside the budget");
-    t_elf(&elfs[5], (u16)ET_DYN, 0x1000, 0x1000);
-    elfs[5].nreloc = 200000;
-    snprintf(paths[5], 40, "/x/rows5");
-    if (!t_fail_add(&lk, &elfs[5], paths[5], (int)TOO_MANY,
-                    "RELOC_TOTAL_MAX (1048576)", "1000000"))
-        return err(2, "a closure past RELOC_TOTAL_MAX is TOO_MANY, with the numbers");
-    if (lk.nmod != 5)
-        return err(3, "the rejected module is not appended");
+    if (lk.nmod != fit)
+        return err(2, "whole modules at RELOC_MAX stay inside the budget");
+    t_elf(&elfs[fit], (u16)ET_DYN, 0x1000, 0x1000);
+    elfs[fit].nreloc = (u32)RELOC_MAX;
+    snprintf(paths[fit], 40, "/x/rows%u", (unsigned)fit);
+    snprintf(want_budget, sizeof want_budget, "RELOC_TOTAL_MAX (%u)",
+             (unsigned)RELOC_TOTAL_MAX);
+    snprintf(want_rows, sizeof want_rows, "%llu",
+             (unsigned long long)((u64)fit * (u64)RELOC_MAX));
+    if (!t_fail_add(&lk, &elfs[fit], paths[fit], (int)TOO_MANY,
+                    want_budget, want_rows))
+        return err(3, "a closure past RELOC_TOTAL_MAX is TOO_MANY, with the numbers");
+    if (lk.nmod != fit)
+        return err(4, "the rejected module is not appended");
 }
 
 /* S6h: ONE module with 17 DT_NEEDED entries -- node's main-program shape and
