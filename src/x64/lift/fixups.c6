@@ -313,6 +313,67 @@ static void!error lf_fill_fixups(Prog *p, LiftMod *m, Func *f, bool *used)
     return 0;
 }
 
+/* One function of the pre-scan: decode it, fill its code fixups, promote its
+ * block leaders and record them as dispatcher cases. `used` is the module's
+ * relocation-consumed bitmap (0 on the IR chain's emit path, which has no
+ * report to make). Split out of the module loop so --lift-jobs can run one
+ * worker per function range; the body is exactly the one the serial loop had. */
+static void!error lf_prescan_one(Prog *p, LiftMod *m, Func *f, bool *used)
+{
+    try lf_decode_function(p, m, f);
+    try lf_fill_fixups(p, m, f, used);
+    /* The SSE square root (0f 51) is the one instruction whose lowering
+     * needs an intrinsic the module does not otherwise declare, so record
+     * whether this image contains one. lf_emit_globals reads the flag and
+     * emits the four @llvm.sqrt declarations only then, which keeps a
+     * program without 0f 51 byte-identical to the artifact it had before
+     * the SSE FP family was modelled. */
+    u32 sq = 0;
+    while (sq < p->l->ninsn) {
+        Insn *sqin = &p->l->insns[sq];
+        if (sqin->mnem == M_SSE
+                && (sqin->sse_op == (u8)x64.decode.SS_SQRTPS
+                    || sqin->sse_op == (u8)x64.decode.SS_SQRTPD
+                    || sqin->sse_op == (u8)x64.decode.SS_SQRTSS
+                    || sqin->sse_op == (u8)x64.decode.SS_SQRTSD))
+            p->uses_sqrt = 1;
+        sq++;
+    }
+    /* The pre-scan already has the function decoded, so the block leaders are
+     * marked here and recorded for the dispatcher. An indirect branch may name
+     * any leader of any lifted function (jump tables point inside the containing
+     * function), and the dispatcher has to be able to call it with that address
+     * in %st.rip.
+     *
+     * A leader is `named` when a run-time transfer can name it from outside the
+     * function: lf_mark_leaders marked it because a data table holds its address
+     * (lf_add_extra_block: an absolute pointer word or a rel32 switch-table
+     * entry), or because it is the return site of a setjmp-family call
+     * (lf_is_setjmp_cont: longjmp restores %rip to exactly that address). Every
+     * other leader is only ever reached by a direct branch inside this function,
+     * which the block model already encodes as a branch, so no backend needs a
+     * second way in. Both facts are computed here, once, because lf_mark_leaders
+     * is the only place that knows them and this is the only place that records
+     * a leader. */
+    try lf_mark_leaders(p, m, f);
+    u32 k = 0;
+    while (k < p->l->ninsn) {
+        if (p->l->leaders[k]) {
+            u64 at = p->l->insns[k].addr;
+            bool named = lf_has_extra_block(p, at)
+                         || lf_is_setjmp_cont(p->l, at);
+            try lf_record_block_case(p, m, f, at, named);
+        }
+        k++;
+    }
+    return 0;
+}
+
+static void!error lf_prescan_relocs(Prog *p, LiftMod *m, bool *used);
+
+/* The module's pre-scan, serially: one function at a time, then the
+ * relocation-consumption check. This is the reference the parallel path below
+ * must reproduce, and the path --lift-jobs 1 always takes. */
 static void!error lf_prescan_module(Prog *p, LiftMod *m)
 {
     Elf *e = m->elf;
@@ -340,54 +401,20 @@ static void!error lf_prescan_module(Prog *p, LiftMod *m)
             fi++;
             continue;
         }
-        try lf_decode_function(p, m, f);
-        try lf_fill_fixups(p, m, f, used);
-        /* The SSE square root (0f 51) is the one instruction whose lowering
-         * needs an intrinsic the module does not otherwise declare, so record
-         * whether this image contains one. lf_emit_globals reads the flag and
-         * emits the four @llvm.sqrt declarations only then, which keeps a
-         * program without 0f 51 byte-identical to the artifact it had before
-         * the SSE FP family was modelled. */
-        u32 sq = 0;
-        while (sq < p->l->ninsn) {
-            Insn *sqin = &p->l->insns[sq];
-            if (sqin->mnem == M_SSE
-                    && (sqin->sse_op == (u8)x64.decode.SS_SQRTPS
-                        || sqin->sse_op == (u8)x64.decode.SS_SQRTPD
-                        || sqin->sse_op == (u8)x64.decode.SS_SQRTSS
-                        || sqin->sse_op == (u8)x64.decode.SS_SQRTSD))
-                p->uses_sqrt = 1;
-            sq++;
-        }
-        /* The pre-scan already has the function decoded, so the block leaders
-         * are marked here and recorded for the dispatcher. An indirect branch
-         * may name any leader of any lifted function (jump tables point inside
-         * the containing function), and the dispatcher has to be able to call
-         * it with that address in %st.rip.
-         *
-         * A leader is `named` when a run-time transfer can name it from outside
-         * the function: lf_mark_leaders marked it because a data table holds
-         * its address (lf_add_extra_block: an absolute pointer word or a rel32
-         * switch-table entry), or because it is the return site of a
-         * setjmp-family call (lf_is_setjmp_cont: longjmp restores %rip to
-         * exactly that address). Every other leader is only ever reached by a
-         * direct branch inside this function, which the block model already
-         * encodes as a branch, so no backend needs a second way in. Both facts
-         * are computed here, once, because lf_mark_leaders is the only place
-         * that knows them and this is the only place that records a leader. */
-        try lf_mark_leaders(p, m, f);
-        u32 k = 0;
-        while (k < p->l->ninsn) {
-            if (p->l->leaders[k]) {
-                u64 at = p->l->insns[k].addr;
-                bool named = lf_has_extra_block(p, at)
-                             || lf_is_setjmp_cont(p->l, at);
-                try lf_record_block_case(p, m, f, at, named);
-            }
-            k++;
-        }
+        try lf_prescan_one(p, m, f, used);
         fi++;
     }
+    try lf_prescan_relocs(p, m, used);
+    return 0;
+}
+
+/* Every code relocation of `m` must have been consumed by a lifted
+ * instruction: an unconsumed one is a code site the module would run with the
+ * wrong operand. Shared by the serial and the --lift-jobs paths, with `used`
+ * the merge of their per-worker bitmaps, so the answer cannot differ. */
+static void!error lf_prescan_relocs(Prog *p, LiftMod *m, bool *used)
+{
+    Elf *e = m->elf;
     u32 ri = 0;
     while (ri < e->nreloc) {
         Reloc *r = &e->relocs[ri];
@@ -409,11 +436,504 @@ static void!error lf_prescan_module(Prog *p, LiftMod *m)
     return 0;
 }
 
-static void!error lf_prescan(Prog *p)
+/* ---- --lift-jobs: the per-function pre-scan across workers --------------
+ *
+ * The pre-scan is the direct backend's one plan pass that is per-function by
+ * construction: it decodes a function, fills its code-fixup table, promotes its
+ * block leaders and records them as dispatcher cases. Nothing it reads depends
+ * on which function was scanned before it -- the fixup tables and the leaders
+ * are per-function scratch, and the rows it records are (address, owner,
+ * module) triples that lf_count_dispatch sorts into a total order -- so the
+ * pass can be split by function range and joined without changing one byte of
+ * the plan.
+ *
+ * The split is a *range* split, not a work queue: worker c owns functions
+ * [lo, hi) of one module, and the join concatenates the workers' block rows in
+ * worker order, which is function order, which is the order the serial loop
+ * appended them in. The sort afterwards is a total order on unique keys, so a
+ * program whose blocks tie on all three fields would emit the same bytes from
+ * any input order anyway; the ordered merge is kept so the *pre-sort* sequence
+ * is the serial one too.
+ *
+ * Everything a worker writes is its own: the clone's `l` points at the
+ * worker's Lifter, whose insns/leaders/fixups scratch is private (the same
+ * clone pattern the IR chain's emitter uses in dispatch.c6); the clone's
+ * `blocks`/`nblocks`/`uses_sqrt` start empty and are merged after the join; the
+ * module's relocation-consumed bitmap is private (one byte per relocation of
+ * the module being scanned) and ORed at the join. The parent's frozen tables
+ * (`mods`, `skips`, `xblocks`, the ELF images) are read-only to the pre-scan,
+ * so no lock is taken anywhere: there is no shared write to order.
+ *
+ * A worker stops at its own first hard error and records the function index.
+ * The join reports the lowest index -- the function the serial loop would have
+ * died on -- by re-running the module serially, so even the diagnostic text is
+ * the serial one rather than a race between the workers' static message
+ * buffers. jobs == 1, or a module too small to be worth a thread, or any
+ * allocation/thread-create failure, takes lf_prescan_module unchanged, so the
+ * default lift cannot regress. */
+#define LF_PRE_MIN_FUNCS 64
+#define LF_PRE_MAX_WORKERS 32
+
+/* One worker: a shallow clone of the program (its own `l`, `blocks` and
+ * `uses_sqrt`) plus the decode/fixup scratch the serial Lifter would otherwise
+ * own, so lf_prescan_one runs unchanged on it. */
+struct LfPreWorker {
+    LiftMod *m;
+    LiftMod mcopy;          /* the worker's module: its own data tails */
+    Prog prog;              /* shallow clone; blocks/skips/rt_used private */
+    Lifter l;               /* the worker's decode/fixup scratch */
+    Insn *insns;
+    bool *leaders;
+    Fixup *fixups;
+    bool *used;             /* module relocations this range consumed */
+    u32 lo;
+    u32 hi;
+    int err_id;             /* 0 = this range finished; else its error id */
+    double t_ms;            /* how long this range's scan took */
+};
+
+static void *lf_pre_worker(void *arg)
+{
+    LfPreWorker *w = (LfPreWorker *)arg;
+    Prog *p = &w->prog;
+    Lifter *l = &w->l;
+    l->insns = w->insns;
+    l->leaders = w->leaders;
+    l->fixups = w->fixups;
+    l->nfixup = l->insn_cap;
+    l->elf = w->m->elf;
+    l->mod = w->m->id;
+    l->nmod = p->nmod;
+    l->funcs = w->m->funcs;
+    l->nfunc = w->m->nfunc;
+    p->l = l;
+    double t0 = lf_now_ms();
+    u32 fi = w->lo;
+    while (fi < w->hi) {
+        Func *f = &w->m->funcs[fi];
+        /* The same --lift-all skip rule the serial loop applies: no body, so
+         * no decode, no fixups, no leader and no dispatcher case. */
+        if (!f->skip) {
+            lf_prescan_one(p, w->m, f, w->used) catch ex {
+                w->err_id = (int)ex.id;
+                w->t_ms = lf_now_ms() - t0;
+                return 0;
+            };
+        }
+        fi++;
+    }
+    w->t_ms = lf_now_ms() - t0;
+    return 0;
+}
+
+/* Append one worker's skip rows to the program in worker order -- function
+ * order, the order the serial loop appended them in -- with the one-row-per-stub
+ * rule lf_record_plt_skip itself applies, so a stub two workers both saw stays a
+ * single row exactly as it would serially. Every row a worker holds came from
+ * lf_record_plt_skip (the pre-scan's only writer of that table), so each one
+ * appended here also counts towards nstub_skips. */
+static void!error lf_pre_merge_skips(Prog *p, LfPreWorker *w)
+{
+    u32 i = 0;
+    while (i < w->prog.nskips) {
+        SkipFunc *src = &w->prog.skips[i];
+        i++;
+        u32 dup = 0;
+        bool seen = 0;
+        while (dup < p->nskips) {
+            if (p->skips[dup].mod == src->mod && p->skips[dup].addr == src->addr) {
+                seen = 1;
+                break;
+            }
+            dup++;
+        }
+        if (seen)
+            continue;
+        if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
+            return err(x64.machine.TOO_MANY,
+                       diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));
+        if (p->nskips >= p->capskips) {
+            u32 cap = p->capskips == 0 ? 16 : p->capskips * 2;
+            if (cap > (u32)LF_MAX_FUNCS_TOTAL)
+                cap = (u32)LF_MAX_FUNCS_TOTAL;
+            SkipFunc *grown = realloc(p->skips, (usize)cap * sizeof(SkipFunc));
+            if (grown == 0)
+                return err(x64.machine.OOM,
+                           diag.plain("out of memory for the skipped-function report"));
+            p->skips = grown;
+            p->capskips = cap;
+        }
+        SkipFunc *dst = &p->skips[p->nskips];
+        dst->mod = src->mod;
+        dst->addr = src->addr;
+        dst->where = src->where;
+        dst->nbytes = src->nbytes;
+        u32 bi = 0;
+        while (bi < 8) {
+            dst->bytes[bi] = src->bytes[bi];
+            bi++;
+        }
+        snprintf(dst->name, sizeof(dst->name), "%s", src->name);
+        snprintf(dst->feature, sizeof(dst->feature), "%s", src->feature);
+        p->nskips++;
+        p->nstub_skips++;
+    }
+    return 0;
+}
+
+/* Merge one worker's data tails (normally none) into the module in worker
+ * order; lf_note_tail is the same recorder the serial pre-scan would have used,
+ * so the rows and their duplicate rule are identical. */
+static void!error lf_pre_merge_tails(LiftMod *m, LfPreWorker *w)
+{
+    u32 i = 0;
+    while (i < w->mcopy.ntail) {
+        LfDataTail *src = &w->mcopy.tails[i];
+        i++;
+        try lf_note_tail(m, src->start, src->stop, src->owner);
+    }
+    return 0;
+}
+
+/* Append one worker's block rows to the program, in the worker's own order
+ * (which is the serial append order for that range). The capacity rule is
+ * lf_record_block_case's, so a report that overflows the table overflows at
+ * the same table bound whichever path produced it. */
+static void!error lf_pre_merge_blocks(Prog *p, LfPreWorker *w)
+{
+    u32 i = 0;
+    while (i < w->prog.nblocks) {
+        PlanBlock *src = &w->prog.blocks[i];
+        if (p->nblocks >= (u32)LF_MAX_BLOCK_ENTRIES)
+            return err(x64.machine.TOO_MANY,
+                       diag.plain("more block-level entries than LF_MAX_BLOCK_ENTRIES"));
+        if (p->nblocks >= p->capblocks) {
+            u32 cap = p->capblocks == 0 ? 256 : p->capblocks;
+            if (cap > (u32)LF_MAX_BLOCK_ENTRIES / 2)
+                cap = (u32)LF_MAX_BLOCK_ENTRIES;
+            else
+                cap = cap * 2;
+            PlanBlock *grown = realloc(p->blocks, (usize)cap * sizeof(PlanBlock));
+            if (grown == 0)
+                return err(x64.machine.OOM,
+                           diag.plain("out of memory for the block-level dispatcher entries"));
+            p->blocks = grown;
+            p->capblocks = cap;
+        }
+        PlanBlock *dst = &p->blocks[p->nblocks];
+        dst->addr = src->addr;
+        dst->fn_addr = src->fn_addr;
+        dst->mod = src->mod;
+        dst->named = src->named;
+        p->nblocks++;
+        i++;
+    }
+    return 0;
+}
+
+static void lf_pre_free(LfPreWorker *w, u32 jobs)
+{
+    u32 c = 0;
+    while (c < jobs) {
+        free(w[c].insns);
+        free(w[c].leaders);
+        free(w[c].fixups);
+        free(w[c].used);
+        free(w[c].prog.blocks);
+        free(w[c].prog.skips);
+        free(w[c].mcopy.tails);
+        w[c].insns = 0;
+        w[c].leaders = 0;
+        w[c].fixups = 0;
+        w[c].used = 0;
+        w[c].prog.blocks = 0;
+        w[c].prog.skips = 0;
+        w[c].mcopy.tails = 0;
+        c++;
+    }
+    return;
+}
+
+/* The module's pre-scan with --lift-jobs > 1. Falls back to the serial loop on
+ * any setup failure (before a single row is merged), so a thread that cannot be
+ * created costs speed and never output. */
+static void!error lf_prescan_parallel(Prog *p, LiftMod *m, u32 jobs)
+{
+    double t_par = lf_now_ms();
+    Elf *e = m->elf;
+    u32 nfn = 0;
+    u32 fi = 0;
+    while (fi < m->nfunc) {
+        if (!m->funcs[fi].skip)
+            nfn++;
+        fi++;
+    }
+    if (jobs <= 1 || nfn < (u32)LF_PRE_MIN_FUNCS)
+        return lf_prescan_module(p, m);
+    if (jobs > (u32)LF_PRE_MAX_WORKERS)
+        jobs = (u32)LF_PRE_MAX_WORKERS;
+    if (jobs > nfn)
+        jobs = nfn;
+    /* A worker answers lf_func_in against the shared address index, and that
+     * index rebuilds itself lazily. Build it here, once, on the thread that
+     * owns it: after this the table is read-only to the pre-scan (prescan never
+     * appends a function), so a worker cannot start a rebuild under another. */
+    (void)lf_func_in(p, m->id, 0);
+    double t_setup = lf_now_ms();
+    LfPreWorker *w = calloc((usize)jobs, sizeof(LfPreWorker));
+    pthread_t *th = calloc((usize)jobs, sizeof(pthread_t));
+    u32 *idx = calloc((usize)nfn, sizeof(u32));
+    u64 *cum = calloc((usize)nfn + 1, sizeof(u64));
+    bool *used = 0;
+    bool ok = w != 0 && th != 0 && idx != 0 && cum != 0;
+    u32 n = 0;
+    u64 cum_total = 0;
+    if (ok) {
+        /* The non-skip functions, in function order, with the running total of
+         * their sizes: the range split is over this list, weighted by bytes, so
+         * every worker gets about the same amount of code (a count split hands
+         * one worker the whole of .text's few huge functions) and the ranges
+         * stay disjoint and ascending, which is what keeps the merge in
+         * function order. `cum[n]` is the total. */
+        fi = 0;
+        while (fi < m->nfunc) {
+            if (!m->funcs[fi].skip) {
+                idx[n] = fi;
+                /* An unsized function still costs a decode-and-record, so it is
+                 * never free: one byte keeps zero-size entries from piling up at
+                 * the tail of a range. */
+                cum_total += m->funcs[fi].size == 0 ? 1 : m->funcs[fi].size;
+                n++;
+            }
+            fi++;
+        }
+        cum[0] = 0;
+        u32 ci = 0;
+        while (ci < n) {
+            cum[ci + 1] = cum[ci] + (m->funcs[idx[ci]].size == 0
+                                     ? 1 : m->funcs[idx[ci]].size);
+            ci++;
+        }
+    }
+    u32 c = 0;
+    while (ok && c < jobs) {
+        /* The first index whose cumulative weight reaches c/jobs of the total,
+         * and likewise for c+1: with cum[n] == cum_total the last range ends
+         * exactly at n. */
+        u64 wa = cum_total * (u64)c / (u64)jobs;
+        u64 wb = cum_total * (u64)(c + 1) / (u64)jobs;
+        u32 a = 0;
+        while (a < n && cum[a] < wa)
+            a++;
+        u32 b = a;
+        while (b < n && cum[b] < wb)
+            b++;
+        LfPreWorker *x = &w[c];
+        /* The worker gets its own copy of the module, with an empty data-tail
+         * table: a pre-scan truncation (lf_note_tail, only reachable for a body
+         * discovery had not already cut) then appends to the worker, and the
+         * join merges the rows in function order. `funcs` and the address index
+         * stay shared: the pre-scan reads both and appends to neither. */
+        x->mcopy = *m;
+        x->mcopy.tails = 0;
+        x->mcopy.ntail = 0;
+        x->mcopy.captail = 0;
+        x->m = &x->mcopy;
+        x->lo = a < n ? idx[a] : (u32)m->nfunc;
+        x->hi = b < n ? idx[b] : (u32)m->nfunc;
+        x->prog = *p;
+        x->l = *p->l;
+        x->prog.l = &x->l;
+        /* The clone's block rows and sqrt flag start empty: they are the only
+         * program state the pre-scan appends to, and they are merged after the
+         * join, so no two workers ever write the same field. */
+        x->prog.blocks = 0;
+        x->prog.nblocks = 0;
+        x->prog.capblocks = 0;
+        x->prog.uses_sqrt = 0;
+        /* A .plt stub the fixup resolver leaves out is recorded as a skip row,
+         * which is the one other program table the pre-scan appends to. The
+         * worker gets an empty one and the join merges it, applying the same
+         * one-row-per-stub rule, in function order. */
+        x->prog.skips = 0;
+        x->prog.nskips = 0;
+        x->prog.capskips = 0;
+        x->prog.nstub_skips = 0;
+        /* The pre-scan writes no IR; a null buffer says so, exactly as
+         * lift_plan's own plan-mode Lifter does. */
+        x->l.out = 0;
+        x->insns = calloc((usize)x->l.insn_cap, sizeof(Insn));
+        x->leaders = calloc((usize)x->l.insn_cap, sizeof(bool));
+        x->fixups = calloc((usize)x->l.insn_cap, sizeof(Fixup));
+        if (e->nreloc != 0)
+            x->used = calloc((usize)e->nreloc, sizeof(bool));
+        if (x->insns == 0 || x->leaders == 0 || x->fixups == 0
+            || (e->nreloc != 0 && x->used == 0))
+            ok = 0;
+        c++;
+    }
+    double t_parallel = lf_now_ms();
+    double t_setup_ms = t_parallel - t_setup;
+    u32 spawned = 0;
+    if (ok) {
+        c = 0;
+        while (c < jobs) {
+            if (pthread_create(&th[c], 0, lf_pre_worker, &w[c]) != 0)
+                break;
+            spawned++;
+            c++;
+        }
+        if (spawned != jobs)
+            ok = 0;
+    }
+    int first_err = 0;
+    double wmin = 0;
+    double wmax = 0;
+    if (ok) {
+        c = 0;
+        while (c < jobs) {
+            pthread_join(th[c], 0);
+            if (c == 0 || w[c].t_ms < wmin)
+                wmin = w[c].t_ms;
+            if (w[c].t_ms > wmax)
+                wmax = w[c].t_ms;
+            if (w[c].err_id != 0)
+                first_err = 1;
+            c++;
+        }
+        t_parallel = lf_now_ms() - t_parallel;
+        if (first_err != 0) {
+            lf_pre_free(w, jobs);
+            free(th);
+            free(idx);
+            free(cum);
+            free(w);
+            /* Re-run the module serially. Each worker stopped at its own first
+             * hard error, so the serial loop dies on the same function; running
+             * it for real means the refusal is decided and worded exactly as it
+             * is without --lift-jobs instead of racing the workers' static
+             * message buffers. Paid only on the path that produces no plan. */
+            return lf_prescan_module(p, m);
+        }
+        if (e->nreloc != 0) {
+            used = calloc((usize)e->nreloc, sizeof(bool));
+            if (used == 0) {
+                lf_pre_free(w, jobs);
+                free(th);
+                free(idx);
+                free(cum);
+                free(w);
+                return err(x64.machine.OOM,
+                           diag.plain("out of memory for the fixup scan"));
+            }
+        }
+        double t_merge = lf_now_ms();
+        /* Join in worker order: block rows in function order (the order the
+         * serial loop appended them in), the sqrt flag as a plain OR, the
+         * consumed-relocation bitmap as a plain OR. */
+        c = 0;
+        while (c < jobs) {
+            if (w[c].prog.uses_sqrt)
+                p->uses_sqrt = 1;
+            /* The four run-time trampolines the fixups asked for, as a union:
+             * a set, so the order the workers found them in cannot matter. */
+            u32 ti = 0;
+            while (ti < 4) {
+                if (w[c].prog.rt_used[ti])
+                    p->rt_used[ti] = 1;
+                ti++;
+            }
+            if (e->nreloc != 0) {
+                u32 ri = 0;
+                while (ri < e->nreloc) {
+                    if (w[c].used[ri])
+                        used[ri] = 1;
+                    ri++;
+                }
+            }
+            /* Rows in function order: block leaders, then the skip rows the
+             * fixup resolver recorded, then any data tail a body cut proved. */
+            lf_pre_merge_blocks(p, &w[c]) catch ex {
+                free(used);
+                lf_pre_free(w, jobs);
+                free(th);
+                free(idx);
+                free(cum);
+                free(w);
+                return err(ex.id, ex.msg);
+            };
+            lf_pre_merge_skips(p, &w[c]) catch ex {
+                free(used);
+                lf_pre_free(w, jobs);
+                free(th);
+                free(idx);
+                free(cum);
+                free(w);
+                return err(ex.id, ex.msg);
+            };
+            lf_pre_merge_tails(m, &w[c]) catch ex {
+                free(used);
+                lf_pre_free(w, jobs);
+                free(th);
+                free(idx);
+                free(cum);
+                free(w);
+                return err(ex.id, ex.msg);
+            };
+            c++;
+        }
+        /* The parent Lifter ends where the serial module loop would have left
+         * it (the last module scanned), so a later pass that reads p->l sees the
+         * same shape. */
+        p->l->elf = e;
+        p->l->mod = m->id;
+        p->l->nmod = p->nmod;
+        p->l->fixups = p->fixups;
+        p->l->nfixup = p->l->insn_cap;
+        p->l->funcs = m->funcs;
+        p->l->nfunc = m->nfunc;
+        lf_prescan_relocs(p, m, used) catch ex {
+            free(used);
+            lf_pre_free(w, jobs);
+            free(th);
+            free(idx);
+            free(cum);
+            free(w);
+            return err(ex.id, ex.msg);
+        };
+        t_merge = lf_now_ms() - t_merge;
+        free(used);
+        if (lf_timing_wanted())
+            fprintf(stderr,
+                    "x64lang: timing pre.jobs=%u pre.fns=%u pre.setup=%.1f "
+                    "pre.parallel=%.1f pre.worker_min=%.1f pre.worker_max=%.1f "
+                    "pre.merge=%.1f pre.total=%.1f\n",
+                    (unsigned)jobs, (unsigned)n, t_setup_ms, t_parallel,
+                    wmin, wmax, t_merge, lf_now_ms() - t_par);
+    } else {
+        /* Join whatever was spawned before falling back: the workers only wrote
+         * their own clones, so nothing has to be undone. */
+        c = 0;
+        while (c < spawned) {
+            pthread_join(th[c], 0);
+            c++;
+        }
+    }
+    lf_pre_free(w, jobs);
+    free(th);
+    free(idx);
+    free(cum);
+    free(w);
+    if (!ok)
+        return lf_prescan_module(p, m);
+    return 0;
+}
+
+static void!error lf_prescan(Prog *p, u32 jobs)
 {
     u32 i = 0;
     while (i < p->nmod) {
-        try lf_prescan_module(p, &p->mods[i]);
+        try lf_prescan_parallel(p, &p->mods[i], jobs);
         i++;
     }
     return 0;

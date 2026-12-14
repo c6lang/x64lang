@@ -226,8 +226,11 @@ struct LiftMod {
      * (lf_abs's other numbering), recorded by lf_note_table_target. A body
      * bound walk reasons in vaddrs -- `start`, `end` and `sec->addr` are all
      * vaddrs -- while the extra-block list stores guest-absolute addresses, so
-     * the seeder keeps this second copy for lf_bound_linear alone. */
-    u64 tablocks[LF_TABLOCK_MAX];
+     * the seeder keeps this second copy for lf_bound_linear alone. Grown on
+     * demand like `tails`: a fixed 32 KiB per module would be 8 MiB in a Prog
+     * (MODULE_MAX of them), which every --lift-jobs worker clone would copy.
+     * Zero means no jump-table case label was seen. */
+    u64 *tablocks;
     u32 ntablock;
 };
 
@@ -406,6 +409,12 @@ struct Prog {
      * path stays byte-for-byte what it was: the flag only ever *adds* rows to
      * p->skips, and a program that decodes fully gets none. */
     bool skip_undecodable;
+    /* --lift-jobs: how many workers the per-function plan passes may use. 1
+     * (the default) keeps every pass serial and is the reference the parallel
+     * path must reproduce byte-for-byte; see lf_prescan in fixups.c6. Copied
+     * onto the Prog because the passes read one field instead of the CLI's
+     * Cli struct. */
+    u32 lift_jobs;
     DispCase *disp;
     PlanBlock *blocks;              /* leader records; lf_count_dispatch sorts them and
                                      * lift_plan hands the array to the plan */
@@ -823,6 +832,54 @@ bool skeleton_import(void)
 static bool lf_tls_mode;
 
 static const char DIGITS[16] = "0123456789abcdef";
+
+/* ---- X64LANG_TIMING: wall-clock phase markers -----------------------------
+ *
+ * Off by default. `--stats` reports what the lift produced, not how long each
+ * stage took, and the shape lines are a frozen contract (tests/run.sh anchors
+ * on them). Measuring where a survey spends its wall clock therefore has to be
+ * opt-in and use a prefix of its own: with X64LANG_TIMING set to anything but
+ * "0", every stage emits one line
+ *
+ *     x64lang: timing <stage>=<ms>
+ *
+ * so a caller can sum them without parsing the shape lines. CLOCK_MONOTONIC is
+ * 1 on Linux and c6c's runtime exposes the POSIX call directly. */
+struct LfTimeSpec { long tv_sec; long tv_nsec; };
+int clock_gettime(int clk, struct LfTimeSpec *ts);
+
+int lf_timing_wanted(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("X64LANG_TIMING");
+        on = (v != 0 && v[0] != 0 && v[0] != '0') ? 1 : 0;
+    }
+    return on;
+}
+
+double lf_now_ms(void)
+{
+    struct LfTimeSpec t = {0};
+    if (clock_gettime(1, &t) != 0)
+        return 0.0;
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1000000.0;
+}
+
+void lf_timing_note(const char *stage, double ms)
+{
+    if (!lf_timing_wanted())
+        return 0;
+    fprintf(stderr, "x64lang: timing %s=%.1f\n", stage, ms);
+    return 0;
+}
+
+double lf_timing_mark(const char *stage, double since_ms)
+{
+    double now = lf_now_ms();
+    lf_timing_note(stage, now - since_ms);
+    return now;
+}
 
 /* Defined with the rest of the decoding helpers below; declared here because
  * reachable-set discovery (which runs earlier) needs to decode each function. */
