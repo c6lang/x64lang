@@ -830,6 +830,15 @@ static void wm_view(Insn *in, WInsn *out)
     out->sse_op = in->sse_op;
     out->x87_op = in->x87_op;
     out->vex = in->vex;
+    /* M_VEX needs three more fields, and this function is the only coupling to
+     * x64.decode, so the lowering reads them here rather than the Insn:
+     * `vreg` is VEX.vvvv, the register the *first* source of a three-operand
+     * form lives in; `vlen` is 16 for VEX.128 and 32/64 for the longer forms
+     * this backend refuses; `evex` selects the 0x62 prefix, whose writemask and
+     * k-register state is not modelled either. */
+    out->vreg = in->vreg;
+    out->vlen = in->vlen;
+    out->evex = in->evex;
     out->raw = in->raw;
     wm_view_op(&in->dst, &out->dst);
     wm_view_op(&in->src, &out->src);
@@ -5098,4 +5107,53 @@ test "LOCK 在本后端是惰性的：lock inc 与 inc 发射同一份 body" {
     }
     if (n == 0)
         return err(6, "the modules have no function body");
+}
+
+/* The VEX family reaches the direct backend as the decoder's own M_VEX, and
+ * wm_view copies Insn.mnem into WInsn.mnem with no translation -- so if the
+ * lower table's row for it carries any other number, the encoding is read as
+ * *that* mnemonic instead. This is not hypothetical: 111 used to be WM_LOOPNE,
+ * whose wb_cond_flow entry made every VEX encoding die as "control-flow
+ * instruction without a resolved target" before the lowering was ever consulted.
+ * The renumbered loop trio has to carry the decoder's numbers too, and the name
+ * table has to reach the last decoder mnemonic so a refusal line can spell it. */
+test "VEX 在 direct 后端有分派行，助记符值与解码器一致" {
+    if ((int)WM_VEX != (int)M_VEX)
+        return err(1, "wm_view copies the mnemonic unchanged, so WM_VEX must be M_VEX");
+    if (!wl_covers((int)WM_VEX))
+        return err(2, "a VEX encoding must reach a dispatch row, not another mnemonic");
+    if ((int)WM_LOOPNE != (int)M_LOOPNE || (int)WM_LOOPE != (int)M_LOOPE
+            || (int)WM_LOOP != (int)M_LOOP)
+        return err(3, "the loop trio must carry the decoder's numbers now that 111 is VEX");
+    if (strcmp(wl_mnem_name((int)WM_VEX), "vex") != 0)
+        return err(4, "the refusal line for a VEX form must name it");
+    if ((int)WL_MNEM_COUNT <= (int)WM_WRPKRU
+            || strcmp(wl_mnem_name((int)WL_MNEM_COUNT), "unknown") != 0)
+        return err(5, "the name table must cover the decoder's mnemonics exactly");
+}
+
+/* A VEX memory operand's alignment comes from the *encoding*, not from the
+ * operation: every packed form is unaligned under AVX and only the explicit
+ * aligned moves keep the 16-byte rule. The whitelist therefore has to stay the
+ * same seven ids src/x64/lower/vex.c6's vex_aligned() carries -- it is static
+ * there, so this test is the pin that keeps the two chains from drifting. It
+ * must NOT include the five operations whose legacy rows in src/x64/lower/sse.c6
+ * do set the flag (SS_PSUBD, SS_PMINUB, SS_PMAXUB, SS_PMINSW, SS_PMINUD): those
+ * are exactly the encodings tests/fixtures/vexalign.c measures against hardware
+ * at an 8-mod-16 address, where the legacy form faults and the VEX form runs. */
+test "VEX 内存形的对齐来自编码而不是操作" {
+    if (!wl_vex_aligned((u8)WS_MOVAPS_LD) || !wl_vex_aligned((u8)WS_MOVAPS_ST)
+            || !wl_vex_aligned((u8)WS_MOVAPD_LD) || !wl_vex_aligned((u8)WS_MOVAPD_ST)
+            || !wl_vex_aligned((u8)WS_MOVDQA_LD) || !wl_vex_aligned((u8)WS_MOVDQA_ST)
+            || !wl_vex_aligned((u8)WS_MOVNTDQ_ST))
+        return err(1, "the explicit aligned moves keep their rule under VEX");
+    if (wl_vex_aligned((u8)WS_PSUBD) || wl_vex_aligned((u8)WS_PMINUB)
+            || wl_vex_aligned((u8)WS_PMAXUB) || wl_vex_aligned((u8)WS_PMINSW)
+            || wl_vex_aligned((u8)WS_PMINUD))
+        return err(2, "a packed form that is aligned in its legacy encoding is unaligned under VEX");
+    if (wl_vex_aligned((u8)WS_MOVUPS_LD) || wl_vex_aligned((u8)WS_MOVUPS_ST)
+            || wl_vex_aligned((u8)WS_MOVDQU_LD) || wl_vex_aligned((u8)WS_MOVDQU_ST))
+        return err(3, "the unaligned moves must stay unaligned under VEX");
+    if ((int)WS_PSUBD != (int)SS_PSUBD || (int)WS_PMINUD != (int)SS_PMINUD)
+        return err(4, "wm_view copies sse_op unchanged, so the ids must match");
 }

@@ -27,6 +27,7 @@ cd "$(dirname "$0")/.." || exit 1
 GCC=${GCC:-gcc}
 CLANG=${CLANG:-clang}
 OPT=${OPT:-opt}
+NODE=${NODE:-node}
 LOCK=${LOCK:-/tmp/x64lang-verify.lock}
 BUILD=build
 FIXTURES="$BUILD/fixtures"
@@ -62,6 +63,12 @@ fi
 [ -x scripts/build-wasm.sh ] || { echo "missing scripts/build-wasm.sh"; exit 1; }
 command -v "$GCC" >/dev/null || { echo "missing gcc"; exit 1; }
 command -v "$OPT" >/dev/null || { echo "missing opt"; exit 1; }
+# The direct legs below run the emitted wasm under the shipped Node hosts
+# (tests/direct_host.mjs and tests/run_host.mjs), so node is part of the
+# harness here exactly like gcc and opt. Only the two VEX fixtures need it;
+# a missing node is still a hard preflight failure rather than a skipped leg,
+# because a silently skipped direct comparison is not a verification.
+command -v "$NODE" >/dev/null || { echo "missing node: the direct legs need the wasm host"; exit 1; }
 mkdir -p "$BUILD" "$FIXTURES"
 if [ "$under_lock" -eq 1 ]; then
     ok "running inside $LOCK: the outer lock serialises every call"
@@ -246,6 +253,157 @@ differential() {
         ok "exit codes agree: $lifted_rc"
     else
         bad "exit codes differ: lifted=$lifted_rc native=$native_rc"
+    fi
+}
+
+# direct_module <tag> <want status>: emit $FIXTURES/<tag> with --backend=direct,
+# require that every instruction lowered (unsupported_insns=0), validate the
+# artifact with the engine and run it under the shipped direct host. The run's
+# stdout goes to $BUILD/<tag>.direct.out and the host enforces <want status>.
+# Returns non-zero on the first failure, so a caller never compares a stale or
+# partial artifact.
+direct_module() {
+    local tag=$1
+    local want=$2
+    local emit="$BUILD/$tag.direct.emit.err"
+    if ! lock "$X64LANG" --backend=direct "$FIXTURES/$tag" \
+            -o "$BUILD/$tag.direct.wasm" --stats \
+            >"$BUILD/$tag.direct.emit.out" 2>"$emit"; then
+        bad "$tag: the direct backend failed: $(tail -1 "$emit")"
+        return 1
+    fi
+    if grep -q 'unsupported_insns=0$' "$emit"; then
+        ok "$tag: $(grep -E '^x64lang: stats backend=direct ' "$emit" | tail -1)"
+    else
+        bad "$tag: the direct module refused an instruction the fixture must lower"
+        grep 'unsupported by the direct backend' "$emit" | head -3 | sed 's/^/     /'
+        return 1
+    fi
+    if ! lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+            "$BUILD/$tag.direct.wasm"; then
+        bad "$tag: the direct module does not pass WebAssembly.validate"
+        return 1
+    fi
+    ok "$tag: the direct module passes WebAssembly.validate"
+    if ! lock "$NODE" tests/direct_host.mjs "$BUILD/$tag.direct.wasm" \
+            --expect-exit "$want" --save-out "$BUILD/$tag.direct.out" \
+            --save-err "$BUILD/$tag.direct.err" \
+            >"$BUILD/$tag.direct.host.log" 2>&1; then
+        bad "$tag: the direct module exited wrong: $(tail -1 "$BUILD/$tag.direct.host.log")"
+        return 1
+    fi
+    ok "$tag: the direct module exits $want"
+    return 0
+}
+
+# three_way <tag> <heading> <fixture.c>: one fixture, three columns -- the
+# native ELF, the IR chain and the direct backend -- compared byte for byte on
+# stdout and on the exit status. The IR chain is compared twice: its host-native
+# link (the artifact `differential` checks) and its wasm module run under the
+# same Node host as the direct module, so a difference cannot hide in the way
+# the two artifacts are executed.
+three_way() {
+    local tag=$1
+    local heading=$2
+    local src=$3
+    local native_rc=0
+    local ir_rc=0
+    local records=0
+    local column out
+    say "building the $heading three-way fixture"
+    rm -f "$FIXTURES/$tag"
+    if ! lock "$GCC" $FIXTURE_FLAGS "$src" -o "$FIXTURES/$tag"; then
+        bad "cannot build the $heading fixture"
+        return
+    fi
+    ok "built $FIXTURES/$tag"
+    lock "$FIXTURES/$tag" >"$BUILD/$tag.native.out" 2>"$BUILD/$tag.native.err" \
+        || native_rc=$?
+    records=$(wc -l <"$BUILD/$tag.native.out")
+    ok "native reference: $records records, exit $native_rc"
+    if [ "$records" -eq 0 ]; then
+        bad "$tag: the native reference printed nothing"
+        return
+    fi
+    if ! lift_and_link "$FIXTURES/$tag" "$BUILD/$tag"; then
+        return
+    fi
+    lock "$BUILD/$tag.native" >"$BUILD/$tag.ir.out" 2>"$BUILD/$tag.ir.err" \
+        || ir_rc=$?
+    if [ "$ir_rc" -eq "$native_rc" ]; then
+        ok "the IR chain's host link exits $ir_rc"
+    else
+        bad "$tag: the IR chain's host link exits $ir_rc, native $native_rc"
+    fi
+    if lock ./scripts/build-wasm.sh "$BUILD/$tag.ll" "$BUILD/$tag.ir.wasm" \
+            >"$BUILD/$tag.irwasm.link.log" 2>&1; then
+        ok "linked the IR chain's wasm module"
+    else
+        bad "$tag: build-wasm.sh could not link the IR chain's module"
+        tail -3 "$BUILD/$tag.irwasm.link.log" | sed 's/^/     /'
+        return
+    fi
+    if lock "$NODE" tests/run_host.mjs "$BUILD/$tag.ir.wasm" \
+            --expect-exit "$native_rc" --save-out "$BUILD/$tag.irwasm.out" \
+            --save-err "$BUILD/$tag.irwasm.err" \
+            >"$BUILD/$tag.irwasm.host.log" 2>&1; then
+        ok "the IR chain's wasm module exits $native_rc"
+    else
+        bad "$tag: the IR chain's wasm module exited wrong"
+        tail -2 "$BUILD/$tag.irwasm.host.log" | sed 's/^/     /'
+    fi
+    direct_module "$tag" "$native_rc" || return
+    for column in ir irwasm direct; do
+        case $column in
+            ir)     out="$BUILD/$tag.ir.out" ;;
+            irwasm) out="$BUILD/$tag.irwasm.out" ;;
+            direct) out="$BUILD/$tag.direct.out" ;;
+        esac
+        if [ -f "$out" ] && cmp -s "$BUILD/$tag.native.out" "$out"; then
+            ok "$tag: $column stdout is byte-for-byte identical to the native reference"
+        else
+            bad "$tag: $column stdout differs from the native reference"
+            [ -f "$out" ] && diff -u "$BUILD/$tag.native.out" "$out" | head -20
+        fi
+    done
+    printf '     first record: %s\n' "$(head -1 "$BUILD/$tag.native.out")"
+    printf '     last record:  %s\n' "$(tail -1 "$BUILD/$tag.native.out")"
+}
+
+# native_direct <tag> <heading> <fixture.c>: native ELF versus the direct
+# backend only. tests/fixtures/vexalign.c is that shape on purpose: it records
+# that VEX alignment comes from the *encoding*, and the IR chain cannot carry
+# those records today (src/x64/lower/vex.c6 routes a VEX packed form into the
+# legacy SSE lowering, which raises reason 6 where hardware runs), so an IR
+# column would pin the defect rather than the fix. The direct module has to
+# agree with the native run byte for byte.
+native_direct() {
+    local tag=$1
+    local heading=$2
+    local src=$3
+    local native_rc=0
+    say "building the $heading native/direct fixture"
+    rm -f "$FIXTURES/$tag"
+    if ! lock "$GCC" $FIXTURE_FLAGS "$src" -o "$FIXTURES/$tag"; then
+        bad "cannot build the $heading fixture"
+        return
+    fi
+    ok "built $FIXTURES/$tag"
+    lock "$FIXTURES/$tag" >"$BUILD/$tag.native.out" 2>"$BUILD/$tag.native.err" \
+        || native_rc=$?
+    ok "native reference: $(wc -l <"$BUILD/$tag.native.out") records, exit $native_rc"
+    if [ ! -s "$BUILD/$tag.native.out" ]; then
+        bad "$tag: the native reference printed nothing"
+        return
+    fi
+    direct_module "$tag" "$native_rc" || return
+    if cmp -s "$BUILD/$tag.native.out" "$BUILD/$tag.direct.out"; then
+        ok "$tag: the direct module's stdout is byte-for-byte identical to the native reference"
+        printf '     first record: %s\n' "$(head -1 "$BUILD/$tag.native.out")"
+        printf '     last record:  %s\n' "$(tail -1 "$BUILD/$tag.native.out")"
+    else
+        bad "$tag: the direct module's stdout differs from the native reference"
+        diff -u "$BUILD/$tag.native.out" "$BUILD/$tag.direct.out" | head -20
     fi
 }
 
@@ -458,6 +616,67 @@ differential sse2pack "SSE2 66 0f 63/67/6b packs + fd/f9/fa word and dword lanes
 # expectation in the fixture is checked against the native run first; the
 # native binary prints "selfcheck errors: 00".
 differential vexwire "VEX paddw/psubw, FP arithmetic, unpck/pack (128 and 256)" tests/fixtures/vexwire.c
+
+# --- the VEX.128 spellings through the DIRECT backend ----------------------
+# Chrome's probe chain runs `--backend=direct`, so the VEX wiring the IR chain
+# already had is worth nothing to it until the wasm backend lowers the same
+# encodings. This fixture is the direct backend's leg of the same family, kept
+# at 128 bits because the direct vector file is sixteen v128 locals: a VEX.256
+# or EVEX form has no state to be lowered into and wl_sse refuses it by name
+# (the refusal leg below pins that). Each record poisons %xmm0 with 0x5a and
+# prints 32 bytes -- the 16 the instruction writes and the 16 behind them, which
+# must stay 0xee -- so a wrong operand order (0x5a lanes), a 32-byte spill, or
+# a misread memory half all show up in the byte compare.
+#
+# vpsubd is the crossing that matters for alignment: its legacy row carries the
+# 16-byte #GP rule, but AVX dropped that requirement for every form that is not
+# the explicit aligned move, so the same bytes at an 8-mod-16 address must run.
+# The direct side keys the check on the *encoding* (wl_sse_needs_align), and the
+# vexalign fixture below is the record that would fault if it keyed it on the
+# operation.
+three_way vexdirect "VEX.128 through native, IR and direct (alignment by encoding)" tests/fixtures/vexdirect.c
+
+# tests/fixtures/vexalign.c is native-versus-direct on purpose, and its header
+# says why: the five packed forms whose *legacy* row sets the 16-byte rule
+# (vpsubd/vpminud/vpminsw/vpmaxub/vpminub) run at both an aligned address and
+# one 8 mod 16 under VEX, because AVX removed the requirement. The IR chain
+# still inherits the legacy flag and raises reason 6 at the misaligned address,
+# so an IR column here would assert the old defect; the direct backend must
+# print the hardware bytes.
+native_direct vexalign "VEX alignment is keyed on the encoding, not the operation" tests/fixtures/vexalign.c
+
+# --- the direct backend refuses VEX.256/EVEX by name ------------------------
+# The other half of the 128-bit-only answer. A VEX.256 or EVEX form must be a
+# *lift-time* refusal through the named diagnostic -- address, raw bytes, and
+# the mnemonic -- never a silent lowering of the low half, which would leave a
+# guest reading a register half the module never wrote. tests/fixtures/vexwire.c
+# contains exactly such a record (c5 fe 6f 0f, vmovdqu %ymm1,(%rdi)); the direct
+# backend has to reject it and must not leave a module behind.
+if [ -x "$FIXTURES/vexwire" ]; then
+    say "direct backend: VEX.256/EVEX are refused by name, never truncated"
+    rm -f "$BUILD/vexwire.direct.wasm"
+    if lock "$X64LANG" --backend=direct "$FIXTURES/vexwire" \
+            -o "$BUILD/vexwire.direct.wasm" --stats \
+            >"$BUILD/vexwire.direct.emit.out" 2>"$BUILD/vexwire.direct.emit.err"; then
+        bad "the direct backend lowered a VEX.256 form instead of refusing it"
+    else
+        d2v_refusal=$(grep -m1 'unsupported by the direct backend' \
+            "$BUILD/vexwire.direct.emit.err")
+        if printf '%s\n' "$d2v_refusal" | grep -q '\[c5 fe 6f 0f\] vex unsupported by the direct backend'; then
+            ok "the VEX.256 record is refused by name: $d2v_refusal"
+        else
+            bad "the VEX.256 refusal is missing or unnamed: ${d2v_refusal:-<none>}"
+        fi
+        if [ -e "$BUILD/vexwire.direct.wasm" ]; then
+            bad "a refused VEX.256 lift still wrote $BUILD/vexwire.direct.wasm"
+        else
+            ok "a refused lift writes no artifact"
+        fi
+    fi
+else
+    bad "the vexwire fixture was not built, so the VEX.256 refusal leg cannot run"
+fi
+
 
 # --- 0f 13 movlps m64, xmm: the low-half store ------------------------------
 # The mirror of 0f 17 (movhps m64, xmm), which was already modelled, and the
