@@ -337,6 +337,303 @@ static void!error sse_lane_bin(Lifter *l, Insn *ins, const char *ty, const char 
     try x64.machine.store_xmm(l, ins->dst.reg, out);
 }
 
+/* A splatted constant vector *operand*, spelled lane by lane. Textual IR has no
+ * shorthand for `<8 x i32> <i32 32767, i32 32767, ...>`, and the saturating
+ * family below wants two of them per instruction, so the lanes are emitted in a
+ * loop instead of being written out by hand. This writes an operand, not a
+ * statement: no newline, so the caller can keep the instruction going. */
+static void!error sse_lit_splat(Lifter *l, const char *ety, u8 lanes, const char *num)
+{
+    try ir.put(l->out, "<");
+    u8 i = 0;
+    while (i < lanes) {
+        try ir.put(l->out, i == 0 ? "" : ", ");
+        try ir.put(l->out, f"{ety} {num}");
+        i++;
+    }
+    try ir.put(l->out, ">");
+    return 0;
+}
+
+/* Clamp every lane of `val` to [lo, hi] with signed compares. Shared by the
+ * saturating add/subtract family and pmaddubsw, whose result saturates at the
+ * same kind of bound. */
+static u32!error sse_clamp(Lifter *l, u32 val, const char *ty, const char *mty,
+                           const char *ety, u8 lanes, const char *lo, const char *hi)
+{
+    u32 ch = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(ch)} = icmp sgt {ty} {r_tmp(val)},");
+    try sse_lit_splat(l, ety, lanes, hi);
+    try x64.machine.line(l, "");
+    u32 s1 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(s1)} = select {mty} {r_tmp(ch)}, {ty}");
+    try sse_lit_splat(l, ety, lanes, hi);
+    try ir.put(l->out, f", {ty} {r_tmp(val)}");
+    try x64.machine.line(l, "");
+    u32 cl = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(cl)} = icmp slt {ty} {r_tmp(s1)},");
+    try sse_lit_splat(l, ety, lanes, lo);
+    try x64.machine.line(l, "");
+    u32 s2 = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(s2)} = select {mty} {r_tmp(cl)}, {ty}");
+    try sse_lit_splat(l, ety, lanes, lo);
+    try ir.put(l->out, f", {ty} {r_tmp(s1)}");
+    try x64.machine.line(l, "");
+    return s2;
+}
+
+/* dst <- clamp(dst OP src) for the eight saturating packed add/subtract forms,
+ * 66 0f d8/d9/dc/dd (unsigned byte/word) and 66 0f e8/e9/ec/ed (signed).
+ *
+ * The arithmetic is done one lane size *wider* than the encoding, in a type that
+ * cannot overflow: two unsigned bytes sum to at most 510, two signed words
+ * subtract to at most 65535 in magnitude. So the add/sub itself is exact and the
+ * only thing left to model is the clamp -- which is the entire difference from
+ * the wrapping paddw/psubw above, and the reason a saturating form cannot be
+ * lowered as a plain `add`: 0x7fff + 1 has to come out 0x7fff, not 0x8000.
+ *
+ *   w   = OP(ext(a), ext(b))         ext is sext for the signed family, zext for
+ *                                    the unsigned one
+ *   w   = (w >  HI) ? HI : w         HI is the destination lane's maximum
+ *   w   = (w <  LO) ? LO : w         LO is -2^(n-1) for the signed forms and 0
+ *                                    for the unsigned ones, where a subtract
+ *                                    that borrows is the only way below it
+ *   dst = trunc(w)
+ *
+ * (the clamp itself is sse_clamp, which pmaddubsw below shares)
+ *
+ * Both bounds are compared *signed* even in the unsigned family: zext leaves room
+ * above zero for exactly that borrow, and an unsigned compare would wrap a
+ * negative difference back into range and print 0xff01 where the CPU prints 0.
+ * `bytes` picks the lane pair (<16 x i8>/<16 x i16> or <8 x i16>/<8 x i32>), so
+ * one body covers all four widths. The m128 operand is the aligned one: the
+ * 8-mod-16 probe of 66 0f d9 dies with #GP(0) on hardware (native status 139),
+ * the same rule the pack family carries. All of it is measured in
+ * tests/fixtures/ssetsat.c with both operand orders. */
+static void!error sse_sat_bin(Lifter *l, Insn *ins, bool bytes, bool is_signed,
+                              bool is_add)
+{
+    const char *sty = bytes ? "<16 x i8>" : "<8 x i16>";
+    const char *wty = bytes ? "<16 x i16>" : "<8 x i32>";
+    const char *ety = bytes ? "i16" : "i32";
+    const char *mty = bytes ? "<16 x i1>" : "<8 x i1>";
+    u8 lanes = bytes ? 16 : 8;
+    const char *ext = is_signed ? "sext" : "zext";
+    const char *op = is_add ? "add" : "sub";
+    const char *hi = is_signed ? (bytes ? "127" : "32767")
+                               : (bytes ? "255" : "65535");
+    const char *lo = is_signed ? (bytes ? "-128" : "-32768") : "0";
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, sty);
+    u32 bv = try bits_to(l, b, sty);
+    u32 aw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(aw)} = {ext} {sty} {r_tmp(av)} to {wty}");
+    u32 bw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bw)} = {ext} {sty} {r_tmp(bv)} to {wty}");
+    u32 sw = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(sw)} = {op} {wty} {r_tmp(aw)}, {r_tmp(bw)}");
+    u32 s2 = try sse_clamp(l, sw, wty, mty, ety, lanes, lo, hi);
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rv)} = trunc {wty} {r_tmp(s2)} to {sty}");
+    u32 out = try bits_from(l, rv, sty);
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* shufflevector that keeps every other lane of `vec`: `odd` picks lanes 1, 3, 5…
+ * and the result has half as many lanes. Zeroing the second operand is not
+ * semantic (every index is < the real lane count); it is there because textual IR
+ * wants a second vector of the same type to shuffle against. */
+static u32!error sse_lane_pick(Lifter *l, u32 vec, const char *ty, u8 out_lanes, bool odd)
+{
+    u32 rv = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rv)} = shufflevector {ty} {r_tmp(vec)}, {ty} zeroinitializer, <");
+    try ir.put(l->out, f"{r_u64((u64)out_lanes)} x i32> <");
+    u8 i = 0;
+    while (i < out_lanes) {
+        try ir.put(l->out, i == 0 ? "" : ", ");
+        u8 idx = odd ? (u8)(2 * i + 1) : (u8)(2 * i);
+        try ir.put(l->out, f"i32 {r_u64((u64)idx)}");
+        i++;
+    }
+    try ir.put(l->out, ">");
+    try x64.machine.line(l, "");
+    return rv;
+}
+
+/* Sum *adjacent* lane pairs: <16 x T> becomes <8 x T>, <8 x T> becomes <4 x T>.
+ * This is the reduction shape the multiply-accumulate encodings need: pmaddwd
+ * turns eight word products into four dwords, pmaddubsw into eight words, and
+ * psadbw adds bytes pairwise until one lane holds one qword's worth of them.
+ * Pairing adjacent lanes is what keeps the *groups* right -- lane pairs never
+ * straddle a lane boundary of the destination width, so three rounds of this on
+ * bytes 0..15 leave byte sums 0..7 in lane 0 and 8..15 in lane 1, which is the
+ * order hardware writes (psadbw_xy: 0x37b then 0x30c). */
+static u32!error sse_pair_sum(Lifter *l, u32 vec, const char *ity, const char *oty,
+                              u8 out_lanes, const char *ir_op)
+{
+    u32 ev = try sse_lane_pick(l, vec, ity, out_lanes, 0);
+    u32 od = try sse_lane_pick(l, vec, ity, out_lanes, 1);
+    u32 rv = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(rv)} = {ir_op} {oty} {r_tmp(ev)},");
+    try x64.machine.line(l, f" {r_tmp(od)}");
+    return rv;
+}
+
+/* pmulhw (66 0f e5) and pmulhuw (66 0f e4): the HIGH half of each word product.
+ * The two encodings differ in exactly one thing -- whether the 16-bit lanes are
+ * extended as signed or unsigned before the multiply -- and share everything
+ * else, so both are this function with one flag. 0x7fff x 0xffff makes that
+ * visible: signed it is -32767, whose high half is 0xffff; unsigned it is
+ * 2147385345, high half 0x7ffe. Both come out of the hardware run of
+ * tests/fixtures/sse2mul.c. */
+static void!error sse_mul_high(Lifter *l, Insn *ins, bool is_signed)
+{
+    const char *ext = is_signed ? "sext" : "zext";
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, "<8 x i16>");
+    u32 bv = try bits_to(l, b, "<8 x i16>");
+    u32 az = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(az)} = {ext} <8 x i16> {r_tmp(av)} to <8 x i32>");
+    u32 bz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bz)} = {ext} <8 x i16> {r_tmp(bv)} to <8 x i32>");
+    u32 pr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(pr)} = mul <8 x i32> {r_tmp(az)}, {r_tmp(bz)}");
+    u32 hi = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(hi)} = lshr <8 x i32> {r_tmp(pr)},");
+    try sse_lit_splat(l, "i32", 8, "16");
+    try x64.machine.line(l, "");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rv)} = trunc <8 x i32> {r_tmp(hi)} to <8 x i16>");
+    u32 out = try bits_from(l, rv, "<8 x i16>");
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* pmaddwd (66 0f f5): eight signed word products, added in adjacent pairs into
+ * four dwords. The products are formed in i32 because the sum of two of them
+ * does not fit a word -- 1*32767 + (-1)*1 = 32766 and
+ * (-32768)*(-32768) + 32767*(-1) = 1073709057, both from the same A/B lane pair
+ * in tests/fixtures/sse2mul.c. A lowering that kept word lanes would print the
+ * two products apart; one that forgot the *pairing* would swap the halves of the
+ * destination. */
+static void!error sse_pmaddwd(Lifter *l, Insn *ins)
+{
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, "<8 x i16>");
+    u32 bv = try bits_to(l, b, "<8 x i16>");
+    u32 az = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(az)} = sext <8 x i16> {r_tmp(av)} to <8 x i32>");
+    u32 bz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bz)} = sext <8 x i16> {r_tmp(bv)} to <8 x i32>");
+    u32 pr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(pr)} = mul <8 x i32> {r_tmp(az)}, {r_tmp(bz)}");
+    u32 s = try sse_pair_sum(l, pr, "<8 x i32>", "<4 x i32>", 4, "add");
+    u32 out = try bits_from(l, s, "<4 x i32>");
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* pmaddubsw (66 0f 38 04): the one member of the family that reads its two
+ * operands with *different* signedness -- first unsigned, second signed -- which
+ * is why the fixture runs it both ways and gets different bytes. Products are
+ * formed in i32 (a byte pair can reach 255*127 + 255*127 = 64770) and then
+ * clamped to the signed word range, so 64770 comes out 0x7fff and 128*(-1) +
+ * 127*1 comes out 0xffff, both measured. */
+static void!error sse_pmaddubsw(Lifter *l, Insn *ins)
+{
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, "<16 x i8>");
+    u32 bv = try bits_to(l, b, "<16 x i8>");
+    u32 az = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(az)} = zext <16 x i8> {r_tmp(av)} to <16 x i32>");
+    u32 bz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bz)} = sext <16 x i8> {r_tmp(bv)} to <16 x i32>");
+    u32 pr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(pr)} = mul <16 x i32> {r_tmp(az)}, {r_tmp(bz)}");
+    u32 s = try sse_pair_sum(l, pr, "<16 x i32>", "<8 x i32>", 8, "add");
+    u32 c = try sse_clamp(l, s, "<8 x i32>", "<8 x i1>", "i32", 8, "-32768", "32767");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rv)} = trunc <8 x i32> {r_tmp(c)} to <8 x i16>");
+    u32 out = try bits_from(l, rv, "<8 x i16>");
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* pmulhrsw (66 0f 38 0b): (a*b + 0x4000) >> 15 per signed word lane. The bias
+ * before the shift is the whole difference from pmulhw -- it rounds to nearest
+ * instead of truncating -- so word 0 of A/B, 1*32767, gives 0x0001 here and
+ * 0x0000 there (both measured). The shift is arithmetic: a negative product has
+ * to come back as a negative word (0xffff for 32767*(-1), 0xfffe for
+ * (-256)*256, which is -2 and not -1). */
+static void!error sse_pmulhrsw(Lifter *l, Insn *ins)
+{
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, "<8 x i16>");
+    u32 bv = try bits_to(l, b, "<8 x i16>");
+    u32 az = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(az)} = sext <8 x i16> {r_tmp(av)} to <8 x i32>");
+    u32 bz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bz)} = sext <8 x i16> {r_tmp(bv)} to <8 x i32>");
+    u32 pr = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(pr)} = mul <8 x i32> {r_tmp(az)}, {r_tmp(bz)}");
+    u32 bi = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(bi)} = add <8 x i32> {r_tmp(pr)},");
+    try sse_lit_splat(l, "i32", 8, "16384");
+    try x64.machine.line(l, "");
+    u32 sh = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(sh)} = ashr <8 x i32> {r_tmp(bi)},");
+    try sse_lit_splat(l, "i32", 8, "15");
+    try x64.machine.line(l, "");
+    u32 rv = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(rv)} = trunc <8 x i32> {r_tmp(sh)} to <8 x i16>");
+    u32 out = try bits_from(l, rv, "<8 x i16>");
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
+/* psadbw (66 0f f6): the horizontal one. Eight absolute unsigned byte
+ * differences are summed into one qword and the other eight into the second
+ * qword -- nothing else in the family turns byte input into a two-lane result.
+ * The absolute value is the branch-free |d| = (d ^ (d >> 15)) - (d >> 15) over
+ * i16, exact because a difference of two bytes is in -255..255. Three rounds of
+ * adjacent-pair adds then halve 16 lanes down to 2; the pairing never crosses
+ * the boundary that separates the two qwords, so lane 0 ends up with bytes 0..7
+ * (0x37b for the fixture's X/Y) and lane 1 with bytes 8..15 (0x30c), matching
+ * hardware. The 32-bit accumulator cannot overflow (8*255 = 2040), and the
+ * zero-extension into i64 is what leaves the other six bytes of each qword zero
+ * -- a widening that left garbage there would still print the right low byte. */
+static void!error sse_psadbw(Lifter *l, Insn *ins)
+{
+    u32 a = try sse_first(l, ins);
+    u32 b = try sse_ld128(l, ins, &ins->src, 1);
+    u32 av = try bits_to(l, a, "<16 x i8>");
+    u32 bv = try bits_to(l, b, "<16 x i8>");
+    u32 az = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(az)} = zext <16 x i8> {r_tmp(av)} to <16 x i16>");
+    u32 bz = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(bz)} = zext <16 x i8> {r_tmp(bv)} to <16 x i16>");
+    u32 d = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(d)} = sub <16 x i16> {r_tmp(az)}, {r_tmp(bz)}");
+    u32 m = x64.machine.tnew(l);
+    try ir.put(l->out, f"  {r_tmp(m)} = ashr <16 x i16> {r_tmp(d)},");
+    try sse_lit_splat(l, "i16", 16, "15");
+    try x64.machine.line(l, "");
+    u32 x = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(x)} = xor <16 x i16> {r_tmp(d)}, {r_tmp(m)}");
+    u32 ad = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(ad)} = sub <16 x i16> {r_tmp(x)}, {r_tmp(m)}");
+    u32 z = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(z)} = zext <16 x i16> {r_tmp(ad)} to <16 x i32>");
+    u32 s8 = try sse_pair_sum(l, z, "<16 x i32>", "<8 x i32>", 8, "add");
+    u32 s4 = try sse_pair_sum(l, s8, "<8 x i32>", "<4 x i32>", 4, "add");
+    u32 s2 = try sse_pair_sum(l, s4, "<4 x i32>", "<2 x i32>", 2, "add");
+    u32 e = x64.machine.tnew(l);
+    try x64.machine.line(l, f"  {r_tmp(e)} = zext <2 x i32> {r_tmp(s2)} to <2 x i64>");
+    u32 out = try bits_from(l, e, "<2 x i64>");
+    try x64.machine.store_xmm(l, ins->dst.reg, out);
+}
+
 /* dst <- pack(dst, src) for the three SSE2 pack forms: clamp every source lane
  * to the destination's range with *signed* compares, truncate, then put the
  * first operand's lanes in the low half and the source's in the high half.
@@ -1676,6 +1973,39 @@ void!error emit_sse(Lifter *l, Insn *ins)
      * tests/fixtures/sse2pack.c against hardware. */
     case SS_PADDW: try sse_lane_bin(l, ins, "<8 x i16>", "add", 1); return 0;
     case SS_PSUBW: try sse_lane_bin(l, ins, "<8 x i16>", "sub", 1); return 0;
+    /* The eight saturating members of the same shape. They differ from the two
+     * lines above in exactly one thing -- the lane result is clamped, not
+     * wrapped -- and that difference is the whole content of the encoding, so
+     * each byte is its own case here rather than an alias of paddw/psubw.
+     * d8/d9/dc/dd clamp as unsigned, e8/e9/ec/ed as signed; d8/e8/dc/ec are the
+     * byte lanes, d9/e9/dd/ed the word lanes. Bounds, directions and the aligned
+     * m128 rule are the hardware measurements in tests/fixtures/ssetsat.c and
+     * docs/semantics.md 2.35. */
+    case SS_PSUBUSB: try sse_sat_bin(l, ins, 1, 0, 0); return 0;
+    case SS_PSUBUSW: try sse_sat_bin(l, ins, 0, 0, 0); return 0;
+    case SS_PADDUSB: try sse_sat_bin(l, ins, 1, 0, 1); return 0;
+    case SS_PADDUSW: try sse_sat_bin(l, ins, 0, 0, 1); return 0;
+    case SS_PSUBSB: try sse_sat_bin(l, ins, 1, 1, 0); return 0;
+    case SS_PSUBSW: try sse_sat_bin(l, ins, 0, 1, 0); return 0;
+    case SS_PADDSB: try sse_sat_bin(l, ins, 1, 1, 1); return 0;
+    case SS_PADDSW: try sse_sat_bin(l, ins, 0, 1, 1); return 0;
+    /* The packed multiply family (docs/semantics.md 2.36). Two of the eight are
+     * plain lane-wise products whose low half is the answer, so they are the
+     * existing lane-wise multiply with a different lane width: pmullw is the
+     * word form and pmulld the dword form -- pmulld of 1*2 is 2 where a word
+     * multiply of the same bytes is 0. The other six each need their own shape:
+     * the high-half pair (e4/e5), the accumulate-and-pair (f5), the saturating
+     * mixed-sign pair (0f38 04), the rounded high form (0f38 0b) and the
+     * horizontal byte form (f6). All eight read the memory side as aligned m128,
+     * measured with the -DMISALIGNED_* legs of tests/fixtures/sse2mul.c. */
+    case SS_PMULLW: try sse_lane_bin(l, ins, "<8 x i16>", "mul", 1); return 0;
+    case SS_PMULLD: try sse_lane_bin(l, ins, "<4 x i32>", "mul", 1); return 0;
+    case SS_PMULHUW: try sse_mul_high(l, ins, 0); return 0;
+    case SS_PMULHW: try sse_mul_high(l, ins, 1); return 0;
+    case SS_PMADDWD: try sse_pmaddwd(l, ins); return 0;
+    case SS_PMADDUBSW: try sse_pmaddubsw(l, ins); return 0;
+    case SS_PMULHRSW: try sse_pmulhrsw(l, ins); return 0;
+    case SS_PSADBW: try sse_psadbw(l, ins); return 0;
     /* The three packs. Signed clamp at the destination's bounds, then truncate;
      * destination operand first, so its lanes land in the low half. */
     case SS_PACKSSDW:

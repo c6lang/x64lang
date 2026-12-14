@@ -4785,6 +4785,56 @@ test "SSE2 pack/算术的 id 与解码器逐值一致，全部走同一条 WM_SS
         return err(3, "each encoding keeps its own id: merging cases silently loses saturation");
 }
 
+/* The eight saturating add/subtract encodings are the case where an id drift is
+ * invisible to every other check: `wl_sse` reaches them through the same
+ * WM_SSE row as paddw/psubw, and the wasm instruction it then picks differs from
+ * the wrapping one only in the clamp. If WS_PADDSW ever equalled SS_PADDW, the
+ * module would still build, still validate and still run -- it would just print
+ * 0x8000 where the CPU prints 0x7fff. So the parity is asserted per id, and so
+ * is the separation: no saturating id may share a number with a wrapping one.
+ * The byte/word and signed/unsigned distinctions are pinned by
+ * tests/fixtures/ssetsat.c, which runs all eight in both operand orders. */
+test "饱和加减八条的 id 与解码器逐值一致，且不与回绕的 paddw/psubw 同值" {
+    if (!wl_covers((int)WM_SSE))
+        return err(1, "the SSE row must stay covered");
+    if ((int)WS_PSUBUSB != (int)SS_PSUBUSB || (int)WS_PSUBUSW != (int)SS_PSUBUSW
+            || (int)WS_PADDUSB != (int)SS_PADDUSB || (int)WS_PADDUSW != (int)SS_PADDUSW
+            || (int)WS_PSUBSB != (int)SS_PSUBSB || (int)WS_PSUBSW != (int)SS_PSUBSW
+            || (int)WS_PADDSB != (int)SS_PADDSB || (int)WS_PADDSW != (int)SS_PADDSW)
+        return err(2, "wm_view copies sse_op unchanged, so the ids must match");
+    if ((int)WS_PADDSW == (int)WS_PADDW || (int)WS_PSUBSW == (int)WS_PSUBW
+            || (int)WS_PADDSB == (int)WS_PADDB || (int)WS_PSUBSB == (int)WS_PSUBB)
+        return err(3, "a saturating encoding must not be aliased onto its wrapping namesake");
+    if ((int)SS_PADDSW == (int)SS_PADDUSW || (int)SS_PADDSB == (int)SS_PADDSW
+            || (int)SS_PSUBUSB == (int)SS_PSUBUSW)
+        return err(4, "byte/word and signed/unsigned lanes each keep their own id");
+}
+
+/* The packed integer multiply family (docs/semantics.md 2.36). Eight ids, and
+ * the same rule as the saturating eight above: wm_view copies Insn.sse_op into
+ * the wasm view unchanged, so every WS value has to equal its SS value, and no
+ * two encodings may share one -- each pair below differs in exactly the thing
+ * the encoding is about (which half of the product, signed or unsigned, word or
+ * dword lanes, per-lane or horizontal), so a merge would silently answer one
+ * encoding with another's arithmetic. */
+test "整数乘加八条的 id 与解码器逐值一致，且两两不相等" {
+    if (!wl_covers((int)WM_SSE))
+        return err(1, "the SSE row must stay covered");
+    if ((int)WS_PMULLW != (int)SS_PMULLW || (int)WS_PMULHUW != (int)SS_PMULHUW
+            || (int)WS_PMULHW != (int)SS_PMULHW || (int)WS_PMADDWD != (int)SS_PMADDWD
+            || (int)WS_PSADBW != (int)SS_PSADBW || (int)WS_PMADDUBSW != (int)SS_PMADDUBSW
+            || (int)WS_PMULHRSW != (int)SS_PMULHRSW || (int)WS_PMULLD != (int)SS_PMULLD)
+        return err(2, "wm_view copies sse_op unchanged, so the ids must match");
+    if ((int)WS_PMULHW == (int)WS_PMULHUW)
+        return err(3, "signed and unsigned high halves are different instructions");
+    if ((int)WS_PMULLW == (int)WS_PMULLD || (int)WS_PMULLW == (int)WS_PMULUDQ)
+        return err(4, "word, dword and udq multiplies each keep their own id");
+    if ((int)WS_PMADDWD == (int)WS_PMADDUBSW || (int)WS_PMADDWD == (int)WS_PMULHRSW)
+        return err(5, "accumulate-pairs, mixed-sign pairs and rounded high each keep their own id");
+    if ((int)WS_PSADBW == (int)WS_PMADDUBSW || (int)WS_PSADBW == (int)WS_PMULLW)
+        return err(6, "the horizontal byte sum is not a lane-wise multiply");
+}
+
 /* movlps m64, xmm (0f 13) and movhps m64, xmm (0f 17) store opposite halves of
  * the same source through the same 8-byte store. Their WS ids are what the
  * dispatch switch keys on, so if they collide -- or if either drifts from the

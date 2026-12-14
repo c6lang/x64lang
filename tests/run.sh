@@ -5534,6 +5534,14 @@ d2_case "$FIXTURES/sse2pack" sse2pack 168 "$D2OUT/stdin-empty.txt"
 # backend has to store the *low* qword and exactly 8 bytes: a 16-byte store, the
 # 0f 17 high half, or an aligned-move fault all change the printed bytes.
 d2_case "$FIXTURES/movlps" movlps 68 "$D2OUT/stdin-empty.txt"
+# The eight saturating packed add/subtract forms (66 0f d8/d9/dc/dd + e8/e9/ec/ed,
+# docs/semantics.md 2.35). The direct backend reaches each of them through one
+# wasm SIMD instruction (i8x16/i16x8 add_sat/sub_sat, signed or unsigned), so this
+# leg is the only place those eight lane opcodes are checked against hardware
+# rather than against the IR chain's own clamp: the signed/unsigned choice, the
+# byte/word lane width and the operand order are all visible in the 40 records.
+d2_case "$FIXTURES/ssetsat" ssetsat 250 "$D2OUT/stdin-empty.txt"
+d2_case "$FIXTURES/sse2mul" sse2mul 236 "$D2OUT/stdin-empty.txt"
 # The direct module carries the process-mode initial stack inside its own data
 # section; the IR module gets it from the loader, so the reference run needs the
 # same argv and env spelled out or it would see argc=0.

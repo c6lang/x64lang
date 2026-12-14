@@ -391,27 +391,71 @@ enum WSimd {
     WS_I8X16_SHR_S = 108,
     WS_I8X16_SHR_U = 109,
     WS_I8X16_ADD = 110,
+    /* The saturating lane adds and subtracts, the wasm spelling of the eight
+     * SSE2 encodings 66 0f d8/d9/dc/dd and e8/e9/ec/ed. They are one wasm
+     * instruction per x86 instruction because the clamp is the same shape:
+     * `_s` clamps a signed lane at -2^(n-1)..2^(n-1)-1 and `_u` an unsigned one
+     * at 0..2^n-1, which is exactly paddusb vs paddsb. Wasm spells the four
+     * numbers of each lane type in the order add, add_sat_s, add_sat_u, sub,
+     * sub_sat_s, sub_sat_u, so they sit directly inside the plain ADD/SUB rows
+     * above and below. Each was confirmed against the engine that runs these
+     * modules: V8 names the opcode it decodes at each number, and every row
+     * here is also pinned by tests/fixtures/ssetsat.c's three-way differential. */
+    WS_I8X16_ADD_SAT_S = 111,
+    WS_I8X16_ADD_SAT_U = 112,
     WS_I8X16_SUB = 113,
+    WS_I8X16_SUB_SAT_S = 114,
+    WS_I8X16_SUB_SAT_U = 115,
     WS_I8X16_MIN_S = 118,
     WS_I8X16_MIN_U = 119,
     WS_I8X16_MAX_S = 120,
     WS_I8X16_MAX_U = 121,
+    /* SSSE3/SSE4.1's widen-and-multiply and pairwise-add group, which is what
+     * the packed integer multiply encodings lower onto: a `extmul` multiplies
+     * after widening, so it produces full-width products in half as many lanes,
+     * and `extadd_pairwise` widens and adds adjacent lane pairs in one op. Both
+     * are needed because wasm SIMD has no "multiply and keep the high half"
+     * instruction and no horizontal add: pmulhuw/pmulhw take the low/high
+     * extmul of each half and narrow back, and psadbw sums bytes with two
+     * extadd_pairwise rounds. Numbers from the V8 probe, and the semantics
+     * pinned by tests/fixtures/sse2mul.c's three-way differential. */
+    WS_I16X8_EXTADD_PAIRWISE_I8X16_U = 125,
+    WS_I32X4_EXTADD_PAIRWISE_I16X8_U = 127,
+    WS_I16X8_Q15MULR_SAT_S = 130,
     WS_I16X8_ALL_TRUE = 131,
     WS_I16X8_BITMASK = 132,
     /* packssdw's shape: two i32x4 vectors in, eight i16 lanes out, the first
      * operand's lanes low. The `_s` form clamps to -32768..32767, so it is
      * saturation and not the truncation a plain `trunc` would give. */
     WS_I16X8_NARROW_I32X4_S = 133,
+    WS_I16X8_NARROW_I32X4_U = 134,
+    WS_I16X8_EXTEND_LOW_I8X16_S = 135,
+    WS_I16X8_EXTEND_HIGH_I8X16_S = 136,
+    WS_I16X8_EXTEND_LOW_I8X16_U = 137,
+    WS_I16X8_EXTEND_HIGH_I8X16_U = 138,
     WS_I16X8_SHL = 139,
     WS_I16X8_SHR_S = 140,
     WS_I16X8_SHR_U = 141,
     WS_I16X8_ADD = 142,
+    /* The word-lane half of the saturating pair (paddusw/psubusw/paddsw/psubsw).
+     * Same numbering rule as the byte lanes: add, add_sat_s, add_sat_u, then
+     * sub, sub_sat_s, sub_sat_u. Both `_s` rows clamp at -32768..32767 and both
+     * `_u` rows at 0..65535, which is what makes 66 0f ed (paddsw) a different
+     * instruction from 66 0f fd (paddw, WS_I16X8_ADD above). */
+    WS_I16X8_ADD_SAT_S = 143,
+    WS_I16X8_ADD_SAT_U = 144,
     WS_I16X8_SUB = 145,
+    WS_I16X8_SUB_SAT_S = 146,
+    WS_I16X8_SUB_SAT_U = 147,
     WS_I16X8_MUL = 149,
     WS_I16X8_MIN_S = 150,
     WS_I16X8_MIN_U = 151,
     WS_I16X8_MAX_S = 152,
     WS_I16X8_MAX_U = 153,
+    WS_I32X4_EXTEND_LOW_I16X8_S = 167,
+    WS_I32X4_EXTEND_HIGH_I16X8_S = 168,
+    WS_I32X4_EXTEND_LOW_I16X8_U = 169,
+    WS_I32X4_EXTEND_HIGH_I16X8_U = 170,
     WS_I32X4_ALL_TRUE = 163,
     WS_I32X4_BITMASK = 164,
     WS_I32X4_SHL = 171,
@@ -424,6 +468,20 @@ enum WSimd {
     WS_I32X4_MIN_U = 183,
     WS_I32X4_MAX_S = 184,
     WS_I32X4_MAX_U = 185,
+    /* pmaddwd in one op: two i16x8 vectors in, four i32 lanes out, each the sum
+     * of an adjacent word-product pair -- the same grouping the IR form builds
+     * by hand with sext/mul/pair-sum. */
+    WS_I32X4_DOT_I16X8_S = 186,
+    /* The low/high halves of the full-width products: pmulhuw and pmulhw use
+     * these to get eight 32-bit word products out of eight 16-bit lanes. */
+    WS_I32X4_EXTMUL_LOW_I16X8_S = 188,
+    WS_I32X4_EXTMUL_HIGH_I16X8_S = 189,
+    WS_I32X4_EXTMUL_LOW_I16X8_U = 190,
+    WS_I32X4_EXTMUL_HIGH_I16X8_U = 191,
+    WS_I64X2_EXTEND_LOW_I32X4_S = 199,
+    WS_I64X2_EXTEND_HIGH_I32X4_S = 200,
+    WS_I64X2_EXTEND_LOW_I32X4_U = 201,
+    WS_I64X2_EXTEND_HIGH_I32X4_U = 202,
     WS_I64X2_ALL_TRUE = 195,
     WS_I64X2_BITMASK = 196,
     WS_I64X2_SHL = 203,

@@ -473,6 +473,19 @@ differential vexwire "VEX paddw/psubw, FP arithmetic, unpck/pack (128 and 256)" 
 # address, so a decoder that read the rm field as an XMM number cannot pass.
 differential movlps "SSE 0f 13 movlps m64, xmm (low-half store)" tests/fixtures/movlps.c
 
+# --- the SSE2 saturating add/subtract family --------------------------------
+# 66 0f d8/d9/dc/dd (psubusb, psubusw, paddusb, paddusw) clamp as *unsigned* and
+# 66 0f e8/e9/ec/ed (psubsb, psubsw, paddsb, paddsw) as *signed*. This is the
+# largest remaining Chrome-chain gap that is pure data (psubusw alone is 17k
+# instructions in the chromium .text), and the whole content of the eight
+# encodings is the bound: the same operands through paddw/psubw wrap instead.
+# Each of the eight runs four times -- X/Y and the saturating pair P/Q, with the
+# operands in both orders -- plus one memory form through (%rdi) with %xmm1
+# poisoned, so neither a wrapping lowering, a one-sided clamp, a swapped
+# operand, nor a memory form that read a register can pass.
+differential ssetsat "SSE2 66 0f d8/d9/dc/dd + e8/e9/ec/ed saturating add/sub" tests/fixtures/ssetsat.c
+differential sse2mul "SSE2/SSSE3/SSE4.1 66 0f d5/e4/e5/f5/f6 + 0f 38 04/0b/40 packed integer multiply" tests/fixtures/sse2mul.c
+
 # --- the seed-stage skip policy -------------------------------------------
 # rdrand (0f c7 /6) is refused by name and is *not* one of the CPU-feature
 # classes --lift-all may leave out, so this is the encoding shape that used to
@@ -944,6 +957,23 @@ fi
 # probe behind docs/semantics.md 2.13 raised #GP(0) for an 8 mod 16 operand.
 trap_check ssealign_xorpd tests/fixtures/ssealign.c -DMISALIGNED_XORPD 139 6
 trap_check ssealign_xorps tests/fixtures/ssealign.c -DMISALIGNED_XORPS 139 6
+
+# The packed saturating subtract's m128 is the aligned form too: the same fixture
+# with -DMISALIGNED_PSUBUSW executes `66 0f d9` against an 8 mod 16 address as the
+# very first thing it does, so hardware takes #GP(0) (status 139) with nothing on
+# stdout, and the lifted model has to stop at the same place with reason 6 instead
+# of loading the 16 bytes. docs/semantics.md 2.35.
+trap_check ssetsat_mis tests/fixtures/ssetsat.c -DMISALIGNED_PSUBUSW 139 6
+
+# The packed integer multiply family reads its memory side as an aligned m128
+# too: pmullw, pmulld and pmaddubsw were each probed against an 8 mod 16 address
+# (one leg per encoding, each executing the misaligned access as its first
+# instruction), and hardware took #GP(0) -- status 139 with nothing on stdout --
+# in all three. The lifted model must stop at the same instruction with reason 6
+# rather than reading the 16 bytes. docs/semantics.md 2.36.
+trap_check sse2mul_mis_w tests/fixtures/sse2mul.c -DMISALIGNED_PMULLW 139 6
+trap_check sse2mul_mis_d tests/fixtures/sse2mul.c -DMISALIGNED_PMULLD 139 6
+trap_check sse2mul_mis_ubsw tests/fixtures/sse2mul.c -DMISALIGNED_PMADDUBSW 139 6
 
 # --- 2b. the rdtsc model ---------------------------------------------------
 # RDTSC has no right answer to compare with the host: hardware counts TSC
