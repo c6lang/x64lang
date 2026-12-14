@@ -298,3 +298,54 @@ static void!error lf_emit_import_stubs(Prog *p)
     }
     return 0;
 }
+
+/* --slice-table-dispatch: publish the stable address -> global slot map and
+ * the loader stub. Every slice of one program lifts the same ELF and computes
+ * the same slot list, so the map is identical across slices (the host reads it
+ * from any loaded slice and fills the shared WebAssembly.Table). Slot 1 is the
+ * first lifted function (wasm table slot 0 is reserved), so count == number of
+ * unique lifted functions. The stub is the function the host puts in every
+ * not-yet-loaded slot: it loads the guest target from %st.rip and asks the
+ * host's __x64_slice_missing import to bring the owning slice up and forward
+ * the call. Once the slice is loaded its real exported bodies replace the stub
+ * in the table, so steady state is a plain call_indirect. Emitted only in the
+ * opt-in mode, so default artifacts keep their bytes. */
+static void!error lf_emit_slice_table(Prog *p)
+{
+    if (!slice_table_dispatch())
+        return 0;
+    Lifter *l = p->l;
+    u32 n = slice_slot_total(p);
+    u64 *addrs = calloc(n == 0 ? 1 : (usize)n, sizeof(u64));
+    if (addrs == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the slice slot map"));
+    defer free(addrs);
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            Func *f = &m->funcs[fi];
+            if (f->slice_slot != 0 && f->slice_slot <= n)
+                addrs[f->slice_slot - 1] = f->addr;
+            fi++;
+        }
+        mid++;
+    }
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; --slice-table-dispatch: stable guest-address -> shared-table slot map.");
+    try x64.machine.line(l, "@x64_slice_slot_base = constant i64 1, align 8");
+    try x64.machine.line(l, f"@x64_slice_slot_count = constant i64 {ir.ref_u64((u64)n)}, align 8");
+    try lf_mod_u64_array(l, "@x64_slice_slot_addr", addrs, n);
+    try x64.machine.line(l, "");
+    try x64.machine.line(l, "; --slice-table-dispatch: unloaded-slot loader stub (import -> host).");
+    try x64.machine.line(l, "define void @x64_slice_stub(ptr %st) {");
+    try x64.machine.line(l, "entry:");
+    try x64.machine.line(l, "  %x64sl_rp = getelementptr %x64.state, ptr %st, i32 0, i32 1");
+    try x64.machine.line(l, "  %x64sl_t = load i64, ptr %x64sl_rp");
+    try x64.machine.line(l, "  call void @__x64_slice_missing(i64 %x64sl_t, ptr %st)");
+    try x64.machine.line(l, "  ret void");
+    try x64.machine.line(l, "}");
+    return 0;
+}

@@ -337,6 +337,7 @@ struct DispCase {
     bool block;                     /* a block-level entry, not a function entry */
     u32 ord;                        /* ABI index for rt, else unused */
     u64 fn_addr;                    /* containing lifted function when block */
+    u32 slot;                       /* --slice-table-dispatch: global table slot */
     char name[MAX_NAME];            /* IR callee name */
 };
 
@@ -894,6 +895,86 @@ void set_win_fast(bool enabled)
 bool win_fast_enabled(void)
 {
     return lf_win_fast_mode;
+}
+
+/* --slice-table-dispatch (prototype, docs/wasm.md §2.7): opt-in
+ * table dispatch for --func-range slices. Cross-slice direct calls become
+ * call_indirect through the shared table at a stable global slot; the dispatch
+ * table rows carry those slots instead of external function references. Off by
+ * default, so every default artifact is byte-identical. */
+static bool lf_slice_table_mode;
+
+void set_slice_table_dispatch(bool enabled)
+{
+    lf_slice_table_mode = enabled ? 1 : 0;
+    x64.machine.set_slice_table_dispatch_mode(enabled);
+}
+
+bool slice_table_dispatch(void)
+{
+    return lf_slice_table_mode;
+}
+
+/* The 1-based global slot of a lifted function in the shared table. Every
+ * slice of one program computes the same list (same whole-program lift) so the
+ * number is a stable build-time address -> slot map. 0 means "not assigned"
+ * (a skipped function or a program lifted without the flag). */
+u32 func_slice_slot(Func *f)
+{
+    return f == 0 ? 0 : f->slice_slot;
+}
+
+/* Assign the stable slots. Called after lf_mark_range (so skipped functions
+ * are known) and before lf_build_dispatch / function emission; a function of
+ * another slice (ext) still gets its slot, because a caller in this slice has
+ * to name it. Duplicate addresses in one module (nested entries/aliases) share
+ * one slot. */
+void!error assign_slice_slots(Prog *p)
+{
+    if (!lf_slice_table_mode)
+        return 0;
+    u32 slot = 1;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u64 prev = 0;
+        bool have = 0;
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            Func *f = &m->funcs[fi];
+            if (!f->skip) {
+                if (!have || f->addr != prev) {
+                    prev = f->addr;
+                    have = 1;
+                    f->slice_slot = slot;
+                    slot++;
+                } else {
+                    f->slice_slot = slot - 1;
+                }
+            }
+            fi++;
+        }
+        mid++;
+    }
+    return 0;
+}
+
+/* Total slots assigned (the max slot = count, since 1-based). */
+u32 slice_slot_total(Prog *p)
+{
+    u32 max = 0;
+    u32 mid = 0;
+    while (mid < p->nmod) {
+        LiftMod *m = &p->mods[mid];
+        u32 fi = 0;
+        while (fi < m->nfunc) {
+            if (m->funcs[fi].slice_slot > max)
+                max = m->funcs[fi].slice_slot;
+            fi++;
+        }
+        mid++;
+    }
+    return max;
 }
 
 /* --func-range <lo>,<hi> (prototype, tests/split_proto.sh): emit the bodies of

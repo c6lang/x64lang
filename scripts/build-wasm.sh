@@ -144,6 +144,11 @@ LOADER_TUNED=0
 # --func-range: the "<lo>,<hi>" guest-address slice of a --program-module lift
 # (empty = the whole program, which is every existing invocation).
 FUNC_RANGE=
+# --slice-table-dispatch: pass the lifter's opt-in table-dispatch mode to this
+# --program-module slice (cross-slice direct calls become call_indirect over the
+# shared table at stable global slots) and export the slot-map metadata and the
+# loader stub the host reads. Opt-in: default artifacts are byte-identical.
+SLICE_TABLE=0
 # Whether a --lib/--lib-path was given: those are program-model flags and need a
 # real ELF input, which is the only reason a pre-lifted .ll is refused.
 LIB_ARGS=0
@@ -219,6 +224,14 @@ usage: scripts/build-wasm.sh <input.elf> <output.wasm> [--lib <path>]...
                 lift only the bodies of the functions whose guest address is in
                 [lo, hi) and declare the rest, so a call that leaves the slice
                 is an import the host can route (prototype, tests/split_proto.sh)
+  --slice-table-dispatch
+                with --program-module --func-range (or --runtime-core): emit
+                cross-slice direct calls as call_indirect over the shared table
+                at a stable global slot, publish @x64_slice_slot_* and the
+                loader stub, and export them (prototype, opt-in)
+  --lift-jobs <n>
+                pass --lift-jobs <n> to the lifter (default 1: serial); the
+                artifact is byte-identical for every n
   --runtime-core
                 link wasm/x64_runtime.c + wasm/x64_rtld.c over a body-less
                 skeleton IR and export the runtime ABI: the ONE module that
@@ -429,6 +442,18 @@ while [ $# -gt 0 ]; do
         FUNC_RANGE=$2
         shift 2
         ;;
+    --slice-table-dispatch)
+        SLICE_TABLE=1
+        shift
+        ;;
+    --lift-jobs)
+        if [ $# -lt 2 ]; then
+            echo "build-wasm.sh: --lift-jobs needs <n>" >&2
+            exit 2
+        fi
+        add_lift --lift-jobs "$2"
+        shift 2
+        ;;
     *)
         if [ "$NPOS" -lt 2 ]; then
             if [ "$NPOS" -eq 0 ]; then
@@ -569,6 +594,19 @@ if [ -n "$FUNC_RANGE" ]; then
         exit 2
     fi
     add_lift --func-range "$FUNC_RANGE"
+fi
+if [ "$SLICE_TABLE" -eq 1 ]; then
+    if [ "$PROG_MODULE" -ne 1 ] \
+        || { [ -z "$FUNC_RANGE" ] && [ "$CORE" -ne 1 ]; }; then
+        echo "build-wasm.sh: --slice-table-dispatch needs --program-module with --func-range (or --runtime-core)" >&2
+        exit 2
+    fi
+    LIFT_ARGS="$LIFT_ARGS--slice-table-dispatch
+"
+    if [ "$NATIVE" -eq 1 ]; then
+        echo "build-wasm.sh: --slice-table-dispatch is wasm32-only" >&2
+        exit 2
+    fi
 fi
 if [ "$SKEL" -eq 1 ]; then
     LIFT_ARGS="$LIFT_ARGS--skeleton-import
@@ -786,6 +824,12 @@ if [ "$NO_LOADER_META" -eq 1 ]; then
 -Wl,--export-if-defined=x64_win_size
 -Wl,--export-if-defined=x64_win_ptr
 -Wl,--export-if-defined=x64_win_count"
+fi
+if [ "$SLICE_TABLE" -eq 1 ]; then
+    add_cc "-Wl,--export-if-defined=x64_slice_slot_base"
+    add_cc "-Wl,--export-if-defined=x64_slice_slot_count"
+    add_cc "-Wl,--export-if-defined=x64_slice_slot_addr"
+    add_cc "-Wl,--export-if-defined=x64_slice_stub"
 fi
 if [ "$MODULE" -eq 1 ] || [ "$RTLD" -eq 1 ] || [ "$PROG_MODULE" -eq 1 ]; then
     # The runtime-loader link (docs/wasm.md §2.6): the host owns the one Memory
