@@ -539,10 +539,14 @@ enum LfBoundMode {
  * boundary, a decode that leaves the bound, or no terminator at all is a hard
  * error naming the entry, the address and the section. Both callers share this
  * one decoder, so a synthesised entry is bounded by the same rules as a
- * zero-sized symbol. The one exception is a body that fails on an encoding in a
- * class the --lift-all survey may skip (lf_skip_feature): that is reported
- * through `gap` instead of raised, and lf_synth_seed registers the address as a
- * skipped seed. A NULL `gap` (the symbol-bound caller) always raises. */
+ * zero-sized symbol. Two exceptions: a body that fails on an encoding in a
+ * class the --lift-all survey may skip (lf_skip_feature) is reported through
+ * `gap` instead of raised, and lf_synth_seed registers the address as a skipped
+ * seed (a NULL `gap`, the symbol-bound caller, always raises); and a
+ * *conditional* branch onto the byte right after a run of legacy prefixes is a
+ * real instruction start, not a mid-instruction offset (lf_prefix_skip_target,
+ * the same rule lf_entry_inside applies inside a sized symbol -- this is the
+ * shape chromium reaches at libc.so.6+0x978cc). */
 typedef struct SkipGap {
     /* The feature's name. A 96-byte buffer, not a pointer: the VEX/EVEX rows
      * name the refused instruction and the part of the feature the model is
@@ -590,6 +594,82 @@ static bool lf_skip_error(int id)
     return id == (int)x64.decode.OPCODE || id == (int)x64.decode.PREFIX;
 }
 
+/* `need` holds the furthest in-function branch target of one body, and
+ * `need_cond` says whether every branch that named that offset is a conditional
+ * one. Only a jcc may land on a prefix-skipped boundary (see
+ * lf_prefix_skip_target below), which is the same policy lf_entry_inside
+ * applies inside a sized symbol: a call or an unconditional jump into the
+ * middle of an instruction stays a hard error. */
+static void lf_need(u64 *need, bool *need_cond, u64 toff, bool cond)
+{
+    if (toff > *need) {
+        *need = toff;
+        *need_cond = cond;
+    } else if (toff == *need && !cond) {
+        *need_cond = 0;
+    }
+}
+
+/* A conditional branch may name the byte right after a run of legacy prefixes
+ * inside an instruction this body's linear decode walks as one longer
+ * instruction. chromium's libc.so.6 reaches it at 0x978cc:
+ *
+ *     978cc: 74 01           je     978cf
+ *     978ce: f0 48 0f b1 3e  lock cmpxchg %rdi,(%rsi)
+ *
+ * 0x978cf decodes as 48 0f b1 3e = `cmpxchg %rdi,(%rsi)`: the same bytes with
+ * the LOCK prefix skipped, i.e. the unlocked form of the same RMW, and glibc
+ * emits the branch precisely to choose between the two. The target is not an
+ * instruction boundary of this body, but it is a real instruction start.
+ *
+ * lf_entry_inside already accepts that shape when a sized STT_FUNC bounds the
+ * body (lf_vet_prefix_skip). A synthesised body has no symbol, so the bound
+ * walk itself has to accept it; the target then becomes an entry of its own
+ * (lf_follow_cond_branch -> lf_seed_at), and the two byte ranges overlap
+ * instead of being merged: the locked instruction keeps its five bytes and the
+ * prefix-skipped entry decodes its four from `want`. Nothing is truncated, and
+ * lf_finish_funcs already allows a nested range (it refuses only a partial
+ * overlap).
+ *
+ * The rule is exactly as narrow as the symbol one:
+ *   - only a conditional branch may do this (`cond`), never a call or a jump;
+ *   - `from` is the offset of the spanning instruction and `want` the target,
+ *     so the bytes in [from, want) must all be legacy prefixes. A target inside
+ *     a ModRM byte, a displacement or an immediate has no such run and the
+ *     caller keeps its "not an instruction boundary" hard error;
+ *   - the bytes at the target must decode on their own. A target that does not
+ *     decode is a hard error naming the entry, the address and the exact bytes
+ *     -- never a hole, and never a guessed length.
+ *
+ * Returns 1 when the target is a prefix-skipped instruction start. */
+static bool!error lf_prefix_skip_target(LiftMod *m, u8[:] code, u64 off,
+                                        u64 from, u64 want, u64 vaddr,
+                                        const char *desc)
+{
+    if (!lf_prefix_run(code, off + from, off + want))
+        return 0;
+    Insn ins = {0};
+    ins.fixup = x64.machine.fixup_none();
+    decode(code, off + want, vaddr, &ins) catch ex {
+        char bytes[32] = {0};
+        lf_fmt_bytes(bytes, sizeof(bytes), code, off + want);
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s: prefix-skipped target 0x%016llx does not decode "
+                 "[%s]: %s", m->mod->name, desc, vaddr, bytes,
+                 ex.msg == 0 ? "decode failed" : ex.msg);
+        return err(ex.id, lf_msg);
+    };
+    if (ins.len == 0) {
+        char bytes[32] = {0};
+        lf_fmt_bytes(bytes, sizeof(bytes), code, off + want);
+        snprintf(lf_msg, sizeof(lf_msg),
+                 "%s: %s: prefix-skipped target 0x%016llx decoded a zero-length "
+                 "instruction [%s]", m->mod->name, desc, vaddr, bytes);
+        return err(x64.machine.FUNC_RANGE, lf_msg);
+    }
+    return 1;
+}
+
 static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
                                   const char *desc, const char *bound_what,
                                   u32 mode, u32 insn_max, u64 *size,
@@ -621,6 +701,9 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
     u64 limit = end - start;
     u64 pos = 0;
     u64 need = 0;
+    /* Whether every branch that named `need` is a conditional one; only a jcc
+     * may land on a prefix-skipped boundary (lf_prefix_skip_target). */
+    bool need_cond = 1;
     /* How far this module's jump tables ask the body to reach, as an offset from
      * `start`. A switch whose cases are only reachable through `jmp *rax` names
      * them from .rodata, not with a branch, so the `need` the decode walk builds
@@ -718,11 +801,25 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
             return err(x64.machine.FUNC_RANGE, lf_msg);
         }
         if (need > pos && need < nextpos) {
-            snprintf(lf_msg, sizeof(lf_msg),
-                     "%s: %s in %s: direct branch target 0x%016llx is not an "
-                     "instruction boundary",
-                     m->mod->name, desc, sec->name, start + need);
-            return err(x64.machine.TARGET, lf_msg);
+            /* The pending target is inside the instruction just decoded. The
+             * one legal shape is a jcc onto the byte right after a run of
+             * legacy prefixes (chromium's libc.so.6+0x978cc: `je` over the
+             * 0xf0 of `lock cmpxchg`); the target is then a real instruction
+             * start and gets an entry of its own, so this body keeps its bytes
+             * and the walk goes on. Everything else -- a target inside a
+             * ModRM byte, a displacement or an immediate, or one named by a
+             * call or a jump -- stays the hard error below. */
+            bool skipped = 0;
+            if (need_cond)
+                skipped = try lf_prefix_skip_target(m, code, off, pos, need,
+                                                    start + need, desc);
+            if (!skipped) {
+                snprintf(lf_msg, sizeof(lf_msg),
+                         "%s: %s in %s: direct branch target 0x%016llx is not "
+                         "an instruction boundary",
+                         m->mod->name, desc, sec->name, start + need);
+                return err(x64.machine.TARGET, lf_msg);
+            }
         }
         /* A direct target counts as part of this body only when it lands in
          * the section *and*, for a synthesised entry, close to the branch that
@@ -745,9 +842,7 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
             term = 1;
         } else if (ins.mnem == M_JMP) {
             if (local) {
-                u64 toff = target - start;
-                if (toff > need)
-                    need = toff;
+                lf_need(&need, &need_cond, target - start, 0);
                 /* A loop-closing jmp ends the body once nothing is pending;
                  * only a synthesised entry may stop on it (see above). */
                 if (mode == (u32)LF_BOUND_SYNTH)
@@ -760,9 +855,7 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
         } else if ((ins.mnem == M_JCC || ins.mnem == M_JRCXZ
                     || ins.mnem == M_LOOP || ins.mnem == M_LOOPE
                     || ins.mnem == M_LOOPNE) && local) {
-            u64 toff = target - start;
-            if (toff > need)
-                need = toff;
+            lf_need(&need, &need_cond, target - start, 1);
         }
         pos = nextpos;
         if (term && pos > need && pos > tneed) {

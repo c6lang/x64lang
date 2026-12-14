@@ -57,6 +57,23 @@
   **这条只覆盖函数入口**；同一个形状出现在**函数内部**（目标落在本函数的一条
   指令中间）时归块模型的 leader 规则管，direct 后端为此另有一条更窄的拆分规则，
   见 §2.29；
+- **没有符号定界的 body 同样适用前缀跳过**：上一条的规则由 `lf_entry_inside`
+  在**有长度**的 `STT_FUNC` 里执行；一个**合成入口**（stripped 映像里没有任何
+  `STT_FUNC` 覆盖的 body，界来自 unwind 信息 / 节尾 / 上限）没有符号可查，于是
+  同一个形状由**定界走查本身**接受（`lf_bound_linear` 的
+  `lf_prefix_skip_target`）。chromium 在 libc.so.6+0x978cc 正是这一处：
+  `74 01`（`je +1`）落在 `f0 48 0f b1 3e`（`lock cmpxchg %rdi,(%rsi)`）的 `f0`
+  之后，从 0x978cf 独立解出 `48 0f b1 3e` = 无锁的 `cmpxchg %rdi,(%rsi)`，两条
+  解码在 `lock` 形式的末尾汇合。规则与有符号时**完全相同**：只对 `jcc` 生效
+  （`call`/尾跳落到前缀串之后仍是硬错误；同一个目标若也被一条 `jmp` 命名则不放
+  宽），目标必须是跨越它的那条指令开头那段 legacy 前缀之后的第一个字节，且目标
+  的字节必须能**独立解码**——解不出来是带精确地址与字节的硬错误，不是空洞。两
+  条指令的字节区间**重叠**而不是被截短或合并：有锁的那条保持 5 字节，前缀跳过
+  的入口从目标地址解出自己的 4 字节；两个区间都是**函数**区间（嵌套，不是部分
+  重叠），`lf_finish_funcs` 允许嵌套区间、`lf_record_block_case` 只记录 leader，
+  所以 wasm 侧不需要新的区间表示，dispatcher 里目标地址就是它自己的函数行。
+  tests/fixtures/lockskip_synth.c 是这一条的常驻回归（`tests/insns.sh`），
+  tests/fixtures/lockskip.c 是**有符号**的那一半（`tests/run.sh`）；
 - **条件分支的两个后继都保留**：`jcc`/`jrcxz` 的 taken 边到另一个已提升
   入口（符号入口或上一条的中段入口）时，它进入一个合成块
   `call void @<目标>(ptr %st)` + `ret void`（与跨函数 tail `jmp` 同一形状），
