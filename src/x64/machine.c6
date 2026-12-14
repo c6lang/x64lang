@@ -292,6 +292,12 @@ struct Func {
      * Zero for every function without such a terminal branch, so existing
      * zero initialisers keep their meaning. */
     u64 fall_entry;
+    /* --slice-table-dispatch: this function's stable slot in the process's
+     * shared WebAssembly.Table. Assigned identically by every slice from the
+     * same whole-program lift (sorted unique (mod, addr) order, 1-based), so a
+     * cross-slice direct call can name the slot without an import. Zero unless
+     * that opt-in flag is set. */
+    u32 slice_slot;
 };
 
 /* S6l: the per-function instruction ceiling and the memory it implies are one
@@ -1729,6 +1735,36 @@ void set_win_fast_mode(bool enabled)
 bool win_fast_mode_enabled(void)
 {
     return win_fast_mode;
+}
+
+/* --slice-table-dispatch (prototype, docs/wasm.md §2.7): the
+ * lifter's opt-in path that emits cross-slice direct calls as call_indirect
+ * through the shared funcref table at a stable global slot instead of a
+ * declared wasm import. Process-wide like the other lowering modes, set once
+ * by the CLI before any IR is emitted, and off by default so every existing
+ * artifact keeps its bytes. */
+static bool slice_table_mode;
+
+void set_slice_table_dispatch_mode(bool enabled)
+{
+    slice_table_mode = enabled ? 1 : 0;
+}
+
+bool slice_table_dispatch_mode(void)
+{
+    return slice_table_mode;
+}
+
+/* Emit an indirect call to the shared table slot `slot` with the uniform
+ * lifted signature (ptr %st) -> void. On wasm32 a function pointer value is a
+ * table index; inttoptr makes the index a callable ptr, exactly the shape the
+ * --rtld dispatcher uses for a slot read from its map. */
+void!error emit_slice_table_call(Lifter *l, u64 slot)
+{
+    u32 fp = tnew(l);
+    try ir.put(l->out, f"  {ir.ref_tmp(fp)} = inttoptr i32 {ir.ref_u64(slot)} to ptr");
+    try line(l, f"  call void {ir.ref_tmp(fp)}(ptr %st)");
+    return 0;
 }
 
 /* ---- soft-MMU window geometry (X2m) --------------------------------------

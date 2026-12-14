@@ -565,7 +565,15 @@ static void!error emit_fixup_call(Lifter *l, Insn *ins, Fixup *fx, bool tail)
         /* A guest call leaves the callee entry in rip; the lifted entry reads
          * it to resume at the symbol's own block (x64.machine.emit_set_rip). */
         try x64.machine.emit_set_rip(l, fx->value);
-        try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+        Func *tf = x64.machine.find_func_at(l, fx->value);
+        if (x64.machine.slice_table_dispatch_mode() && tf != 0
+            && tf->mod == fx->mod && tf->ext && tf->slice_slot != 0) {
+            /* --slice-table-dispatch: cross-slice call through the shared
+             * table's stable slot, not a declared import. */
+            try x64.machine.emit_slice_table_call(l, tf->slice_slot);
+        } else {
+            try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+        }
     }
     if (tail) {
         try x64.machine.line(l, "  ret void");
@@ -638,7 +646,11 @@ static void!error emit_cond_block(Lifter *l, Insn *ins, u64 addr, bool taken)
     char name[MAX_NAME] = {0};
     x64.machine.func_ir_name(name, MAX_NAME, f->mod, l->nmod, f->addr, f->name);
     try x64.machine.emit_set_rip(l, addr);
-    try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+    if (x64.machine.slice_table_dispatch_mode() && f->ext) {
+        try x64.machine.emit_slice_table_call(l, f->slice_slot);
+    } else {
+        try x64.machine.line(l, f"  call void @{name}(ptr %st)");
+    }
     try x64.machine.line(l, "  ret void");
     return 0;
 }

@@ -105,6 +105,96 @@ const addrOfName = (name) => {
 const slices = new Map();            /* path -> instance */
 const loadOrder = [];                /* paths, in instantiation order */
 
+/* --slice-table-dispatch host state. A table-dispatch artifact exports
+ * @x64_slice_slot_base/_count/_addr (the stable guest-address -> global table
+ * slot map) and @x64_slice_stub (the loader stub the host puts into every
+ * not-yet-loaded slot). The first such module instantiated (the core in shape
+ * A, the loader slice in shape B) initialises the table: every slot starts as
+ * the stub, then each instantiated slice replaces the slots of the bodies it
+ * exports with the real wasm functions. Steady state is a plain call_indirect;
+ * a call into a not-yet-loaded slice hits the stub, whose __x64_slice_missing
+ * import brings that slice up and forwards this one call. */
+let sliceTable = null;
+let sliceStubCalls = 0;
+
+/* Install one table-dispatch module: initialise the slot map/stubs from the
+ * first one, then fill the global slots with this module's exported bodies.
+ * Returns false for an old (import-forwarding) artifact, which leaves every
+ * line above untouched. */
+function installSliceTable(instance) {
+    if (instance.exports.x64_slice_slot_addr === undefined
+        || instance.exports.x64_slice_stub === undefined) {
+        return false;
+    }
+    const base = Number(dv().getBigUint64(
+        addressOf(instance, 'x64_slice_slot_base'), true));
+    const count = Number(dv().getBigUint64(
+        addressOf(instance, 'x64_slice_slot_count'), true));
+    const arr = addressOf(instance, 'x64_slice_slot_addr');
+    if (sliceTable === null) {
+        const stub = instance.exports.x64_slice_stub;
+        if (typeof stub !== 'function') {
+            throw new Error('split_proto: x64_slice_stub is not a function');
+        }
+        if (base + count > table.length) {
+            throw new Error(`split_proto: slice table needs ${base + count} ` +
+                `slot(s), host table has ${table.length}`);
+        }
+        sliceTable = { base, count, stub, slots: new Map(), filled: new Set() };
+        for (let i = 0; i < count; i += 1) {
+            sliceTable.slots.set(dv().getBigUint64(arr + 8 * i, true), base + i);
+        }
+        for (let i = 0; i < count; i += 1) {
+            table.set(base + i, stub);
+        }
+    } else if (sliceTable.base !== base || sliceTable.count !== count) {
+        throw new Error(`split_proto: slice slot map mismatch ` +
+            `(${base}+${count} vs ${sliceTable.base}+${sliceTable.count})`);
+    }
+    for (const [name, val] of Object.entries(instance.exports)) {
+        if (typeof val !== 'function') continue;
+        const addr = addrOfName(name);
+        if (addr === null) continue;
+        const slot = sliceTable.slots.get(addr);
+        if (slot === undefined) continue;
+        table.set(slot, val);
+        sliceTable.filled.add(addr);
+    }
+    return true;
+}
+
+/* The host half of @x64_slice_stub: a call_indirect landed on an unloaded
+ * slot. Bring the slice that owns the target up (which replaces the slot with
+ * the real function), then forward this call once; later calls go straight
+ * through call_indirect. */
+function sliceMissing(target, st) {
+    const addr = typeof target === 'bigint' ? target : BigInt(target);
+    sliceStubCalls += 1;
+    if (sliceTable === null) {
+        throw new Error('split_proto: __x64_slice_missing before table init');
+    }
+    const inst = instantiate(slicePathFor(addr));
+    const slot = sliceTable.slots.get(addr);
+    if (slot !== undefined && sliceTable.filled.has(addr)) {
+        const fn = table.get(slot);
+        if (typeof fn === 'function') {
+            fn(st);
+            return;
+        }
+    }
+    for (const slice of [inst, ...slices.values()]) {
+        for (const [name, val] of Object.entries(slice.exports)) {
+            if (typeof val === 'function' && addrOfName(name) === addr) {
+                val(st);
+                return;
+            }
+        }
+        if (enterBody(slice, addr, st)) return;
+    }
+    throw new Error(`split_proto: unloaded slot target 0x${addr.toString(16)} ` +
+        'is not carried by any slice');
+}
+
 /* An exported *data* symbol is a wasm global whose value is the symbol's
  * linear-memory offset, so a table is read by dereferencing that offset. */
 const addressOf = (instance, name) => {
@@ -207,6 +297,10 @@ function instantiateCore() {
         if (imp.module !== 'env') continue;
         if (imp.name === 'memory' || imp.name === '__indirect_function_table') continue;
         if (Object.prototype.hasOwnProperty.call(envServices, imp.name)) continue;
+        if (imp.name === '__x64_slice_missing') {
+            env[imp.name] = sliceMissing;
+            continue;
+        }
         /* A core that needs a lifted body would be a different design (the
          * bodies live in the slices); record it instead of guessing. */
         unresolved.push(imp.name);
@@ -237,6 +331,7 @@ function instantiateCore() {
         };
     }
     core = new WebAssembly.Instance(mod, { env });
+    installSliceTable(core);
     console.log(`info: core instantiated (${unresolved.length} lifted-body import(s) unresolved: ` +
         `${unresolved.join(' ') || 'none'})`);
     return core;
@@ -255,6 +350,10 @@ function instantiate(path) {
         if (imp.module !== 'env') continue;
         if (imp.name === 'memory' || imp.name === '__indirect_function_table') continue;
         if (Object.prototype.hasOwnProperty.call(envServices, imp.name)) continue;
+        if (imp.name === '__x64_slice_missing') {
+            env[imp.name] = sliceMissing;
+            continue;
+        }
         if (core !== null && Object.prototype.hasOwnProperty.call(core.exports, imp.name)) {
             /* A runtime symbol: call the one shared instance. */
             const runtime = core.exports[imp.name];
@@ -298,6 +397,7 @@ function instantiate(path) {
             `${share.rows} window rows now point at the first slice's bytes`);
         sharedRows = share.patched;
     }
+    installSliceTable(instance);
     return instance;
 }
 
@@ -417,6 +517,11 @@ console.log(`info: modules instantiated before _start: ${loadedBeforeRun}, ` +
     `after: ${loadOrder.length} (${loadOrder.length - loadedBeforeRun} loaded on demand)`);
 console.log(`info: load order: ${loadOrder.map((p) => p.split('/').pop()).join(' -> ')}`);
 console.log(`info: forwarded calls into another slice: ${loadedByForwarder}`);
+if (sliceTable !== null) {
+    console.log(`info: table-dispatch slots: ${sliceTable.base}..` +
+        `${sliceTable.base + sliceTable.count - 1} (${sliceTable.count}), ` +
+        `stub calls: ${sliceStubCalls}, filled bodies: ${sliceTable.filled.size}`);
+}
 console.log(`info: core-dispatcher calls into a slice body: ${dispatcherInto}`);
 if (corePath !== null) {
     console.log(`info: calls into the shared core runtime: ${runtimeForwarded}`);

@@ -313,6 +313,111 @@ trap，而不是悄悄返回错值。
 （真 `--module` 模块 + 第二个同 import 的模块 + 真 `--rtld` 程序的
 27 条断言：装载前 reason 4、装载后取值、`table.get` 非空、签名不匹配 trap）。
 
+### 2.7 分片表派发（`--slice-table-dispatch` 原型）
+
+§2.6 的 `@__x64_call` 路径解决的是“任意跨实例地址”的装载器派发；而
+`--program-module --func-range` 分片原型的普通跨片直调原先走 **声明 wasm
+import + 宿主 JS forwarding**：每个未提升的函数都成为 import，调用时经过
+一层 JS 转发（微基准 `calls` 实测 3.55×、约 +157 ns/次）。本节的 opt-in
+原型把这类跨片直调改成**共享 funcref 表上的 `call_indirect`**，稳态不经过
+JS import。
+
+**开关与产物。** `scripts/build-wasm.sh --slice-table-dispatch`（透传到
+`x64lang --backend=ir`）只在 `--program-module --func-range` 或
+`--runtime-core` 下允许；默认关闭，关闭时所有已存在产物逐字节不变（实测
+默认 `mono.wasm` sha256 与开启前一致）。开启后每个分片：
+
+- 不再为其他分片的函数体发射 wasm import；唯一保留的跨片 import 是冷路径
+  `@__x64_slice_missing(i64 target, ptr st)`（由宿主绑定到按需装载器）；
+- 发布稳定槽映射（导出数据符号，值仍是线性内存偏移）：
+
+| 符号 | 类型 | 说明 |
+| --- | --- | --- |
+| `x64_slice_slot_base` | `constant i64` | 固定为 1（wasm 表 0 号槽保留） |
+| `x64_slice_slot_count` | `constant i64` | 全局唯一槽数 = 唯一提升函数数 |
+| `x64_slice_slot_addr` | `constant [N x i64]` | 槽 `base+i` 对应的客户机地址，严格升序 |
+| `x64_slice_stub` | 函数 `(i32 st) -> void` | 未装载槽的 loader stub |
+
+- 派发表 `@x64_dispatch_fn` 中 `kind=0` 的行从 `ptr @<函数符号>` 改为
+  `ptr inttoptr (i32 <slot> to ptr)`，因此链接器不再保留/导入其他分片的
+  函数体符号；`kind=1` 的 runtime trampoline 和 PLT alias 仍保持本地符号。
+
+**槽位分配。** 每个分片都从**同一个完整 ELF、同一组提升参数**计算整程序的
+已提升函数集合，按（模块号，地址）排序、去重、从 1 开始编号。因此同一函数
+在所有分片中的槽号相同，不需要宿主侧地址映射表。重复地址（嵌套入口/别名）
+共用一个槽。由 `assign_slice_slots` 在 `lf_mark_range` 之后、派发表构建之前
+完成；`--lift-jobs` 多 worker 仍按该稳定顺序编号，`jobs 1/4/8` 产物一致。
+（修复了 `--func-range` 下并行工作列表计数把 `ext` 函数算进去的旧问题；
+该修复不影响默认产物。）
+
+**调用点。** 开启后所有对 `ext` 函数（本片外函数）的直调——x87 直接调用、
+IR 重定位/fixup 调用、条件块落出、init/fini 调用与 `lf_emit_start`——都改为
+先 `emit_set_rip` 写入目标地址，再 `inttoptr i32 <slot> to ptr` →
+`call_indirect (ptr %st)`。跨片间接调用（函数指针经 `@__x64_call` 或本片
+派发表）本来就走共享表；其派发行现在也指向全局槽。统一签名 `(ptr %st) ->
+void` 与 §2.6 相同，槽签名不匹配会 trap。
+
+**宿主装载契约。** 宿主从任意一个已实例化的表派发模块（shape A 是 core，
+shape B 是入口分片）读取上述三个数据符号与 `x64_slice_stub`：初始化时把
+`[base, base+count)` 的每个共享表槽填成 stub，随后每实例化一个分片，就把该
+分片导出的 `x64_<16hex>_<name>` 函数体填入对应槽。稳态跨片调用就是一条
+`call_indirect`。调用落到尚未装载的槽时进入 `x64_slice_stub`：stub 从
+`%st.rip` 取目标地址，调用 `@__x64_slice_missing`；宿主按地址找到所属分片、
+实例化它（填表），然后转发这一次调用。之后同一目标不再经过 stub/JS。
+
+**验证。** `tests/split_proto.sh` 在原有 52 条 import-forwarding 断言之后
+追加表派发断言（共 89 条）：2 分片 eager/on-demand 与 4 分片（含跨片函数
+指针间接调用）均与原生输出逐字节一致；首片 import 中不再有函数体 import，
+on-demand 腿只命中一次 stub 且 `forwarded calls into another slice: 0`。
+**假设与边界。** 这套原型依赖以下前提，写在这里以免被当作通用装载器：
+
+- 同一程序的所有分片从**同一个完整 ELF**、**同一组提升参数**（包括
+  `--lift-jobs` 与 `--func-range` 以外的选项）算出同一份全局槽映射；不同
+  ELF、不同提升模式或不同版本 lifter 的分片不能混用同一张表。
+- 共享表大小至少为 `base + count`，且宿主在实例化第一个表派发模块时把
+  `[base, base+count)` 全部初始化成 `x64_slice_stub`；槽 0 永远保留为
+  `null`。原型只用全局槽 `1..N`，没有按模块拆窗口。
+- 每个分片必须通过 `--export-file` 导出其范围内全部函数体，宿主才能把真实
+  wasm 函数填回槽；未导出的函数会停在 stub 上并报错。
+- 该原型不处理卸载/重载分片、并发首次调用或 stub 内递归进入同一未装载槽；
+  这些属于后续运行时装载器的工作。
+
+**实测（信息性，Node v24.13.1，同一主机；微基准取 7 次中位数的双点斜率，
+busybox 取 5 次中位数；`imp`=原 import+JS 转发，`td`=表派发，`mono`=单体）：**
+
+微基准 `bench`（`calls`/`callptr`/`alu`/`mem`/`memcpy`，2 分片 local 形态，
+每分片自带 runtime+skeleton；这是原先 3.55× 的那条腿）：
+
+| 工作负载 | mono ns/op | imp ns/op | imp 相对 mono | td ns/op | td 相对 mono |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `calls`（跨片直调） | 65.99 | 235.33 | 3.566× | 66.59 | 1.009× |
+| `callptr`（跨片函数指针） | 108.07 | 257.34 | 2.381× | 108.19 | 1.001× |
+| `memcpy` | 7820.8 | 7851.8 | 1.004× | 7732.6 | 0.989× |
+| `alu` | 0.73 | 0.74 | 1.015× | 0.72 | 0.989× |
+| `mem` | 19.65 | 18.33 | 0.933× | 18.72 | 0.953× |
+
+`calls` 每次跨片直调原先比单体多约 169 ns，表分派后与单体相差约 0.6 ns；
+7 次重复里 `callptr` 也回到 1.001×（3 次重复的短跑曾出现 1.86× 的抖动，
+说明函数指针路径对 V8 tiering 较敏感）。分片总字节数（2 片）：imp 812,615 B，
+td 812,186 B。
+
+busybox（4 分片 local 形态；`on`=按需装载，`warm`=执行前已实例化全部分片；
+三腿 stdout 均与 mono 相同）：
+
+| 工作负载 | mono ms | imp on / warm | td on / warm | td warm 相对 mono |
+| --- | ---: | ---: | ---: | ---: |
+| `--list` | 5.04 | 32.09 / 7.05 | 21.35 / 5.85 | 1.161× |
+| `sh` 嵌套循环（10k 迭代） | 498.97 | 682.81 / 676.04 | 568.80 / 498.70 | 0.999× |
+| `sh` 循环 echo（1k 次） | 162.66 | 233.14 / 208.77 | 175.22 / 162.83 | 1.001× |
+
+按需腿的差值来自首次跨片调用时的模块编译/实例化（约 15–35 ms 一次性），
+不是稳态调用成本；稳态下 `td` 与单体差异在测量噪声内，`imp` 的 `sh` 循环
+仍有 1.28–1.36× 的 JS 转发开销。busybox 4 片总字节数：imp 5,256,157 B，
+td 5,116,077 B（表派发去掉跨片函数体 import stub，元数据与 stub 的开销更小）。
+确定性：默认 `mono.wasm` 与开启前同 sha256；`--lift-jobs 1/4/8` 在 busybox
+mono（sha `178518c9…`）和一个表派发 busybox 分片（sha `c18bfbd1…`）上三者
+逐一相同（89 条 `tests/split_proto.sh` 断言通过）。
+
 ## 3. 系统调用
 
 `long long __x64_syscall(void *st, long long nr, long long a1..a6)` 的第一个

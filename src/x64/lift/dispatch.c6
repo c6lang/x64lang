@@ -153,8 +153,19 @@ static void!error lf_emit_dispatch_tables(Prog *p, Lifter *l)
     try x64.machine.line(l, "");
     i = 0;
     while (i < n) {
-        try ir.put(l->out, "    ptr @");
-        try ir.put(l->out, p->disp[i].name);
+        if (slice_table_dispatch() && p->disp[i].slot != 0) {
+            /* --slice-table-dispatch: a lifted function row names its stable
+             * shared-table slot, not the function symbol, so a slice of another
+             * range does not become an import and a cross-slice indirect call
+             * is one call_indirect. Runtime trampolines and PLT aliases
+             * (slot == 0) stay local symbols. */
+            try ir.put(l->out, "    ptr inttoptr (i32 ");
+            try ir.put(l->out, f"{ir.ref_u64((u64)p->disp[i].slot)}");
+            try ir.put(l->out, " to ptr)");
+        } else {
+            try ir.put(l->out, "    ptr @");
+            try ir.put(l->out, p->disp[i].name);
+        }
         if (i + 1 < n)
             try ir.put(l->out, ",");
         try x64.machine.line(l, "");
@@ -558,9 +569,13 @@ static void!error lf_emit_start(Prog *p)
      * the callee address is in rip before the first block runs, so the entry
      * switch resumes at the symbol's own label. */
     try x64.machine.emit_set_rip(l, f->addr);
-    try ir.put(l->out, "  call void @");
-    try ir.put(l->out, name);
-    try x64.machine.line(l, "(ptr %st)");
+    if (slice_table_dispatch() && f->ext) {
+        try x64.machine.emit_slice_table_call(l, f->slice_slot);
+    } else {
+        try ir.put(l->out, "  call void @");
+        try ir.put(l->out, name);
+        try x64.machine.line(l, "(ptr %st)");
+    }
     u32 rax = x64.machine.tnew(l);
     try ir.put(l->out, f"  {ir.ref_tmp(rax)} = getelementptr %x64.state,");
     try x64.machine.line(l, " ptr %st, i32 0, i32 0, i64 0");
@@ -928,7 +943,7 @@ static void!error lf_emit_functions_parallel(Prog *p, u32 jobs)
     while (mid < p->nmod) {
         u32 fi = 0;
         while (fi < p->mods[mid].nfunc) {
-            if (!p->mods[mid].funcs[fi].skip)
+            if (!p->mods[mid].funcs[fi].skip && !p->mods[mid].funcs[fi].ext)
                 njobs++;
             fi++;
         }
@@ -1288,6 +1303,10 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
      * reads the flag (the pre-scan's fixup kinds, the dispatcher, the body
      * emitter and the declaration emitter). */
     try lf_mark_range(p);
+    /* --slice-table-dispatch: assign each lifted function its stable slot in
+     * the shared table after ext has been decided (an ext function still gets
+     * a slot: this slice's cross-slice call sites name it). */
+    try assign_slice_slots(p);
     /* The statistic describes the lifted module: a --lift-all CPU-feature
      * skip has no body there, so it is not one of the functions. It is
      * reported separately instead (the `; skipped` lines and --stats). A
@@ -1307,6 +1326,7 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_emit_metadata(p);
     if (x64.link.module_like())
         try lf_emit_module_meta(p);
+    try lf_emit_slice_table(p);
     try lf_emit_diag_table(p);
     try lf_emit_program_abi(p);
     try lf_emit_blobs(p);

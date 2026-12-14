@@ -52,6 +52,11 @@
 #   2. two slices, second loaded up front   (--eager)
 #   3. two slices, second loaded on demand  (the point of the prototype)
 #
+# Section 8 adds the opt-in --slice-table-dispatch prototype: the same slices
+# built with cross-slice direct calls as call_indirect through the shared table
+# at stable global slots, with a loader stub in every not-yet-loaded slot,
+# instead of a declared wasm import + host JS forwarder (docs/wasm.md §2.7).
+#
 # usage: tests/split_proto.sh
 # tools: C6C (build.sh), GCC, NODE, readelf. Last line: PASS: split prototype.
 set -eu
@@ -397,6 +402,156 @@ for n in 1 2 3 4; do
         bad "split4 slice $n still defines its own @x64_addr"
     fi
 done
+
+# --- 8. --slice-table-dispatch (opt-in): cross-slice calls via the shared table
+# The original 52 legs above stay with the import-forwarding prototype. These
+# new legs prove the opt-in table dispatch: no slice imports the other slice's
+# body; a cross-slice direct call is call_indirect over the shared table at a
+# stable slot; an unloaded slot hits the loader stub, which brings the owning
+# slice up once and fills the table, then later calls are direct call_indirect.
+say "split prototype: --slice-table-dispatch (opt-in table dispatch, no body imports)"
+./scripts/build-wasm.sh --program-module --no-runtime --no-skeleton --no-loader-meta --strip-zero-data \
+    --slice-table-dispatch --export-file "$WORK/partA.exports" \
+    --func-range "$SPLIT_DEC,18446744073709551615" \
+    --table-base "$TABLE_A" --global-base "$BASE_A" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split" "$WORK/partA_td.wasm" >/dev/null \
+    || { echo "FAIL: table-dispatch slice 1 failed"; exit 1; }
+./scripts/build-wasm.sh --program-module --no-runtime --no-skeleton \
+    --no-loader-export --no-loader-meta --strip-zero-data \
+    --slice-table-dispatch --export-file "$WORK/partB.exports" \
+    --func-range "0,$SPLIT_DEC" \
+    --table-base "$TABLE_B" --global-base "$BASE_B" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split" "$WORK/partB_td.wasm" >/dev/null \
+    || { echo "FAIL: table-dispatch slice 2 failed"; exit 1; }
+ok "table-dispatch slices built with --slice-table-dispatch"
+"$NODE" -e '
+    const fs = require("fs");
+    const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+    const imports = WebAssembly.Module.imports(mod).map((i) => i.name);
+    const exports = WebAssembly.Module.exports(mod).map((e) => e.name);
+    const bodyImports = imports.filter((n) => /^x64_(?:m\d+_)?[0-9a-f]{16}_/.test(n));
+    const ok = bodyImports.length === 0 && imports.includes("__x64_slice_missing")
+        && exports.includes("x64_slice_slot_addr")
+        && exports.includes("x64_slice_stub");
+    if (!ok) {
+        console.error("imports", imports.join(" "));
+        console.error("exports", exports.join(" "));
+        process.exit(1);
+    }' "$WORK/partA_td.wasm" \
+    || { echo "FAIL: table-dispatch slice still imports a body or lacks metadata"; exit 1; }
+ok "table-dispatch slice imports no other slice body; publishes slot map + loader stub"
+"$NODE" -e '
+    const fs = require("fs");
+    const names = new Set();
+    for (const p of process.argv.slice(2)) {
+        for (const i of WebAssembly.Module.imports(new WebAssembly.Module(fs.readFileSync(p)))) {
+            if (i.module === "env") names.add(i.name);
+        }
+    }
+    fs.writeFileSync(process.argv[1], [...names].sort().join("\n") + "\n");' \
+    "$WORK/core-td-exports.txt" "$WORK/partA_td.wasm" "$WORK/partB_td.wasm" \
+    || { echo "FAIL: cannot list the table-dispatch slices' imports"; exit 1; }
+./scripts/build-wasm.sh --program-module --runtime-core --slice-table-dispatch \
+    --core-export-list "$WORK/core-td-exports.txt" --strip-zero-data \
+    --table-base "$TABLE_C" --global-base "$BASE_C" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split" "$WORK/core_td.wasm" >/dev/null \
+    || { echo "FAIL: table-dispatch core failed"; exit 1; }
+ok "table-dispatch core linked with the same slot map"
+PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/partA_td.wasm" \
+    --second "$WORK/partB_td.wasm" --core "$WORK/core_td.wasm" --eager \
+    --expect-out "$WORK/native.out" --expect-exit "$NATIVE_EXIT" \
+    > "$WORK/td2-eager.log" \
+    || { echo "FAIL: table-dispatch eager leg disagrees"; exit 1; }
+cat "$WORK/td2-eager.log"
+grep -q 'forwarded calls into another slice: 0' "$WORK/td2-eager.log" \
+    && ok "table-dispatch eager leg forwarded 0 calls through imports" \
+    || bad "table-dispatch eager leg still used an import forwarder"
+PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/partA_td.wasm" \
+    --second "$WORK/partB_td.wasm" --core "$WORK/core_td.wasm" \
+    --expect-out "$WORK/native.out" --expect-exit "$NATIVE_EXIT" \
+    > "$WORK/td2-lazy.log" \
+    || { echo "FAIL: table-dispatch on-demand leg disagrees"; exit 1; }
+cat "$WORK/td2-lazy.log"
+grep -q 'stub calls: 1' "$WORK/td2-lazy.log" \
+    && ok "table-dispatch on-demand leg hit the loader stub exactly once" \
+    || bad "table-dispatch on-demand leg did not hit the loader stub exactly once"
+grep -q 'forwarded calls into another slice: 0' "$WORK/td2-lazy.log" \
+    && ok "table-dispatch on-demand leg forwarded 0 calls through imports" \
+    || bad "table-dispatch on-demand leg still used an import forwarder"
+
+# The four-slice fixture also exercises cross-slice indirect calls through the
+# shared @__x64_call (two volatile function pointers), now on table slots.
+say "split prototype: --slice-table-dispatch on split4 (direct + indirect)"
+i=1
+for base in "$BASE_A" "$BASE_B" 167772160 201326592; do
+    case "$i" in
+        1) lo="$S4_DEC"; hi=18446744073709551615; tb="$TABLE_A"; loader=1 ;;
+        2) lo="$C3"; hi="$S4_DEC";            tb=2048;  loader=0 ;;
+        3) lo="$C2"; hi="$C3";                tb=6144;  loader=0 ;;
+        4) lo=0;     hi="$C2";                tb=12288; loader=0 ;;
+    esac
+    rng="$lo,$hi"
+    extra=""
+    [ "$loader" -eq 1 ] || extra="--no-loader-export"
+    ./scripts/build-wasm.sh --program-module --no-runtime --no-skeleton --no-loader-meta $extra \
+        --strip-zero-data --slice-table-dispatch --export-file "$WORK/part4_$i.exports" \
+        --func-range "$rng" --table-base "$tb" --global-base "$base" \
+        --initial-memory "$MEM" --max-memory "$MEM" \
+        "$WORK/split4" "$WORK/part4_td_$i.wasm" >/dev/null \
+        || { echo "FAIL: table-dispatch split4 slice $i failed"; exit 1; }
+    i=$((i + 1))
+done
+"$NODE" -e '
+    const fs = require("fs");
+    const names = new Set();
+    for (const p of process.argv.slice(2)) {
+        for (const i of WebAssembly.Module.imports(new WebAssembly.Module(fs.readFileSync(p)))) {
+            if (i.module === "env") names.add(i.name);
+        }
+    }
+    fs.writeFileSync(process.argv[1], [...names].sort().join("\n") + "\n");' \
+    "$WORK/core4-td-exports.txt" "$WORK/part4_td_1.wasm" "$WORK/part4_td_2.wasm" \
+    "$WORK/part4_td_3.wasm" "$WORK/part4_td_4.wasm" \
+    || { echo "FAIL: cannot list the split4 table-dispatch slices' imports"; exit 1; }
+./scripts/build-wasm.sh --program-module --runtime-core --slice-table-dispatch \
+    --core-export-list "$WORK/core4-td-exports.txt" --strip-zero-data \
+    --table-base "$TABLE_C" --global-base "$BASE_C" \
+    --initial-memory "$MEM" --max-memory "$MEM" \
+    "$WORK/split4" "$WORK/core4_td.wasm" >/dev/null \
+    || { echo "FAIL: table-dispatch split4 core failed"; exit 1; }
+ok "table-dispatch split4: core + four slices linked"
+PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/part4_td_1.wasm" \
+    --core "$WORK/core4_td.wasm" --eager --expect-loaded 4 \
+    --slice "$WORK/part4_td_2.wasm,$C3,$S4_DEC" \
+    --slice "$WORK/part4_td_3.wasm,$C2,$C3" \
+    --slice "$WORK/part4_td_4.wasm,0,$C2" \
+    --expect-out "$WORK/native4.out" --expect-exit 0 \
+    > "$WORK/td4-eager.log" \
+    || { echo "FAIL: table-dispatch split4 eager leg disagrees"; exit 1; }
+cat "$WORK/td4-eager.log"
+grep -q 'forwarded calls into another slice: 0' "$WORK/td4-eager.log" \
+    && ok "table-dispatch split4 eager leg forwarded 0 calls through imports" \
+    || bad "table-dispatch split4 eager leg still used an import forwarder"
+PM_IMAGE_BYTES=$MEM "$NODE" tests/split_proto.mjs run "$WORK/part4_td_1.wasm" \
+    --core "$WORK/core4_td.wasm" --expect-loaded 4 \
+    --slice "$WORK/part4_td_2.wasm,$C3,$S4_DEC" \
+    --slice "$WORK/part4_td_3.wasm,$C2,$C3" \
+    --slice "$WORK/part4_td_4.wasm,0,$C2" \
+    --expect-out "$WORK/native4.out" --expect-exit 0 \
+    > "$WORK/td4-lazy.log" \
+    || { echo "FAIL: table-dispatch split4 on-demand leg disagrees"; exit 1; }
+cat "$WORK/td4-lazy.log"
+grep -q 'forwarded calls into another slice: 0' "$WORK/td4-lazy.log" \
+    && ok "table-dispatch split4 on-demand leg forwarded 0 calls through imports" \
+    || bad "table-dispatch split4 on-demand leg still used an import forwarder"
+# The slot metadata is 24 bytes in this fixture (base + count + one u64 per
+# function); record the slice sizes so the overhead is visible in the log.
+printf '    partA_td.wasm %9d bytes (partA %d), partB_td.wasm %9d bytes (partB %d)\n' \
+    "$(wc -c < "$WORK/partA_td.wasm")" "$(wc -c < "$WORK/partA.wasm")" \
+    "$(wc -c < "$WORK/partB_td.wasm")" "$(wc -c < "$WORK/partB.wasm")"
 
 echo
 if [ "$FAILED" -ne 0 ]; then

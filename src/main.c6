@@ -122,6 +122,11 @@ struct Cli {
     /* --skeleton-import (prototype, tests/split_proto.sh): import the skeleton
      * helpers from the core module instead of defining them here. */
     bool skeleton_import;
+    /* --slice-table-dispatch (prototype, docs/wasm.md §2.7): with
+     * --func-range, emit cross-slice direct calls as call_indirect through the
+     * shared table at a stable global slot instead of declared wasm imports.
+     * Off by default, so every existing artifact keeps its bytes. */
+    bool slice_table_dispatch;
     /* Code generator: BACKEND_DIRECT (the default) or BACKEND_IR. backend_set
      * records an explicit --backend, so X64LANG_BACKEND only ever fills in the
      * default it is documented to override. */
@@ -266,6 +271,11 @@ static void usage(void)
     printf("                   --program-module) so several program modules share one\n");
     printf("                   address space; it is not --module, which is a DSO with no\n");
     printf("                   entry and no process windows of its own\n");
+    printf("  --slice-table-dispatch  (prototype, IR path) with --program-module\n");
+    printf("                   --func-range: emit cross-slice direct calls as\n");
+    printf("                   call_indirect over the shared table at a stable global\n");
+    printf("                   slot instead of declared wasm imports; publishes\n");
+    printf("                   @x64_slice_slot_* and the loader stub\n");
     printf("  --backend=<ir|direct|c99>  code generator: direct (default: the D1 direct\n");
     printf("                   wasm32 emitter; an instruction it cannot lower is a hard\n");
     printf("                   error, -o names the .wasm), ir (the old LLVM-IR pipeline,\n");
@@ -909,6 +919,11 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--rtld") == 0) {
             c->rtld = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--slice-table-dispatch") == 0) {
+            c->slice_table_dispatch = 1;
             i++;
             continue;
         }
@@ -2484,6 +2499,8 @@ static int run(Cli *c)
         x64.lift.set_func_range(c->func_range_lo, c->func_range_hi);
     if (c->skeleton_import)
         x64.lift.set_skeleton_import(1);
+    if (c->slice_table_dispatch)
+        x64.lift.set_slice_table_dispatch(1);
     defer x64.link.link_release(&lk);
     u32 i = 0;
     while (i < c->nlib_paths) {
@@ -2860,6 +2877,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "x64lang: --skeleton-import is only meaningful with "
                         "--program-module (the skeleton moves to the core module "
                         "the slices import)\n");
+        return 2;
+    }
+    if (c.slice_table_dispatch && (!c.program_module || !c.func_range_set)) {
+        fprintf(stderr, "x64lang: --slice-table-dispatch needs --program-module "
+                        "and --func-range (or --runtime-core, which sets it)\n");
+        return 2;
+    }
+    if (c.slice_table_dispatch && c.backend != BACKEND_IR) {
+        fprintf(stderr, "x64lang: --slice-table-dispatch is an IR-path option; "
+                        "the direct backend emits a self-contained module\n");
         return 2;
     }
     return run(&c);
