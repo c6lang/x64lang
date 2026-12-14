@@ -85,6 +85,24 @@
   覆盖缺口，降级等于猜函数体；镜像外/非可执行段的目标则从源头就不会被**合成**
   成入口（上一条）。错误码不变，`… is not a lifted function entry` 这个前缀也
   不变（测试按它匹配）；
+- **入口空洞的可恢复模式（`--recover-entries`，仅 `--backend=direct`）**：上一条
+  的每一个硬错误都可以改成**记一行、继续 discovery**——这正是大型二进制（15 万
+  函数以上、几万条跳进函数中部/数据/映像外的分支）跑完发现所需的策略。记录出来
+  的目标是一个正常的 `SkipFunc`（`sub_<addr>`，feature 前缀 `entry-target: `，
+  后面是 `call target`/`tail jump target`/`conditional branch target` 与原因：
+  `not-an-instruction-boundary`、`ambiguous-symbol-extent`、
+  `symbol-extent-leaves-section`、`undecodable-symbol-body`、
+  `zero-length-instruction`、`unbounded-zero-sized-entry`、`proven-data-tail`，
+  或 `lf_target_class` 的地址分类）；它计入 `skipped=`，并从函数计数里扣
+  （`stats.functions` 减去它，见 `nent_skips`）。**语义不猜**：不 seed、不把数据
+  字节解码成函数，也不丢边——`call` 走表分派（未知分支），尾跳/条件分支在
+  `wb_tail` 命中这张表时发 `unreachable`，运行期是 dispatcher 的 **reason 4**
+  trap（`unknown control-flow target`），与 `--skip-undecodable` 记的每一个空洞
+  同形。已支持的中段入口（目标在 `STT_FUNC` 内、且是指令边界）**不受影响**：
+  它照旧提升成独立入口。程序自己的入口永不这样跳过。默认（不带开关）逐字节、
+  逐诊断与改动前相同，`--strict-entries` 是严格模式的显式拼写（last-one-wins）；
+  IR 链（`--backend=ir`）拒绝这个开关。详见
+  `docs/discovery-recoverable-entries.md`；
 - **合成体解出的「出映像分支」（`synth-no-image` / `body-no-image`）**：一个
   直接 `call`/尾跳/条件分支的目标如果**不属于任何模块映像**，它就不可能是这个
   已加载程序的边——PIE/DSO 的每条真直接边都落在某个映像里（唯一的例外是指向 0

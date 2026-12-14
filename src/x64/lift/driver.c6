@@ -409,6 +409,15 @@ struct Prog {
      * path stays byte-for-byte what it was: the flag only ever *adds* rows to
      * p->skips, and a program that decodes fully gets none. */
     bool skip_undecodable;
+    /* --recover-entries: the opt-in policy that turns a branch target which is
+     * not a lifted function entry into a recorded, named skip instead of
+     * aborting the whole lift (see lf_record_entry_skip in discover.c6). Off by
+     * default, because the default lift's contract is that a direct branch
+     * target has to be an entry -- tests/insns.sh pins that refusal for a body
+     * whose call leaves every module image -- and a program that never reaches
+     * the case keeps byte-for-byte the artifact it had. `--strict-entries` is
+     * the explicit spelling of the default, so a script can pin it. */
+    bool recover_entries;
     /* --lift-jobs: how many workers the per-function plan passes may use. 1
      * (the default) keeps every pass serial and is the reference the parallel
      * path must reproduce byte-for-byte; see lf_prescan in fixups.c6. Copied
@@ -434,7 +443,21 @@ struct Prog {
      * it would understate the lifted module. 0 on every path that predates the
      * --skip-undecodable .plt rule, so the default stats are untouched. */
     u32 nstub_skips;
+    /* How many of the rows above are --recover-entries rows for a branch
+     * *target* that could not become a lifted entry (lf_record_entry_skip).
+     * Such an address was never a seed, so Prog.total_funcs does not hold it
+     * either: the `functions = total_funcs - (nskips - nstub_skips -
+     * nent_skips)` correction keeps the stats line describing the lifted
+     * module. 0 on every run without --recover-entries. */
+    u32 nent_skips;
     u32 capskips;
+    /* The open-addressed memo that keeps one recovered target to one row:
+     * `nent_skips` can be large (a data rectangle that many bodies branch
+     * into), and a linear dedup per event would be quadratic. Empty unless
+     * --recover-entries recorded something. */
+    u64 *ent_seen;
+    u32 ent_cap;
+    u32 ent_n;
     Fixup *fixups;                  /* insn_cap slots, one function's worth */
     u64 *xblocks;                   /* block labels named only by data tables */
     u32 nxblocks;
@@ -685,6 +708,15 @@ struct Plan {
      * enters. See lf_plan_inits in src/x64/lift/initfini.c6. */
     PlanInit *inits;
     u32 ninits;
+    /* --recover-entries: the branch targets discovery could not seed, ascending
+     * and unique. They are rows of `skips` too (the report names the address
+     * and the reason); this table exists for the direct backend's one question
+     * "is this tail-jump target a hole the plan already named?", whose answer
+     * is the dispatcher's reason-4 trap instead of a hard refusal. Empty on
+     * every run without the flag, so a lift that never meets the case carries
+     * no table at all. */
+    u64 *ent_targets;
+    u32 nent_targets;
 };
 
 /* Diagnostics for errors that are not about one instruction; 512 bytes is the
@@ -904,6 +936,12 @@ static Section *lf_plt_section(LiftMod *m, u64 vaddr);
  * per-stub alias table the direct backend carries in Plan.plts, resolved by the
  * same lf_plt_lookup the IR chain's fixup pre-scan uses. */
 static void!error lf_plan_plts(Prog *p, Plan *out);
+/* Defined with the recoverable-entry policy in src/x64/lift/discover.c6 and
+ * called by lift_plan (dispatch.c6): the ascending, unique list of branch
+ * targets --recover-entries recorded as holes, so the direct backend can answer
+ * "is this tail-jump target a hole the plan already named?" without parsing the
+ * report text. An empty list on every lift without the flag. */
+static void!error lf_plan_entry_targets(Prog *p, Plan *out);
 /* Defined in src/x64/lift/export.c6 and called by lift_plan (dispatch.c6): the
  * dispatcher merge of lf_build_dispatch without its case rows -- the plan needs
  * the count, and sorting the leader array in place is the only side effect it
