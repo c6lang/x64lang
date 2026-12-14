@@ -119,6 +119,16 @@ enum WConst {
     W_ARCH_SET_GS = 0x1001,
     W_ARCH_SET_FS = 0x1002,
     W_SYS_ARCH_PRCTL = 158,
+    /* PF_X, from the ELF program header's p_flags: the segment a loader maps
+     * executable, i.e. the one whose file bytes this backend emits as code
+     * instead of carrying as guest-readable data. W_SHF_EXEC above is a
+     * *section* flag and a different number. */
+    W_PF_X = 1,
+    /* SHF_ALLOC: the section is part of the image, i.e. it has a run-time
+     * address for the check below to compare. SHT_NOBITS is .bss: it occupies
+     * an address but no file bytes. */
+    W_SHF_ALLOC = 0x2,
+    W_SHT_NOBITS = 8,
     /* The wasm index space: three imports, then the two in-module helpers, then
      * one function per emitted guest function, then the start wrapper. In
      * --soft-mmu there is a third helper (the window lookup __w_xlate) between
@@ -207,6 +217,19 @@ enum WSoftC {
 struct WSoft {
     bool on;
     bool lift_all;
+    /* --keep-ptload: put the executable PT_LOAD's file bytes back into the data
+     * image. The default leaves them out (see wm_data_image), because an
+     * instruction's *effect* is what this backend executes and the only
+     * run-time readers of those bytes are the tables the coverage carve keeps.
+     * The flag is the escape hatch for a guest that really does read its own
+     * .text -- /proc/self/exe, dladdr, a self-checksum, code copied through
+     * mprotect -- and it reproduces the pre-D5-step-1 image byte for byte. */
+    bool keep_ptload;
+    /* --resume-chain: encode the interior re-entry table as the inlined
+     * compare chain (one i64.const/eq/select run per row) instead of the sorted
+     * delta table in linear memory. It is the byte-for-byte old emitter, kept
+     * as the negative control for the table form; off by default. */
+    bool resume_chain;
     u64 stack_base;
     /* The thread pointer x64.link published (link_tls_tp), or 0 when the
      * program has no static TLS layout at all. The CLI copies it from
@@ -223,6 +246,9 @@ struct WSoft {
  * the image rows, and the memory size they need. */
 struct WMem {
     bool soft;
+    /* WSoft.keep_ptload, copied here because wm_data_image takes the resolved
+     * layout and not the CLI's option block. */
+    bool keep_ptload;
     u32 nwin;
     WWinRow win[W_WIN_MAX];
     u64 bytes;
@@ -234,6 +260,16 @@ struct WMem {
     u64 mod_host[W_MAX_MODULES];
     u64 stack_host;
     u64 stack_top;                  /* guest rsp of the entry frame */
+    /* The end of the last soft-MMU window's host range (page-up of it is where
+     * mem->bytes starts), i.e. the first free linear byte after every guest
+     * window. D5 step 2 places the interior re-entry table there; 0 in the 1:1
+     * shape, which has no rows and keeps its table in the low page instead. */
+    u64 win_end;
+    /* The lowest linear address the image may use. W_LOW_LIMIT unless the 1:1
+     * shape's re-entry table extends past it: in that shape a guest address is
+     * a linear offset, so the table has to be reserved by refusing an image
+     * that would cover it rather than by moving the table. */
+    u64 low_limit;
     /* S5a: the TLS window, found by guest base rather than by position (the
      * rows are sorted by base, so nothing else tells it apart from the other
      * kind-2 rows). `tls_base` is WSoft's thread pointer and 0 means this build
@@ -251,6 +287,16 @@ struct WMem {
      * move. */
     u64 at_base;
     u32 table_host;
+};
+
+/* D5 step 2: the interior re-entry table's home, reserved from the resolved
+ * layout before the bodies are emitted and handed to x64.wasm.lower as
+ * WLower.res_table_host. `rows` is the upper bound (named_total) and `bytes`
+ * its 6 bytes per row; host 0 means "no table, emit the chain". */
+struct WReserve {
+    u64 host;
+    u64 rows;
+    u64 bytes;
 };
 
 struct WFunc {
@@ -410,6 +456,12 @@ struct WDirectStats {
      * those bytes are cut into, i.e. the cost side of the carve. */
     u64 data_bytes;
     u64 dropped_code_bytes;
+    /* D5 step 1: bytes of every executable PT_LOAD this build no longer writes
+     * at all (--keep-ptload keeps them, and `dropped_code_bytes` then counts
+     * only the covered ones the carve removes). */
+    u64 dropped_ptload_bytes;
+    u32 resume_rows;
+    u64 resume_table_bytes;
     u32 data_segments;
 };
 
@@ -621,6 +673,9 @@ static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
         return err(RANGE, geom_msg);
     }
     mem->soft = soft->on;
+    mem->keep_ptload = soft->keep_ptload;
+    mem->win_end = 0;
+    mem->low_limit = (u64)W_LOW_LIMIT;
     mem->nwin = 0;
     mem->bytes = (u64)W_GUEST_PAGES * 65536ull;
     mem->pages = (u32)W_GUEST_PAGES;
@@ -737,6 +792,7 @@ static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
         i++;
     }
     mem->table_host = (u32)W_WIN_TABLE_HOST;
+    mem->win_end = at;
     /* wasm pages are 64 KiB: round the byte total up to one, or the last row's
      * tail would be outside the memory the module declares. */
     mem->bytes = (wm_page_up(at) + 0xffffull) & 0xffffffffffff0000ull;
@@ -3078,6 +3134,45 @@ static void!error wm_data_carve(WModule *m, u64 at, u8[:] bytes, WCover *cov,
  * displacement inside its own image. The 1:1 shape has exactly one module: a
  * second one is placed at MODULE_BASE (0x10000000), outside the 453 pages the
  * 1:1 shape backs, and wm_program_into refuses it before this runs. */
+/* D5 step 1's precondition: can this build prove that a PF_X segment's file
+ * bytes are all *code*? Two layouts falsify it:
+ *
+ *   - a linker that merges guest *data* into the executable PT_LOAD (binutils
+ *     before 2.31, and any `-z noseparate-code` / `--no-rosegment` link today:
+ *     tests/d5_slim.sh builds one). The string literals of such a program live
+ *     in the segment, so dropping it wholesale prints NULs instead of text --
+ *     measured, not imagined. Any allocated, non-executable section inside the
+ *     segment is exactly that case, and the answer is no.
+ *   - an image with no section headers: the program header cannot say which
+ *     bytes became instructions, and guessing would be the same bug. Also no.
+ *
+ * Otherwise (.text and only .text in the segment, which is what the modern
+ * separate-code layout and every fixture in this repository produce) the
+ * segment's file bytes are instructions, and the code section already carries
+ * them. */
+static bool wm_seg_all_code(Elf *e, Segment *s)
+{
+    if (e->nsec == 0)
+        return 0;
+    u64 lo = s->vaddr;
+    u64 hi = lo + s->filesz;
+    bool any = 0;
+    u32 i = 0;
+    while (i < e->nsec) {
+        Section *x = &e->secs[i];
+        if ((x->flags & (u64)W_SHF_ALLOC) != 0 && x->size != 0
+                && x->addr < hi && lo < x->addr + x->size) {
+            if ((x->flags & (u64)W_SHF_EXEC) == 0
+                    && x->type != (u32)W_SHT_NOBITS)
+                return 0;
+            if ((x->flags & (u64)W_SHF_EXEC) != 0)
+                any = 1;
+        }
+        i++;
+    }
+    return any;
+}
+
 static void!error wm_data_image(WModule *m, WImage *img, u32 mod, WMem *mem,
                                 WCover *cov, WDirectStats *st)
 {
@@ -3099,14 +3194,40 @@ static void!error wm_data_image(WModule *m, WImage *img, u32 mod, WMem *mem,
                         || s->vaddr - e->image_base > mem->bytes)
                     return err(RANGE, "a PT_LOAD segment is outside the image window");
                 at = mem->mod_host[mod] + (s->vaddr - e->image_base);
-            } else if (s->vaddr < (u64)W_LOW_LIMIT) {
+            } else if (s->vaddr < mem->low_limit) {
                 return err(RANGE, "a PT_LOAD segment overlaps the backend's low-memory state");
             }
             if (at >= limit || s->filesz > limit - at)
                 return err(RANGE, "a PT_LOAD segment does not fit the module's memory");
-            u8[:] bytes = {e->raw + s->off, s->filesz};
-            u64 guest0 = base + (s->vaddr - e->image_base);
-            try wm_data_carve(m, at, bytes, cov, guest0, st);
+            /* D5 step 1: an *executable* PT_LOAD is not guest-readable state in
+             * this backend. An instruction's effect is what the emitted body
+             * executes, and no lowered instruction fetches its bytes from the
+             * image; the tables that live inside `.text` are the one exception,
+             * and the carve below already keeps every byte a reachable
+             * instruction does not cover. Dropping the segment outright is
+             * therefore the same contract wm_cover_body encodes, taken to its
+             * limit: the bytes a guest can only obtain by *reading its own
+             * code* -- /proc/self/exe, dladdr, a self-checksum, code copied
+             * through mprotect -- read zero, which is exactly what a guest
+             * sees for any address the backend does not back. --keep-ptload
+             * restores the pre-step-1 image byte for byte.
+             *
+             * The rule only fires when wm_seg_all_code can prove the segment
+             * carries nothing but code (see its comment: a merged-.rodata link
+             * keeps the whole segment, i.e. the old bytes).
+             *
+             * The check order is the old one: a segment this build no longer
+             * writes is still checked against the layout, so a program whose
+             * geometry the backend refuses is refused the same way whatever was
+             * asked about its bytes. */
+            if ((s->flags & (u32)W_PF_X) != 0 && !mem->keep_ptload
+                    && wm_seg_all_code(e, s)) {
+                st->dropped_ptload_bytes += s->filesz;
+            } else {
+                u8[:] bytes = {e->raw + s->off, s->filesz};
+                u64 guest0 = base + (s->vaddr - e->image_base);
+                try wm_data_carve(m, at, bytes, cov, guest0, st);
+            }
         }
         i++;
     }
@@ -3942,6 +4063,43 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     wm_layout(img, &soft, &mem) catch ex {
         return err(ex.id, ex.msg);
     };
+    /* D5 step 2: where the interior re-entry table lives. Named records were
+     * counted above (named_total, before the first body ran), so the size this
+     * reserves can never undercut what wl_emit_resume_table writes: that writer
+     * uses l->nres <= named_total rows of 6 bytes each (u32 delta + u16 slot).
+     * --resume-chain asks for the inlined chain instead and reserves nothing.
+     *
+     * The 1:1 shape keeps its frozen 453-page memory and the low page for the
+     * backend's state, so the table goes at W_LOW_LIMIT and the *image* is what
+     * moves: low_limit rises past it, and a PT_LOAD that would cover it is a
+     * named refusal rather than a silent overwrite. The soft shape has no such
+     * constraint: every guest window ends at mem->win_end, so the table goes
+     * there and the declared memory grows by whole pages when it must. In both
+     * shapes the guest has no window (soft) or no loadable byte (1:1) that
+     * names the table, so a guest that never asks for it cannot see it. */
+    WReserve resrv = {0};
+    if (named_total != 0 && !soft.resume_chain) {
+        resrv.rows = (u64)named_total;
+        resrv.bytes = resrv.rows * 6ull;
+        if (resrv.bytes / 6ull != resrv.rows)
+            return err(RANGE, "the interior re-entry table size overflows");
+        resrv.host = mem.soft ? wm_page_up(mem.win_end) : (u64)W_LOW_LIMIT;
+        u64 end = resrv.host + resrv.bytes;
+        if (end < resrv.host)
+            return err(RANGE, "the interior re-entry table wraps the address space");
+        if (mem.soft) {
+            if (end > mem.bytes) {
+                mem.bytes = (wm_page_up(end) + 0xffffull) & 0xffffffffffff0000ull;
+                if (mem.bytes == 0 || mem.bytes > 0xffffffffull)
+                    return err(RANGE, "the interior re-entry table does not fit wasm32 memory");
+                mem.pages = (u32)(mem.bytes / 65536ull);
+            }
+        } else {
+            /* The image has to start past the table; W_LOW_LIMIT was the old
+             * floor and every byte below it is already the backend's. */
+            mem.low_limit = end;
+        }
+    }
     /* Index assignment: the three imports and two helpers occupy 0..4, then
      * (soft mode only) the window lookup at 5, then every function this build
      * emits in address order, then the start wrapper. W_FN_GUEST_BASE_SOFT is
@@ -4205,6 +4363,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.trans_fn = trans_fn;
     l.slot_helper = slot_fn;
     l.resume_helper = resume_fn;
+    l.res_table_host = resrv.host;
     /* The module's interior re-entry table (__w_resume's answers). Sized from the
      * named records, filled while the bodies are emitted -- only the block model
      * knows which addresses it accepted -- and read by the helper's body, which
@@ -4403,6 +4562,8 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     try wm_initial_stack(m, &mem, &soft, wm_mod_elf(img, 0));
     st->insns = l.insns;
     st->syscalls = l.syscalls;
+    st->resume_rows = l.res_table_rows;
+    st->resume_table_bytes = l.res_table_bytes;
     st->funcs = nemit + 4 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
     st->soft_mmu = soft.on ? 1 : 0;
     st->windows = mem.nwin;

@@ -671,6 +671,17 @@ struct WLower {
     u32 *res_slot;
     u32 nres;
     u32 capres;
+    /* The linear-memory home of the interior re-entry table (see
+     * wl_emit_resume_table), reserved by module.c6 from the resolved layout
+     * because only it knows where the guest windows end. 0 means "no table":
+     * the helper falls back to the inlined compare chain, which is what
+     * --resume-chain asks for and what a program with no named block gets. */
+    u64 res_table_host;
+    /* What wl_emit_resume_table actually wrote: rows and bytes. The stats line
+     * reports them, and a test can tell the table form from the chain without
+     * decoding the artifact. */
+    u32 res_table_rows;
+    u64 res_table_bytes;
     /* Does this program have any interior re-entry point at all? A program
      * without one can never publish WG_PENDING, so no call site pays for the
      * post-call guard and every emitted byte stays what it was. */
@@ -694,6 +705,9 @@ void wl_init(WLower *l)
     l->res_slot = 0;
     l->nres = 0;
     l->capres = 0;
+    l->res_table_host = 0;
+    l->res_table_rows = 0;
+    l->res_table_bytes = 0;
     l->reentry = 0;
     l->mem_limit = 0;
     l->stack_top = 0;
@@ -1589,6 +1603,117 @@ void wl_resume_add(WLower *l, u64 addr, u32 slot)
     return;
 }
 
+/* The table form of __w_resume: two parallel arrays in linear memory -- a
+ * sorted u32 run of deltas and the u16 run of slots those deltas land on -- and
+ * one loop that walks them. `l->res_addr` is ascending by construction (the plan's
+ * block table is sorted and wl_resume_add keeps insertion order), and each
+ * address occurs once, so "the first cursor that equals the parameter" is the
+ * only match and the walk can stop there. The rows carry the *delta* from the
+ * previous address, not the address, so a row is 6 bytes where a raw u64 would
+ * be 8 and a 32-bit absolute would still be 6: the delta is what makes the
+ * table independent of the image's base. Both arrays are little-endian, like
+ * every other table this backend writes into linear memory (the host is LE and
+ * the project already assumes it: wm_mark_data_ptrs reads u64 words with
+ * memcpy).
+ *
+ * The body is one `block`/`loop` around four statements, so its size does not
+ * grow with the row count at all: on a busybox-sized image 557 rows cost 3,342
+ * B of data plus ~120 B of code, against 17,765 B for the inlined chain.
+ *
+ * A delta is `addr - prev` where prev starts at 0, so the first row is the
+ * address itself. Words are little-endian and 4- or 2-byte aligned by
+ * construction, and a guest can never read them: in the soft shape the table
+ * sits past the last window, in the 1:1 shape past every loadable byte. */
+static void!error wl_emit_resume_table(WModule *m, WLower *l)
+{
+    u64 n = (u64)l->nres;
+    u64 host = l->res_table_host;
+    u64 slots = host + n * 4ull;
+    u64 need = n * 6ull;
+    u8 *rows = calloc((usize)need, 1);
+    if (rows == 0)
+        return err(OOM, "out of memory for the interior re-entry table");
+    defer free(rows);
+    /* Two parallel arrays, not interleaved rows: the walk reads deltas as a
+     * contiguous u32 run and slots as a contiguous u16 run, which is cheaper in
+     * the body (one 4-byte stride and one 2-byte stride, no 6-byte indexing). */
+    u64 prev = 0;
+    u64 i = 0;
+    while (i < n) {
+        u64 d = l->res_addr[i] - prev;
+        u32 dv = (u32)d;
+        u16 sv = (u16)l->res_slot[i];
+        memcpy(rows + i * 4ull, &dv, 4);
+        memcpy(rows + n * 4ull + i * 2ull, &sv, 2);
+        prev = l->res_addr[i];
+        i++;
+    }
+    u8[:] img = {rows, need};
+    try w_data(m, host, img);
+    l->res_table_rows = (u32)n;
+    l->res_table_bytes = need;
+
+    /* Locals: 1 = slot (i64), 2 = cursor (i64), 3 = row index (i32). The
+     * parameter is local 0, so the declared run is 1..2 then 3. */
+    WLocal locs[2] = {0};
+    locs[0].count = 2;
+    locs[0].type = WT_I64;
+    locs[1].count = 1;
+    locs[1].type = WT_I32;
+    try w_begin_body(m, l->resume_helper, locs, 2);
+    try w_op_i64_const(m, (i64)l->nfn);
+    try w_op_local_set(m, 1);                    /* slot = nfn (a miss) */
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_PENDING);     /* pending = 0 (a miss) */
+    try w_op_i64_const(m, 0);
+    try w_op_local_set(m, 2);                    /* cursor = 0 */
+    try w_op_i32_const(m, 0);
+    try w_op_local_set(m, 3);                    /* row = 0 */
+    try w_op_block(m, (u8)WT_VOID);
+    try w_op_loop(m, (u8)WT_VOID);
+    try w_op_local_get(m, 3);
+    try w_op_i32_const(m, (i32)n);
+    try w_op(m, WOP_I32_GE_U);
+    try w_op_br_if(m, 1);                        /* row >= n: miss */
+    /* cursor += delta[row] */
+    try w_op_local_get(m, 2);
+    try w_op_i32_const(m, (i32)host);
+    try w_op_local_get(m, 3);
+    try w_op_i32_const(m, 4);
+    try w_op(m, WOP_I32_MUL);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_load(m, (u32)WOP_I64_LOAD32_U, 0, 0);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_local_set(m, 2);
+    /* cursor == param? then this row is the answer. */
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 2);
+    try w_op_global_set(m, (u32)WG_PENDING);     /* pending = the address */
+    try w_op_i32_const(m, (i32)slots);
+    try w_op_local_get(m, 3);
+    try w_op_i32_const(m, 2);
+    try w_op(m, WOP_I32_MUL);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_load(m, (u32)WOP_I32_LOAD16_U, 0, 0);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_local_set(m, 1);                    /* slot = row's slot */
+    try w_op_br(m, 2);                           /* if, loop, block: leave */
+    try w_op_end(m);
+    try w_op_local_get(m, 3);
+    try w_op_i32_const(m, 1);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_local_set(m, 3);
+    try w_op_br(m, 0);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I32_WRAP_I64);
+    return w_end_body(m);
+}
+
 /* __w_resume(addr: i64) -> i32: the interior-block half of the address ->
  * funcref-slot resolver, and the one place a re-entry address is published.
  *
@@ -1609,9 +1734,49 @@ void wl_resume_add(WLower *l, u64 addr, u32 slot)
  * has already missed. Nothing here reads guest state, so no prologue is needed;
  * the locals are the slot, the pending address (one i64 run) and the match bit
  * (an i32, because that is what select's condition has to be). Local 0 is the
- * parameter, so the declared run is 1..4: slot 1, pending 2, match 4. */
+ * parameter, so the declared run is 1..4: slot 1, pending 2, match 4.
+ *
+ * Two encodings of the same table:
+ *
+ *   - the *table* form (default) keeps the rows in linear memory as a sorted
+ *     ascending run of (u32 delta from the previous address, u16 funcref slot)
+ *     pairs and walks it once. The addresses are ascending and, per
+ *     wl_resume_add, unique, so the first equal cursor is the only one; the walk
+ *     therefore stops there and the answer is the same one the select chain
+ *     below computes (pending = the address, slot = the row's slot, and a miss
+ *     leaves pending 0 and slot nfn). 6 bytes per row instead of ~32 bytes of
+ *     wasm per row: on a busybox-sized image that is 3,342 B of data against a
+ *     17,765 B body.
+ *   - the *chain* form (--resume-chain) is the original inlined compare chain,
+ *     byte for byte, and exists so a run can prove the table form is
+ *     behaviour-identical to it.
+ *
+ * The table's home address is chosen by the caller (module.c6 reserves it from
+ * the resolved layout: past every soft-MMU window, or the low page the 1:1 shape
+ * keeps for the backend's own state) and passed in as res_table_host; host 0
+ * means "there is no table, emit the chain", which is also what a program with
+ * no interior re-entry point gets (the helper is then an empty miss). */
 void!error wl_emit_resume_helper(WModule *m, WLower *l)
 {
+    /* The table form needs the addresses ascending, distinct, and one u32 delta
+     * apart at most; wl_resume_add promises all three (the plan's block table is
+     * sorted, duplicates are dropped, and every named block is inside a function
+     * body, i.e. in an image window below 4 GiB). This loop is the cheap check
+     * that the promise still holds for *this* program -- a row whose delta does
+     * not fit the u32 column would silently walk off the table. A program that
+     * broke it keeps the chain, which needs none of the three properties. */
+    bool table = l->res_table_host != 0 && l->nres != 0;
+    if (table && l->res_addr[0] > 0xffffffffull)
+        table = 0;
+    u32 k = 1;
+    while (table && k < l->nres) {
+        if (l->res_addr[k] <= l->res_addr[k - 1]
+                || l->res_addr[k] - l->res_addr[k - 1] > 0xffffffffull)
+            table = 0;
+        k++;
+    }
+    if (table)
+        return wl_emit_resume_table(m, l);
     WLocal locs[2] = {0};
     locs[0].count = 3;
     locs[0].type = WT_I64;

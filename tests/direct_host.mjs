@@ -362,6 +362,59 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         chunks.push(Buffer.from(bytesOut));
         return BigInt(bytesOut.length);
     }
+    case 20: { /* writev: the vector's base arrives as a guest address (writev
+                  is not a row of the module's WM_SYS_PTR table), and so does
+                  every `iov_base`, so both are mapped through the window rows.
+                  The descriptors name the same sinks write does. */
+        const fd = Number(a1);
+        const sink = fds.get(fd);
+        const chunks = sink === 'out' ? outChunks : sink === 'err' ? errChunks : null;
+        if (chunks === null)
+            throw new Error(`unsupported writev fd ${fd}`);
+        const count = Number(a3);
+        let total = 0;
+        for (let i = 0; i < count; i++) {
+            const ent = buffer(Number(a2) + i * 16, 16);
+            const base = Number(ent.readBigUInt64LE(0));
+            const len = Number(ent.readBigUInt64LE(8));
+            if (len === 0)
+                continue;
+            chunks.push(Buffer.from(buffer(base, len)));
+            total += len;
+        }
+        return BigInt(total);
+    }
+    case 72: /* fcntl: F_GETFD/F_GETFL/F_SETFD/F_SETFL on a descriptor this
+                 host hands out are all answered with "the flag is clear" /
+                 "accepted"; F_DUPFD is a dup onto the next number. */
+        if (Number(a2) === 0)                        /* F_DUPFD */
+            return 3n;
+        if (Number(a2) === 1 || Number(a2) === 3)    /* F_GETFD / F_GETFL */
+            return 0n;
+        return 0n;
+    case 4:   /* stat: the host serves no filesystem, so every path is absent */
+    case 21:  /* access: the same answer the path's absence gets */
+    case 89:  /* readlink: no symlink can exist without a filesystem */
+    case 217: /* getdents64: no directory is ever open */
+    case 257: /* openat: the host serves no filesystem */
+    case 262: /* newfstatat: the same as stat */
+        return -2n;                                  /* -ENOENT */
+    case 5:   /* fstat: descriptors are pipes with no inode, and -EBADF is the
+                 answer the model gives for a number it never handed out */
+        return fds.has(Number(a1)) ? 0n : -9n;
+    case 8:   /* lseek: every descriptor here is a stream */
+        return -29n;                                 /* -ESPIPE */
+    case 28:  /* madvise: the soft-MMU table carries no advice to apply */
+        return 0n;
+    case 204: { /* sched_getaffinity: the model runs on one CPU, and nproc(1)
+                   believes the mask rather than the count, so CPU 0 is set. */
+        const len = Number(a2);
+        const mask = buffer(Number(a3), Math.min(len, 8));
+        mask.fill(0);
+        if (mask.length >= 8)
+            mask[0] = 1;
+        return BigInt(Math.min(len, 8));
+    }
     case 9: { /* mmap: a bump allocation out of the mmap window */
         /* No table: the 1:1 module has no mmap window at all, so the guest gets
          * -ENOSYS -- the honest answer, and the observable difference the D5
@@ -556,6 +609,10 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
                   registration, and musl's start-up takes the fallback for it
                   (a registered rseq area is not needed to run single-threaded). */
         return -38n;
+    case 157: /* prctl: every operation the model's guests ask for here
+                  (PR_SET_NAME, PR_SET_DUMPABLE, PR_SET_VMA_ANON_NAME) is a
+                  no-op, and the kernel's answer for an accepted one is 0. */
+        return 0n;
     default:
         throw new Error(`unsupported syscall ${number}`);
     }
