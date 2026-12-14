@@ -569,6 +569,14 @@ static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
          * or in one but not in code (lf_target_class). */
         char cls[288] = {0};
         lf_target_class(p, target, cls, sizeof(cls));
+        /* --recover-entries: an address outside every image cannot be seeded at
+         * all, so the survey records it as the named hole it is and lets the
+         * branch be the reason-4 trap the lowering already produces for an
+         * unresolved target; the strict default keeps the classified error. */
+        if (p->recover_entries) {
+            try lf_record_entry_skip(p, m, target, what, cls);
+            return 0;
+        }
         if (!tail) {
             snprintf(lf_target_msg, sizeof(lf_target_msg), "%s; %s",
                      diag.at_insn("call target is not a lifted function entry",
@@ -607,6 +615,17 @@ static void!error lf_follow_cond_branch(Prog *p, LiftMod *m, Insn *ins,
         return 0;
     LiftMod *tm = lf_module_of(p, target);
     if (tm == 0) {
+        /* --recover-entries: same rule as lf_follow_branch's null/out-of-image
+         * path -- record the target as a named hole and let the taken edge trap
+         * at run time (x64.wasm.blocks' wb_tail consults Plan.ent_targets);
+         * the strict default keeps the classified error below. */
+        if (p->recover_entries) {
+            char cls[288] = {0};
+            lf_target_class(p, target, cls, sizeof(cls));
+            try lf_record_entry_skip(p, m, target, "conditional branch target",
+                                     cls);
+            return 0;
+        }
         char bytes[32] = {0};
         char cls[288] = {0};
         lf_fmt_bytes(bytes, sizeof(bytes), ins->raw, 0);

@@ -2023,7 +2023,14 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
         byte_cap = (u64)p->l->insn_cap;
     u64 size = 0;
     SkipGap gap = {0};
-    gap.want_undecodable = p->skip_undecodable ? 1 : 0;
+    /* --recover-entries widens the recorded-hole answer to the seed's own body:
+     * the branch named this address, so the honest survey answer is "no body
+     * here", recorded with the decoder's refusal, not a failed lift. Only a
+     * branch/constructor seed qualifies (lf_synth_src == 0): a *data word* that
+     * looked like an address is a guess the speculative passes already drop,
+     * and turning each one into a report row would bury the real holes. */
+    gap.want_undecodable = (p->skip_undecodable
+                            || (p->recover_entries && lf_synth_src == 0)) ? 1 : 0;
     try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
                         p->l->insn_cap, &size, &gap);
     char name[MAX_NAME] = {0};
@@ -2043,7 +2050,8 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
          * and reported instead of aborting the run). The entry keeps its hard
          * error either way -- a module whose entry is a hole has no honest
          * behaviour to fall back on. */
-        if ((!p->skip_undecodable && !p->lift_all && !cand)
+        if ((!p->skip_undecodable && !p->lift_all && !cand
+             && !(p->recover_entries && lf_synth_src == 0))
             || (m->id == 0 && abs == p->l->entry)) {
             try lf_synth_bounds(m, abs, byte_cap, (u32)LF_SEED_CAP_INSNS,
                                 p->l->insn_cap, &size, 0);
@@ -2642,9 +2650,7 @@ static Symbol *lf_symbol_holding(LiftMod *m, u64 vaddr)
         best = s;
     }
     return best;
-}
-
-/* Append one candidate base, keeping the list ascending and unique. The scan
+}/* Append one candidate base, keeping the list ascending and unique. The scan
  * visits code in ascending address order, so the append at the end is the
  * common case and the shift below only runs for a LEA that names an earlier
  * byte (a table reached again from a later function). The list cap silently
@@ -3270,6 +3276,80 @@ static u64 lf_n_entry_at;
 static u64 lf_n_entry_inside;
 static u64 lf_n_synth;
 
+/* ---- --recover-entries: a branch target that is not an entry ---------------
+ *
+ * docs/semantics.md 1 pins the default contract: a direct branch target has to
+ * be a lifted entry, and a target that is not one is a hard error. That is the
+ * right default -- a `call` into the middle of an instruction is how a decode
+ * that started at the wrong byte looks -- but it is the wrong *only* answer for
+ * a survey of a Chromium-sized image, where 15万 symbols, tail-merged code and
+ * stripped DSOs put branches into bytes no entry covers. `--recover-entries` is
+ * the opt-in that turns the three refusals of this file's seed paths into a
+ * recorded, named skip row instead of an aborted lift:
+ *
+ *   1  a target inside a sized STT_FUNC that is not an instruction boundary
+ *      (lf_entry_inside's TARGET error): nothing is seeded, exactly as before
+ *      -- seeding it would decode another instruction's operand as code, which
+ *      is the shape that made a Chromium survey call 0x49000001 bytes out of
+ *      every image -- and the edge is recorded;
+ *   2  a symbol extent the table contradicts (ambiguous, leaving its section,
+ *      a body that does not decode): same answer, no seed, one row;
+ *   3  an address lf_synth_seed's gate declines (not executable, a data tail,
+ *      a PLT stub, a symbol body at a non-boundary offset): one row that quotes
+ *      lf_target_class, so the report says where the address is;
+ *   4  a target outside every module image (plt.c6's lf_follow_branch /
+ *      lf_follow_cond_branch): one row, and the branch traps at run time.
+ *
+ * The mid-function case that *is* supported is untouched and stays the first
+ * answer: a target strictly inside a sized symbol at a proven instruction
+ * boundary is a mid-function entry (lf_entry_inside, and docs/semantics.md's
+ * note on mid-function function starts), gets its own decoded body from that
+ * address to the symbol end, and never removes the containing function's own
+ * entry. The target that lands nowhere is the case this policy records.
+ *
+ * The row is a SkipFunc like every other hole (name sub_<addr>, the target's
+ * address, a feature string that starts `entry-target: `), so `skipped=` and
+ * `x64lang: incomplete:` count it and the direct backend prints the same line
+ * it prints for a skipped function. It is *not* a seeded function: pull it out
+ * of the seed count with Prog.nent_skips. Nothing else changes -- no Func is
+ * registered, no body is emitted, and the branch is lowered exactly as a branch
+ * to any other unimplemented address is (a call's table dispatch, a tail jump's
+ * reason-4 trap), never as a guessed edge.
+ *
+ * The policy is one static (like --skip-undecodable) set once by the CLI before
+ * any lift; the default is 0, so every existing lift is byte-for-byte what it
+ * was and --strict-entries is the explicit spelling of that default. */
+static bool lf_recover_entries;
+void set_recover_entries(bool enabled) { lf_recover_entries = enabled ? 1 : 0; }
+
+/* Forward declarations: the recorder lives beside lf_record_skip (below the
+ * synthesis section) and the seed paths above need it. */
+static void!error lf_record_entry_skip(Prog *p, LiftMod *m, u64 abs,
+                                       const char *what, const char *reason);
+static bool lf_ent_seen(Prog *p, u64 abs);
+
+/* The short reason a caught lf_entry_inside error is recorded with. The row's
+ * feature field is 96 bytes and the error text runs to a whole sentence, so the
+ * class is named here and the address/bytes stay in the row's own fields. */
+static const char *lf_entry_reason(const char *msg)
+{
+    if (msg == 0)
+        return "unusable-entry";
+    if (strstr(msg, "not an instruction boundary") != 0)
+        return "not-an-instruction-boundary";
+    if (strstr(msg, "ambiguous") != 0)
+        return "ambiguous-symbol-extent";
+    if (strstr(msg, "not contained by its") != 0)
+        return "symbol-extent-leaves-section";
+    if (strstr(msg, "does not decode") != 0)
+        return "undecodable-symbol-body";
+    if (strstr(msg, "zero-length") != 0)
+        return "zero-length-instruction";
+    if (strstr(msg, "zero-sized") != 0)
+        return "unbounded-zero-sized-entry";
+    return "unusable-entry";
+}
+
 static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int eid,
                              bool allow_prefix_skip, bool cand)
 {
@@ -3287,20 +3367,46 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
         known->cand = cand ? 1 : 0;
         return 0;
     }
+    /* A target already recorded as a hole costs one hash probe: without this
+     * the whole symbol-table walk below repeats for every one of the thousands
+     * of branches a data rectangle attracts. The tables do not change during
+     * the walk (every seed of the program is taken before it starts), so the
+     * memo cannot hide a body that would have been seeded later. */
+    if (p->recover_entries && lf_ent_seen(p, abs))
+        return 0;
     /* A branch into a data tail proves the truncation wrong: those bytes are
      * reachable code by the branch's own evidence, and they do not decode.
      * Naming the range is the honest answer; seeding a string as a function,
      * or dropping the edge, would both be guesses about what runs. */
-    if (lf_in_tail(m, abs))
+    if (lf_in_tail(m, abs)) {
+        if (p->recover_entries) {
+            try lf_record_entry_skip(p, m, abs, what, "proven-data-tail");
+            return 0;
+        }
         return err(eid, lf_tail_msg(m, abs, what));
+    }
     u64 size = 0;
     double t1 = lf_now_ms();
-    Symbol *s = try lf_entry_at(m, abs, &size);
+    Symbol *s = lf_entry_at(m, abs, &size) catch ex {
+        if (!p->recover_entries)
+            return err(ex.id, ex.msg);
+        try lf_record_entry_skip(p, m, abs, what, lf_entry_reason(ex.msg));
+        return 0;
+    };
     double t2 = lf_now_ms();
     lf_t_entry_at += t2 - t1;
     lf_n_entry_at++;
     if (s == 0) {
-        s = try lf_entry_inside(m, abs, &size, allow_prefix_skip);
+        s = lf_entry_inside(m, abs, &size, allow_prefix_skip) catch ex {
+            /* The table contradicts an entry here: a mid-instruction target, an
+             * ambiguous or out-of-section extent, or a symbol body that does
+             * not decode. Nothing is seeded either way -- the difference is
+             * only whether the lift stops or records one row. */
+            if (!p->recover_entries)
+                return err(ex.id, ex.msg);
+            try lf_record_entry_skip(p, m, abs, what, lf_entry_reason(ex.msg));
+            return 0;
+        };
         double t3 = lf_now_ms();
         lf_t_entry_inside += t3 - t2;
         lf_n_entry_inside++;
@@ -3315,7 +3421,18 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
          * covers the address is untouched. A body the caps cannot bound is that
          * helper's hard error (it names the seed and the cap); only an address
          * that is not executable code at all keeps the diagnostic below. */
-        bool made = try lf_synth_seed(p, mod, abs, cand);
+        /* The synthesis itself can raise (its decode caps, or a named class in
+         * a reachable lift): under --recover-entries that is the same "no body
+         * here" answer as a refusal, so it is a row too. The strict default
+         * re-raises the decoder's own error unchanged. */
+        bool made = lf_synth_seed(p, mod, abs, cand) catch ex {
+            if (!p->recover_entries)
+                return err(ex.id, ex.msg);
+            lf_t_synth += lf_now_ms() - t4;
+            lf_n_synth++;
+            try lf_record_entry_skip(p, m, abs, what, lf_entry_reason(ex.msg));
+            return 0;
+        };
         lf_t_synth += lf_now_ms() - t4;
         lf_n_synth++;
         if (!made) {
@@ -3324,6 +3441,10 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
              * pointer and a real code gap (lf_target_class). */
             char cls[288] = {0};
             lf_target_class(p, abs, cls, sizeof(cls));
+            if (p->recover_entries) {
+                try lf_record_entry_skip(p, m, abs, what, cls);
+                return 0;
+            }
             snprintf(lf_msg, sizeof(lf_msg),
                      "%s: %s 0x%016llx is not a lifted function entry (%s)",
                      m->mod->name, what, abs, cls);
@@ -3823,6 +3944,162 @@ static void!error lf_record_plt_skip(Prog *p, LiftMod *m, u64 stub,
      * so Prog.total_funcs does not include it and the IR chain's function count
      * must not subtract it either. */
     p->nstub_skips++;
+    return 0;
+}
+
+/* ---- --recover-entries rows ---------------------------------------------
+ *
+ * One row per branch *target* that could not become a lifted entry (see the
+ * policy block above lf_seed_at). The address was never a seed, so this is the
+ * same recorder shape as lf_record_plt_skip rather than lf_record_skip: no Func
+ * exists to set a `skip` flag on, and Prog.total_funcs does not hold the row.
+ * The feature text starts with `entry-target: ` so a reader (and
+ * lf_plan_entry_targets) can pick the class out of the report, and the row's
+ * `where` is the target itself: it is the address a branch reaches and the
+ * address the module has no entry for.
+ *
+ * The memo is the one piece of state: an address that failed once fails the
+ * same way for every later branch, so the open-addressed set keeps the report
+ * one line per address and the second ask O(1). A growth failure only loses the
+ * memo -- the refusals themselves are already decided -- so it is not an error,
+ * exactly like lf_synth_gate_mark. */
+static u32 lf_ent_hash(u64 a, u32 cap)
+{
+    a ^= a >> 33;
+    a *= 0xff51afd7ed558ccdull;
+    a ^= a >> 29;
+    return (u32)a & (cap - 1);
+}
+
+static bool lf_ent_seen(Prog *p, u64 abs)
+{
+    if (p->ent_cap == 0)
+        return 0;
+    u32 mask = p->ent_cap - 1;
+    u32 h = lf_ent_hash(abs, p->ent_cap);
+    while (p->ent_seen[h] != 0) {
+        if (p->ent_seen[h] == abs + 1)
+            return 1;
+        h = (h + 1) & mask;
+    }
+    return 0;
+}
+
+/* Insert `abs`; returns 0 when it was already there. A failed growth loses the
+ * memo (returns 1, so the row is still recorded): the report may then repeat a
+ * row, never a wrong lift. */
+static bool lf_ent_mark(Prog *p, u64 abs)
+{
+    if (p->ent_cap == 0 || (p->ent_n + 1) * 4 >= p->ent_cap * 3) {
+        u32 cap = p->ent_cap == 0 ? 256 : p->ent_cap * 2;
+        u64 *grown = realloc(p->ent_seen, (usize)cap * sizeof(u64));
+        if (grown == 0)
+            return 1;
+        u32 i = 0;
+        while (i < cap) {
+            grown[i] = 0;
+            i++;
+        }
+        u32 old = p->ent_cap;
+        u32 k = 0;
+        while (k < old) {
+            u64 v = p->ent_seen[k];
+            if (v != 0) {
+                u32 h = lf_ent_hash(v - 1, cap);
+                while (grown[h] != 0)
+                    h = (h + 1) & (cap - 1);
+                grown[h] = v;
+            }
+            k++;
+        }
+        free(p->ent_seen);
+        p->ent_seen = grown;
+        p->ent_cap = cap;
+    }
+    u32 mask = p->ent_cap - 1;
+    u32 h = lf_ent_hash(abs, p->ent_cap);
+    while (p->ent_seen[h] != 0) {
+        if (p->ent_seen[h] == abs + 1)
+            return 0;
+        h = (h + 1) & mask;
+    }
+    p->ent_seen[h] = abs + 1;
+    p->ent_n++;
+    return 1;
+}
+
+static void!error lf_record_entry_skip(Prog *p, LiftMod *m, u64 abs,
+                                       const char *what, const char *reason)
+{
+    if (!lf_ent_mark(p, abs))
+        return 0;
+    if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));
+    if (p->nskips >= p->capskips) {
+        u32 cap = p->capskips == 0 ? 16 : p->capskips * 2;
+        if (cap > (u32)LF_MAX_FUNCS_TOTAL)
+            cap = (u32)LF_MAX_FUNCS_TOTAL;
+        SkipFunc *grown = realloc(p->skips, (usize)cap * sizeof(SkipFunc));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the skipped-function report"));
+        p->skips = grown;
+        p->capskips = cap;
+    }
+    SkipFunc *s = &p->skips[p->nskips];
+    s->mod = m->id;
+    s->addr = abs;
+    s->where = abs;
+    s->nbytes = 0;
+    snprintf(s->feature, sizeof(s->feature), "entry-target: %s; %s",
+             what == 0 ? "branch" : what, reason == 0 ? "not-a-lifted-entry" : reason);
+    snprintf(s->name, sizeof(s->name), "sub_%016llx", (unsigned long long)abs);
+    p->nskips++;
+    /* Not a seed: Prog.total_funcs never counted it, so the stats correction
+     * takes the row back out of the hole count (see nent_skips). */
+    p->nent_skips++;
+    return 0;
+}
+
+/* The plan's copy of the recovered targets: ascending and unique, because the
+ * direct backend answers "is this tail-jump target a named hole?" with a binary
+ * search. Derived from the skip rows (their feature is the class marker) after
+ * lf_finish_skips, so the table and the report cannot disagree. */
+static void!error lf_plan_entry_targets(Prog *p, Plan *out)
+{
+    out->ent_targets = 0;
+    out->nent_targets = 0;
+    if (p->nent_skips == 0)
+        return 0;
+    u64 *rows = calloc((usize)p->nent_skips, sizeof(u64));
+    if (rows == 0)
+        return err(x64.machine.OOM,
+                   diag.plain("out of memory for the recovered-entry table"));
+    u32 n = 0;
+    u32 i = 0;
+    while (i < p->nskips) {
+        if (strncmp(p->skips[i].feature, "entry-target: ", 14) == 0
+            && n < p->nent_skips)
+            rows[n++] = p->skips[i].addr;
+        i++;
+    }
+    /* Skip rows are sorted by (module, address), so this is not straight
+     * ascending across modules; a plain insertion sort over the (usually small)
+     * list keeps the order independent of qsort's tie-breaking. */
+    u32 a = 1;
+    while (a < n) {
+        u64 v = rows[a];
+        u32 b = a;
+        while (b > 0 && rows[b - 1] > v) {
+            rows[b] = rows[b - 1];
+            b--;
+        }
+        rows[b] = v;
+        a++;
+    }
+    out->ent_targets = rows;
+    out->nent_targets = n;
     return 0;
 }
 
