@@ -705,7 +705,6 @@ struct WLower {
     u32 g_sig_depth;        /* handlers on the guest stack (0 = the guest's own code) */
     u32 g_sig_restart;      /* the delivered action carried SA_RESTART */
     u32 g_sig_restored;     /* __w_sigreturn already restored the context */
-    u64 sig_mask_off;       /* guest address of the 8-byte mask staging word */
     /* Counters the stats line reports. */
     u32 insns;
     u32 syscalls;
@@ -777,7 +776,6 @@ void wl_init(WLower *l)
     l->g_sig_depth = 0;
     l->g_sig_restart = 0;
     l->g_sig_restored = 0;
-    l->sig_mask_off = 0;
 }
 
 /* The mnemonic names of x64.decode's Mnem enum, indexed by its value. The
@@ -1947,22 +1945,16 @@ enum WSigFrame {
      * SA_RESTORER. It is never executed (a lifted `ret` returns from the wasm
      * frame); it only has to be a value no guest image names as code. */
     WSG_TRAMPOLINE = 0x0600f000,
-    /* The mask staging word: linear 0x190 in the backend's scratch page, right
-     * after the 136-byte state block (0x100..0x188) and below the process
-     * strings at 0x200. rt_sigprocmask(2) is handed its *guest* address
-     * (l->sig_mask_off), so the write path is the one any guest buffer takes. */
-    WSG_MASK_LINEAR = 0x190,
 };
 
-/* struct sigaction flags the engine reads (asm/signal.h on x86-64). */
+/* struct sigaction flags the engine reads (asm/signal.h on x86-64).
+ * SA_NODEFER is deliberately absent: the handler's mask is never installed into
+ * the kernel, so the "do not defer this signo" bit has nothing to say (see "The
+ * mask"). */
 enum WSigFlags {
     WSA_RESTORER = 0x04000000,
     WSA_RESTART = 0x10000000,
-    WSA_NODEFER = 0x40000000,
 };
-
-/* The two bits Linux never lets a guest block: SIGKILL and SIGSTOP. */
-#define WSG_UNBLOCKABLE ((i64)((1ull << 8) | (1ull << 18)))
 
 /* Push the linear-memory offset of the guest address in `addr_local`, validated
  * for `width` bytes: the soft-MMU translation (__w_xlate answers a miss with the
@@ -2044,26 +2036,50 @@ static void!error wl_sig_back_xmm(WModule *m, u32 lin, u64 to, u64 off)
     return w_op_simd_mem(m, (u32)WS_V128_STORE, 0, 0);
 }
 
-/* Install the mask in `mask_local` as the blocked mask, through the guest's own
- * rt_sigprocmask(2) -- the kernel owns the mask, the engine only asks for the
- * transition the delivery implies (x64_sig_set_mask). The word is staged at the
- * module's own mask address, so the guest address handed to the kernel is a
- * valid buffer in both memory shapes. */
-static void!error wl_sig_setmask(WModule *m, WLower *l, u32 mask_local)
-{
-    try w_op_i32_const(m, (i32)(u32)WSG_MASK_LINEAR);
-    try w_op_local_get(m, mask_local);
-    try w_op_store(m, WOP_I64_STORE, 3, 0);
-    try w_op_i64_const(m, 14);                  /* rt_sigprocmask */
-    try w_op_i64_const(m, 2);                   /* SIG_SETMASK */
-    try w_op_i64_const(m, (i64)l->sig_mask_off);
-    try w_op_i64_const(m, 0);
-    try w_op_i64_const(m, 8);                   /* sigset_t size */
-    try w_op_i64_const(m, 0);
-    try w_op_i64_const(m, 0);
-    try w_op_call(m, l->syscall_helper);
-    return w_op_drop(m);
-}
+/* ---- The mask -------------------------------------------------------------
+ *
+ * The reference engine (x64_sig_set_mask) turns the mask transition the delivery
+ * implies -- `newmask = (saved | sa_mask) & ~(SIGKILL|SIGSTOP)`, plus the signo
+ * itself unless SA_NODEFER, and the interrupted mask back when the handler
+ * returns -- into a forwarded rt_sigprocmask(2), so the kernel really owns the
+ * blocked set the handler runs with. This backend must not do that, and the
+ * reason is the *c6os fork model*, not taste:
+ *
+ *   A direct-module process cannot copy its wasm call stack, so `_directFork`
+ *   rebuilds a child by re-executing `proc.sysLog` -- *every* linux.syscall the
+ *   process made -- from `_start` and answering each from the record
+ *   (adapter.mjs `_directFork`, and `recordSyscall`: "A replaying child never
+ *   records"). A nested syscall issued by the runtime during delivery lands in
+ *   that history as if the guest had made it, interleaved between the guest's
+ *   own calls. The replayed child executes guest code at that index, not a
+ *   delivery, so its next syscall number does not match the record:
+ *
+ *     [x4d] fork replay pid=3 diverged at 33: recorded nr 14, replayed nr 61
+ *     [x4d] fork pid=3 refused: replay-lost (step depth 1, live 1/16, ...)
+ *     sh: can't fork: Function not implemented
+ *
+ *   -- and from then on every fork in the tree answers -ENOSYS (adapter.mjs
+ *   directForkRefusal). Measured on the image-lifted Alpine busybox with
+ *   --host-signals: the two rt_sigprocmask calls of one SIGCHLD delivery (the
+ *   install and the restore) shifted the history by two, the child of the next
+ *   command diverged at the first one, and `sort`/`grep`/`ls /proc` all died
+ *   with "can't fork". Flag off, the same history has no such entries and the
+ *   same shell forks normally.
+ *
+ * So the mask is *virtual*: the frame carries the interrupted mask in
+ * uc_sigmask (the kernel's field, the same value the guest would see), the
+ * handler runs and returns, and the kernel's blocked set is never touched by the
+ * runtime. That is unobservable for delivery as this engine is built: a delivery
+ * is suppressed for the whole duration of a handler (`g_sig_depth != 0` in
+ * __w_sigcall), so the handler's mask never takes part in a take/pending
+ * decision, and `saved` is a subset of the mask the handler would have run with,
+ * so every signal the interrupted mask blocked stays blocked. The one visible
+ * deviation: a handler that *asks* for its own mask (rt_sigprocmask(2) with
+ * oldset, or rt_sigsuspend(2)) sees the interrupted mask rather than the
+ * augmented one. Documented in docs/signals-direct.md.
+ *
+ * A runtime that issues a syscall at a syscall boundary is not a guest call, and
+ * this is the cost of the host recording the boundary as the guest's. */
 
 /* The terminating default action: exit_group(128 + sig), the status every Unix
  * reports for a process killed by signal `sig` (x64_sig_terminate). A host that
@@ -2115,10 +2131,10 @@ static void!error wl_sig_save_ctx(WModule *m, WLower *l, u32 lin_save,
     return 0;
 }
 
-/* The inverse: the interrupted context back into the state block, the XMM file,
- * the blocked mask and WG_EXPECT. `mask_local` is scratch. */
-static void!error wl_sig_restore_ctx(WModule *m, WLower *l, u32 lin_save,
-                                     u32 mask_local)
+/* The inverse: the interrupted context back into the state block, the XMM file
+ * and WG_EXPECT. The blocked mask needs no path back: the runtime never changed
+ * it (see "The mask"), so the kernel still holds the interrupted one. */
+static void!error wl_sig_restore_ctx(WModule *m, WLower *l, u32 lin_save)
 {
     u32 k = 0;
     while (k < 16) {
@@ -2133,10 +2149,6 @@ static void!error wl_sig_restore_ctx(WModule *m, WLower *l, u32 lin_save,
                             (u64)WSG_V_XMM + (u64)k * 16ull);
         k++;
     }
-    try w_op_local_get(m, lin_save);
-    try w_op_load(m, WOP_I64_LOAD, 3, (u64)WSG_V_MASK);
-    try w_op_local_set(m, mask_local);
-    try wl_sig_setmask(m, l, mask_local);
     try w_op_local_get(m, lin_save);
     try w_op_load(m, WOP_I64_LOAD, 3, (u64)WSG_V_EXPECT);
     try w_op_global_set(m, (u32)WG_EXPECT);
@@ -2411,7 +2423,7 @@ static void!error wl_emit_sig_return(WModule *m, WLower *l)
     try w_op_local_set(m, 2);
     try wl_sig_lin(m, l, 2, (u32)WSG_V_SIZE);
     try w_op_local_set(m, 4);
-    try wl_sig_restore_ctx(m, l, 4, 3);
+    try wl_sig_restore_ctx(m, l, 4);
     try w_op_global_get(m, l->g_sig_depth);
     try w_op_i64_const(m, 1);
     try w_op(m, WOP_I64_SUB);
@@ -2467,8 +2479,9 @@ static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
     try w_op_i32_const(m, 0);
     try w_op_return(m);
     try w_op_end(m);
-    /* handler, flags, restorer, setmask -- the kernel's answers, from the host
-     * row the adapter owns. */
+    /* handler, flags, restorer -- the kernel's answers, from the host row the
+     * adapter owns. (kind 3, the action's own sa_mask, is not read: the mask a
+     * handler runs with stays out of the kernel, see "The mask" below.) */
     try w_op_local_get(m, 0);
     try w_op_i64_const(m, 0);
     try w_op_call(m, l->sig_info_import);
@@ -2481,10 +2494,6 @@ static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
     try w_op_i64_const(m, 2);
     try w_op_call(m, l->sig_info_import);
     try w_op_local_set(m, 4);
-    try w_op_local_get(m, 0);
-    try w_op_i64_const(m, 3);
-    try w_op_call(m, l->sig_info_import);
-    try w_op_local_set(m, 5);
     /* SIG_IGN */
     try w_op_local_get(m, 2);
     try w_op_i64_const(m, 1);
@@ -2523,13 +2532,30 @@ static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
     try w_op(m, WOP_I64_NE);
     try w_op(m, WOP_I64_EXTEND_I32_U);
     try w_op_global_set(m, l->g_sig_restart);
-    /* frame = (rsp - 448) & ~15; save = (frame - 416) & ~15 */
+    /* frame = ((rsp - 448) & ~15) - 8; save = (frame - 416) & ~15
+     *
+     * The -8 is the SysV ABI's handler entry parity, not an alignment slack.
+     * The kernel builds the rt_sigframe so that the handler is entered exactly
+     * like a `call`: %rsp points at the pretcode (the return address the
+     * handler will pop) and %rsp % 16 == 8. A function that spills SSE
+     * registers with `movaps` then faults unless it sees that parity --
+     * BusyBox ping's SIGINT handler calls vfprintf, whose first SSE spill is
+     * `movaps %xmm0,0x10(%r8)` with %r8 = %rsp+0x20, i.e. aligned only for
+     * %rsp % 16 == 0 *inside* vfprintf, which the ABI gives it only when the
+     * handler was entered at 8. Measured on real Linux: 3/3 handler entries
+     * at %rsp % 16 == 8 (tests/signals-direct/rsp-parity.c pins it). Without
+     * the -8 the handler entered at 0 and the first spill trapped with
+     * reason 6 (misaligned SSE memory operand). The whole frame and every
+     * field in it are addressed relative to this base, so nothing else moves;
+     * `save` re-aligns from the frame and stays 16-byte aligned. */
     try w_op_i32_const(m, (i32)(u32)(l->state_base + 32ull));
     try w_op_load(m, WOP_I64_LOAD, 3, 0);
     try w_op_i64_const(m, (i64)WSG_FRAME_SIZE);
     try w_op(m, WOP_I64_SUB);
     try w_op_i64_const(m, -16);
     try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_SUB);
     try w_op_local_set(m, 6);
     try w_op_local_get(m, 6);
     try w_op_i64_const(m, (i64)WSG_V_SIZE);
@@ -2541,31 +2567,9 @@ static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
     try w_op_local_set(m, 11);
     try wl_sig_lin(m, l, 7, (u32)WSG_V_SIZE);
     try w_op_local_set(m, 12);
-    /* The interrupted context, then the new blocked mask. */
+    /* The interrupted context, mask included, then the new frame. The handler's
+     * mask is not installed into the kernel (see "The mask" below). */
     try wl_sig_save_ctx(m, l, 12, 1, 8);
-    /* newmask = (saved | setmask) & ~UNBLOCKABLE, plus this signo unless
-     * SA_NODEFER. */
-    try w_op_local_get(m, 8);
-    try w_op_local_get(m, 5);
-    try w_op(m, WOP_I64_OR);
-    try w_op_i64_const(m, ~WSG_UNBLOCKABLE);
-    try w_op(m, WOP_I64_AND);
-    try w_op_local_set(m, 9);
-    try w_op_local_get(m, 3);
-    try w_op_i64_const(m, (i64)WSA_NODEFER);
-    try w_op(m, WOP_I64_AND);
-    try w_op_i64_const(m, 0);
-    try w_op(m, WOP_I64_EQ);
-    try w_op_if(m, (u8)WT_VOID);
-    try w_op_local_get(m, 9);
-    try w_op_i64_const(m, 1);
-    try w_op_local_get(m, 0);
-    try w_op_i64_const(m, 1);
-    try w_op(m, WOP_I64_SUB);
-    try w_op(m, WOP_I64_SHL);
-    try w_op(m, WOP_I64_OR);
-    try w_op_local_set(m, 9);
-    try w_op_end(m);
     /* The frame: zeroed, then the kernel's fields. */
     u64 z = 0;
     while (z < (u64)WSG_FRAME_SIZE) {
@@ -2648,14 +2652,10 @@ static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
     try w_op_i64_const(m, 1);
     try w_op(m, WOP_I64_ADD);
     try w_op_global_set(m, l->g_sig_depth);
-    /* The mask install first, and the handler's entry registers after it: the
-     * install is a syscall, and a syscall under --host-signals spills the
-     * register file out of the wasm locals and reloads it (__w_sigcall), so a
-     * state block written before it would be overwritten with the interrupted
-     * registers again. Written after it, the block is the last word before the
-     * callee's own wl_enter reloads it -- which is the same convention every
-     * lifted call site follows. */
-    try wl_sig_setmask(m, l, 9);
+    /* The handler's entry registers, in the state block the callee's wl_enter
+     * reloads -- the same convention every lifted call site follows. No syscall
+     * stands between this store and the callee (see "The mask" below), so the
+     * block is not overwritten after it is written. */
     try w_op_i32_const(m, (i32)(u32)(l->state_base + 32ull));
     try w_op_local_get(m, 6);
     try w_op_store(m, WOP_I64_STORE, 3, 0);
@@ -2709,7 +2709,7 @@ static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
     try w_op_i64_const(m, 0);
     try w_op(m, WOP_I64_EQ);
     try w_op_if(m, (u8)WT_VOID);
-    try wl_sig_restore_ctx(m, l, 12, 10);
+    try wl_sig_restore_ctx(m, l, 12);
     try w_op_end(m);
     try w_op_i64_const(m, 0);
     try w_op_global_set(m, l->g_sig_restored);

@@ -240,6 +240,10 @@ Verified (all on the busybox input, `--soft-mmu --lift-all`):
 - a 2-module closure (PIE + one DSO, 401 bodies): `--lift-jobs 1/2/3/8`
   identical;
 - bigst (4002 bodies): `--lift-jobs 1/4/16` identical;
+- the Alpine busybox + musl image (`img/busybox --lib img/ld-musl-x86_64.so.1`,
+  4155 bodies): `--lift-jobs 1/4/8` identical at both flag settings, *after*
+  the `setjmp_cont` fix in §5 -- before it, `--lift-jobs 1` and `4` disagreed by
+  3,492 bytes;
 - the failure path (bigst with one `.byte 0x06` in the middle of a function):
   `--lift-jobs 1/4/16` print the identical one-line diagnostic
   (`unsupported opcode at 0x00000000004137fc [06] in a3500`, sha256 of stderr
@@ -259,6 +263,34 @@ lifts twice) reuses the arrays instead of faulting them in again. `lf_pre_free`
 no longer frees pool-owned arrays; `free` is a no-op in the freestanding
 runtime, so pool-forever is the house style (see
 `docs/x64lang-lifter-memory.md`).
+
+One piece of pre-scan state was *not* range-independent, and it is why this
+section exists twice: `setjmp_cont`, the return sites of the setjmp-family calls
+`lf_mark_leaders` notes and `lf_prescan_one` reads back to decide a leader's
+`named` flag (the dispatcher row a longjmp can name). It is a fixed
+`LF_MAX_SETJMP` (32) array per `Lifter`, and `lf_note_setjmp_cont` silently
+drops what does not fit. Filled module-wide by the serial pre-scan it overflowed
+and stopped recording, so a later function's own continuation was not found and
+its leader lost `named`; each forked/threaded range worker, starting from a
+fresh copy and owning only its own range, had room for its own and found it.
+The artifact therefore depended on the path: on the Alpine busybox + musl image,
+block rows 177958..177963 and 178109 came out `named=0` at `--lift-jobs 1` and
+`named=1` in a worker, which changes 10 bodies and 3,492 bytes of the raw
+module -- i.e. `--lift-jobs 1` and `--lift-jobs 4` disagreed, and the phase-B
+emitter was not the cause (forcing the pre-scan serial at `--lift-jobs 4`
+reproduced the `--lift-jobs 1` bytes exactly). The fix is
+`lf_begin_setjmp_cont` (`src/x64/lift/scan.c6`): each per-function entry point --
+`lf_prescan_one` for the plan, `lf_emit_one` for the IR chain -- clears the table
+before `lf_mark_leaders`, so the answer is "a continuation *of this function*",
+which is what both consumers ask and is the same at any job count. `setjmp_impl`
+is deliberately *not* cleared: it memoises a property of an address, so its
+truncation only costs a re-classification.
+
+Consequence for the negative control: on an input with more than 32
+setjmp-family call sites, flag-off bytes could not be job-count-stable before
+this fix, so a pre-fix sha256 for such an input is not reproducible. On inputs
+that never overflowed (every fixture measured, a 3000-function guest) the bytes
+are unchanged.
 
 Measured: `pre.setup` (the per-worker pool sizing) is 5.3 ms at `--lift-jobs 2`
 and 39-41 ms at 16 -- that is 32 slots each sizing to its own largest range,
