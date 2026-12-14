@@ -2093,6 +2093,8 @@ static void!error put_section(WVec *out, u8 id, WVec *payload, u64 *size_out)
 {
     if (payload->len == 0)
         return 0;
+    if (payload->len > 0xffffffffull)
+        return err(SIZE, "wasm section payload exceeds the u32 section length limit");
     try vec_byte(out, id);
     try vec_u32(out, (u32)payload->len);
     try vec_bytes(out, payload->p, payload->len);
@@ -2143,6 +2145,8 @@ static void!error put_code_section(WVec *out, u8 id, WChain *c, u64 *size_out)
     if (c->len == 0)
         return 0;
     u64 payload = (u64)uleb_len(c->count) + c->len;
+    if (payload > 0xffffffffull)
+        return err(SIZE, "the code section exceeds the wasm32 4 GiB section length limit");
     try vec_byte(out, id);
     try vec_u32(out, (u32)payload);
     try vec_u32(out, c->count);
@@ -2236,6 +2240,15 @@ int!error w_finish_module(WModule *m, WBytes *out)
     try prepend_count(&m->elem, m->nelem);
     chain_count(&m->code, m->nbodies);
     try prepend_count(&m->data, m->ndata);
+    /* A wasm section's payload length is a u32 LEB128: 4,294,967,295 bytes is
+     * the hard ceiling for the whole code section. Refuse before allocating the
+     * exact-size output buffer (which would otherwise cast payload to u32 and
+     * silently truncate the section header). */
+    if (m->code.len != 0) {
+        u64 code_payload = (u64)uleb_len(m->code.count) + m->code.len;
+        if (code_payload > 0xffffffffull)
+            return err(SIZE, "the code section exceeds the wasm32 4 GiB section length limit");
+    }
 
     /* One allocation for the artifact (D5 step 1): the exact length is the sum
      * of the framed sections, all of which are closed by now. Without this the

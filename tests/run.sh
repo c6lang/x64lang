@@ -330,6 +330,61 @@ build_fixture midjcc_bad.c midjcc_bad
 # condpad: the glibc checked-wrapper shape with 0x37 bytes of alignment NOPs
 # between the terminal `jb` and the next lifted entry (libc.so.6 0xa3ac0).
 build_fixture condpad.c condpad
+# vexskip: one decodable VEX.256 instruction (vmovdqu (%rdi),%ymm0) the direct
+# 128-bit lowering refuses by name. It pins both the default hard refusal and
+# the --skip-undecodable discovery skip that turns the body into a hole.
+build_fixture vexskip.c vexskip
+# libexportlimit.so: four exported functions, built shared so .dynsym has a
+# small deterministic STT_FUNC/GLOBAL/DEFAULT count for --max-exports checks.
+if lock "$GCC" -shared -fPIC -O1 -nostdlib tests/fixtures/exportlimit.c \
+        -o "$FIXTURES/libexportlimit.so" >"$BUILD/exportlimit-build.log" 2>&1; then
+    ok "built $FIXTURES/libexportlimit.so"
+else
+    cat "$BUILD/exportlimit-build.log"
+    bad "cannot build the libexportlimit.so fixture"
+fi
+# libpltweak.so / libpltvex.so: two .plt tail-jump shapes the direct emitter
+# must lower as reason-4 traps: a shared library's tail jump through its own
+# weak undefined PLT slot (kind 3), and a shared library's tail jump through
+# its own PLT to an exported VEX.256 target that --skip-undecodable skips
+# (kind 0 into a skipped body). Neither may be a hard emitter error.
+if lock "$GCC" -shared -fPIC -nostdlib tests/fixtures/pltweak.s \
+        -o "$FIXTURES/libpltweak.so" >"$BUILD/pltweak-build.log" 2>&1; then
+    ok "built $FIXTURES/libpltweak.so"
+else
+    cat "$BUILD/pltweak-build.log"
+    bad "cannot build the libpltweak.so fixture"
+fi
+if lock "$GCC" -shared -fPIC -O1 -nostdlib tests/fixtures/pltvex.c \
+        -o "$FIXTURES/libpltvex.so" >"$BUILD/pltvex-build.log" 2>&1; then
+    ok "built $FIXTURES/libpltvex.so"
+else
+    cat "$BUILD/pltvex-build.log"
+    bad "cannot build the libpltvex.so fixture"
+fi
+# skip0tail: a direct tail jump to a skipped function whose body could not be
+# bounded (its first byte is an SSSE3/SSE4 0f 3a encoding), so its discovery
+# skip row has size 0; --skip-undecodable --lift-all must still lower the jump
+# to the reason-4 trap path instead of failing the emitter's address lookup.
+if lock "$GCC" -nostdlib -static -no-pie -fno-pic \
+        -o "$FIXTURES/skip0tail" tests/fixtures/skip0tail.s \
+        >"$BUILD/skip0tail-build.log" 2>&1; then
+    ok "built $FIXTURES/skip0tail"
+else
+    cat "$BUILD/skip0tail-build.log"
+    bad "cannot build the skip0tail fixture"
+fi
+# prefixjcc: a jcc inside a function jumps over a 0x66 legacy prefix byte; the
+# target is a prefix-skipped mid-function entry, so the block model must treat
+# it as an external call edge instead of rejecting the function's boundary.
+if lock "$GCC" -nostdlib -static -no-pie -fno-pic \
+        -o "$FIXTURES/prefixjcc" tests/fixtures/prefixjcc.s \
+        >"$BUILD/prefixjcc-build.log" 2>&1; then
+    ok "built $FIXTURES/prefixjcc"
+else
+    cat "$BUILD/prefixjcc-build.log"
+    bad "cannot build the prefixjcc fixture"
+fi
 # midind / midind_bad: an indirect jump/call whose target is a basic-block
 # leader inside the containing function's own body (uya-agent's compiled switch
 # at 0x85b54f dispatches through a table of local labels). The dispatcher must
@@ -5549,6 +5604,190 @@ d2_case "$FIXTURES/sse2mul" sse2mul 236 "$D2OUT/stdin-empty.txt"
 # symbol, with 0x37 bytes of NOP padding before the fall-through entry: the
 # libc.so.6 0xa3ac0 checked-wrapper shape that stopped Chromium.
 d2_case "$FIXTURES/condpad" condpad 42 "$D2OUT/stdin-empty.txt"
+# --- D2 limits: direct lowering refusals and --max-exports ------------------
+say "D2 limits: VEX.256 refusal/skip and --max-exports"
+rm -f "$D2OUT/vexskip-refuse.wasm" "$D2OUT/vexskip-skip.wasm" \
+      "$D2OUT/maxexp-fail.wasm" "$D2OUT/maxexp-ok.wasm"
+if lock ./"$BUILD/x64lang" --backend=direct "$FIXTURES/vexskip" \
+        -o "$D2OUT/vexskip-refuse.wasm" --stats \
+        >"$D2OUT/vexskip-refuse.out" 2>"$D2OUT/vexskip-refuse.err"; then
+    bad "vexskip: default direct lift lowered VEX.256 instead of refusing it"
+else
+    if grep -q '\[c5 fe 6f 07\] vex unsupported by the direct backend' \
+            "$D2OUT/vexskip-refuse.err"; then
+        ok "vexskip: default direct lift refuses VEX.256 by bytes and name"
+    else
+        tail -10 "$D2OUT/vexskip-refuse.err"
+        bad "vexskip: default refusal does not name the VEX.256 instruction"
+    fi
+    if [ -e "$D2OUT/vexskip-refuse.wasm" ]; then
+        bad "vexskip: a refused VEX.256 lift still wrote $D2OUT/vexskip-refuse.wasm"
+    else
+        ok "vexskip: default direct refusal writes no artifact"
+    fi
+fi
+if lock ./"$BUILD/x64lang" --backend=direct --skip-undecodable \
+        "$FIXTURES/vexskip" -o "$D2OUT/vexskip-skip.wasm" --stats \
+        >"$D2OUT/vexskip-skip.out" 2>"$D2OUT/vexskip-skip.err"; then
+    if grep -q '^x64lang: skipped vexskip_ymm_load .*: direct backend: VEX\.256 is unsupported' \
+            "$D2OUT/vexskip-skip.err" \
+            && grep -q '^x64lang: incomplete: --skip-undecodable left 1 seeded function' \
+                "$D2OUT/vexskip-skip.err"; then
+        ok "vexskip: --skip-undecodable records the VEX.256 body as a discovery skip"
+    else
+        tail -10 "$D2OUT/vexskip-skip.err"
+        bad "vexskip: the discovery skip row is missing or unnamed"
+    fi
+    if [ -s "$D2OUT/vexskip-skip.wasm" ] \
+            && lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+                "$D2OUT/vexskip-skip.wasm"; then
+        ok "vexskip: --skip-undecodable still writes a validating artifact"
+    else
+        bad "vexskip: --skip-undecodable wrote no validating artifact"
+    fi
+else
+    tail -10 "$D2OUT/vexskip-skip.err"
+    bad "vexskip: --skip-undecodable direct lift failed"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --lib "$FIXTURES/libexportlimit.so" \
+        --backend=direct --soft-mmu --max-exports 2 \
+        -o "$D2OUT/maxexp-fail.wasm" --stats \
+        >"$D2OUT/maxexp-fail.out" 2>"$D2OUT/maxexp-fail.err"; then
+    bad "max-exports 2 accepted a program with 4 exported symbols"
+else
+    if grep -q 'more exported symbols than EXPORT_MAX (see --max-exports)' \
+            "$D2OUT/maxexp-fail.err" && [ ! -e "$D2OUT/maxexp-fail.wasm" ]; then
+        ok "max-exports 2 refuses 4 exports by name and writes no artifact"
+    else
+        tail -10 "$D2OUT/maxexp-fail.err"
+        bad "max-exports 2 did not report EXPORT_MAX or wrote an artifact"
+    fi
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --lib "$FIXTURES/libexportlimit.so" \
+        --backend=direct --soft-mmu --max-exports 100 \
+        -o "$D2OUT/maxexp-ok.wasm" --stats \
+        >"$D2OUT/maxexp-ok.out" 2>"$D2OUT/maxexp-ok.err"; then
+    if [ -s "$D2OUT/maxexp-ok.wasm" ] \
+            && lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+                "$D2OUT/maxexp-ok.wasm" \
+            && lock "$NODE" tests/direct_host.mjs "$D2OUT/maxexp-ok.wasm" \
+                --expect-exit 0 --stdin "$D2OUT/stdin-empty.txt" \
+                --save-out "$D2OUT/maxexp-ok.direct.out" \
+                --save-err "$D2OUT/maxexp-ok.direct.err"; then
+        ok "max-exports 100 lifts 4 exports to a validating, running artifact"
+    else
+        tail -10 "$D2OUT/maxexp-ok.err"
+        bad "max-exports 100 artifact did not validate or run"
+    fi
+else
+    tail -10 "$D2OUT/maxexp-ok.err"
+    bad "max-exports 100 refused a program with 4 exports"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --lib "$FIXTURES/libexportlimit.so" \
+        --backend=direct --soft-mmu --max-exports 0 \
+        -o "$D2OUT/maxexp-zero.wasm" \
+        >"$D2OUT/maxexp-zero.out" 2>"$D2OUT/maxexp-zero.err"; then
+    bad "max-exports 0 was accepted"
+else
+    mc=$?
+    if [ "$mc" -eq 2 ] \
+            && grep -q -- "--max-exports needs a positive count up to 4294967295" \
+                "$D2OUT/maxexp-zero.err"; then
+        ok "max-exports 0 is rejected as a usage error (rc=2)"
+    else
+        tail -10 "$D2OUT/maxexp-zero.err"
+        bad "max-exports 0 was not rejected with rc=2 and the usage message (rc=$mc)"
+    fi
+fi
+say "D2 limits: PLT and skipped-target tail jumps trap"
+rm -f "$D2OUT/pltweak.wasm" "$D2OUT/pltvex.wasm" "$D2OUT/skip0tail.wasm" \
+      "$D2OUT/prefixjcc.wasm"
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --lib "$FIXTURES/libpltweak.so" \
+        --backend=direct --soft-mmu --lift-all --stats \
+        -o "$D2OUT/pltweak.wasm" \
+        >"$D2OUT/pltweak.out" 2>"$D2OUT/pltweak.err"; then
+    if [ -s "$D2OUT/pltweak.wasm" ] \
+            && lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+                "$D2OUT/pltweak.wasm" \
+            && lock "$NODE" tests/direct_host.mjs "$D2OUT/pltweak.wasm" \
+                --expect-exit 0 --stdin "$D2OUT/stdin-empty.txt" \
+                --save-out "$D2OUT/pltweak.direct.out" \
+                --save-err "$D2OUT/pltweak.direct.err" \
+            && grep -q 'hello from c6 x64 frontend' "$D2OUT/pltweak.direct.out"; then
+        ok "pltweak: a weak undefined PLT tail jump traps instead of refusing the lift"
+    else
+        tail -10 "$D2OUT/pltweak.err"
+        bad "pltweak: weak PLT tail-jump artifact did not validate or run"
+    fi
+else
+    tail -10 "$D2OUT/pltweak.err"
+    bad "pltweak: direct lift refused the weak undefined PLT tail jump"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/hello" --lib "$FIXTURES/libpltvex.so" \
+        --backend=direct --soft-mmu --lift-all --skip-undecodable --stats \
+        -o "$D2OUT/pltvex.wasm" \
+        >"$D2OUT/pltvex.out" 2>"$D2OUT/pltvex.err"; then
+    if grep -q '^x64lang: skipped pltvex_target .*: direct backend: VEX\.256 is unsupported' \
+            "$D2OUT/pltvex.err" \
+            && [ -s "$D2OUT/pltvex.wasm" ] \
+            && lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+                "$D2OUT/pltvex.wasm" \
+            && lock "$NODE" tests/direct_host.mjs "$D2OUT/pltvex.wasm" \
+                --expect-exit 0 --stdin "$D2OUT/stdin-empty.txt" \
+                --save-out "$D2OUT/pltvex.direct.out" \
+                --save-err "$D2OUT/pltvex.direct.err" \
+            && grep -q 'hello from c6 x64 frontend' "$D2OUT/pltvex.direct.out"; then
+        ok "pltvex: a PLT tail jump to a skipped target traps and still writes a running artifact"
+    else
+        tail -10 "$D2OUT/pltvex.err"
+        bad "pltvex: PLT tail jump to a skipped target did not lift/validate/run"
+    fi
+else
+    tail -10 "$D2OUT/pltvex.err"
+    bad "pltvex: direct lift refused a PLT tail jump to a skipped target"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/skip0tail" \
+        --backend=direct --soft-mmu --lift-all --skip-undecodable --stats \
+        -o "$D2OUT/skip0tail.wasm" \
+        >"$D2OUT/skip0tail.out" 2>"$D2OUT/skip0tail.err"; then
+    if grep -q '^x64lang: skipped sub_000000000040.*: SSSE3/SSE4 0f 3a map' \
+            "$D2OUT/skip0tail.err" \
+            && [ -s "$D2OUT/skip0tail.wasm" ] \
+            && lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+                "$D2OUT/skip0tail.wasm" \
+            && lock "$NODE" tests/direct_host.mjs "$D2OUT/skip0tail.wasm" \
+                --expect-exit 0 --stdin "$D2OUT/stdin-empty.txt" \
+                --save-out "$D2OUT/skip0tail.direct.out" \
+                --save-err "$D2OUT/skip0tail.direct.err"; then
+        ok "skip0tail: a tail jump to a size-0 skip row traps and still writes a running artifact"
+    else
+        tail -10 "$D2OUT/skip0tail.err"
+        bad "skip0tail: skipped-target artifact did not validate or run"
+    fi
+else
+    tail -10 "$D2OUT/skip0tail.err"
+    bad "skip0tail: direct lift refused a tail jump to a size-0 skip row"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/prefixjcc" \
+        --backend=direct --soft-mmu --stats \
+        -o "$D2OUT/prefixjcc.wasm" \
+        >"$D2OUT/prefixjcc.out" 2>"$D2OUT/prefixjcc.err"; then
+    if [ -s "$D2OUT/prefixjcc.wasm" ] \
+            && lock "$NODE" -e 'const b=require("node:fs").readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(1)' \
+                "$D2OUT/prefixjcc.wasm" \
+            && lock "$NODE" tests/direct_host.mjs "$D2OUT/prefixjcc.wasm" \
+                --expect-exit 0 --stdin "$D2OUT/stdin-empty.txt" \
+                --save-out "$D2OUT/prefixjcc.direct.out" \
+                --save-err "$D2OUT/prefixjcc.direct.err"; then
+        ok "prefixjcc: a prefix-skipped mid-function branch target is an external edge"
+    else
+        tail -10 "$D2OUT/prefixjcc.err"
+        bad "prefixjcc: artifact did not validate or run"
+    fi
+else
+    tail -10 "$D2OUT/prefixjcc.err"
+    bad "prefixjcc: direct lift refused a prefix-skipped branch target"
+fi
 # The direct module carries the process-mode initial stack inside its own data
 # section; the IR module gets it from the loader, so the reference run needs the
 # same argv and env spelled out or it would see argc=0.

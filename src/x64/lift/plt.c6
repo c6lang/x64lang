@@ -748,6 +748,31 @@ static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
             return 0;
         }
     }
+    /* Under --skip-undecodable with --backend=direct, a body that decodes but
+     * carries an instruction the direct lowering refuses is a hole just like
+     * a decoder failure: no branch is followed or counted, and the dispatcher
+     * traps a call to it with reason 4. Decoding without the flag still gets
+     * to emission and fails there with the exact instruction and bytes, so
+     * the default refusal contract is unchanged. */
+    if (p->skip_undecodable && lf_direct_only
+        && !(m->id == 0 && f->addr == l->entry)) {
+        u32 j = 0;
+        while (j < l->ninsn) {
+            Insn *b = &l->insns[j];
+            const char *why = x64.decode.decode_direct_reason(b);
+            if (why != 0) {
+                u8 bytes[8] = {0};
+                u8 n = 0;
+                while (n < 8 && n < b->len) {
+                    bytes[n] = b->raw[n];
+                    n++;
+                }
+                try lf_record_skip(p, m, f, b->addr, why, bytes, n);
+                return 0;
+            }
+            j++;
+        }
+    }
     l->stats.instructions += (u64)l->ninsn;
     u32 k = 0;
     while (k < l->ninsn) {

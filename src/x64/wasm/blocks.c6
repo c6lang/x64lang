@@ -356,6 +356,26 @@ static u32 wb_find_insn(WInsn *ins, u32 n, u64 addr)
     return (u32)WBN_NONE;
 }
 
+/* Is `addr` a target the plan already explained even though it is not an
+ * instruction boundary of this function's own linear decode? A conditional
+ * branch may land on a prefix-skipped mid-function entry, a skipped body, a
+ * recorded entry hole, or a .plt stub: the emitted edge has to call the lifted
+ * entry or trap reason 4 (wb_tail_to), not be treated as an interior block. */
+static bool wb_known_target(WLower *l, u64 addr)
+{
+    if (l == 0)
+        return 0;
+    if (wl_find_fn(l, addr) != 0)
+        return 1;
+    if (wl_in_skipped(l, addr))
+        return 1;
+    if (wl_ent_unimpl(l, addr))
+        return 1;
+    if (wl_plt_unimpl(l, addr))
+        return 1;
+    return 0;
+}
+
 /* Is this mnemonic a block exit with *two* successors (taken edge and
  * fall-through)?
  *
@@ -420,7 +440,8 @@ static bool wb_jump_flow(int mnem)
  * entry this backend then calls: a `jcc` that leaves the function is lowered as
  * the *conditional* call+ret (the taken edge calls and returns, the
  * fall-through stays here), the same shape the IR chain uses. */
-static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_addr,
+static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, WLower *l,
+                             u64 entry, u64 end_addr,
                              u64 *extra, u32 nextra, u32 *extra_block)
 {
     /* A body that took the analysis bundle already has the map. */
@@ -471,10 +492,30 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
                 flow = 1;
             } else {
                 u32 k = wb_find_insn(ins, n, target);
-                if (k == (u32)WBN_NONE)
-                    return err(SHAPE, "branch target is not an instruction boundary of this function");
-                lead[k] = 1;
-                flow = 1;
+                if (k == (u32)WBN_NONE) {
+                    /* A target the plan explained (a prefix-skipped entry, a
+                     * skipped/entry-hole address, a PLT alias) is an external
+                     * call/trap edge, not a block of this decode. */
+                    if (wb_known_target(l, target)) {
+                        flow = 1;
+                    } else {
+                        static char wb_lmsg[256];
+                        snprintf(wb_lmsg, sizeof(wb_lmsg),
+                                 "branch target is not an instruction boundary "
+                                 "of this function: target 0x%llx at "
+                                 "instruction 0x%llx, function "
+                                 "0x%llx..0x%llx (mnem=%d len=%u)",
+                                 (unsigned long long)target,
+                                 (unsigned long long)in->addr,
+                                 (unsigned long long)entry,
+                                 (unsigned long long)end_addr,
+                                 (int)in->mnem, (unsigned)in->len);
+                        return err(SHAPE, wb_lmsg);
+                    }
+                } else {
+                    lead[k] = 1;
+                    flow = 1;
+                }
             }
         } else if (in->mnem == (int)WM_JMP_IND || in->mnem == (int)WM_CALL_IND) {
             if (in->mnem == (int)WM_JMP_IND)
@@ -519,7 +560,7 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
 
 /* Resolve the successors of every block. Only the last instruction can transfer
  * control, so this is a single pass over the block table. */
-static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
+static void!error wb_edges(WInsn *ins, WBlocks *w, WLower *l, u64 entry, u64 end_addr)
 {
     u32 i = 0;
     while (i < w->n) {
@@ -536,10 +577,23 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
             u64 target = (u64)in->dst.disp;
             if (target >= entry && target < end_addr) {
                 u32 k = wb_find_insn(ins, w->nin, target);
-                if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE)
-                    return err(SHAPE, "branch target is not a block start");
-                b->succ[0] = w->bid[k];
-                b->nsucc = 1;
+                if (k == (u32)WBN_NONE && wb_known_target(l, target)) {
+                    /* external explained target: wb_tail_to calls/traps */
+                } else {
+                    if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE) {
+                        static char wb_emsg[256];
+                        snprintf(wb_emsg, sizeof(wb_emsg),
+                                 "branch target 0x%llx is not a block start "
+                                 "of function 0x%llx..0x%llx (instruction 0x%llx mnem=%d)",
+                                 (unsigned long long)target,
+                                 (unsigned long long)entry,
+                                 (unsigned long long)end_addr,
+                                 (unsigned long long)in->addr, (int)in->mnem);
+                        return err(SHAPE, wb_emsg);
+                    }
+                    b->succ[0] = w->bid[k];
+                    b->nsucc = 1;
+                }
             }
             /* outside: a tail call, no successor inside this function */
             break;
@@ -554,10 +608,23 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
             u64 target = (u64)in->dst.disp;
             if (target >= entry && target < end_addr) {
                 u32 k = wb_find_insn(ins, w->nin, target);
-                if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE)
-                    return err(SHAPE, "branch target is not a block start");
-                b->succ[0] = w->bid[k];
-                b->nsucc = 1;
+                if (k == (u32)WBN_NONE && wb_known_target(l, target)) {
+                    /* external explained target: wb_tail_to calls/traps */
+                } else {
+                    if (k == (u32)WBN_NONE || w->bid[k] == (u32)WBN_NONE) {
+                        static char wb_emsg[256];
+                        snprintf(wb_emsg, sizeof(wb_emsg),
+                                 "branch target 0x%llx is not a block start "
+                                 "of function 0x%llx..0x%llx (instruction 0x%llx mnem=%d)",
+                                 (unsigned long long)target,
+                                 (unsigned long long)entry,
+                                 (unsigned long long)end_addr,
+                                 (unsigned long long)in->addr, (int)in->mnem);
+                        return err(SHAPE, wb_emsg);
+                    }
+                    b->succ[0] = w->bid[k];
+                    b->nsucc = 1;
+                }
             }
             /* outside: a conditional tail call, no successor on that edge */
             if (last + 1 < w->nin) {
@@ -905,7 +972,7 @@ static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 nord
 void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
                       u64 *extra, u32 nextra, u32 *extra_block,
                       struct WBArena *arena, struct WBAnapool *ana,
-                      struct WBEvpool *ev, WBlocks *w)
+                      struct WBEvpool *ev, WLower *l, WBlocks *w)
 {
     wb_init(w);
     /* A 0 bundle means the process-wide default: the serial path and the unit
@@ -939,8 +1006,8 @@ void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
         w->loop_end = p->loop_end;
     }
     try wb_arena_reset((void *)w->arena, n);
-    try wb_leaders(ins, n, w, entry, end_addr, extra, nextra, extra_block);
-    try wb_edges(ins, w, entry, end_addr);
+    try wb_leaders(ins, n, w, l, entry, end_addr, extra, nextra, extra_block);
+    try wb_edges(ins, w, l, entry, end_addr);
     if (w->loop_end == 0) {
         w->loop_end = calloc((usize)w->n, sizeof(u32));
         if (w->loop_end == 0)
@@ -1214,10 +1281,12 @@ static void!error wb_tail_to(WEmit *e, WInsn *in, u64 target)
          * not a hard error. glibc's multiarch entry points have exactly this
          * shape -- `__mempcpy_avx_unaligned` is `mov; add; jmp` into
          * `__memcpy_avx_unaligned+3`, whose body is VEX-encoded and skipped.
-         * A tail jump into a .plt stub the plan left unimplemented (wl_plt_unimpl:
-         * PlanPlt kind 5, a slot whose symbol is not a function, recorded and
-         * skipped under --skip-undecodable) is that same case in the same position:
-         * the plan named the hole and deliberately carries no body for it, so the
+         * A tail jump into a .plt stub the plan left without a body is that same
+         * case in the same position (wl_plt_unimpl): a weak undefined slot whose
+         * value is 0 at run time (PlanPlt kind 3), a slot whose symbol is not a
+         * function and was skipped under --skip-undecodable (kind 5), or a stub
+         * whose definition the plan skipped or recorded as an entry hole (kind 0).
+         * The plan named the hole and deliberately carries no body for it, so the
          * branch traps instead of refusing.
          * Every other unresolvable address keeps the hard error below. */
         if (wl_in_skipped(e->l, target)
@@ -1226,7 +1295,17 @@ static void!error wb_tail_to(WEmit *e, WInsn *in, u64 target)
             try wl_set_rip(e->m, in->addr);
             return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
         }
-        return err(UNSUPPORTED, "jump target is neither a block of this function nor a lifted function");
+        static char wb_tmsg[256];
+        snprintf(wb_tmsg, sizeof(wb_tmsg),
+                 "jump target 0x%llx at instruction 0x%llx is neither a "
+                 "block of function 0x%llx..0x%llx nor a lifted function "
+                 "(mnem=%d fall=%u)",
+                 (unsigned long long)target,
+                 (unsigned long long)in->addr,
+                 (unsigned long long)e->entry,
+                 (unsigned long long)e->end_addr, (int)in->mnem,
+                 (unsigned)(target == in->fall_addr));
+        return err(UNSUPPORTED, wb_tmsg);
     }
     try wl_set_rip(e->m, in->addr);
     return wl_tailcall(e->m, e->l, callee);
@@ -1742,7 +1821,7 @@ test "基本块、后继与自然循环区间" {
     ins[3].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 4, 0x1000, 0x100d, 0, 0, 0, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 4, 0x1000, 0x100d, 0, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     /* Two blocks, not three: 0x100c only starts one if the instruction before
@@ -1778,7 +1857,7 @@ test "块的发射顺序是逆后序，不是地址序" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x2000, 0x2011, 0, 0, 0, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 5, 0x2000, 0x2011, 0, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (wb.n != 5)
@@ -1814,7 +1893,7 @@ test "不可归约的 CFG 被识别出来" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.irreducible)
@@ -1832,7 +1911,7 @@ test "间接跳转把函数标成 dispatcher 形态" {
     ins[0].src.size = 8;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 1, 0x4000, 0x4002, 0, 0, 0, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 1, 0x4000, 0x4002, 0, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.indirect)
@@ -1877,7 +1956,7 @@ test "结构化发射拒绝不可归约的 CFG，dispatcher 形态接受它" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.irreducible)
