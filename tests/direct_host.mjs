@@ -265,6 +265,80 @@ let stdinAt = 0;
  * the module's business. */
 let wins = null;
 
+/* ---- the signal row (--host-signals) -------------------------------------
+ *
+ * A direct module built with --host-signals imports four services and delivers
+ * at its own syscall boundaries (docs/signals-direct.md):
+ *
+ *   env.__x64_host_signal_take() -> i64     next pending & unblocked signo,
+ *                                           0 for none, cleared by the take
+ *   env.__x64_host_signal_info(sig, kind)   kind 0 handler, 1 flags,
+ *                                           2 restorer, 3 mask
+ *   env.__x64_host_signal_pending() -> i64  pending & ~blocked
+ *   env.__x64_host_signal_blocked() -> i64  the blocked mask
+ *
+ * This is the same four-call contract the c6os adapter serves (adapter.mjs
+ * _signalTake/_signalInfo/_signalPending/_signalBlocked), so a module that runs
+ * here runs there. A module without the imports gets none of this: the object
+ * below stays empty and every existing fixture is served exactly as before.
+ *
+ * ITIMER_REAL lives on the *host* side in this model, the way it does in c6os
+ * (_fireDueTimers): the guest arms it, the shim turns the expiry into a pending
+ * SIGALRM at the next syscall boundary, and the guest's own handler runs. The
+ * timer is expressed in boundaries rather than milliseconds so two runs of the
+ * same module produce the same bytes. */
+const sigs = {
+    used: false,          /* the module imports the signal services */
+    pending: 0n,
+    blocked: 0n,
+    act: new Map(),       /* signo -> { handler, flags, restorer, mask } */
+    timerAt: 0,           /* boundary count at which SIGALRM fires, 0 = disarmed */
+    bounds: 0,            /* syscall boundaries seen */
+};
+/* The x86-64 sigset_t is 8 bytes of bitmask, signal n at bit n-1. */
+function sigBit(signo) {
+    return 1n << BigInt(signo - 1);
+}
+function sigTake() {
+    const ready = sigs.pending & ~sigs.blocked;
+    if (ready === 0n)
+        return 0n;
+    let signo = 1;
+    while ((ready & sigBit(signo)) === 0n)
+        signo++;
+    sigs.pending &= ~sigBit(signo);
+    return BigInt(signo);
+}
+function sigInfo(sig, kind) {
+    const act = sigs.act.get(Number(sig));
+    if (act === undefined)
+        return 0n;
+    switch (Number(kind)) {
+    case 0: return act.handler;
+    case 1: return act.flags;
+    case 2: return act.restorer;
+    case 3: return act.mask;
+    default: return 0n;
+    }
+}
+function sigPending() {
+    return sigs.pending & ~sigs.blocked;
+}
+function sigBlocked() {
+    return sigs.blocked;
+}
+/* One syscall boundary: the timer's expiry becomes a pending signal *before* the
+ * call runs, which is where a kernel delivers it too. */
+function sigBoundary() {
+    if (sigs.timerAt === 0)
+        return;
+    sigs.bounds++;
+    if (sigs.bounds < sigs.timerAt)
+        return;
+    sigs.timerAt = 0;
+    sigs.pending |= sigBit(14);       /* SIGALRM */
+}
+
 function loadWindows(instance) {
     const table = instance.exports.__w_win_table;
     if (table === undefined)
@@ -335,6 +409,9 @@ function buffer(addr, len) {
 
 function syscall(nr, a1, a2, a3, a4, a5, a6) {
     void a4; void a5; void a6;
+    /* Every syscall is a delivery point: the engine probes here (__w_sigcall),
+     * so the host's pending set has to be current before the call runs. */
+    sigBoundary();
     const number = Number(nr);
     switch (number) {
     case 0: { /* read */
@@ -361,6 +438,59 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
             throw new Error(`unsupported write fd ${fd}`);
         chunks.push(Buffer.from(bytesOut));
         return BigInt(bytesOut.length);
+    }
+    case 20: { /* writev: the vector's base arrives as a guest address (writev
+                  is not a row of the module's WM_SYS_PTR table), and so does
+                  every `iov_base`, so both are mapped through the window rows.
+                  The descriptors name the same sinks write does. */
+        const fd = Number(a1);
+        const sink = fds.get(fd);
+        const chunks = sink === 'out' ? outChunks : sink === 'err' ? errChunks : null;
+        if (chunks === null)
+            throw new Error(`unsupported writev fd ${fd}`);
+        const count = Number(a3);
+        let total = 0;
+        for (let i = 0; i < count; i++) {
+            const ent = buffer(Number(a2) + i * 16, 16);
+            const base = Number(ent.readBigUInt64LE(0));
+            const len = Number(ent.readBigUInt64LE(8));
+            if (len === 0)
+                continue;
+            chunks.push(Buffer.from(buffer(base, len)));
+            total += len;
+        }
+        return BigInt(total);
+    }
+    case 72: /* fcntl: F_GETFD/F_GETFL/F_SETFD/F_SETFL on a descriptor this
+                 host hands out are all answered with "the flag is clear" /
+                 "accepted"; F_DUPFD is a dup onto the next number. */
+        if (Number(a2) === 0)                        /* F_DUPFD */
+            return 3n;
+        if (Number(a2) === 1 || Number(a2) === 3)    /* F_GETFD / F_GETFL */
+            return 0n;
+        return 0n;
+    case 4:   /* stat: the host serves no filesystem, so every path is absent */
+    case 21:  /* access: the same answer the path's absence gets */
+    case 89:  /* readlink: no symlink can exist without a filesystem */
+    case 217: /* getdents64: no directory is ever open */
+    case 257: /* openat: the host serves no filesystem */
+    case 262: /* newfstatat: the same as stat */
+        return -2n;                                  /* -ENOENT */
+    case 5:   /* fstat: descriptors are pipes with no inode, and -EBADF is the
+                 answer the model gives for a number it never handed out */
+        return fds.has(Number(a1)) ? 0n : -9n;
+    case 8:   /* lseek: every descriptor here is a stream */
+        return -29n;                                 /* -ESPIPE */
+    case 28:  /* madvise: the soft-MMU table carries no advice to apply */
+        return 0n;
+    case 204: { /* sched_getaffinity: the model runs on one CPU, and nproc(1)
+                   believes the mask rather than the count, so CPU 0 is set. */
+        const len = Number(a2);
+        const mask = buffer(Number(a3), Math.min(len, 8));
+        mask.fill(0);
+        if (mask.length >= 8)
+            mask[0] = 1;
+        return BigInt(Math.min(len, 8));
     }
     case 9: { /* mmap: a bump allocation out of the mmap window */
         /* No table: the 1:1 module has no mmap window at all, so the guest gets
@@ -400,17 +530,86 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         }
         return row.base + wins.brk.used;
     }
-    case 13: /* rt_sigaction: the model has no signals to deliver, so a
-                handler is recorded by nobody and never runs. Answering 0 is
-                the honest "installed and cannot fire" instead of an error a
-                program would treat as fatal. */
+    case 13: { /* rt_sigaction. Without --host-signals the model has no signals
+                  to deliver, so a handler is recorded by nobody and never runs:
+                  answering 0 is the honest "installed and cannot fire" instead
+                  of an error a program would treat as fatal. With the flag the
+                  action is recorded and the services above hand it back to the
+                  guest's own delivery point. */
+        if (!sigs.used)
+            return 0n;
+        const signo = Number(a1);
+        const act = Number(a2);
+        if (signo < 1 || signo > 64)
+            return -22n;                        /* -EINVAL */
+        if (act !== 0) {
+            /* struct sigaction { handler, flags, restorer, mask } -- the whole
+             * 32 bytes, because the union member for SA_SIGINFO is stored in
+             * the handler slot. */
+            const st = buffer(act, 32);
+            sigs.act.set(signo, {
+                handler: st.readBigUInt64LE(0),
+                flags: st.readBigUInt64LE(8),
+                restorer: st.readBigUInt64LE(16),
+                mask: st.readBigUInt64LE(24),
+            });
+        } else {
+            sigs.act.delete(signo);
+        }
         return 0n;
-    case 14: { /* rt_sigprocmask: same. musl asks for the old mask on the way
-                  into a critical section, so the caller's buffer has to be
-                  filled -- an untouched mask would be a value nobody computed. */
+    }
+    case 38: { /* setitimer: the host owns ITIMER_REAL (see sigs above). A guest
+                  that asks for one gets it fired at the next boundary, and one
+                  that asks for zero disarms it. */
+        if (!sigs.used)
+            return -38n;                        /* -ENOSYS */
+        const which = Number(a1);
+        const itv = Number(a2);
+        if (which !== 0)
+            return -22n;                        /* only ITIMER_REAL exists */
+        if (itv !== 0) {
+            const v = buffer(itv, 32);
+            const usec = v.readBigInt64LE(24);
+            if (usec !== 0n || v.readBigInt64LE(16) !== 0n) {
+                sigs.timerAt = sigs.bounds + 1;
+                sigs.pending &= ~sigBit(14);
+            } else {
+                sigs.timerAt = 0;
+            }
+        }
+        return 0n;
+    }
+    case 14: { /* rt_sigprocmask. Without --host-signals there is nothing to
+                  mask: musl asks for the old mask on the way into a critical
+                  section, so the caller's buffer has to be filled -- an
+                  untouched mask would be a value nobody computed. With the flag
+                  this is the engine's own mask install (how=SIG_SETMASK, an
+                  8-byte set) and the blocked mask is part of the contract: a
+                  masked signal must not be delivered. */
+        if (!sigs.used) {
+            const oldset = Number(a3);
+            if (oldset !== 0)
+                buffer(oldset, 8).fill(0);
+            return 0n;
+        }
+        const how = Number(a1);
+        const set = Number(a2);
         const oldset = Number(a3);
         if (oldset !== 0)
-            buffer(oldset, 8).fill(0);
+            buffer(oldset, 8).writeBigUInt64LE(sigs.blocked, 0);
+        if (set !== 0) {
+            const want = buffer(set, 8).readBigUInt64LE(0);
+            if (how === 0)
+                sigs.blocked |= want;                   /* SIG_BLOCK */
+            else if (how === 1)
+                sigs.blocked &= ~want;                  /* SIG_UNBLOCK */
+            else if (how === 2)
+                sigs.blocked = want;                    /* SIG_SETMASK */
+            else
+                return -22n;                            /* -EINVAL */
+            /* SIGKILL and SIGSTOP cannot be blocked. */
+            sigs.blocked &= ~(sigBit(9) | sigBit(19));
+        }
         return 0n;
     }
     case 16: /* ioctl: this host has no terminal, no interface table and no
@@ -556,6 +755,10 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
                   registration, and musl's start-up takes the fallback for it
                   (a registered rseq area is not needed to run single-threaded). */
         return -38n;
+    case 157: /* prctl: every operation the model's guests ask for here
+                  (PR_SET_NAME, PR_SET_DUMPABLE, PR_SET_VMA_ANON_NAME) is a
+                  no-op, and the kernel's answer for an accepted one is 0. */
+        return 0n;
     default:
         throw new Error(`unsupported syscall ${number}`);
     }
@@ -578,6 +781,17 @@ const imports = {
     linux: { syscall },
     env: { __x64_bad_addr: badAddr, __x64_trap: trap },
 };
+/* A module that imports the signal services turns the row on: it was built with
+ * --host-signals, so the host has to serve the contract or the instance cannot
+ * even be built. */
+if (WebAssembly.Module.imports(module).some(
+        (i) => i.module === 'env' && i.name === '__x64_host_signal_take')) {
+    sigs.used = true;
+    imports.env.__x64_host_signal_take = sigTake;
+    imports.env.__x64_host_signal_info = sigInfo;
+    imports.env.__x64_host_signal_pending = sigPending;
+    imports.env.__x64_host_signal_blocked = sigBlocked;
+}
 let exitCode = 0;
 let failure = null;
 let instance = null;

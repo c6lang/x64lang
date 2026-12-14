@@ -65,6 +65,17 @@ struct Cli {
     bool dump_ir;
     bool stats;
     bool lift_all;
+    /* --keep-ptload: carry the executable PT_LOAD's file bytes in the data
+     * image. The direct backend drops them by default (see
+     * x64.wasm.module's wm_data_image): an instruction's effect is what the
+     * emitted body executes, so the bytes a guest can only obtain by reading
+     * its own code are not guest state. The flag is for a guest that does read
+     * them, and it reproduces the pre-step-1 artifact byte for byte. */
+    bool keep_ptload;
+    /* --resume-chain: emit the interior re-entry table as the inlined compare
+     * chain instead of the delta table (the direct backend's pre-D5-step-2
+     * shape). Negative control for the table form; off by default. */
+    bool resume_chain;
     /* --skip-undecodable: record and leave out every seed whose body does not
      * decode, instead of aborting the lift. Opt-in, and it marks the artifact
      * incomplete on stderr: the default path is untouched (no row, no line,
@@ -146,6 +157,14 @@ struct Cli {
      * report the block-model buckets without writing an artifact. It exists so
      * the backend's coverage numbers are measured, not quoted. */
     bool survey;
+    /* --host-signals: make every linux.syscall boundary of the *direct* backend
+     * a delivery point for the host's pending signals, by importing
+     * env.__x64_host_signal_take/_info/_pending and running the guest's own
+     * rt_sigaction handler (docs/signals-direct.md). Off by default, and off
+     * means the artifact is byte-identical: no import, no helper function, no
+     * global. The IR chain gets the same semantics from x64_runtime.c's signal
+     * engine (X64_SIG_ENGINE), which is why the flag is refused elsewhere. */
+    bool host_signals;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
     /* --soft-mmu-outline: outline the soft-MMU probe into the runtime helper
@@ -188,6 +207,22 @@ static void usage(void)
     printf("  --lib <path>     add a DSO to the program model (repeatable, 16 modules total)\n");
     printf("  --lib-path <dir> add a DT_NEEDED search directory (repeatable, in order)\n");
     printf("  --lift-all       lift every symbol-table function, not only the reachable ones\n");
+    printf("  --keep-ptload    carry the executable PT_LOAD's file bytes in the data\n");
+    printf("                   image. The direct backend drops them by default: they are\n");
+    printf("                   the instructions it already emits as code, not guest state.\n");
+    printf("                   A guest that reads its own .text (self-checksum, dladdr on\n");
+    printf("                   its own address, code copied out through mprotect) needs\n");
+    printf("                   this flag to find those bytes.\n");
+    printf("  --resume-chain   encode the interior re-entry table as the inlined\n");
+    printf("                   compare chain instead of the sorted delta table in\n");
+    printf("                   linear memory (the old emitter, kept as the control).\n");
+    printf("  --host-signals   (direct backend) deliver the host's pending signals at\n");
+    printf("                   every linux.syscall boundary: import\n");
+    printf("                   env.__x64_host_signal_take/_info/_pending, run the guest's\n");
+    printf("                   own rt_sigaction handler when one is pending, and answer\n");
+    printf("                   -EINTR / honour SA_RESTART around the interrupted call\n");
+    printf("                   (docs/signals-direct.md). Off by default: without it the\n");
+    printf("                   artifact has no signal import and no signal code at all.\n");
     printf("  --module         lift <exe> as one self-contained DSO instead of a whole\n");
     printf("                   program: no entry function is required and none is emitted,\n");
     printf("                   undefined symbols and missing DT_NEEDED become explicit\n");
@@ -731,6 +766,21 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--lift-all") == 0) {
             c->lift_all = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--keep-ptload") == 0) {
+            c->keep_ptload = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--resume-chain") == 0) {
+            c->resume_chain = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--host-signals") == 0) {
+            c->host_signals = 1;
             i++;
             continue;
         }
@@ -2022,6 +2072,9 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * place that holds both the linker's TLS decision and the guest geometry. */
     WSoft soft = {0};
     soft.lift_all = c->lift_all ? 1 : 0;
+    soft.keep_ptload = c->keep_ptload ? 1 : 0;
+    soft.resume_chain = c->resume_chain ? 1 : 0;
+    soft.host_signals = c->host_signals ? 1 : 0;
     if (c->soft_mmu)
         direct_soft_windows(&soft, lk);
     /* --argv: the module bakes the initial stack, so the process arguments are
@@ -2230,6 +2283,20 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
          * is the set of opcodes the backend can encode, not a list beside it. */
         fprintf(stderr, "x64lang: stats coverage=%u opcodes\n",
                 (unsigned)st.coverage);
+        /* The data side, in one line: what the guest images cost the data
+         * section, what the code-coverage carve removed, and what the
+         * executable PT_LOAD no longer contributes (D5 steps 0 and 1). One
+         * more line rather than more fields on the frozen line above, which the
+         * tests match end to end. */
+        fprintf(stderr,
+                "x64lang: stats data_bytes=%llu dropped_code_bytes=%llu "
+                "dropped_ptload_bytes=%llu data_segments=%u "
+                "resume_rows=%u resume_table_bytes=%llu\n",
+                (unsigned long long)st.data_bytes,
+                (unsigned long long)st.dropped_code_bytes,
+                (unsigned long long)st.dropped_ptload_bytes,
+                (unsigned)st.data_segments, (unsigned)st.resume_rows,
+                (unsigned long long)st.resume_table_bytes);
         /* The soft-MMU shape gets its own line: the frozen line above is the
          * default shape's contract and must not grow or reorder a field. */
         if (st.soft_mmu)
@@ -2641,6 +2708,16 @@ int main(int argc, char **argv)
     if (c.win_fast && c.backend == BACKEND_DIRECT) {
         fprintf(stderr, "x64lang: --win-fast is an IR/C99-backend option; "
                         "the direct backend does not emit the checked load path\n");
+        return 2;
+    }
+    /* --host-signals is the direct backend's delivery point. The IR chain
+     * already has one in x64_runtime.c (X64_SIG_ENGINE), so accepting the flag
+     * there would promise a change it does not make; refusing it by name is
+     * the same rule --win-fast follows. */
+    if (c.host_signals && c.backend != BACKEND_DIRECT) {
+        fprintf(stderr, "x64lang: --host-signals is a direct-backend option; "
+                        "the IR chain delivers signals through x64_runtime.c's "
+                        "signal engine (X64_SIG_ENGINE)\n");
         return 2;
     }
     /* A slot window only means something for a module that publishes into the
