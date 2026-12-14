@@ -249,10 +249,13 @@ static void usage(void)
     printf("  --c99-max-ops <n>  with --backend=c99: split a code slice after n IR\n");
     printf("                   instructions (default 1500); slices never split a\n");
     printf("                   function, so a slice may exceed n by one function\n");
-    printf("  --lift-jobs <n>    lift worker threads for the function-emission\n");
-    printf("                   pass (default 1: serial). The output is byte-identical\n");
-    printf("                   at any count; below 64 lifted functions the serial loop\n");
-    printf("                   runs regardless\n");
+    printf("  --lift-jobs <n>    lift worker threads (default 1: serial). The\n");
+    printf("                   pre-scan of the plan (lift/prescan) splits a module's\n");
+    printf("                   functions across the workers, and so does the IR\n");
+    printf("                   chain's emission pass; the direct backend's emission\n");
+    printf("                   pass is still serial. The output is byte-identical at\n");
+    printf("                   any count; a module below 64 lifted functions runs\n");
+    printf("                   serially regardless\n");
     printf("  --c99-jobs <n>     with --backend=c99: the -j hint recorded for the\n");
     printf("                   generated Makefile (default: no explicit -j)\n");
     printf("  --c99-max-includes <n>  with --backend=c99: the budget on how many\n");
@@ -1833,7 +1836,8 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * (lf_synth_note in lift/discover.c6): default silent, one greppable line
      * per refused/declined entry when the flag is on. */
     x64.lift.set_synth_diag(c->stats);
-    lift_plan(lk, c->input, 0, &plan) catch ex {
+    double t_dir = x64.lift.lf_now_ms();
+    lift_plan(lk, c->input, 0, c->lift_jobs, &plan) catch ex {
         /* The survey died part-way. Under --skip-undecodable -- a mode whose whole
          * purpose is to measure an image the default lift refuses -- print what it
          * had reached so the refusal is a lower bound and not a blank: the seeds,
@@ -1881,6 +1885,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         return fail_input(c->input, "cannot plan the program", ex.msg);
     };
     defer lift_plan_free(&plan);
+    t_dir = x64.lift.lf_timing_mark("direct.plan", t_dir);
     if (plan.nfunc == 0)
         return fail_input(c->input, "cannot emit wasm directly",
                           "the program has no functions");
@@ -2090,6 +2095,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         }
         img.nmod = plan.nmod;
     }
+    double t_emit = x64.lift.lf_now_ms();
     if (c->survey) {
         /* Survey: every function, refusals counted instead of fatal, no
          * artifact. The module is built and thrown away, so the numbers come
@@ -2160,6 +2166,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
         fprintf(stderr, "x64lang: wrote %s (%llu bytes of wasm)\n", c->output,
                 (unsigned long long)wasm.len);
     }
+    x64.lift.lf_timing_mark("direct.emit", t_emit);
     if (c->survey) {
         /* One machine-readable summary line, then the refusal histogram in
          * descending count order: the mnemonics D3/D4 have to cover next. */

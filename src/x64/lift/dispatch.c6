@@ -1272,7 +1272,7 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
      * skip has no body there, so it is not one of the functions. It is
      * reported separately instead (the `; skipped` lines and --stats). */
     l.stats.functions = (u64)(p->total_funcs - (p->nskips - p->nstub_skips));
-    try lf_prescan(p);
+    try lf_prescan(p, 1);
     /* A .plt skip recorded by the pre-scan (rather than by discovery) lands after
      * the sort at lf_finish_skips above; re-sorting keeps the IR header's row order
      * deterministic, and is a no-op when nothing was appended. */
@@ -1418,8 +1418,10 @@ static void lf_plan_partial(Prog *p, Plan *out, bool planned)
     out->partial_body_oob = body_oob;
 }
 
-void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out)
+void!error lift_plan(Linker *lk, const char *main_path, bool lift_all,
+                     u32 lift_jobs, Plan *out)
 {
+    double t_all = lf_now_ms();
     if (lk == 0 || out == 0 || lk->nmod == 0)
         return err(x64.machine.PROGRAM, diag.plain("lift_plan: no linked program"));
     if (lk->nmod > (u32)MODULE_MAX)
@@ -1470,22 +1472,31 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
      * discover.c6, set once before any lift), copied onto the Prog so every
      * pass below reads one field instead of the global. */
     p->skip_undecodable = lf_undecodable;
+    /* --lift-jobs: only the per-function passes below read this, and jobs == 1
+     * (the CLI default) keeps every one of them serial, so the default lift is
+     * the same program it was before the flag existed. */
+    p->lift_jobs = lift_jobs == 0 ? 1 : lift_jobs;
     if (x64.link.module_mode())
         p->l->entry = 0;
     else
         try lf_collect_entry(p);
     try lf_discover(p, lift_all);
+    double t_ph = lf_timing_mark("lift.discover", t_all);
     try lf_finish_funcs(p);
     lf_finish_skips(p);
-    try lf_prescan(p);
+    t_ph = lf_timing_mark("lift.finish_funcs", t_ph);
+    try lf_prescan(p, p->lift_jobs);
+    t_ph = lf_timing_mark("lift.prescan", t_ph);
     try lf_mark_runtime(p);
     try lf_collect_exports(p);
+    t_ph = lf_timing_mark("lift.mark_runtime+exports", t_ph);
     /* The dispatcher's *count* is the only thing a plan reports from it
      * (Plan.dispatcher), so the case rows -- 128 bytes each, 96 of them the IR
      * callee name -- are not built here at all; lf_count_dispatch runs the same
      * merge over the same sorted leader list and stops at the number. The IR
      * chain (lift_program) still builds the rows, because it emits them. */
     try lf_count_dispatch(p);
+    t_ph = lf_timing_mark("lift.count_dispatch", t_ph);
     out->funcs = 0;
     out->nfunc = 0;
     out->blocks = 0;
@@ -1607,6 +1618,7 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
         p->capblocks = 0;
     }
     planned = 1;
+    lf_timing_mark("lift.plan_total", t_all);
     return 0;
 }
 

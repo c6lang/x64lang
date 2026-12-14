@@ -2200,6 +2200,15 @@ static void lf_note_table_target(LiftMod *m, u64 vaddr)
     }
     if (m->ntablock >= (u32)LF_TABLOCK_MAX)
         return;
+    if (m->ntablock % 64 == 0) {
+        u32 cap = m->ntablock + 64;
+        if (cap > (u32)LF_TABLOCK_MAX)
+            cap = (u32)LF_TABLOCK_MAX;
+        u64 *grown = realloc(m->tablocks, (usize)cap * sizeof(u64));
+        if (grown == 0)
+            return;
+        m->tablocks = grown;
+    }
     m->tablocks[m->ntablock] = vaddr;
     m->ntablock++;
 }
@@ -2214,6 +2223,8 @@ static void lf_free_func_tables(Prog *p)
     while (i < p->nmod) {
         free(p->mods[i].funcs);
         p->mods[i].funcs = 0;
+        free(p->mods[i].tablocks);
+        p->mods[i].tablocks = 0;
         /* The address index keys funcs[], so it goes with it. */
         lf_fidx_free(&p->mods[i]);
         i++;
@@ -3252,9 +3263,17 @@ static void!error lf_seed_startup_refs(Prog *p)
  * `cand` marks an implementation an IFUNC resolver can return; it is carried
  * onto a mid-function fragment only when the branch that seeds it comes from
  * candidate code, so the CPU-feature skip stays a candidate-only rule. */
+static double lf_t_entry_at;
+static double lf_t_entry_inside;
+static double lf_t_synth;
+static u64 lf_n_entry_at;
+static u64 lf_n_entry_inside;
+static u64 lf_n_synth;
+
 static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int eid,
                              bool allow_prefix_skip, bool cand)
 {
+    double t0 = lf_now_ms();
     LiftMod *m = &p->mods[mod];
     /* The callee may already be lifted through its affected .symtab symbol
      * even when the call itself carries no relocation (and a stripped DSO has
@@ -3275,10 +3294,19 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
     if (lf_in_tail(m, abs))
         return err(eid, lf_tail_msg(m, abs, what));
     u64 size = 0;
+    double t1 = lf_now_ms();
     Symbol *s = try lf_entry_at(m, abs, &size);
-    if (s == 0)
-        s = try lf_entry_inside(m, abs, &size, allow_prefix_skip);
+    double t2 = lf_now_ms();
+    lf_t_entry_at += t2 - t1;
+    lf_n_entry_at++;
     if (s == 0) {
+        s = try lf_entry_inside(m, abs, &size, allow_prefix_skip);
+        double t3 = lf_now_ms();
+        lf_t_entry_inside += t3 - t2;
+        lf_n_entry_inside++;
+    }
+    if (s == 0) {
+        double t4 = lf_now_ms();
         /* A symbol-less direct branch target gets one synthesised entry at the
          * address the branch names (lf_synth_seed) -- the accepted callseed rule,
          * applied to every image: `call libc+0x4229a` names a function that a
@@ -3288,6 +3316,8 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
          * helper's hard error (it names the seed and the cap); only an address
          * that is not executable code at all keeps the diagnostic below. */
         bool made = try lf_synth_seed(p, mod, abs, cand);
+        lf_t_synth += lf_now_ms() - t4;
+        lf_n_synth++;
         if (!made) {
             /* A branch target that the gate declined or could not bound: name
              * where the address is, so the same sentence does not cover a data

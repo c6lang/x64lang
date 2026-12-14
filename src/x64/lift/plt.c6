@@ -768,12 +768,17 @@ static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
     return 0;
 }
 
+static double lf_t_scan;
+static u64 lf_n_scan;
+
 static void!error lf_discover(Prog *p, bool lift_all)
 {
+    double t0 = lf_now_ms();
     /* The entry's absolute address references are startup edges (a crt
      * `_start` loads `main` into a register for __libc_start_main); seed them
      * before the reachable walk starts. */
     try lf_seed_startup_refs(p);
+    double t_start = lf_now_ms();
     u32 i = 0;
     while (i < p->nmod) {
         try lf_resolve_init(p, &p->mods[i]);
@@ -784,9 +789,12 @@ static void!error lf_discover(Prog *p, bool lift_all)
         try lf_seed_data_refs(p, &p->mods[i]);
         i++;
     }
+    lf_timing_mark("discover.init_seeds", t_start);
+    t_start = lf_now_ms();
     /* IFUNC resolvers run before the guest entry, so they are seeds just like
      * constructors -- and the only place a slot's resolver is validated. */
     try lf_collect_ifuncs(p);
+    lf_timing_mark("discover.ifuncs", t_start);
     /* A call found in module j can seed a function in module i that was
      * already scanned, so this iterates until nothing new appears. It
      * terminates because nothing is ever seeded twice and MAX_FUNCS_TOTAL
@@ -800,6 +808,11 @@ static void!error lf_discover(Prog *p, bool lift_all)
      * next pass of the same loop. */
     bool more = 1;
     bool pointers = 1;
+    /* Progress for a probe that will not finish: a whole-program lift can run
+     * for an hour, so with X64LANG_TIMING on, print every five seconds how
+     * much of the worklist has been scanned. It costs one comparison per
+     * scanned function and nothing at all when the variable is unset. */
+    double t_prog = lf_now_ms();
     while (more || pointers) {
         more = 0;
         i = 0;
@@ -808,14 +821,32 @@ static void!error lf_discover(Prog *p, bool lift_all)
             while (m->scan_next < m->nfunc) {
                 p->l->elf = m->elf;
                 p->l->mod = m->id;
+                double ts = lf_now_ms();
                 try lf_scan_func(p, m, &m->funcs[m->scan_next]);
+                lf_t_scan += lf_now_ms() - ts;
+                lf_n_scan++;
                 m->scan_next++;
                 more = 1;
+                if (lf_timing_wanted() && lf_now_ms() - t_prog >= 5000.0) {
+                    t_prog = lf_now_ms();
+                    u64 total = 0;
+                    u32 ii = 0;
+                    while (ii < p->nmod) {
+                        total += p->mods[ii].nfunc;
+                        ii++;
+                    }
+                    fprintf(stderr,
+                            "x64lang: progress discover t=%.1fs scanned=%llu "
+                            "total=%llu\n", (lf_now_ms() - t0) / 1000.0,
+                            (unsigned long long)lf_n_scan,
+                            (unsigned long long)total);
+                }
             }
             i++;
         }
         if (pointers) {
             pointers = 0;
+            double tp = lf_now_ms();
             i = 0;
             while (i < p->nmod) {
                 LiftMod *m = &p->mods[i];
@@ -823,11 +854,21 @@ static void!error lf_discover(Prog *p, bool lift_all)
                     try lf_seed_stripped_pointers(p, m);
                 i++;
             }
+            lf_timing_mark("discover.stripped_pointers", tp);
             /* One more drain, whether or not a pointer seeded anything: the
              * pass may only have added block labels, and the loop must end with
              * an empty worklist. */
             more = 1;
         }
+    }
+    if (lf_timing_wanted()) {
+        fprintf(stderr,
+                "x64lang: timing entry_at=%.1f n=%llu entry_inside=%.1f n=%llu "
+                "synth=%.1f n=%llu scan=%.1f n=%llu\n",
+                lf_t_entry_at, (unsigned long long)lf_n_entry_at,
+                lf_t_entry_inside, (unsigned long long)lf_n_entry_inside,
+                lf_t_synth, (unsigned long long)lf_n_synth,
+                lf_t_scan, (unsigned long long)lf_n_scan);
     }
     return 0;
 }
