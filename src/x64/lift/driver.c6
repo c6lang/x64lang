@@ -194,6 +194,18 @@ struct LiftMod {
     Func *funcs;                    /* owned `cap`-slot array, grows on demand */
     u32 cap;                        /* starts at the STT_FUNC count, see lf_func_cap */
     u32 nfunc;
+    /* `addr -> index+1 into funcs[]`, open addressing, power-of-two capacity:
+     * the answer to "is this address already a lifted entry?". Discovery asks
+     * that once per address materialisation, once per pointer-shaped word and
+     * once per new seed (the de-duplication in lf_add_func_named), and a linear
+     * scan is O(nfunc) each -- on a stripped image the candidate count is the
+     * same order as the table, which makes the whole survey quadratic. Rebuilt
+     * lazily whenever fidx_n disagrees with nfunc (see lf_func_in_mod), so an
+     * append or a sort that bypasses the index costs one rebuild and never a
+     * wrong answer. Zero = no index yet. */
+    u32 *fidx;
+    u32 fidx_cap;
+    u32 fidx_n;
     u32 scan_next;
     u32 id;
     bool has_text;
@@ -424,6 +436,44 @@ struct Prog {
      * so a program without one keeps exactly the artifact it had before the
      * SSE FP family existed (byte-identical default-mode output). */
     bool uses_sqrt;
+    /* Synthesised entries the module's own symbol table contradicted
+     * (lf_synth_entry_gate): an address materialisation or a data word named
+     * bytes a sized STT_FUNC already owns, with no instruction boundary there.
+     * Nothing is registered, so this counts the garbage discovery refused to
+     * invent -- it is not a hole in the program, which is why it is a number
+     * beside the report and not a skip row. Zero on every lift that never asks
+     * for a contradicted synthesis, so no existing run changes. */
+    u32 synth_refused;
+    /* The same gate's denominator and its other answer (lf_synth_entry_gate):
+     * `synth_seeds` is how many unique addresses the gate judged, and
+     * `synth_midboundary` how many of those it *allowed* because a sized symbol
+     * covers them at a proven instruction boundary (the mid-function entry
+     * lf_entry_inside hands a real branch). `synth_refused` counts both refusal
+     * reasons -- no executable segment, and a symbol body with no boundary --
+     * and `refused_synth`/`stats synth_*` are the only readers. */
+    u32 synth_seeds;
+    u32 synth_midboundary;
+    /* Branches inside a body the lift *synthesised* whose target belongs to no
+     * module image (`lf_oob_note`): a `call`/tail jump/conditional branch
+     * cannot leave every image and still be an edge of the loaded program, so
+     * the body it was decoded from is data that decoded as instructions, not
+     * code this module has. Counted per branch and per body, separately from
+     * the same shape inside a *symbol-backed* body (`body_oob`), where it means
+     * the body's extent was over-sized into data instead. A default lift
+     * hard-refuses the first one; --skip-undecodable records the body as a hole
+     * under its own class. Zero on every lift that never meets the case, so no
+     * existing run changes. */
+    u32 synth_oob;
+    u32 synth_oob_funcs;
+    u32 body_oob;
+    u32 body_oob_funcs;
+    /* The refused addresses, ascending, one row per address: a later pass that
+     * names the same address again must not re-walk the symbol body, recount or
+     * reprint it. Grown on demand like every other table here, and freed with
+     * the rest of the Prog. */
+    u64 *synth_abs;
+    u32 nsynth_abs;
+    u32 capsynth_abs;
 };
 
 /* Plan-only result of lift_plan() (dispatch.c6): the lifter's *decisions* about
@@ -568,6 +618,30 @@ struct Plan {
     u32 partial_undecodable;
     u32 partial_unbounded;
     u32 partial_feature_skips;
+    /* The two skip classes of the out-of-image branch (lf_oob_note): a body
+     * discovery synthesised, and a symbol-backed body that decodes out of every
+     * image. Counted apart from `partial_feature_skips` because they are not a
+     * missing *encoding* -- the body itself is not code -- and counted apart
+     * from each other because only the first is the data-misread class. */
+    u32 partial_synth_oob;
+    u32 partial_body_oob;
+    /* Synthesised entries refused because the module's symbol table contradicted
+     * them (Prog.synth_refused). Filled on both paths -- the refusal snapshot and
+     * the finished plan -- because the number describes discovery, not emission,
+     * and a survey that died part-way still has to say how much garbage it
+     * refused before it died. `synth_seeds`/`synth_midboundary` are the gate's
+     * denominator and its other answer (Prog.synth_seeds/synth_midboundary). */
+    u32 refused_synth;
+    u32 synth_seeds;
+    u32 synth_midboundary;
+    /* The out-of-image branches of Prog.synth_oob/body_oob: how many branches,
+     * and how many distinct bodies each class condemned. Carried on both paths
+     * for the same reason as refused_synth -- they describe discovery, so a
+     * survey that died part-way still reports what it had found. */
+    u32 synth_oob;
+    u32 synth_oob_funcs;
+    u32 body_oob;
+    u32 body_oob_funcs;
     u64 dispatcher;     /* rows the IR chain's dispatcher would hold */
     /* The load-time tables: `relocs` rows (PlanReloc) across every module, the
      * COPY second pass (`copies`), and the .plt aliases (`plts`). `relocs` is
@@ -800,6 +874,17 @@ static void!error lf_emit_state_init(Lifter *l);
  * call's return site, or a label only a data table names. */
 static bool lf_is_setjmp_cont(Lifter *l, u64 addr);
 static bool lf_has_extra_block(Prog *p, u64 addr);
+/* Defined with the branch targets in src/x64/lift/plt.c6 and used by the branch
+ * diagnostics of both plt.c6 and discover.c6 (lf_seed_at): the named location of
+ * an address a branch names but no lifted entry starts at, so a hard error says
+ * whether the address is in no image, in a non-executable section, or in
+ * executable bytes with no entry (docs/semantics.md 1). */
+static void lf_target_class(Prog *p, u64 abs, char *out, usize cap);
+/* Defined with the address helpers in src/x64/lift/discover.c6, below the
+ * synthesis gate that uses it: the innermost sized STT_FUNC whose extent holds a
+ * guest address. The gate names the function whose body already owns the bytes a
+ * synthesised entry would start in. */
+static Symbol *lf_symbol_holding(LiftMod *m, u64 vaddr);
 
 /* ---- relocation type helpers --------------------------------------------- */
 

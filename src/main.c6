@@ -1809,6 +1809,10 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * the direct backend never goes through lift_program. */
     x64.link.set_force_tcb(lk->nmod > 1);
     x64.lift.set_skip_undecodable(c->skip_undecodable);
+    /* --stats also turns on the synthesis gate's per-event diagnostics
+     * (lf_synth_note in lift/discover.c6): default silent, one greppable line
+     * per refused/declined entry when the flag is on. */
+    x64.lift.set_synth_diag(c->stats);
     lift_plan(lk, c->input, 0, &plan) catch ex {
         /* The survey died part-way. Under --skip-undecodable -- a mode whose whole
          * purpose is to measure an image the default lift refuses -- print what it
@@ -1819,14 +1823,41 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
             fprintf(stderr,
                     "x64lang: partial: --skip-undecodable reached funcs=%u "
                     "blocks=%u skipped=%u (seeds=%u: undecodable=%u unbounded=%u "
-                    "cpu-feature=%u; plt-stub=%u) before the refusal\n",
+                    "cpu-feature=%u synth-no-image=%u body-no-image=%u; "
+                    "plt-stub=%u) before the refusal\n",
                     (unsigned)plan.partial_funcs, (unsigned)plan.partial_blocks,
                     (unsigned)plan.partial_skips,
                     (unsigned)(plan.partial_skips - plan.partial_plt_skips),
                     (unsigned)plan.partial_undecodable,
                     (unsigned)plan.partial_unbounded,
                     (unsigned)plan.partial_feature_skips,
+                    (unsigned)plan.partial_synth_oob,
+                    (unsigned)plan.partial_body_oob,
                     (unsigned)plan.partial_plt_skips);
+        /* --stats is the measurement opt-in and this is a measurement: how many
+         * synthesised entries the gate had refused before the run stopped
+         * (lf_synth_entry_gate in lift/discover.c6 -- both reasons, a
+         * non-executable home and a sized function's body). Printed with the
+         * flag only, so a default refusal is still one message and no numbers,
+         * and the line never starts `stats backend=` -- the shape tests pin by
+         * that prefix is the frozen one below. */
+        if (c->stats && plan.refused_synth != 0)
+            fprintf(stderr,
+                    "x64lang: stats synth_refused=%u synth_seeds=%u "
+                    "synth_midboundary=%u\n", (unsigned)plan.refused_synth,
+                    (unsigned)plan.synth_seeds,
+                    (unsigned)plan.synth_midboundary);
+        /* The out-of-image branches found before the survey stopped
+         * (lf_oob_note): `synth_oob` for bodies the lift synthesised, `body_oob`
+         * for symbol-backed bodies whose extent ran into data, each with the
+         * number of distinct bodies it condemned. Same rule as the line above:
+         * --stats only, and its first field keeps `stats backend=`'s prefix. */
+        if (c->stats && (plan.synth_oob != 0 || plan.body_oob != 0))
+            fprintf(stderr,
+                    "x64lang: stats synth_oob=%u synth_oob_funcs=%u body_oob=%u "
+                    "body_oob_funcs=%u\n", (unsigned)plan.synth_oob,
+                    (unsigned)plan.synth_oob_funcs, (unsigned)plan.body_oob,
+                    (unsigned)plan.body_oob_funcs);
         return fail_input(c->input, "cannot plan the program", ex.msg);
     };
     defer lift_plan_free(&plan);
@@ -2185,6 +2216,36 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
                 (unsigned)st.nfn_reachable, (unsigned)plan.nfunc,
                 (unsigned)st.nfn_emitted, (unsigned)st.insns,
                 (unsigned)st.unsupported);
+        /* Discovery's own numbers, on a line of their own: the shape above is the
+         * default contract and must not grow or reorder a field. `synth_refused`
+         * is how many synthesised entries the gate declined (the image's own
+         * symbol table contradicted them, or their bytes are not executable) --
+         * invented code the lift refused to carry, which is not a hole in the
+         * program and so is not a skip row; `synth_seeds` is the gate's
+         * denominator and `synth_midboundary` how many proven mid-function
+         * boundaries it allowed (lift/discover.c6, lf_synth_entry_gate).
+         * Printed only when something was refused, so a lift that never meets the
+         * case keeps the stderr it had. */
+        if (plan.refused_synth != 0)
+            fprintf(stderr,
+                    "x64lang: stats synth_refused=%u synth_seeds=%u "
+                    "synth_midboundary=%u\n", (unsigned)plan.refused_synth,
+                    (unsigned)plan.synth_seeds,
+                    (unsigned)plan.synth_midboundary);
+        /* The out-of-image branches of the bodies discovery decoded
+         * (lf_oob_note in lift/discover.c6): `synth_oob` counts them inside
+         * bodies the lift synthesised and `body_oob` inside symbol-backed ones,
+         * each with the number of distinct bodies condemned. A branch cannot
+         * leave every module image and still be an edge of the loaded program,
+         * so a nonzero number here is a measurement of how much of this image
+         * decoded as code without being code. Printed only when one of them is
+         * nonzero, so a lift that never meets the case keeps its stderr. */
+        if (plan.synth_oob != 0 || plan.body_oob != 0)
+            fprintf(stderr,
+                    "x64lang: stats synth_oob=%u synth_oob_funcs=%u body_oob=%u "
+                    "body_oob_funcs=%u\n", (unsigned)plan.synth_oob,
+                    (unsigned)plan.synth_oob_funcs, (unsigned)plan.body_oob,
+                    (unsigned)plan.body_oob_funcs);
         /* The coverage table is x64.wasm.lower's dispatch table, so this number
          * is the set of opcodes the backend can encode, not a list beside it. */
         fprintf(stderr, "x64lang: stats coverage=%u opcodes\n",
@@ -2396,6 +2457,10 @@ static int run(Cli *c)
     }
 
     x64.lift.set_skip_undecodable(c->skip_undecodable);
+    /* --stats also turns on the synthesis gate's per-event diagnostics
+     * (lf_synth_note in lift/discover.c6): default silent, one greppable line
+     * per refused/declined entry when the flag is on. */
+    x64.lift.set_synth_diag(c->stats);
     const char *ir_text = 0;
     u64 ir_len = 0;
     if (state == CACHE_HIT) {
