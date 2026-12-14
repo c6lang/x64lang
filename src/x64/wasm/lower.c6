@@ -248,17 +248,34 @@ enum WMnem {
      * other flag inherited, the same shape cmc has. */
     WM_CLC = 109,
     WM_STC = 110,
+    /* VEX/EVEX (x64.decode.M_VEX): one mnemonic for the whole AVX/AVX2 vector
+     * family, with the operation in Insn.sse_op exactly like WM_SSE, so it
+     * rides the same WD_SSE row and wl_sse is what tells the two encodings
+     * apart: the three-operand first source, the alignment rule of the
+     * encoding, and the forms this file refuses by name. The value is the
+     * decoder's 111 because wm_view copies Insn.mnem unchanged; the slot was
+     * spelled WM_LOOPNE until here, which is why no VEX encoding ever reached a
+     * lowering (see the counter-branch comment below). */
+    WM_VEX = 111,
     /* The three counter branches (x64.decode.M_LOOPNE..M_LOOP). They are the
      * other conditional block exits whose condition is not a flag from
      * wl_cond: e2 (`loop`) branches on the decremented counter alone, e1
      * (`loope`) also needs ZF == 1 and e0 (`loopne`) ZF == 0. Like WM_JRCXZ
      * they are owned by x64.wasm.blocks -- the counter decrement and the
-     * condition are wb_cond's -- so no WD_ROWS row is needed; the values
-     * still mirror the decoder's, because wm_view copies Insn.mnem into
-     * WInsn.mnem unchanged. */
-    WM_LOOPNE = 111,
-    WM_LOOPE = 112,
-    WM_LOOP = 113,
+     * condition are wb_cond's -- so no WD_ROWS row is needed.
+     *
+     * The values are the decoder's (127/128/129), and they used not to be: this
+     * row spelled 111/112/113, which the decoder has since given to
+     * M_VEX/M_ANDN/M_BLSI. wm_view copies Insn.mnem into WInsn.mnem with no
+     * translation, so wb_leaders read every VEX instruction as a `loopne` -- a
+     * conditional branch whose "resolved target" is an XMM register -- and the
+     * whole module died with "control-flow instruction without a resolved
+     * target" in x64.wasm.blocks before any lowering was consulted. The same
+     * defect, and the same fix, as the WM_PUSHF/WM_POPF rows below, which were
+     * renumbered off their pre-decode 114/115 for exactly this reason. */
+    WM_LOOPNE = 127,
+    WM_LOOPE = 128,
+    WM_LOOP = 129,
     /* 9c/9d pushf/popf (x64.decode.M_PUSHF..M_POPF). Unlike the branches above
      * these are ordinary WD_ rows: no block shape is involved, only a flag
      * image on and off the stack. The values are the decoder's, because
@@ -375,12 +392,12 @@ enum WMnem {
      *
      * The values are the decoder's (132/133), because wm_view copies
      * Insn.mnem unchanged -- which is what makes these two rows actually
-     * reachable, unlike the WM_LOOPNE..WM_LOOP rows above, whose values
-     * predate the decoder's renumbering (the WM_PUSHF/WM_POPF rows next to
-     * them had the same defect and were renumbered to 130/131). No
-     * WL_MNEM_NAMES entry is needed:
-     * that table only spells the name a *refusal* carries, and a mnemonic
-     * with a row here is never refused. */
+     * reachable. The WM_LOOPNE..WM_LOOP rows above (127..129) and the
+     * WM_PUSHF/WM_POPF pair below (130/131) carry the decoder's numbers for
+     * the same reason, having been renumbered off the pre-decode values that
+     * made them unreachable. The WL_MNEM_NAMES entries are spelled anyway:
+     * these two are never refused, but a name table that stops short of the
+     * decoder's last id is how the drift that made VEX unreachable started. */
     WM_RDPKRU = 132,
     WM_WRPKRU = 133,
 };
@@ -409,6 +426,9 @@ struct WInsn {
     u8 sse_op;      /* WM_SSE: one of enum WSse (the decoder's SseOp) */
     u8 x87_op;      /* WM_X87: one of the decoder's enum X87Op */
     u8 vex;         /* encoded with a VEX prefix: the form is three-operand */
+    u8 vreg;        /* WM_VEX: the VEX.vvvv register number, the first source */
+    u8 vlen;        /* WM_VEX: 16 for VEX.128, 32 for VEX.256, 64 for EVEX.512 */
+    u8 evex;        /* WM_VEX: 1 when the 0x62 EVEX prefix was used */
     struct WOperand dst;
     struct WOperand src;
     struct WOperand aux;
@@ -735,12 +755,27 @@ static const char *const WL_MNEM_NAMES[] = {
     "lzcnt", "ldmxcsr", "stmxcsr", "rdssp",
     "incssp", "lfence", "sfence", "movnti",
     "cmc", "clc", "stc",
+    /* 111..133: the decoder's mnemonic numbers from M_VEX up. 111..126 are the
+     * VEX/EVEX vector family and the BMI/k-register/movbe forms; 127..129 are
+     * the counter branches and 130/131 pushf/popf, renumbered off the 111..115
+     * they occupied before the decoder grew M_VEX..M_KTEST; 132/133 are the
+     * protection-key pair. wm_view copies Insn.mnem unchanged, so a table that
+     * disagreed with any of them would report a refusal under another
+     * mnemonic's name -- which is exactly how the VEX family, arriving as 111
+     * (then "loopne"), died as a branch with no resolved target before its row
+     * existed. rdpkru/wrpkru can never be refused but are spelled anyway: a
+     * table that stops short of the decoder's last id is how the drift
+     * started. */
+    "vex", "andn", "blsi", "blsr",
+    "blsmsk", "bzhi", "shlx", "shrx",
+    "sarx", "kmov", "movbe_ld", "movbe_st",
+    "palignr", "pcmpestri", "pcmpstrm", "ktest",
     "loopne", "loope", "loop",
-    "pushf", "popf",
+    "pushf", "popf", "rdpkru", "wrpkru",
 };
 
 enum WLimit {
-    WL_MNEM_COUNT = 116,
+    WL_MNEM_COUNT = 134,
     WL_MSG = 192,
 };
 
@@ -5838,17 +5873,59 @@ static void!error wl_align64_tmp(WModule *m, WLower *l)
     return w_op_end(m);
 }
 
+/* The 16-byte rule of a VEX memory operand, by *operation*.
+ *
+ * The rows of wl_sse below carry one `aligned` flag per SseOp because that is
+ * what the legacy encodings need: `xorps (%rsi),%xmm0` and `psubd (%rsi),%xmm0`
+ * raise #GP(0) on an address that is not a multiple of 16, measured. AVX kept the
+ * mnemonic and dropped the requirement -- the same 16 bytes read at an address
+ * that is 8 mod 16 executes, measured on this host in the probe below -- so for a
+ * VEX encoding the operation's flag is the wrong question. What is still true is
+ * the *aligned move*: vmovaps, vmovapd, vmovdqa and vmovntdq/vmovntps keep
+ * raising #GP(0), because for those the alignment is part of what the mnemonic
+ * means.
+ *
+ * This list is x64.lower's `vex_aligned()` (src/x64/lower/vex.c6) copied id for
+ * id, not a second opinion: one rule, stated twice because the two backends do
+ * not share a header, and the unit test in x64.wasm.module pins that they agree
+ * on the ids.
+ *
+ * Probe, run against hardware before this was written:
+ *   vpsubd (%rsi),%xmm1,%xmm0 with %rsi = buf + 8   -> executes, result correct
+ *   psubd  (%rsi),%xmm0         with %rsi = buf + 8 -> SIGSEGV (#GP(0))
+ *   vmovaps (%rsi),%xmm0        with %rsi = buf + 8 -> SIGSEGV (#GP(0)) */
+bool wl_vex_aligned(u8 sop)
+{
+    return sop == (u8)WS_MOVAPS_LD || sop == (u8)WS_MOVAPS_ST
+        || sop == (u8)WS_MOVAPD_LD || sop == (u8)WS_MOVAPD_ST
+        || sop == (u8)WS_MOVDQA_LD || sop == (u8)WS_MOVDQA_ST
+        || sop == (u8)WS_MOVNTDQ_ST;
+}
+
+/* Whether the *encoding* of this instruction asks for the 16-byte check. A
+ * legacy SSE encoding keeps whatever the row said; a VEX one answers by the
+ * table above, so a packed arithmetic form is never lifted with a fault that
+ * hardware does not take. */
+static bool wl_sse_needs_align(WInsn *ins, bool aligned)
+{
+    if (ins->mnem != (int)WM_VEX)
+        return aligned;
+    return wl_vex_aligned(ins->sse_op);
+}
+
 /* Push the guest address of an SSE memory operand into WL_TMP, translated to a
  * host offset. `aligned` adds the legacy #GP(0) check -- reason 6, the runtime's
  * own "misaligned SSE memory operand" -- which the aligned forms (movaps,
  * movapd, movdqa, movntdq, and the legacy xorps/andps/orps memory forms) raise
- * and the unaligned ones must not. */
+ * and the unaligned ones must not. wl_sse_needs_align is what makes that flag
+ * the rule of the encoding rather than the rule of the operation, so every row
+ * of wl_sse gets the VEX answer from here without repeating it. */
 static void!error wl_sse_mem(WModule *m, WLower *l, WInsn *ins, WOperand *op,
                              u8 width, bool aligned)
 {
     try wl_set_rip(m, ins->addr);
     try wl_addr_into_tmp(m, ins, op, ins->seg);
-    if (aligned)
+    if (wl_sse_needs_align(ins, aligned))
         try wl_align16_tmp(m, l);
     return wl_xlate_tmp(m, l, width);
 }
@@ -5894,21 +5971,30 @@ static void!error wl_sse_val128(WModule *m, WLower *l, WInsn *ins, WOperand *op,
 /* Push an XMM register or an m128 operand as a *bit pattern* i64 pair?  No:
  * packed operations below always use wl_sse_val128. */
 
-/* dst <- op(dst, src) for the packed operations whose wasm shape is a single
- * two-operand instruction. `aligned` is the legacy alignment rule of the
- * encoding. */
 /* The first source of a lane form. The legacy spelling is two-operand and reads
  * the destination; the VEX spelling names the same operand in VEX.vvvv instead,
  * and the destination is written last. Every lowering that used to read
  * `dst.reg` as an input goes through here, so one rule covers the whole family:
- * with no VEX prefix this is exactly the old read. */
+ * with no VEX prefix this is exactly the old read.
+ *
+ * Two spellings of "this is a VEX encoding" arrive here on purpose. The decoder
+ * this binary builds against reports the family as its own mnemonic (M_VEX, with
+ * the vvvv number in Insn.vreg); `Insn.vex` with a K_REG `vsrc` is the older
+ * two-field contract that x64.decode's own VEX tests still describe. Either one
+ * names the same register, and a form that satisfies neither is legacy SSE and
+ * keeps reading its destination. */
 static void!error wl_sse_first(WModule *m, WInsn *ins)
 {
+    if (ins->mnem == (int)WM_VEX)
+        return wl_xmm_get(m, ins->vreg);
     if (ins->vex && ins->vsrc.kind == (int)WKO_REG)
         return wl_xmm_get(m, ins->vsrc.reg);
     return wl_xmm_get(m, ins->dst.reg);
 }
 
+/* dst <- op(dst, src) for the packed operations whose wasm shape is a single
+ * two-operand instruction. `aligned` is the legacy alignment rule of the
+ * encoding. */
 static void!error wl_packed_bin(WModule *m, WLower *l, WInsn *ins, u32 op,
                                 bool aligned)
 {
@@ -6571,6 +6657,27 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
 {
     u32 op = (u32)ins->sse_op;
     u8 dreg = ins->dst.reg;
+    /* What a VEX encoding may *not* reach here.
+     *
+     * The vector file of this backend is sixteen v128 locals (enum WLayout,
+     * WL_XMM_BASE), so bits 128..255 of a register are not state the module
+     * owns: a VEX.256 form has no high half to read or write, and an EVEX form
+     * needs the writemask/k-register state and the embedded broadcast on top of
+     * that. Both refuse here by name, through the one refusal diagnostic the
+     * backend has, which records the address, every byte and the mnemonic
+     * (wl_unsupported), and counts into unsupported_insns -- instead of being
+     * lowered as their own low half, which would silently truncate a program
+     * that then reads back the half it never got.
+     *
+     * VEX.128 is the family this backend models, and its upper-half zeroing is
+     * not a hole in that answer: with no 256-bit state, and every encoding that
+     * could have written one refused, the half a guest could observe is always
+     * zero, which is what the instruction would have left it as.
+     * (x64.lower's IR chain does model the half -- lower/vex.c6's vex_half, one
+     * 128-bit lowering per half -- and tests/fixtures/vexwire.c pins its
+     * zeroing there; tests/fixtures/vexdirect.c is this backend's 128-bit leg.) */
+    if (ins->mnem == (int)WM_VEX && (ins->evex != 0 || ins->vlen != 16))
+        return err(SHAPE, wl_unsupported(ins));
     switch (op) {
     /* ---- the whole-register moves ------------------------------------ */
     case WS_MOVUPS_LD:
@@ -13588,6 +13695,13 @@ static const struct WDRow WD_ROWS[] = {
      * resolved the encoding to its SseOp id (`op`); the switch in wl_sse
      * covers every id, and an id it does not know refuses by name. */
     {WM_SSE, WD_SSE, 0, 0, 0},
+    /* VEX/AVX: the same row. M_VEX carries an SseOp id too -- vpaddw is
+     * SS_PADDW written with a VEX prefix -- so the dispatch is identical and
+     * only the *reading* differs, which is wl_sse's business (wl_sse_first for
+     * the three-operand source, wl_sse_needs_align for the memory rule, and the
+     * 256-bit/EVEX refusal at the top of the switch). One row, not a second
+     * copy of 145 cases: an id lowered twice is two places to keep in step. */
+    {WM_VEX, WD_SSE, 0, 0, 0},
     {WM_LDMXCSR, WD_MXCSR, 0, 0, 0},
     {WM_STMXCSR, WD_MXCSR, 0, 0, 1},
     /* The multiply family: `write` is the three-operand / signed selector. */
