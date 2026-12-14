@@ -673,6 +673,99 @@ differential strcov "string family and DF" tests/fixtures/strcov.c
 # register forms read operands whose upper halves are live.
 differential xchg "xchg" tests/fixtures/xchg.c
 
+# --- 1c9. a LOCK-prefix skip inside a symbol-less body --------------------
+# chromium reaches this shape at libc.so.6+0x978cc: `74 01` (je +1) lands on
+# the byte after the 0xf0 of `lock cmpxchg %rdi,(%rsi)`, so the same five bytes
+# decode twice -- locked from 0x978ce, unlocked from 0x978cf, both converging on
+# the byte after the locked form. tests/fixtures/lockskip.c is the sized-symbol
+# half of the rule (tests/run.sh pins it: lf_entry_inside vets the mid-entry
+# against st_value + st_size). This fixture is the half chromium hits: the
+# containing body has no STT_FUNC symbol at all (a plain local NOTYPE label), so
+# discovery synthesises the entry from the bytes and the *bound walk* has to
+# accept the target (lf_prefix_skip_target). The two byte ranges then overlap --
+# the locked instruction keeps its five bytes, the skipped entry decodes its
+# four -- so nothing is truncated or merged, both successors survive (the jcc
+# stays a two-target br i1), and only the fall-through keeps the atomic RMW.
+# The byte-for-byte comparison against the native run is what pins the taken
+# path to the unlocked form.
+differential lockskip_synth "prefix-skipped entry in a symbol-less body" \
+    tests/fixtures/lockskip_synth.c
+lockskip_synth_sym=$(readelf -sW "$FIXTURES/lockskip_synth" \
+    | awk '$4=="NOTYPE" && $8=="lockskip_synth_entry" {print $2; exit}')
+lockskip_synth_mid=""
+lockskip_synth_je=""
+[ -n "$lockskip_synth_sym" ] \
+    && lockskip_synth_mid=$(printf '%016x' "$((16#$lockskip_synth_sym + 5))")
+[ -n "$lockskip_synth_sym" ] \
+    && lockskip_synth_je=$(printf '%016x' "$((16#$lockskip_synth_sym + 2))")
+if [ -n "$lockskip_synth_mid" ] \
+        && grep -q "define internal void @x64_${lockskip_synth_mid}_sub_${lockskip_synth_mid}(ptr %st)" \
+                "$BUILD/lockskip_synth.ll"; then
+    ok "the byte after the LOCK prefix is lifted as its own entry 0x$lockskip_synth_mid"
+else
+    bad "the prefix-skipped entry was not seeded from 0x${lockskip_synth_mid:-?}"
+fi
+if [ -n "$lockskip_synth_mid" ] \
+        && grep -q "ptr @x64_${lockskip_synth_mid}_sub_${lockskip_synth_mid}," \
+                "$BUILD/lockskip_synth.ll"; then
+    ok "the dispatcher includes the prefix-skipped entry 0x$lockskip_synth_mid"
+else
+    bad "the dispatcher does not include the prefix-skipped entry 0x${lockskip_synth_mid:-?}"
+fi
+if [ -n "$lockskip_synth_je" ] \
+        && grep -qE "^  br i1 %t[0-9]+, label %x64x${lockskip_synth_je}, label %L[0-9]+$" \
+                "$BUILD/lockskip_synth.ll"; then
+    ok "the jcc over the LOCK prefix is still a two-target br i1"
+else
+    bad "the jcc over the LOCK prefix lost a successor or was rewritten"
+fi
+# Only the fall-through may keep the atomic RMW: the taken edge enters the
+# unlocked form of the same bytes, so the prefix-skipped entry must be a plain
+# load/compare/store and the module must hold exactly one `cmpxchg`.
+lockskip_synth_atomic=0
+[ -f "$BUILD/lockskip_synth.ll" ] \
+    && lockskip_synth_atomic=$(grep -c 'cmpxchg ptr' "$BUILD/lockskip_synth.ll")
+if [ "$lockskip_synth_atomic" -eq 1 ]; then
+    ok "only the locked fall-through keeps the atomic RMW (1 cmpxchg)"
+else
+    bad "expected exactly one cmpxchg, found $lockskip_synth_atomic"
+fi
+if [ -n "$lockskip_synth_mid" ] && [ -f "$BUILD/lockskip_synth.ll" ] \
+        && ! awk -v fn="@x64_${lockskip_synth_mid}_sub_${lockskip_synth_mid}(" '
+                index($0, "define internal void " fn) == 1 { inb = 1; next }
+                inb && /^}/ { exit }
+                inb { print }
+           ' "$BUILD/lockskip_synth.ll" | grep -q 'cmpxchg ptr'; then
+    ok "the prefix-skipped entry decodes the unlocked form, not the locked one"
+else
+    bad "the prefix-skipped entry kept the LOCK prefix"
+fi
+# The same bytes with an unconditional `jmp` instead of the `je` stay the hard
+# "not an instruction boundary" error: the rule covers a jcc's two proven
+# successors only (lf_prefix_skip_target fires only when every branch that
+# named the target is conditional), exactly like lf_entry_inside inside a sized
+# symbol. tests/fixtures/lockskip_bad.c pins the other refusal (a target inside
+# the displacement, which has no prefix run at all) in tests/run.sh.
+say "lockskip_jmp_bad: a jmp into a prefix run is still refused"
+rm -f "$FIXTURES/lockskip_jmp_bad"
+if lock "$GCC" $FIXTURE_FLAGS tests/fixtures/lockskip_jmp_bad.c \
+        -o "$FIXTURES/lockskip_jmp_bad" >"$BUILD/lockskip_jmp_bad.gcc.log" 2>&1; then
+    ok "built $FIXTURES/lockskip_jmp_bad"
+    if lock "$X64LANG" --backend=ir "$FIXTURES/lockskip_jmp_bad" \
+            -o "$BUILD/lockskip_jmp_bad.ll" \
+            >"$BUILD/lockskip_jmp_bad.log" 2>&1; then
+        bad "lockskip_jmp_bad: the lift accepted a jump into a prefix run"
+    elif grep -q "direct branch target 0x[0-9a-f]* is not an instruction boundary" \
+            "$BUILD/lockskip_jmp_bad.log"; then
+        ok "lockskip_jmp_bad: the lift refuses it as a mid-instruction target"
+    else
+        bad "lockskip_jmp_bad: refused for the wrong reason: \
+$(tail -1 "$BUILD/lockskip_jmp_bad.log")"
+    fi
+else
+    bad "cannot build the lockskip_jmp_bad fixture"
+fi
+
 # --- 1d. the pop r/m differential ----------------------------------------
 # 8F /0 in both destination forms and both slot widths. The memory form is the
 # interesting one: hardware computes its effective address from the *incremented*
