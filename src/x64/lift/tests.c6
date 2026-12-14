@@ -1756,3 +1756,57 @@ test "无符号直接调用目标：合成有界函数种子且逐地址唯一" 
         return err(12, "the seed must replace the missing symbol one-for-one");
     return 0;
 }
+
+/* A stripped image has no symbol sizes, so every range bound is a decode's own
+ * extent. Two entries can then partially overlap: one starts at an instruction
+ * boundary inside the other's range and reaches further than it. Alpine's
+ * `/bin/busybox` has exactly that (one body at 0x10011170 inside the one at
+ * 0x100104e8, ending 0x144f bytes past it), and the refusal that used to live
+ * in lf_finish_funcs made the whole real image unliftable. Both entries were
+ * discovered from their own seed and every lookup is by exact start address, so
+ * both must be kept -- and the envelope must widen to the union so the next
+ * range is still compared against the widest bound seen. */
+test "部分重叠的发现区间都保留，不当作 lifted 失败" {
+    Module mod = {0};
+    snprintf(mod.name, sizeof(mod.name), "overlap-test");
+    mod.base = 0;
+    Func funcs[4] = {0};
+    funcs[0].addr = 0x1000;             /* outer: 0x1000..0x1100 */
+    funcs[0].size = 0x100;
+    funcs[1].addr = 0x1080;             /* inner: 0x1080..0x1210, outlives outer */
+    funcs[1].size = 0x190;
+    funcs[2].addr = 0x1180;             /* inside the widened union, contained */
+    funcs[2].size = 0x10;
+    funcs[3].addr = 0x2000;             /* a fresh envelope past the union */
+    funcs[3].size = 0x10;
+    Prog p = {0};
+    Lifter l = {0};
+    l.entry = 0x1000;
+    p.l = &l;
+    p.nmod = 1;
+    p.mods[0].mod = &mod;
+    p.mods[0].id = 0;
+    p.mods[0].funcs = funcs;
+    p.mods[0].nfunc = 4;
+    p.mods[0].cap = 4;
+    p.mods[0].has_text = 1;
+    x64.link.set_module_mode(0);
+    lf_finish_funcs(&p) catch ex {
+        x64.link.set_module_mode(0);
+        return err(1, "a partially overlapping discovered range must not fail");
+    };
+    x64.link.set_module_mode(0);
+    if (p.mods[0].nfunc != 4)
+        return err(2, "all four entries must survive");
+    if (funcs[0].addr != 0x1000 || funcs[0].size != 0x100)
+        return err(3, "the outer entry must keep its own range");
+    if (funcs[1].addr != 0x1080 || funcs[1].size != 0x190)
+        return err(4, "the extending entry must keep its own range");
+    if (funcs[2].addr != 0x1180 || funcs[2].size != 0x10)
+        return err(5, "the contained entry must keep its own range");
+    if (funcs[3].addr != 0x2000 || funcs[3].size != 0x10)
+        return err(6, "the fresh envelope must keep its own range");
+    if (l.entry_func != &funcs[0])
+        return err(7, "the entry lookup must still resolve to its own entry");
+    return 0;
+}

@@ -24,37 +24,45 @@ static void!error lf_finish_funcs(Prog *p)
         /* funcs[] just moved under the address index, which addresses entries
          * by index: drop it and let the next lf_func_in rebuild. */
         lf_fidx_free(m);
-        /* Ranges are sorted by address. A function fully inside an earlier
-         * one is legal now: a mid-function entry is decoded from a suffix of
-         * its containing symbol (and `--lift-all` lifts the containing symbol
-         * too), so duplicate code is expected. What stays a hard error is a
-         * partial overlap -- two ranges where neither contains the other --
-         * because then neither bound is authoritative.
+        /* Ranges are sorted by address. A function fully inside an earlier one
+         * is legal: a mid-function entry is decoded from a suffix of its
+         * containing symbol (and `--lift-all` lifts the containing symbol
+         * too), so duplicate code is expected.
          *
-         * The envelope is the current top-level interval. Nested intervals are
-         * contained by construction, so one envelope is enough: an interval
-         * that starts inside the envelope and ends after it is a partial
-         * overlap, and one that starts after the envelope opens a new one. */
-        u64 env_start = 0;
+         * A *partial* overlap -- the range starts inside the envelope and ends
+         * after it -- is the same case one step further, not an error. Both
+         * bounds came out of a decode that started at its own address, so
+         * neither is more authoritative than the other: on a stripped image
+         * there is no symbol size to be authoritative in the first place, and
+         * the two traversals can share the bytes from `cur->addr` on while
+         * reaching different ends (the outer one returns through an earlier
+         * epilogue, the inner one continues past it). Alpine's own
+         * `/bin/busybox` has exactly this shape: one body starting inside
+         * another at a shared instruction boundary (`0x10011170` inside
+         * `0x100104e8`'s body) and ending `0x144f` bytes past its end. Every
+         * lifted function is looked up by its exact start address, so keeping
+         * both ranges is what lets a real stripped image lift; refusing here
+         * was only ever defensible for two symbol-sized ranges, which this scan
+         * cannot distinguish. (The old refusal lived here; the same input used
+         * to fail with "function ... partially overlaps ...".)
+         *
+         * The envelope is the current top-level interval, widened to the union
+         * when a range extends past it, so the next range is still compared
+         * against the widest bound seen. Nested intervals are contained by
+         * construction and one envelope is therefore enough. */
         u64 env_end = 0;
         bool have_env = 0;
         u32 i = 0;
         while (i < m->nfunc) {
             Func *cur = &m->funcs[i];
             if (!have_env || cur->addr >= env_end) {
-                env_start = cur->addr;
                 env_end = cur->addr + cur->size;
                 have_env = 1;
                 i++;
                 continue;
             }
-            if (cur->addr + cur->size > env_end) {
-                snprintf(lf_msg, sizeof(lf_msg),
-                         "%s: function 0x%016llx..0x%016llx partially overlaps "
-                         "0x%016llx..0x%016llx", m->mod->name, cur->addr,
-                         cur->addr + cur->size, env_start, env_end);
-                return err(x64.machine.OVERLAP, lf_msg);
-            }
+            if (cur->addr + cur->size > env_end)
+                env_end = cur->addr + cur->size;
             i++;
         }
         mid++;
@@ -467,6 +475,38 @@ static bool lf_setjmp_name(const char *name)
         || strcmp(name, "__setjmp") == 0
         || strcmp(name, "sigsetjmp") == 0
         || strcmp(name, "__sigsetjmp") == 0;
+}
+
+/* Start the continuation set of the function about to be marked.
+ *
+ * `setjmp_cont` answers one question for both of its consumers -- lf_prescan_one's
+ * `named` flag (the dispatcher case a longjmp can name) and the IR dispatcher's
+ * `x64lj` sentinel block: "is this leader the return site of a setjmp-family call
+ * *in the function we are working on*". A longjmp resumes inside the function that
+ * made the call, so the table is per function, and each per-function entry point
+ * (lf_prescan_one for the plan/direct backend, lf_emit_one for the IR chain)
+ * clears it here before lf_mark_leaders fills it.
+ *
+ * Clearing matters, not just tidying. The table has LF_MAX_SETJMP slots and
+ * lf_note_setjmp_cont drops what does not fit. Left to accumulate across a whole
+ * module it fills after 32 call sites and then silently stops recording, so a
+ * later function's own continuation was not found and its leader lost `named` --
+ * a byte of the artifact. That made the plan depend on the *path*: a serial
+ * pre-scan (--lift-jobs 1) saw the truncated module-wide list, while every forked
+ * range worker of --lift-jobs N > 1 inherited only the notes of the ranges before
+ * it and had plenty of room for its own, so the two built different dispatcher
+ * tables for the same input. Measured on the Alpine busybox + musl image: block
+ * rows 177958..177963 and 178109 are `named=0` serially and `named=1` in a
+ * worker, which changes 10 bodies and 3,492 bytes of the raw artifact, i.e.
+ * `--lift-jobs 1` and `--lift-jobs 4` did not agree -- on a pre-scan bug, not on
+ * the parallel emitter. Per function, every job count answers the same.
+ *
+ * `setjmp_impl` needs no reset: it memoises "which addresses are setjmp-family
+ * entries", a property of the address rather than of its caller, so accumulating
+ * it is correct and a dropped entry only costs one re-classification. */
+static void lf_begin_setjmp_cont(Lifter *l)
+{
+    l->nsetjmp_cont = 0;
 }
 
 static void lf_note_setjmp_cont(Lifter *l, u64 addr)
