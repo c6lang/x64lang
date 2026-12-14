@@ -473,6 +473,97 @@ static void!error lf_prescan_relocs(Prog *p, LiftMod *m, bool *used)
  * default lift cannot regress. */
 #define LF_PRE_MIN_FUNCS 64
 #define LF_PRE_MAX_WORKERS 32
+/* One scratch slot per worker id, held for the whole process. See the pool
+ * comment below for why it is not per module and not per call. */
+#define LF_PRE_SLOTS 32
+
+/* ---- the --lift-jobs scratch pool --------------------------------------
+ *
+ * The serial pre-scan runs on the program's own Lifter, whose insns/leaders/
+ * fixups arrays were allocated once when the Prog was built. A worker cannot
+ * share them (two functions would decode into one buffer), so the first cut
+ * calloc'd a private set per worker per module -- and that is what the
+ * measurement shows: pre.setup is 24.8/50.8/99.5 ms at jobs 2/4/8, i.e. one
+ * full decode-array set per worker, paid again by every module of a
+ * multi-module program (a 110-DSO closure pays it 110 times).
+ *
+ * The arrays are dead between modules -- a pre-scan worker writes them and
+ * nothing reads them after its range ends -- so they are pooled here instead,
+ * at file (module) scope, one slot per worker id, and reused by every module
+ * and every lift in the process. A slot grows only when a later range needs
+ * more than it holds: the caller sizes the request to the largest body of the
+ * range that will use it (`x_cap` below), not to the program-wide insn_cap,
+ * which for this input is the LF_SYNTH_MAX_BYTES floor of one module and made
+ * every worker allocate 64K Insn slots for a range whose longest body is a
+ * few KB.
+ *
+ * The pool is touched by the main thread only (it is armed before the threads
+ * start and drained after they join), except for the arrays themselves, which
+ * each worker owns exclusively while it runs. `leaders` and `used` are
+ * zero-filled per run because their consumers assume a fresh calloc; `insns`
+ * and `fixups` are not, and the serial loop already reuses the program's
+ * arrays across functions and modules without clearing them. */
+struct LfPreScratch {
+    Insn *insns;
+    u32 cap_insns;
+    bool *leaders;
+    u32 cap_leaders;
+    Fixup *fixups;
+    u32 cap_fixups;
+    bool *used;
+    u32 cap_used;
+};
+
+static struct LfPreScratch lf_pre_pool[LF_PRE_SLOTS];
+
+/* Size one slot for `cap` instructions and `nreloc` relocation rows, reusing
+ * whatever it already holds. Returns false when the runtime cannot supply a
+ * buffer; the caller then takes the serial loop. */
+static bool lf_pre_pool_grow(u32 slot, u32 cap, u32 nreloc)
+{
+    if (slot >= (u32)LF_PRE_SLOTS || cap == 0)
+        return 0;
+    struct LfPreScratch *s = &lf_pre_pool[slot];
+    if (s->cap_insns < cap || s->insns == 0) {
+        Insn *p = realloc(s->insns, (usize)cap * sizeof(Insn));
+        if (p == 0)
+            return 0;
+        s->insns = p;
+        s->cap_insns = cap;
+    }
+    if (s->cap_leaders < cap || s->leaders == 0) {
+        bool *p = realloc(s->leaders, (usize)cap * sizeof(bool));
+        if (p == 0)
+            return 0;
+        s->leaders = p;
+        s->cap_leaders = cap;
+    }
+    if (s->cap_fixups < cap || s->fixups == 0) {
+        Fixup *p = realloc(s->fixups, (usize)cap * sizeof(Fixup));
+        if (p == 0)
+            return 0;
+        s->fixups = p;
+        s->cap_fixups = cap;
+    }
+    if (nreloc != 0 && (s->cap_used < nreloc || s->used == 0)) {
+        bool *p = realloc(s->used, (usize)nreloc * sizeof(bool));
+        if (p == 0)
+            return 0;
+        s->used = p;
+        s->cap_used = nreloc;
+    }
+    return 1;
+}
+
+/* Hand a slot's arrays to one worker for one range, with the two arrays whose
+ * consumers assume a fresh calloc zero-filled over the part they can read. */
+static void lf_pre_pool_arm(struct LfPreScratch *s, u32 cap, u32 nreloc)
+{
+    if (s->leaders != 0)
+        memset(s->leaders, 0, (usize)cap * sizeof(bool));
+    if (s->used != 0 && nreloc != 0)
+        memset(s->used, 0, (usize)nreloc * sizeof(bool));
+}
 
 /* One worker: a shallow clone of the program (its own `l`, `blocks` and
  * `uses_sqrt`) plus the decode/fixup scratch the serial Lifter would otherwise
@@ -635,10 +726,9 @@ static void lf_pre_free(LfPreWorker *w, u32 jobs)
 {
     u32 c = 0;
     while (c < jobs) {
-        free(w[c].insns);
-        free(w[c].leaders);
-        free(w[c].fixups);
-        free(w[c].used);
+        /* insns/leaders/fixups/used belong to the module-level scratch pool
+         * (lf_pre_pool) and are reused by the next module; only the arrays the
+         * worker's own pre-scan appended to are released here. */
         free(w[c].prog.blocks);
         free(w[c].prog.skips);
         free(w[c].mcopy.tails);
@@ -762,14 +852,36 @@ static void!error lf_prescan_parallel(Prog *p, LiftMod *m, u32 jobs)
         /* The pre-scan writes no IR; a null buffer says so, exactly as
          * lift_plan's own plan-mode Lifter does. */
         x->l.out = 0;
-        x->insns = calloc((usize)x->l.insn_cap, sizeof(Insn));
-        x->leaders = calloc((usize)x->l.insn_cap, sizeof(bool));
-        x->fixups = calloc((usize)x->l.insn_cap, sizeof(Fixup));
-        if (e->nreloc != 0)
-            x->used = calloc((usize)e->nreloc, sizeof(bool));
-        if (x->insns == 0 || x->leaders == 0 || x->fixups == 0
-            || (e->nreloc != 0 && x->used == 0))
+        /* The slot is sized to this range's longest body, not to the
+         * program-wide insn_cap: the ranges are byte-weighted, so a range
+         * without the program's one giant function needs a fraction of the
+         * buffer, and the pool slot only ever grows to the largest range any
+         * module has asked it for. Never above the program's own cap -- a body
+         * cannot exceed it, and the decode guard must not be raised. */
+        u32 cap = 1;
+        u32 ri2 = a;
+        while (ri2 < b) {
+            u64 sz = m->funcs[idx[ri2]].size;
+            if (sz > (u64)cap) {
+                if (sz > (u64)p->l->insn_cap)
+                    cap = p->l->insn_cap;
+                else
+                    cap = (u32)sz;
+            }
+            ri2++;
+        }
+        if (!lf_pre_pool_grow(c, cap, (u32)e->nreloc)) {
             ok = 0;
+            c++;
+            continue;
+        }
+        x->insns = lf_pre_pool[c].insns;
+        x->leaders = lf_pre_pool[c].leaders;
+        x->fixups = lf_pre_pool[c].fixups;
+        x->used = lf_pre_pool[c].used;
+        lf_pre_pool_arm(&lf_pre_pool[c], cap, (u32)e->nreloc);
+        x->l.insn_cap = cap;
+        x->l.nfixup = cap;
         c++;
     }
     double t_parallel = lf_now_ms();

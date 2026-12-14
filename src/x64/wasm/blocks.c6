@@ -117,6 +117,22 @@ struct WBAnapool {
     bool busy;
 };
 
+/* One worker's analysis-only scratch: the region wb_ascratch hands the per-body
+ * arrays out of. The serial path and the unit tests use wb_arena_def (the
+ * process-wide default); a --lift-jobs worker owns one and passes it to
+ * wb_analyse, so no two bodies share the bump pointer. */
+struct WBArena {
+    u8 *p;
+    u64 cap;
+    u64 used;
+};
+
+static struct WBArena wb_arena_def;
+
+/* Forward: wb_leaders/wb_preds/wb_rpo/wb_doms/wb_loops below hand their
+ * analysis arrays out of the arena. */
+static void *wb_ascratch(void *ap, u64 bytes);
+
 struct WBlocks {
     WBlock *b;
     u32 n;
@@ -131,6 +147,12 @@ struct WBlocks {
     /* The analysis bundle this model's four arrays came from, or 0 when this
      * body could not take the bundle (see wb_analyse). wb_free gives it back. */
     struct WBAnapool *pool;
+    /* Where `pool`, `arena` and `ev` came from. A 0 pointer means the
+     * process-wide default, which is what the serial path and the unit tests
+     * use; a --lift-jobs worker passes its own so two bodies can be analysed
+     * and emitted at the same time. Both are set by wb_analyse. */
+    struct WBArena *arena;
+    struct WBEvpool *ev;
 };
 
 /* ---- reusable buffers (D5 step 2) -------------------------------------- *
@@ -159,45 +181,51 @@ struct WBlocks {
  * program holds about one worst-case body set instead of one per body.
  */
 
-static u8 *wb_arena;
-static u64 wb_arena_cap;
-static u64 wb_arena_used;
 
 /* Reset the analysis arena and size it for `n` instructions. Only the top of
  * wb_analyse calls this, after the previous body's analysis is dead, so no
  * pointer handed out before can still be live. */
-static void!error wb_arena_reset(u32 n)
+static void!error wb_arena_reset(void *ap, u32 n)
 {
+    /* `void *` rather than `struct WBArena *` on purpose: c6c gives a *static*
+     * function whose parameter names a struct from its own unit a method-style
+     * symbol (x64__wasm__blocks__WBArena_wb_arena_reset$15) at the call site but
+     * not at the definition, so a multi-unit build links the mangled name and
+     * fails. Passing the bundle as `void *` and casting here keeps one symbol
+     * and costs nothing. The same applies to wb_ascratch and the three
+     * wb_ev_* helpers. */
+    struct WBArena *a = (struct WBArena *)ap;
     /* The analysis arrays total 32n bytes worst case (leaders n, dominator CSR
      * 4n+4 and 8n, fill 4n, DFS 4n+4n+n+n, loop marks n+4n); 40n leaves room
      * for the 16-byte alignment of each of the ten allocations. */
     u64 need = (u64)n * 40 + 4096;
-    wb_arena_used = 0;
-    if (wb_arena_cap >= need && wb_arena != 0)
+    a->used = 0;
+    if (a->cap >= need && a->p != 0)
         return 0;
-    u64 cap = wb_arena_cap == 0 ? 65536 : wb_arena_cap;
+    u64 cap = a->cap == 0 ? 65536 : a->cap;
     while (cap < need)
         cap *= 2;
     u8 *p = malloc((usize)cap);
     if (p == 0)
         return err(OOM, "out of memory for the block analysis");
-    wb_arena = p;
-    wb_arena_cap = cap;
+    a->p = p;
+    a->cap = cap;
     return 0;
 }
 
 /* A zeroed analysis-only array. A request the arena was not sized for falls
  * back to calloc -- the old per-body behaviour -- rather than relocating the
  * arena under pointers it already handed out. */
-static void *wb_tmp(u64 bytes)
+static void *wb_ascratch(void *ap, u64 bytes)
 {
+    struct WBArena *a = (struct WBArena *)ap;
     u64 need = (bytes + 15) & ~(u64)15;
     if (bytes == 0)
         need = 16;
-    if (wb_arena == 0 || wb_arena_used + need > wb_arena_cap)
+    if (a == 0 || a->p == 0 || a->used + need > a->cap)
         return calloc(1, (usize)(bytes == 0 ? 1 : bytes));
-    u8 *p = wb_arena + wb_arena_used;
-    wb_arena_used += need;
+    u8 *p = a->p + a->used;
+    a->used += need;
     memset(p, 0, (usize)bytes);
     return p;
 }
@@ -404,7 +432,7 @@ static void!error wb_leaders(WInsn *ins, u32 n, WBlocks *w, u64 entry, u64 end_a
         w->bid[i] = (u32)WBN_NONE;
         i++;
     }
-    bool *lead = wb_tmp((u64)n * sizeof(bool));
+    bool *lead = wb_ascratch((void *)w->arena, (u64)n * sizeof(bool));
     if (lead == 0)
         return err(OOM, "out of memory for the block leaders");
     lead[0] = 1;
@@ -563,7 +591,7 @@ static void!error wb_edges(WInsn *ins, WBlocks *w, u64 entry, u64 end_addr)
 /* Predecessor lists in CSR form: pred_off[b]..pred_off[b+1] indexes pred[]. */
 static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge_out)
 {
-    u32 *off = wb_tmp(((u64)w->n + 1) * sizeof(u32));
+    u32 *off = wb_ascratch((void *)w->arena, ((u64)w->n + 1) * sizeof(u32));
     if (off == 0)
         return err(OOM, "out of memory for the predecessor table");
     u32 i = 0;
@@ -581,10 +609,10 @@ static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge
         i++;
     }
     u32 total = off[w->n];
-    u32 *pred = wb_tmp((u64)(total == 0 ? 1 : total) * sizeof(u32));
+    u32 *pred = wb_ascratch((void *)w->arena, (u64)(total == 0 ? 1 : total) * sizeof(u32));
     if (pred == 0)
         return err(OOM, "out of memory for the predecessor table");
-    u32 *fill = wb_tmp((u64)w->n * sizeof(u32));
+    u32 *fill = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(u32));
     if (fill == 0)
         return err(OOM, "out of memory for the predecessor table");
     i = 0;
@@ -607,16 +635,16 @@ static void!error wb_preds(WBlocks *w, u32 **off_out, u32 **pred_out, u32 *nedge
 /* Reverse postorder from the entry block, by an explicit-stack DFS. */
 static void!error wb_rpo(WBlocks *w, u32 **out, u32 *nout)
 {
-    u32 *post = wb_tmp((u64)w->n * sizeof(u32));
+    u32 *post = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(u32));
     if (post == 0)
         return err(OOM, "out of memory for the block order");
-    bool *seen = wb_tmp((u64)w->n * sizeof(bool));
+    bool *seen = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(bool));
     if (seen == 0)
         return err(OOM, "out of memory for the block order");
-    u32 *stk = wb_tmp((u64)w->n * sizeof(u32));
+    u32 *stk = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(u32));
     if (stk == 0)
         return err(OOM, "out of memory for the block order");
-    u8 *si = wb_tmp((u64)w->n * sizeof(u8));
+    u8 *si = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(u8));
     if (si == 0)
         return err(OOM, "out of memory for the block order");
     u32 sp = 0;
@@ -744,10 +772,10 @@ static void!error wb_doms(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norde
  * the dispatcher shape instead of a structured one. */
 static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 norder)
 {
-    bool *mark = wb_tmp((u64)w->n * sizeof(bool));
+    bool *mark = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(bool));
     if (mark == 0)
         return err(OOM, "out of memory for the loop bodies");
-    u32 *work = wb_tmp((u64)w->n * sizeof(u32));
+    u32 *work = wb_ascratch((void *)w->arena, (u64)w->n * sizeof(u32));
     if (work == 0)
         return err(OOM, "out of memory for the loop walk");
     /* Every retreating edge must be a back edge, or the CFG is irreducible. */
@@ -873,9 +901,17 @@ static void!error wb_loops(WBlocks *w, u32 *off, u32 *pred, u32 *order, u32 nord
  * this decode. module.c6 turns the accepted ones into the function's resume
  * chain and into the module's re-entry table, from this one answer. */
 void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
-                      u64 *extra, u32 nextra, u32 *extra_block, WBlocks *w)
+                      u64 *extra, u32 nextra, u32 *extra_block,
+                      struct WBArena *arena, struct WBAnapool *ana,
+                      struct WBEvpool *ev, WBlocks *w)
 {
     wb_init(w);
+    /* A 0 bundle means the process-wide default: the serial path and the unit
+     * tests take it, so their behaviour is the one it was before --lift-jobs. */
+    w->arena = arena != 0 ? arena : &wb_arena_def;
+    /* 0 stays 0 here: the emitter chooses the default (wb_ev_def is defined
+     * with the emitter below), and nothing in the analysis reads it. */
+    w->ev = ev;
     w->nin = n;
     if (n == 0)
         return err(SHAPE, "the function has no instructions");
@@ -883,8 +919,9 @@ void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
      * recycled -- until wb_free, so the emitter that runs after this call reads
      * the model this call built. If a caller keeps another WBlocks alive across
      * this call, the bundle is busy and this body takes the old per-body path. */
-    if (!wb_anapool.busy) {
-        struct WBAnapool *p = &wb_anapool;
+    struct WBAnapool *bundle = ana != 0 ? ana : &wb_anapool;
+    if (!bundle->busy) {
+        struct WBAnapool *p = bundle;
         /* At most one block per instruction, but the model refuses to track
          * more than WB_MAX_BLOCKS of them; sizing to the smaller bound keeps
          * the old refusal and does not over-allocate for a long function. */
@@ -899,7 +936,7 @@ void!error wb_analyse(WInsn *ins, u32 n, u64 entry, u64 end_addr,
         w->order = p->order;
         w->loop_end = p->loop_end;
     }
-    try wb_arena_reset(n);
+    try wb_arena_reset((void *)w->arena, n);
     try wb_leaders(ins, n, w, entry, end_addr, extra, nextra, extra_block);
     try wb_edges(ins, w, entry, end_addr);
     if (w->loop_end == 0) {
@@ -968,50 +1005,53 @@ struct WBEvpool {
     u64 nestcap[WB_NEST_MAX];
 };
 
-static struct WBEvpool wb_evpool;
+static struct WBEvpool wb_ev_def;
 
-static void!error wb_ev_lab(u32 need)
+static void!error wb_ev_lab(void *evp, u32 need)
 {
-    if (wb_evpool.labcap >= (u64)need && wb_evpool.lab != 0)
+    struct WBEvpool *ev = (struct WBEvpool *)evp;
+    if (ev->labcap >= (u64)need && ev->lab != 0)
         return 0;
-    u64 cap = wb_evpool.labcap == 0 ? 256 : wb_evpool.labcap;
+    u64 cap = ev->labcap == 0 ? 256 : ev->labcap;
     while (cap < (u64)need)
         cap *= 2;
     struct WLab *p = malloc((usize)(cap * sizeof(struct WLab)));
     if (p == 0)
         return err(OOM, "out of memory for the label stack");
-    wb_evpool.lab = p;
-    wb_evpool.labcap = cap;
+    ev->lab = p;
+    ev->labcap = cap;
     return 0;
 }
 
-static void!error wb_ev_scratch(u32 need)
+static void!error wb_ev_scratch(void *evp, u32 need)
 {
-    if (wb_evpool.scratchcap >= (u64)need && wb_evpool.scratch != 0)
+    struct WBEvpool *ev = (struct WBEvpool *)evp;
+    if (ev->scratchcap >= (u64)need && ev->scratch != 0)
         return 0;
-    u64 cap = wb_evpool.scratchcap == 0 ? 64 : wb_evpool.scratchcap;
+    u64 cap = ev->scratchcap == 0 ? 64 : ev->scratchcap;
     while (cap < (u64)need)
         cap *= 2;
     u32 *p = malloc((usize)(cap * sizeof(u32)));
     if (p == 0)
         return err(OOM, "out of memory for the block chain");
-    wb_evpool.scratch = p;
-    wb_evpool.scratchcap = cap;
+    ev->scratch = p;
+    ev->scratchcap = cap;
     return 0;
 }
 
-static void!error wb_ev_nest(u32 depth, u32 need)
+static void!error wb_ev_nest(void *evp, u32 depth, u32 need)
 {
-    if (wb_evpool.nestcap[depth] >= (u64)need && wb_evpool.nest[depth] != 0)
+    struct WBEvpool *ev = (struct WBEvpool *)evp;
+    if (ev->nestcap[depth] >= (u64)need && ev->nest[depth] != 0)
         return 0;
-    u64 cap = wb_evpool.nestcap[depth] == 0 ? 64 : wb_evpool.nestcap[depth];
+    u64 cap = ev->nestcap[depth] == 0 ? 64 : ev->nestcap[depth];
     while (cap < (u64)need)
         cap *= 2;
     u32 *p = malloc((usize)(cap * sizeof(u32)));
     if (p == 0)
         return err(OOM, "out of memory for the block chain");
-    wb_evpool.nest[depth] = p;
-    wb_evpool.nestcap[depth] = cap;
+    ev->nest[depth] = p;
+    ev->nestcap[depth] = cap;
     return 0;
 }
 
@@ -1020,6 +1060,9 @@ static void!error wb_ev_nest(u32 depth, u32 need)
 struct WEmit {
     WModule *m;
     WLower *l;
+    /* The emitter scratch bundle this body may use (WBlocks.ev, from
+     * wb_analyse): a worker's own set, or the process-wide default. */
+    struct WBEvpool *ev;
     WInsn *ins;
     WBlocks *w;
     u64 entry;
@@ -1399,8 +1442,8 @@ static void!error wb_items_nested(WEmit *e, u32 lo, u32 hi)
     bool pooled = e->nest < (u32)WB_NEST_MAX;
     u32 *buf = 0;
     if (pooled) {
-        try wb_ev_nest(e->nest, hi - lo);
-        buf = wb_evpool.nest[e->nest];
+        try wb_ev_nest((void *)e->ev, e->nest, hi - lo);
+        buf = e->ev->nest[e->nest];
         e->nest++;
     } else {
         buf = calloc((usize)(hi - lo), sizeof(u32));
@@ -1622,14 +1665,15 @@ void!error wb_emit(WModule *m, WLower *l, WInsn *ins, WBlocks *w, u64 entry,
     /* The emitter's two arrays are the pool's; they are dead when this call
      * returns, including the structured attempt the caller abandons before
      * retrying the dispatcher shape. */
-    try wb_ev_scratch(n);
-    e.scratch = wb_evpool.scratch;
+    e.ev = w->ev != 0 ? w->ev : &wb_ev_def;
+    try wb_ev_scratch((void *)e.ev, n);
+    e.scratch = e.ev->scratch;
     e.scratch_cap = n;
     /* One label per open wrapper, one per open loop, one per `if`, plus the
      * dispatcher's two: 2n+8 covers every chain and nested chain. */
     e.caplab = 2 * n + 8;
-    try wb_ev_lab(e.caplab);
-    e.lab = wb_evpool.lab;
+    try wb_ev_lab((void *)e.ev, e.caplab);
+    e.lab = e.ev->lab;
     if (dispatch)
         return wb_dispatch_body(&e);
     return wb_items(&e, 0, w->n);
@@ -1679,7 +1723,7 @@ test "基本块、后继与自然循环区间" {
     ins[3].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 4, 0x1000, 0x100d, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 4, 0x1000, 0x100d, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     /* Two blocks, not three: 0x100c only starts one if the instruction before
@@ -1715,7 +1759,7 @@ test "块的发射顺序是逆后序，不是地址序" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x2000, 0x2011, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 5, 0x2000, 0x2011, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (wb.n != 5)
@@ -1751,7 +1795,7 @@ test "不可归约的 CFG 被识别出来" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.irreducible)
@@ -1769,7 +1813,7 @@ test "间接跳转把函数标成 dispatcher 形态" {
     ins[0].src.size = 8;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 1, 0x4000, 0x4002, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 1, 0x4000, 0x4002, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.indirect)
@@ -1814,7 +1858,7 @@ test "结构化发射拒绝不可归约的 CFG，dispatcher 形态接受它" {
     ins[4].mnem = (int)WM_RET;
     WBlocks wb = {0};
     defer wb_free(&wb);
-    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, &wb) catch ex {
+    wb_analyse(ins, 5, 0x3000, 0x3011, 0, 0, 0, 0, 0, 0, &wb) catch ex {
         return err(1, ex.msg);
     };
     if (!wb.irreducible)
