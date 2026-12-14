@@ -124,9 +124,72 @@ static const char *vex_kname(u8 pp, u8 w, u8 op3)
     }
 }
 
+/* The FP arithmetic family's mnemonic: the operation from the opcode byte, the
+ * operand width from pp. Only the two packed spellings decode (see vex_insn);
+ * the scalar names are here so a refused `vaddss` still reads as itself. */
+static const char *vex_fp_name(u8 pp, u8 op3)
+{
+    if (op3 == 0x58)
+        return pp == 0 ? "vaddps" : pp == 1 ? "vaddpd"
+                             : pp == 2 ? "vaddss" : "vaddsd";
+    if (op3 == 0x59)
+        return pp == 0 ? "vmulps" : pp == 1 ? "vmulpd"
+                             : pp == 2 ? "vmulss" : "vmulsd";
+    if (op3 == 0x5c)
+        return pp == 0 ? "vsubps" : pp == 1 ? "vsubpd"
+                             : pp == 2 ? "vsubss" : "vsubsd";
+    if (op3 == 0x5d)
+        return pp == 0 ? "vminps" : pp == 1 ? "vminpd"
+                             : pp == 2 ? "vminss" : "vminsd";
+    if (op3 == 0x5e)
+        return pp == 0 ? "vdivps" : pp == 1 ? "vdivpd"
+                             : pp == 2 ? "vdivss" : "vdivsd";
+    if (op3 == 0x5f)
+        return pp == 0 ? "vmaxps" : pp == 1 ? "vmaxpd"
+                             : pp == 2 ? "vmaxss" : "vmaxsd";
+    return "unknown-vex-0f";
+}
+
 static const char *vex_name1(u8 pp, u8 w, u8 op3, u8 l)
 {
     switch (op3) {
+    /* The packed/scalar FP arithmetic family: the operation is the opcode byte,
+     * the width is pp (00 single, 01 double, 10 scalar single, 11 scalar
+     * double), exactly as decode/sse.c6 reads the legacy prefix. objdump prints
+     * the same four names at these bytes. */
+    case 0x58:
+    case 0x59:
+    case 0x5c:
+    case 0x5d:
+    case 0x5e:
+    case 0x5f:
+        return vex_fp_name(pp, op3);
+    /* The interleave and pack group. These are the SSE2 spellings, so they only
+     * exist with pp = 01: the unprefixed byte is the MMX namesake (and
+     * `unpcklps`/`unpckhps` live at 0f 14/15, not here), so the other pp values
+     * keep a byte-label rather than a wrong mnemonic. */
+    case 0x60:
+        return pp == 1 ? "vpunpcklbw" : "vex-0f-60";
+    case 0x61:
+        return pp == 1 ? "vpunpcklwd" : "vex-0f-61";
+    case 0x62:
+        return pp == 1 ? "vpunpckldq" : "vex-0f-62";
+    case 0x63:
+        return pp == 1 ? "vpacksswb" : "vex-0f-63";
+    case 0x67:
+        return pp == 1 ? "vpackuswb" : "vex-0f-67";
+    case 0x68:
+        return pp == 1 ? "vpunpckhbw" : "vex-0f-68";
+    case 0x69:
+        return pp == 1 ? "vpunpckhwd" : "vex-0f-69";
+    case 0x6a:
+        return pp == 1 ? "vpunpckhdq" : "vex-0f-6a";
+    case 0x6b:
+        return pp == 1 ? "vpackssdw" : "vex-0f-6b";
+    case 0x6c:
+        return pp == 1 ? "vpunpcklqdq" : "vex-0f-6c";
+    case 0x6d:
+        return pp == 1 ? "vpunpckhqdq" : "vex-0f-6d";
     case 0x10:
     case 0x11:
         return pp == 0 ? "vmovups" : pp == 1 ? "vmovupd"
@@ -505,6 +568,25 @@ static void!error vex_need_unused(Cur *c, Vex *v, Insn *out)
     return 0;
 }
 
+/* Refuse a masked EVEX encoding of a family whose writemask element width is
+ * not in vex_kelem_of. That table is what makes `zmm0{k1},zmm1,zmm2` come out
+ * right: it says how many destination bytes one mask bit gates. For the families
+ * wired in this round -- the FP arithmetic (4 bytes at pp = 00, 8 at pp = 01),
+ * the interleaves (1/2/4/8 by element) and the packs (1/1/2) -- the table's
+ * map = 1 default of 4 is simply wrong for most of them, and there is no way to
+ * measure the truth on a machine without AVX-512. Neither corpus contains a
+ * single masked instance of these mnemonics (0 of 49,292 unlocked Chrome
+ * records, 0 of 305 TLS records), so refusing costs nothing today; the named
+ * reason is the to-do, which is to extend vex_kelem_of from a real part.
+ * `{z}` without a mask register is reserved by the architecture, so it goes too. */
+static void!error vex_need_nomask(Cur *c, Vex *v, u8 op3)
+{
+    if (v->evex != 0 && (v->mask != 0 || v->zero != 0))
+        try vex_refuse(c, v, op3, "the masked form is refused: vex_kelem_of has "
+                                  "no measured element width for this family");
+    return 0;
+}
+
 /* The EVEX acceptance rule, run once the prefix is parsed: the form must be a
  * plain VEX instruction (see the header). Anything else is refused with the
  * architectural reason, by name. */
@@ -601,6 +683,43 @@ static void!error vex_vec3(Cur *c, Insn *out, Vex *v, u8 mem, u8 sop)
         out->src.file = 1;
         out->src.size = 16;
     }
+    try vex_check_rm_hi(c, v, &out->src);
+    op_xmm(&out->dst, vex_dst_reg(v, reg));
+    out->sse_op = sop;
+    return 0;
+}
+
+/* A vector binary form whose second source must be a register.
+ *
+ * Why the restriction: every member of the SSE lowering that was written after
+ * the alignment probe (docs/semantics.md 2.13, 2.21, 2.30 -- `paddw`, `psubw`,
+ * the three packs, `punpckhbw`/`punpckhwd`, and all of the packed FP
+ * arithmetic) loads its m128 operand with `aligned = 1`, i.e. it raises the
+ * model's reason-6 trap for an address that is not on a 16-byte boundary. That
+ * is the *legacy* rule, and it is the right one there: measured on this host,
+ * `addps 8(%rax),%xmm1`, `paddw 8(%rax),%xmm1`, `punpcklwd 8(%rax),%xmm1` and
+ * `packssdw 8(%rax),%xmm1` all die with SIGSEGV (#GP), while the VEX spellings
+ * of the same four -- `vaddps 8(%rax),%xmm1,%xmm0`, `vpaddw 8(%rax),%xmm1,%xmm0`
+ * and so on, and `vpand`/`vpaddd`/`vmulps (%rax),%ymm1,%ymm0` -- run fine. AVX
+ * dropped the alignment requirement for packed arithmetic; only the aligned
+ * *moves* kept it (`vmovaps 8(%rax),%xmm0` still faults).
+ *
+ * The lowering cannot make that difference: the flag is a literal inside each
+ * `case`, not a property of the instruction, so routing a VEX memory operand
+ * through it would trap a program that hardware executes. A register operand
+ * has no address at all, so the register form is unaffected and decodes here;
+ * the memory spelling stays refused by name until x64.lower carries the width
+ * rule per encoding instead of per operation (see the report). */
+static void!error vex_vec3_reg(Cur *c, Insn *out, Vex *v, u8 mem, u8 sop)
+{
+    u8 reg = 0;
+    try read_rm(c, v->rex, mem, &out->src, &reg);
+    if (out->src.kind != K_REG)
+        try vex_refuse(c, v, v->op3, "the memory form is refused: its SSE "
+                                     "lowering still applies the legacy m128 "
+                                     "alignment rule");
+    out->src.file = 1;
+    out->src.size = 16;
     try vex_check_rm_hi(c, v, &out->src);
     op_xmm(&out->dst, vex_dst_reg(v, reg));
     out->sse_op = sop;
@@ -854,17 +973,119 @@ static void!error vex_insn(Cur *c, Insn *out, u8 b0)
                 try vex_refuse(c, &v, op3, "only vpcmpgtb is in this subset");
             try vex_vec3(c, out, &v, mw, SS_PCMPGTB);
             return 0;
+        /* ---- the packed FP arithmetic family ------------------------------
+         *
+         * `vaddps`/`vmulps`/`vsubps`/`vdivps`/`vminps`/`vmaxps` and their double
+         * spellings. The mandatory prefix inverts inside VEX: pp = 00 is the
+         * *single*-precision form (the legacy spelling is the unprefixed
+         * `0f 58 addps`) and pp = 01 the double (`66 0f 58 addpd`) -- the same
+         * pair the legacy arm in decode/sse.c6 reads off `px`, and what gas
+         * emits: `c5 e8 58 c1` is vaddps, `c5 e9 58 c1` is vaddpd. F3/F2 are the
+         * scalar spellings, which are a different operand width and a merge
+         * into the destination's upper lanes; they stay refused by name here.
+         *
+         * The six operations are `dst = vvvv OP r/m` with the same IEEE-754 lane
+         * arithmetic the legacy forms use, so each arm names the legacy SseOp;
+         * the min/max pair keeps the architectural "a false comparison takes the
+         * second operand" rule through the same compare-and-select. Register
+         * sources only: see vex_vec3_reg for why the m128 form cannot go through
+         * the aligned SSE load today. */
+        case 0x58:
+        case 0x59:
+        case 0x5c:
+        case 0x5d:
+        case 0x5e:
+        case 0x5f: {
+            bool pd = v.pp == 1;
+            if (v.pp != 0 && v.pp != 1)
+                try vex_refuse(c, &v, op3, "only the packed spellings decode");
+            try vex_need_nomask(c, &v, op3);
+            {
+                u8 sop = op3 == 0x58 ? (u8)(pd ? SS_ADDPD : SS_ADDPS)
+                       : op3 == 0x59 ? (u8)(pd ? SS_MULPD : SS_MULPS)
+                       : op3 == 0x5c ? (u8)(pd ? SS_SUBPD : SS_SUBPS)
+                       : op3 == 0x5d ? (u8)(pd ? SS_MINPD : SS_MINPS)
+                       : op3 == 0x5e ? (u8)(pd ? SS_DIVPD : SS_DIVPS)
+                                     : (u8)(pd ? SS_MAXPD : SS_MAXPS);
+                try vex_vec3_reg(c, out, &v, mw, sop);
+            }
+            return 0;
+        }
+        /* ---- the interleaves ---------------------------------------------
+         *
+         * The eight `punpck*` members (`0f 60..0f 6d` with 0x66) reuse the
+         * legacy SseOps, so the lane order -- first operand's low half into the
+         * even lanes, second operand's into the odd -- is the one already
+         * measured against hardware in tests/fixtures/ssepack.c and sse2pack.c.
+         * `vpunpckhbw`/`vpunpckhwd` are the two whose lowering carries the
+         * legacy alignment check, so those two are register-only; the other six
+         * lower through an unaligned load and take the memory form too. There is
+         * no unprefixed spelling of these eight at all -- `unpcklps`/`unpckhps`
+         * are 0f 14/15 and `unpcklpd`/`unpckhpd` are 66 0f 14/15, verified with
+         * objdump -- so pp != 01 is refused and named by byte, never as a
+         * guessed mnemonic. */
+        case 0x60:
+        case 0x61:
+        case 0x62:
+        case 0x68:
+        case 0x69:
+        case 0x6a:
+        case 0x6c:
+        case 0x6d: {
+            bool hi = op3 == 0x68 || op3 == 0x69;
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_need_nomask(c, &v, op3);
+            {
+                u8 sop = op3 == 0x60 ? SS_PUNPCKLBW
+                       : op3 == 0x61 ? SS_PUNPCKLWD
+                       : op3 == 0x62 ? SS_PUNPCKLDQ
+                       : op3 == 0x68 ? SS_PUNPCKHBW
+                       : op3 == 0x69 ? SS_PUNPCKHWD
+                       : op3 == 0x6a ? SS_PUNPCKHDQ
+                       : op3 == 0x6c ? SS_PUNPCKLQDQ : SS_PUNPCKHQDQ;
+                if (hi)
+                    try vex_vec3_reg(c, out, &v, mw, sop);
+                else
+                    try vex_vec3(c, out, &v, mw, sop);
+            }
+            return 0;
+        }
+        /* ---- the packs ----------------------------------------------------
+         *
+         * `vpacksswb`/`vpackuswb`/`vpackssdw`: two sources of wide lanes, one
+         * destination of narrow ones, clamped at the destination's bounds -- the
+         * half order and the saturation bounds were measured in
+         * tests/fixtures/sse2pack.c, and the VEX form differs only in that the
+         * wide "destination" operand is VEX.vvvv. Register sources only, for
+         * the alignment reason in vex_vec3_reg. */
+        case 0x63:
+        case 0x67:
+        case 0x6b:
+            if (v.pp != 1)
+                try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            try vex_need_nomask(c, &v, op3);
+            try vex_vec3_reg(c, out, &v, mw,
+                             op3 == 0x63 ? SS_PACKSSWB
+                             : op3 == 0x67 ? SS_PACKUSWB : SS_PACKSSDW);
+            return 0;
         case 0xfc:
         case 0xfd:
         case 0xfe:
         case 0xd4:
             if (v.pp != 1)
                 try vex_refuse(c, &v, op3, "the 0x66 field is required");
+            /* vpaddw reuses SS_PADDW, the 128-bit operation the legacy
+             * `66 0f fd` spelling already lowers (added together with psubw in
+             * the sse2pack round; only this dispatch was missing). Its
+             * lowering carries the legacy m128 alignment check, so the memory
+             * form stays register-only -- see vex_vec3_reg. */
             if (op3 == 0xfd)
-                try vex_refuse(c, &v, op3, "vpaddw has no 128-bit SseOp yet");
-            try vex_vec3(c, out, &v, mw,
-                         op3 == 0xfc ? SS_PADDB
-                         : op3 == 0xfe ? SS_PADDD : SS_PADDQ);
+                try vex_vec3_reg(c, out, &v, mw, SS_PADDW);
+            else
+                try vex_vec3(c, out, &v, mw,
+                             op3 == 0xfc ? SS_PADDB
+                             : op3 == 0xfe ? SS_PADDD : SS_PADDQ);
             return 0;
         case 0xf8:
         case 0xf9:
@@ -873,10 +1094,11 @@ static void!error vex_insn(Cur *c, Insn *out, u8 b0)
             if (v.pp != 1)
                 try vex_refuse(c, &v, op3, "the 0x66 field is required");
             if (op3 == 0xf9)
-                try vex_refuse(c, &v, op3, "vpsubw has no 128-bit SseOp yet");
-            try vex_vec3(c, out, &v, mw,
-                         op3 == 0xf8 ? SS_PSUBB
-                         : op3 == 0xfa ? SS_PSUBD : SS_PSUBQ);
+                try vex_vec3_reg(c, out, &v, mw, SS_PSUBW);
+            else
+                try vex_vec3(c, out, &v, mw,
+                             op3 == 0xf8 ? SS_PSUBB
+                             : op3 == 0xfa ? SS_PSUBD : SS_PSUBQ);
             return 0;
         case 0xdb:
         case 0xdf:
