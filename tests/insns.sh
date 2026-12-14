@@ -29,6 +29,7 @@ GCC=${GCC:-gcc}
 CLANG=${CLANG:-clang}
 OPT=${OPT:-opt}
 NODE=${NODE:-node}
+READELF=${READELF:-readelf}
 LOCK=${LOCK:-/tmp/x64lang-verify.lock}
 BUILD=build
 FIXTURES="$BUILD/fixtures"
@@ -64,6 +65,12 @@ fi
 [ -x scripts/build-wasm.sh ] || { echo "missing scripts/build-wasm.sh"; exit 1; }
 command -v "$GCC" >/dev/null || { echo "missing gcc"; exit 1; }
 command -v "$OPT" >/dev/null || { echo "missing opt"; exit 1; }
+# The relocation-row leg reads the fixture's own tables with readelf, because
+# its assertion is that x64lang's count agrees with the *file*, not with a
+# number this script also happens to know. readelf ships with the binutils that
+# gcc already needs, so this adds no new dependency class, but it is a hard
+# preflight failure rather than a skipped leg for the same reason as the others.
+command -v "$READELF" >/dev/null || { echo "missing $READELF: the relocation-row leg counts with it"; exit 1; }
 # The direct legs below run the emitted wasm under the shipped Node hosts
 # (tests/direct_host.mjs and tests/run_host.mjs), so node is part of the
 # harness here exactly like gcc and opt. Only the two VEX fixtures need it;
@@ -1524,6 +1531,75 @@ if [ -x "$TJW/tjwild" ]; then
         fi
     else
         ok "node is not installed: the lifted run is skipped"
+    fi
+fi
+
+# --- 2h. the relocation-row ceiling -----------------------------------------
+# x64.elf refuses a module with more *decoded relocation rows* than RELOC_MAX
+# at parse time, before a single byte is lifted. Chromium's main program
+# carries 925,951 such rows (22,178,040 B of .rela.dyn + 44,784 B of .rela.plt,
+# both / 24) and the old 262,144 ceiling refused it with
+#   "925951 relocation rows at 0x... is more than RELOC_MAX (262144)".
+# This leg builds the same shape -- a PIE whose .data.rel.ro table needs one
+# R_X86_64_RELATIVE row per entry, 300,000 of them, 1.14x the old ceiling -- so
+# a regression to that ceiling fails here at parse, and x64lang's own relocs=
+# count has to agree with the file's table rather than with our idea of it.
+# The source is generated (not committed): 300,000 `.quad` lines are 2.4 MiB.
+# A packed DT_RELR table is counted too, so the leg does not depend on whether
+# the host linker emits .rela.dyn or .relr.dyn.
+reloc_rows() {
+    local elf=$1 packed entries
+    packed=$(LC_ALL=C "$READELF" -rW "$elf" \
+        | sed -n 's/^ *\([0-9][0-9]*\) offsets$/\1/p' | awk '{s+=$1} END {print s+0}')
+    entries=$(LC_ALL=C "$READELF" -rW "$elf" | grep -c 'R_X86_64')
+    printf '%d\n' "$((packed + entries))"
+}
+
+RELOCROW_N=300000
+say "building the relocation-row fixture ($RELOCROW_N rows; the old RELOC_MAX is 262144)"
+{
+    printf '    .text\n'
+    printf '    .globl _start\n    .type _start,@function\n_start:\n'
+    printf '    xor %%edi,%%edi\n    mov $60,%%eax\n    syscall\n'
+    printf '    .size _start, .-_start\n'
+    printf '    .globl target\n    .type target,@function\ntarget:\n    ret\n'
+    printf '    .size target, .-target\n'
+    printf '    .section .data.rel.ro,"aw"\n    .align 8\n'
+    printf '    .globl tab\n    .type tab,@object\ntab:\n'
+    awk -v n="$RELOCROW_N" 'BEGIN { for (i = 0; i < n; i++) print "    .quad target" }'
+    printf '    .size tab, %d\n' "$((RELOCROW_N * 8))"
+    printf '    .section .note.GNU-stack,"",@progbits\n'
+} >"$BUILD/relocrows.s"
+rm -f "$FIXTURES/relocrows"
+if lock "$GCC" -nostdlib -pie -Wl,--no-dynamic-linker \
+        "$BUILD/relocrows.s" -o "$FIXTURES/relocrows" \
+        >"$BUILD/relocrows.gcc.log" 2>&1; then
+    ok "built $FIXTURES/relocrows"
+else
+    bad "cannot build the relocation-row fixture: $(tail -3 "$BUILD/relocrows.gcc.log")"
+fi
+if [ -x "$FIXTURES/relocrows" ]; then
+    rows=$(reloc_rows "$FIXTURES/relocrows")
+    if [ "$rows" -gt 262144 ]; then
+        ok "relocrows: the file carries $rows relocation rows (> 262144, the old RELOC_MAX)"
+    else
+        bad "relocrows: the fixture carries only ${rows:-0} rows, not more than 262144"
+    fi
+    say "relocrows: lift -> the parsed count"
+    rm -f "$BUILD/relocrows.ll"
+    if lock "$X64LANG" --backend=ir --stats "$FIXTURES/relocrows" \
+            -o "$BUILD/relocrows.ll" >"$BUILD/relocrows.lift.log" 2>&1; then
+        ok "relocrows: x64lang parses the fixture (exit 0)"
+        if grep -Eq "relocs=$rows( |$)" "$BUILD/relocrows.lift.log"; then
+            ok "relocrows: stats reports relocs=$rows, the file's own row count"
+        else
+            bad "relocrows: stats does not report relocs=$rows: $(tail -1 "$BUILD/relocrows.lift.log")"
+        fi
+    else
+        bad "relocrows: x64lang refused the fixture: $(tail -2 "$BUILD/relocrows.lift.log")"
+    fi
+    if grep -q "more than RELOC_MAX" "$BUILD/relocrows.lift.log"; then
+        bad "relocrows: the parse hit the RELOC_MAX ceiling again"
     fi
 fi
 

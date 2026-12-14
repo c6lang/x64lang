@@ -67,10 +67,11 @@ enum LinkConst {
      * x64.wasm.module's W_MAX_MODULES/W_WIN_MAX_ROWS are sized from the same
      * formula (see the comment on WX_MAX_ROWS), and wl_max_rows() is the
      * run-time gate that refuses a drift instead of truncating. 16 was the
-     * D3 S2 size; a real dynamic program (a nodejs closure) is larger, so the
-     * ceiling is 64 -- a bound, not "unlimited", because the module table is
-     * a fixed array in a freestanding binary and every row is one soft-MMU
-     * window.
+     * D3 S2 size; a real dynamic program (a nodejs closure) is larger, and
+     * Chromium's 110-module DT_NEEDED closure is larger still, so the ceiling
+     * is 256 (raised from 64, see the chrome-probe2 note below) -- a bound,
+     * not "unlimited", because the module table is a fixed array in a
+     * freestanding binary and every row is one soft-MMU window.
      *
      * It is also x64.elf's NEEDED_MAX (S6h): the per-module DT_NEEDED ceiling
      * is the module table's capacity, because a DT_NEEDED name that resolves
@@ -98,27 +99,39 @@ enum LinkConst {
      * Elf.nreloc, checked in link_add_input before a module is added, so the
      * refusal comes before anything is lifted.
      *
-     * This is a separate number from x64.elf's per-module RELOC_MAX because
-     * that one bounds one file and this one bounds the program: MODULE_MAX x
-     * RELOC_MAX would allow 16,777,216 rows = 640 MiB of Reloc rows (40 B
-     * each) in a single lift, which is a third of the resolver's 2 GiB
-     * closure budget spent on *bookkeeping* alone. 1,048,576 rows is 40 MiB of
-     * Reloc rows, and at most 88 B per row across the three live arrays at the
-     * peak (Reloc 40 + PlanReloc 24 + WReloc 24) plus a measured 14 B of
-     * wrapper body per row (22,128 B for 1,000 rows minus the image's own 8 B
-     * of .data and 128 B of DT_RELR words), so 92,274,688 B (88 MiB) + 14.7 MB
-     * for a closure that uses the whole budget -- the order of what lifting
-     * static busybox costs today (docs/x64lang-patch-chain.md 3, 98.7 MiB peak
-     * RSS).
+     * This is an INDEPENDENT number: it is neither a multiple of x64.elf's
+     * RELOC_MAX nor derived from x64.elf's IMAGE_MAX. Three different
+     * questions get three different answers:
+     *   - may one *file* carry this many rows?     RELOC_MAX (x64.elf, parse)
+     *   - may the *program* carry this many rows?  this number (here, add time)
+     *   - may one *image* span this many bytes?    IMAGE_MAX (x64.elf, parse)
+     * It used to be pinned to 4 x RELOC_MAX by a _Static_assert, and RELOC_MAX
+     * itself used to be "one module's rows at 1/25 of IMAGE_MAX": one
+     * measurement moved the other two, which is exactly how a 4x image-cap
+     * raise silently decided the row budget. The constraint was never real --
+     * a row count is not proportional to image bytes (8 bytes of DT_RELR
+     * bitmap name up to 63 rows, and an image byte carries none) -- so it is
+     * gone. The one relation that holds by construction is the lower bound
+     * asserted below: RELOC_TOTAL_MAX >= RELOC_MAX, because a closure of one
+     * module at the per-module ceiling must link, or x64.elf would accept a
+     * file that x64.link refuses for any program that contains it.
      *
-     * The ratio to the per-module ceiling is the design and it is asserted
-     * below, not assumed: four single-module ceilings. The measured need is
-     * 111,613 rows over the 20 modules of the alpine:3.22 `node` closure
-     * (4.26 MiB, docs/x64lang-direct-d3-plan.md 9f.15), i.e. 9.4x under the
-     * budget, and the largest single module in it is 59,817 rows. */
-    /* chrome-probe2: 8,388,608, still exactly 4x x64.elf's RELOC_MAX (the
-     * _Static_assert below is what forced this number). Chromium alone needs
-     * 925,951 rows, i.e. 88% of the old whole-program budget in one module. */
+     * 8,388,608 rows is derived from the *closure's* memory, not from a ratio.
+     * At the peak one row costs 102 B: Reloc 40 (sizeof-asserted in x64.elf) +
+     * PlanReloc 24 + WReloc 24 across the three live arrays, plus a measured
+     * 14 B of emitted wrapper body per row (22,128 B for 1,000 rows minus the
+     * image's own 8 B of .data and 128 B of DT_RELR words). The whole budget
+     * is therefore 855,638,016 B (816 MiB) -- 40% of the 2 GiB closure budget
+     * (docs/x64lang-direct-d3-plan.md) -- and 2^23 is the largest power of two
+     * under the 1 GiB bookkeeping line: 2^24 rows would be 1,711,276,032 B
+     * (1.6 GiB), 80% of the closure budget, leaving too little for the
+     * images, the IR and the decoder arrays that share it.
+     *
+     * For scale, the measured needs: the alpine:3.22 `node` closure is 111,613
+     * rows over 20 modules (4.26 MiB, docs/x64lang-direct-d3-plan.md 9f.15);
+     * the Debian Chromium closure is 1,011,840 rows over 110 modules -- 12% of
+     * this budget, 8.3x headroom -- while the old 1,048,576 was already 96.5%
+     * consumed by it. */
     RELOC_TOTAL_MAX = 8388608,
     LIB_PATH_MAX = 32,
     PAGE_SIZE = 4096,
@@ -182,18 +195,19 @@ enum LinkConst {
 _Static_assert((u32)NEEDED_MAX == (u32)MODULE_MAX,
                "x64.elf's NEEDED_MAX must equal x64.link's MODULE_MAX");
 
-/* S6i: the closure's relocation-row budget is four times x64.elf's per-module
- * ceiling. The two numbers answer two different questions -- "may this file
- * have this many rows?" (x64.elf, at parse time, before this module exists)
- * and "may this program have this many rows?" (here, at add time) -- so they
- * are not the same number, but the ratio between them is the design: four
- * modules at the per-module ceiling is the smallest closure that can reach the
- * budget. x64.elf cannot import x64.link, so the agreement is checked here,
- * where both numbers are visible: a drift fails the build, not a lift.
- * src/main.c6 repeats it at run time with both numbers, the same way the
- * W_MAX_MODULES/MODULE_MAX and NEEDED_MAX/MODULE_MAX pairs are checked. */
-_Static_assert((u32)RELOC_TOTAL_MAX == 4u * (u32)RELOC_MAX,
-               "x64.link's RELOC_TOTAL_MAX must be four times x64.elf's RELOC_MAX");
+/* S6i: the one relation between the closure budget and the per-module ceiling
+ * that is true by construction -- a one-module closure at the per-module
+ * ceiling must be linkable. No ratio is asserted any more, on purpose: the two
+ * numbers are decided by different measurements (a file's relocation tables
+ * versus the closure's peak row cost against the 2 GiB budget), so a future
+ * change to either must not be forced to move the other. A budget BELOW
+ * RELOC_MAX would be a dead ceiling: x64.elf would accept a file that x64.link
+ * refuses for every program containing it. x64.elf cannot import x64.link, so
+ * the bound is checked here, where both numbers are visible: a drift fails the
+ * build, not a lift. */
+_Static_assert((u64)RELOC_TOTAL_MAX >= (u64)RELOC_MAX,
+               "x64.link's RELOC_TOTAL_MAX must hold at least one module at "
+               "x64.elf's RELOC_MAX");
 
 /* x86-64 relocation types this linker knows by name (System V ABI, ELF64).
  * Types outside the M2 support matrix are still named so the error is useful. */
