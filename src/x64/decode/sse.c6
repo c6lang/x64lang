@@ -2822,6 +2822,22 @@ void!error decode(u8[:] buf, u64 pos, u64 vaddr, Insn *out)
         out->mnem = M_FWAIT;
         goto finish;
     }
+    if (op == 0x9c || op == 0x9d) {
+        /* pushf (0x9c) / popf (0x9d): the RFLAGS image on and off the stack.
+         * No encoded operands -- the stack slot is the only one -- so dst.size
+         * carries the slot width for the lifter: 64 bits by default (there is
+         * no 32-bit push in 64-bit mode) and 16 bits under 0x66, which REX.W
+         * overrides exactly like `8f /0` below. Measured on the CPU, not
+         * inferred: `66 9c` moves rsp by 2, `48 9c` by 8, `66 48 9c` by 8
+         * (REX.W is the last prefix, so it wins) and `48 66 9c` by 2 (a REX
+         * before a legacy prefix is dead, which the prefix loop above already
+         * cleared). The flag semantics -- bit 1 pinned to 1 on the push, the
+         * six modelled bits written back on the pop -- belong to the lifter
+         * (docs/semantics.md 2.34). */
+        out->mnem = op == 0x9c ? M_PUSHF : M_POPF;
+        out->dst.size = (prefix66 && (rex & 0x08) == 0) ? 2 : 8;
+        goto finish;
+    }
     if (op >= 0xd8 && op <= 0xdf) {
         /* The x87 escape group: the memory forms take no size from a prefix
          * (the width belongs to the opcode), so a 0x66 in front is not a size

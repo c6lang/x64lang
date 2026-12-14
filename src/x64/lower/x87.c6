@@ -1603,11 +1603,28 @@ void!error emit_insn(Lifter *l, Insn *ins)
     }
     case M_POPF: {
         /* 9d: pop the image and write back the modelled bits only -- CF, PF,
-         * ZF, SF, DF and OF, mask 0x8d5. At CPL 3 hardware ignores IF/TF/IOPL
-         * in the operand regardless, and AF is not modelled, so every other
-         * bit of the flag word keeps the value it already had. A 16-bit
-         * popfw carries exactly the same six bits, so one width test on the
-         * load is all the operand-size handling this needs. */
+         * ZF, SF, DF and OF, mask 0xcc5 (the six x64.types.FlagBit values:
+         * 1|4|64|128|1024|2048). Every other bit of the flag word keeps the
+         * value it already had, which is what makes the unmodelled ones (AF,
+         * IF, TF, IOPL, NT, AC, ID) read 0: nothing else in the subset ever
+         * writes them.
+         *
+         * 0xcc5 is not a guess. The mask used to be 0x8d5, which is
+         * CF|PF|AF|ZF|SF|OF -- it wrote a bit nothing models (AF) and left
+         * DF, the one modelled control bit, un-restored, so `std; pushf; cld;
+         * popf` came back with DF clear. Hardware restores DF (`in=0x602 ->
+         * out=0x602`, measured), the direct backend's wl_popf restores it
+         * from bit 10, and tests/fixtures/pushf.c's df_rt / rt_*_df records
+         * are the differential that pins it (docs/semantics.md 2.34).
+         *
+         * What hardware does that this does not, measured on the CPU at
+         * CPL 3: AF, TF, NT and AC *are* writable by popf, and IF, IOPL, RF,
+         * VM, VIF and VIP are ignored. This model has no state for any of
+         * them, so their write is silently dropped rather than trapped -- a
+         * named trap here would make every `pushf; popf` pair in a real
+         * program fatal. A 16-bit popfw carries exactly the same six bits, so
+         * one width test on the load is all the operand-size handling this
+         * needs. */
         u8 size = ins->dst.size;
         u32 sp = try x64.machine.load_reg(l, RSP, 8);
         u32 p = try x64.machine.checked_ptr(l, sp, (u64)size);
@@ -1625,9 +1642,9 @@ void!error emit_insn(Lifter *l, Insn *ins)
         u32 f = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(f)} = load i64, ptr {r_tmp(l->fr.flg_p)}");
         u32 keep = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(keep)} = and i64 {r_tmp(f)}, -2262");
+        try x64.machine.line(l, f"  {r_tmp(keep)} = and i64 {r_tmp(f)}, -3270");
         u32 in = x64.machine.tnew(l);
-        try x64.machine.line(l, f"  {r_tmp(in)} = and i64 {r_tmp(z)}, 2261");
+        try x64.machine.line(l, f"  {r_tmp(in)} = and i64 {r_tmp(z)}, 3269");
         u32 outv = x64.machine.tnew(l);
         try x64.machine.line(l, f"  {r_tmp(outv)} = or i64 {r_tmp(keep)}, {r_tmp(in)}");
         try x64.machine.line(l, f"  store i64 {r_tmp(outv)}, ptr {r_tmp(l->fr.flg_p)}");

@@ -680,6 +680,28 @@ differential xchg "xchg" tests/fixtures/xchg.c
 # comparison below is what pins that order against the CPU.
 differential poprm "pop r/m" tests/fixtures/poprm.c
 
+# --- 1d0. the pushf/popf differential ------------------------------------
+# 9C/9D: the RFLAGS image on and off the stack. Three things only a real CPU
+# can decide, and all three are printed rather than asserted in prose:
+#   * bit 1 of the pushed image is 1 and cannot be cleared (`popf` with bit 1
+#     clear leaves it set), so a lifter that pushed the flag word raw differs;
+#   * the flags an ALU operation leaves pending have to be materialised before
+#     the push, which is why every lazy_ record takes the image inside the same
+#     asm block as its operation;
+#   * the round trip has to bring every modelled bit back -- DF included, which
+#     is the bit the IR lowering's mask used to drop (0x8d5 -> 0xcc5). The
+#     df_rt and rt_*_df records are that regression.
+# The slot widths are pinned too: 66 9c pushes 2 bytes, 48 9c pushes 8, and
+# 66 48 9c / 48 66 9c separate "REX.W wins" from "a REX before a legacy prefix
+# is dead" (8 and 2, measured).
+differential pushf "pushf/popf" tests/fixtures/pushf.c
+# The unmodelled bits are a contract, not an accident: popf writes the six
+# modelled flags and hardware's bit 1, and every other bit keeps the entry
+# word's value -- silently, never a trap. Lifted-only because the image that
+# proves it sets TF, and the CPU single-steps into SIGTRAP (exit 133).
+lifted_only pushfmodel "pushf/popf unmodelled bits are a silent ignore" \
+    tests/fixtures/pushf_model.c 0
+
 # --- 1e. the condition-code differential ----------------------------------
 # All 16 cc over one operand matrix, each read by all three consumers:
 # setcc (16 encodings packed into two words), jcc (16 real branches) and
