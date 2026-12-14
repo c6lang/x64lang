@@ -144,6 +144,17 @@ enum WConst {
     W_FN_XLATE = 5,
     W_FN_GUEST_BASE_SOFT = 6,
     W_FN_GUEST_BASE = 5,
+    /* --host-signals: how many imports it adds (take/info/pending/blocked),
+     * i.e. how far every index from the syscall helper on shifts. 0 with the
+     * flag off. The four are the whole host half of the contract
+     * (docs/x64lang-signal-engine-design.md §2). */
+    W_SIG_IMPORTS = 4,
+    /* The four imports themselves, at the indices right after the two
+     * diagnostics -- only declared (and only meaningful) with the flag on. */
+    W_FN_SIG_TAKE = 3,
+    W_FN_SIG_INFO = 4,
+    W_FN_SIG_PENDING = 5,
+    W_FN_SIG_BLOCKED = 6,
 };
 
 /* ---- the soft-MMU layout (--soft-mmu) ------------------------------------
@@ -230,6 +241,12 @@ struct WSoft {
      * delta table in linear memory. It is the byte-for-byte old emitter, kept
      * as the negative control for the table form; off by default. */
     bool resume_chain;
+    /* --host-signals: turn every linux.syscall boundary into a delivery point
+     * for the host's pending signals (docs/signals-direct.md). It adds three
+     * imports (env.__x64_host_signal_take/_info/_pending), three i64 globals
+     * and two helper functions to the module; off by default, and off is what
+     * keeps the artifact identical to the pre-flag bytes. */
+    bool host_signals;
     u64 stack_base;
     /* The thread pointer x64.link published (link_tls_tp), or 0 when the
      * program has no static TLS layout at all. The CLI copies it from
@@ -4103,8 +4120,21 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     /* Index assignment: the three imports and two helpers occupy 0..4, then
      * (soft mode only) the window lookup at 5, then every function this build
      * emits in address order, then the start wrapper. W_FN_GUEST_BASE_SOFT is
-     * that shift; the 1:1 shape keeps W_FN_GUEST_BASE and its exact numbering. */
-    u32 guest_base = soft.on ? (u32)W_FN_GUEST_BASE_SOFT : (u32)W_FN_GUEST_BASE;
+     * that shift; the 1:1 shape keeps W_FN_GUEST_BASE and its exact numbering.
+     *
+     * --host-signals adds four imports (take/info/pending/blocked) after the
+     * three the backend always has, so every index from the syscall helper on
+     * shifts by `sig_n`. With the flag off `sig_n` is 0 and every number below is
+     * exactly the one the pre-flag backend used, which is what keeps the
+     * artifact byte-identical. The five new helper *functions* are declared
+     * after __w_resume (i.e. past every guest function and the wrapper), so they
+     * move no existing function index at all. */
+    u32 sig_n = soft.host_signals ? (u32)W_SIG_IMPORTS : 0u;
+    u32 fn_syscall_helper = (u32)W_FN_SYSCALL_HELPER + sig_n;
+    u32 fn_flags_helper = (u32)W_FN_FLAGS_HELPER + sig_n;
+    u32 fn_xlate = (u32)W_FN_XLATE + sig_n;
+    u32 guest_base = (soft.on ? (u32)W_FN_GUEST_BASE_SOFT
+                              : (u32)W_FN_GUEST_BASE) + sig_n;
     u32 nemit = 0;
     i = 0;
     while (i < nfn) {
@@ -4150,6 +4180,18 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     try w_import(m, "linux", "syscall", sys_ty);
     try w_import(m, "env", "__x64_bad_addr", trap_ty);
     try w_import(m, "env", "__x64_trap", trap_ty);
+    /* --host-signals: the host's half of the signal contract, the same four
+     * services the c6os adapter serves (_signalTake/_signalInfo/_signalPending/
+     * _signalBlocked). They sit right after the two diagnostics so the flag-off
+     * module never declares them. */
+    if (soft.host_signals) {
+        u32 ret_i64 = try w_type(m, 0, 0, WT_I64);
+        u32 info_ty = try w_type(m, trap_args, 2, WT_I64);
+        try w_import(m, "env", "__x64_host_signal_take", ret_i64);
+        try w_import(m, "env", "__x64_host_signal_info", info_ty);
+        try w_import(m, "env", "__x64_host_signal_pending", ret_i64);
+        try w_import(m, "env", "__x64_host_signal_blocked", ret_i64);
+    }
     try w_func(m, sys_ty);
     try w_func(m, flag_ty);
     if (soft.on) {
@@ -4205,14 +4247,32 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         try w_global_i64(m, (i64)0, 1);
         try w_global_i64(m, (i64)mem.table_host, 0);
     }
+    /* --host-signals: the engine's three words. depth counts the handlers on the
+     * guest stack (a syscall made *by* a handler is not a delivery point, which
+     * is why the probe is gated on it), restart carries the delivered action's
+     * SA_RESTART to the boundary, and restored is set by __w_sigreturn so the
+     * delivery that pushed the frame does not restore it a second time. Their
+     * indices follow the ones above, so the flag-off module declares nothing
+     * extra. */
+    u32 g_sig_depth = 0;
+    u32 g_sig_restart = 0;
+    u32 g_sig_restored = 0;
+    if (soft.host_signals) {
+        g_sig_depth = soft.on ? 10u : 6u;
+        g_sig_restart = g_sig_depth + 1u;
+        g_sig_restored = g_sig_depth + 2u;
+        try w_global_i64(m, (i64)0, 1);
+        try w_global_i64(m, (i64)0, 1);
+        try w_global_i64(m, (i64)0, 1);
+    }
     try w_export(m, "memory", WK_MEM, 0);
-    try w_name_func(m, (u32)W_FN_SYSCALL_HELPER, "__w_syscall");
-    try w_name_func(m, (u32)W_FN_FLAGS_HELPER, "__w_flags");
+    try w_name_func(m, fn_syscall_helper, "__w_syscall");
+    try w_name_func(m, fn_flags_helper, "__w_flags");
     if (soft.on) {
         /* The table's address is a constant of the module, but a host that
          * serves mmap/brk needs to read the rows, and an exported global is
          * cheaper and more explicit than re-deriving the constant. */
-        try w_name_func(m, (u32)W_FN_XLATE, "__w_xlate");
+        try w_name_func(m, fn_xlate, "__w_xlate");
         try w_export(m, "__w_win_table", WK_GLOBAL, (u32)WG_WIN_TABLE);
     }
     try w_export(m, "_start", WK_FUNC, wrapper);
@@ -4282,19 +4342,56 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         try w_func(m, slot_ty);
     }
     u32 resume_fn = slot_fn + 1;
+    /* --host-signals: the five helpers, declared past every other function so a
+     * flag-off module's indices are untouched and an on module's guest indices
+     * are the same as an off module's:
+     *
+     *   __w_sigcall(nr,a1..a6,rip) -> i64   the syscall boundary: pre/post
+     *                                      take+deliver, -EINTR, SA_RESTART
+     *   __w_sig_deliver(sig,rip)   -> i32  one signo -> one handler run
+     *   __w_sigreturn()            -> ()   rt_sigreturn from inside a handler
+     *   __w_sig_int(nr)            -> i32  1 for a call a signal may interrupt
+     *   __w_sig_wants(nr,r)        -> i32  1 when that call reports -EINTR
+     *
+     * __w_sig_deliver returns 1 when a handler ran, 0 when the signal was
+     * consumed without one (SIG_IGN, a default-ignored signo, or a depth
+     * refusal), which is exactly what the boundary's -EINTR decision needs. */
+    u32 sig_call_fn = 0;
+    u32 sig_deliver_fn = 0;
+    u32 sig_return_fn = 0;
+    u32 sig_int_fn = 0;
+    u32 sig_wants_fn = 0;
+    if (soft.host_signals) {
+        sig_call_fn = resume_fn + 1;
+        sig_deliver_fn = resume_fn + 2;
+        sig_return_fn = resume_fn + 3;
+        sig_int_fn = resume_fn + 4;
+        sig_wants_fn = resume_fn + 5;
+        u8 sig_call_args[8] = {WT_I64, WT_I64, WT_I64, WT_I64,
+                               WT_I64, WT_I64, WT_I64, WT_I64};
+        u32 sig_call_ty = try w_type(m, sig_call_args, 8, WT_I64);
+        u8 sig_del_args[2] = {WT_I64, WT_I64};
+        u32 sig_del_ty = try w_type(m, sig_del_args, 2, WT_I32);
+        u32 sig_int_ty = try w_type(m, sig_del_args, 1, WT_I32);
+        try w_func(m, sig_call_ty);
+        try w_func(m, sig_del_ty);
+        try w_func(m, void_ty);
+        try w_func(m, sig_int_ty);
+        try w_func(m, sig_del_ty);
+    }
     WLower l = {0};
     wl_init(&l);
     l.syscall_import = (u32)W_FN_SYSCALL;
     l.bad_addr_import = (u32)W_FN_BAD_ADDR;
     l.trap_import = (u32)W_FN_TRAP;
-    l.syscall_helper = (u32)W_FN_SYSCALL_HELPER;
-    l.flags_helper = (u32)W_FN_FLAGS_HELPER;
+    l.syscall_helper = fn_syscall_helper;
+    l.flags_helper = fn_flags_helper;
     l.mem_limit = mem.bytes;
     l.stack_top = mem.soft ? mem.stack_top : wm_stack_top();
     l.state_base = (u64)W_STATE_BASE;
     l.xmm_base = (u64)W_XMM_BASE;
     l.soft_mmu = soft.on;
-    l.xlate_helper = (u32)W_FN_XLATE;
+    l.xlate_helper = fn_xlate;
     l.win_table = (u64)mem.table_host;
     l.win_count = mem.nwin;
     /* S6m: the answer __w_xlate gives a zero-width access. Row 0 is the scratch
@@ -4364,6 +4461,29 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.slot_helper = slot_fn;
     l.resume_helper = resume_fn;
     l.res_table_host = resrv.host;
+    /* --host-signals: the three imports, the two helpers, the three globals and
+     * the mask staging word. `sig_mask_off` is the *guest* address of that
+     * word: the backend's own scratch lives at linear 0x100.. in every shape,
+     * and in --soft-mmu the guest address of a linear offset is the scratch
+     * row's base plus it (module.c6's layout note: the scratch row has host
+     * offset 0). Passing a guest address is what lets the host translate it
+     * exactly like any other rt_sigprocmask(2) argument. */
+    l.host_signals = soft.host_signals;
+    if (soft.host_signals) {
+        l.sig_take_import = (u32)W_FN_SIG_TAKE;
+        l.sig_info_import = (u32)W_FN_SIG_INFO;
+        l.sig_pending_import = (u32)W_FN_SIG_PENDING;
+        l.sig_blocked_import = (u32)W_FN_SIG_BLOCKED;
+        l.sig_call_helper = sig_call_fn;
+        l.sig_deliver_helper = sig_deliver_fn;
+        l.sig_return_helper = sig_return_fn;
+        l.sig_int_helper = sig_int_fn;
+        l.sig_wants_helper = sig_wants_fn;
+        l.g_sig_depth = g_sig_depth;
+        l.g_sig_restart = g_sig_restart;
+        l.g_sig_restored = g_sig_restored;
+        l.sig_mask_off = l.win_low + (u64)WSG_MASK_LINEAR;
+    }
     /* The module's interior re-entry table (__w_resume's answers). Sized from the
      * named records, filled while the bodies are emitted -- only the block model
      * knows which addresses it accepted -- and read by the helper's body, which
@@ -4383,9 +4503,8 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.reentry = named_total == 0 ? 0u : 1u;
     defer free(l.res_addr);
     defer free(l.res_slot);
-    try wm_body_syscall_helper(m, (u32)W_FN_SYSCALL_HELPER, soft.on,
-                               (u32)W_FN_XLATE);
-    try wm_body_flags_helper(m, (u32)W_FN_FLAGS_HELPER);
+    try wm_body_syscall_helper(m, fn_syscall_helper, soft.on, fn_xlate);
+    try wm_body_flags_helper(m, fn_flags_helper);
     /* D5 step 0: the bitmaps the bodies fill as they are emitted and the data
      * image consults below. One allocation for the whole program; a program the
      * set does not cover (the unit tests' code blob) keeps every byte, which is
@@ -4534,6 +4653,13 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     try w_name_func(m, slot_fn, "__w_slot");
     try wl_emit_resume_helper(m, &l);
     try w_name_func(m, resume_fn, "__w_resume");
+    /* --host-signals: the five delivery helpers, declared and emitted after
+     * every other body so no existing index or code-section entry moves. */
+    if (soft.host_signals) {
+        try wl_emit_sig_helpers(m, &l);
+        try w_name_func(m, sig_call_fn, "__w_sigcall");
+        try w_name_func(m, sig_deliver_fn, "__w_sig_deliver");
+    }
     if (l.uses_x87) {
         /* The x87 state's initial image: the architectural reset of the three
          * words (control 0x037f, status 0, every register empty) and zeros in
@@ -4564,7 +4690,9 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     st->syscalls = l.syscalls;
     st->resume_rows = l.res_table_rows;
     st->resume_table_bytes = l.res_table_bytes;
-    st->funcs = nemit + 4 + (soft.on ? 1 : 0); /* guest + helpers + wrapper */
+    /* guest + helpers + wrapper; the five signal helpers count only when the flag
+     * emitted them, so a flag-off stats line is the one it always was. */
+    st->funcs = nemit + 4 + (soft.on ? 1 : 0) + (soft.host_signals ? 5 : 0);
     st->soft_mmu = soft.on ? 1 : 0;
     st->windows = mem.nwin;
     st->mem_pages = mem.pages;

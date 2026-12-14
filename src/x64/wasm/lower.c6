@@ -686,6 +686,26 @@ struct WLower {
      * without one can never publish WG_PENDING, so no call site pays for the
      * post-call guard and every emitted byte stays what it was. */
     u32 reentry;
+    /* --host-signals (docs/signals-direct.md): the host imports, the five helper
+     * functions and the three globals that make every linux.syscall boundary a
+     * signal delivery point, i.e. the direct backend's half of the contract
+     * x64_runtime.c's X64_SIG_ENGINE implements for the IR chain. Everything is
+     * 0 when the flag is off and no emitter below reads any of it, which is what
+     * keeps the flag-off artifact byte-identical. */
+    bool host_signals;
+    u32 sig_take_import;    /* env.__x64_host_signal_take() -> i64 */
+    u32 sig_info_import;    /* env.__x64_host_signal_info(sig, kind) -> i64 */
+    u32 sig_pending_import; /* env.__x64_host_signal_pending() -> i64 */
+    u32 sig_blocked_import; /* env.__x64_host_signal_blocked() -> i64 */
+    u32 sig_call_helper;    /* __w_sigcall(nr,args,rip) -> i64: the boundary */
+    u32 sig_deliver_helper; /* __w_sig_deliver(sig,rip) -> i32: one handler run */
+    u32 sig_return_helper;  /* __w_sigreturn(): rt_sigreturn inside a handler */
+    u32 sig_int_helper;     /* __w_sig_int(nr) -> i32: an interruptible call */
+    u32 sig_wants_helper;   /* __w_sig_wants(nr,r) -> i32: reports -EINTR */
+    u32 g_sig_depth;        /* handlers on the guest stack (0 = the guest's own code) */
+    u32 g_sig_restart;      /* the delivered action carried SA_RESTART */
+    u32 g_sig_restored;     /* __w_sigreturn already restored the context */
+    u64 sig_mask_off;       /* guest address of the 8-byte mask staging word */
     /* Counters the stats line reports. */
     u32 insns;
     u32 syscalls;
@@ -732,6 +752,20 @@ void wl_init(WLower *l)
     l->insns = 0;
     l->syscalls = 0;
     l->traps = 0;
+    l->host_signals = 0;
+    l->sig_take_import = 0;
+    l->sig_info_import = 0;
+    l->sig_pending_import = 0;
+    l->sig_blocked_import = 0;
+    l->sig_call_helper = 0;
+    l->sig_deliver_helper = 0;
+    l->sig_return_helper = 0;
+    l->sig_int_helper = 0;
+    l->sig_wants_helper = 0;
+    l->g_sig_depth = 0;
+    l->g_sig_restart = 0;
+    l->g_sig_restored = 0;
+    l->sig_mask_off = 0;
 }
 
 /* The mnemonic names of x64.decode's Mnem enum, indexed by its value. The
@@ -1810,6 +1844,877 @@ void!error wl_emit_resume_helper(WModule *m, WLower *l)
     try w_op_local_get(m, 1);
     try w_op(m, WOP_I32_WRAP_I64);
     return w_end_body(m);
+}
+
+/* ---- --host-signals: the delivery point ---------------------------------
+ *
+ * (docs/signals-direct.md. The semantic reference is x64_runtime.c's
+ * X64_SIG_ENGINE, shipped by c6os tools/x64lang/patches/signal-engine.patch;
+ * every rule below cites the function it mirrors.)
+ *
+ * The IR chain puts its delivery point in __x64_syscall(): every guest syscall
+ * crosses that C function, so it can take a pending signal, build a real x86-64
+ * rt_sigframe, enter the guest's handler and answer -EINTR (or retry under
+ * SA_RESTART). The direct backend has no C runtime: the guest's register file
+ * lives in wasm locals, and every syscall crosses the module's own __w_syscall
+ * helper. The same steps are therefore emitted as five wasm functions, once per
+ * module:
+ *
+ *   __w_sigcall(nr,a1..a6,rip) -> i64  the boundary; wl_syscall calls it
+ *                                     instead of __w_syscall with the flag on
+ *   __w_sig_deliver(sig,rip)   -> i32  one signo -> one handler run
+ *   __w_sigreturn()            -> ()   the guest's own rt_sigreturn(15)
+ *   __w_sig_int(nr)            -> i32  is this call interruptible?
+ *   __w_sig_wants(nr,r)        -> i32  does its result become -EINTR?
+ *
+ * They are functions, not inline code, because the syscall site is emitted
+ * hundreds of times in a real image: one copy of this logic keeps the artifact
+ * small, and the site pays only the spill/reload a real guest call already pays.
+ *
+ * **The frame.** A handler is entered exactly like the kernel enters one: a
+ * 448-byte rt_sigframe at (rsp - 448) & ~15 holding pretcode, a ucontext whose
+ * uc_mcontext is a full sigcontext, and a siginfo with si_code = SI_KERNEL;
+ * %rdi = signo, %rsi = &siginfo, %rdx = &ucontext, WG_EXPECT = pretcode, and the
+ * guest stack pointer at the frame. The field offsets are the kernel's
+ * (arch/x86/include/asm/sigframe.h), so a handler that reads siginfo or the
+ * ucontext reads what Linux would have written there.
+ *
+ * **The interrupted context** is copied to a second 416-byte region just below
+ * the frame: the 16 GPRs, the packed flag word, rip, the frame expectation, the
+ * saved blocked mask and the 16 XMM registers. It is the runtime's own copy, at
+ * an address the guest does not name, so rt_sigreturn can only restore a
+ * context the runtime really saved.
+ *
+ * **Return.** A handler returns either by `ret` -- a lifted `ret` pops the
+ * return address and returns from the wasm frame, so pretcode is never executed
+ * -- or by `syscall 15`, which the syscall site intercepts while g_sig_depth is
+ * non-zero. Both land back in __w_sig_deliver with the state block restored; the
+ * `ret` path gets the wholesale restore, the rt_sigreturn path gets exactly the
+ * restore it asked for (g_sig_restored), and the outer one is skipped so nothing
+ * is restored twice.
+ */
+
+/* The x86-64 rt_sigframe, field for field. WSG_V_* is the runtime's private
+ * copy of the interrupted context, one per delivery, at
+ * (frame - WSG_V_SIZE) & ~15. */
+enum WSigFrame {
+    WSG_PRETCODE = 0,
+    WSG_UC = 8,
+    WSG_MCONTEXT = 48,
+    WSG_MC_RDI = 112,
+    WSG_MC_RSI = 120,
+    WSG_MC_RBP = 128,
+    WSG_MC_RBX = 136,
+    WSG_MC_RDX = 144,
+    WSG_MC_RAX = 152,
+    WSG_MC_RCX = 160,
+    WSG_MC_RSP = 168,
+    WSG_MC_RIP = 176,
+    WSG_MC_EFLAGS = 184,
+    WSG_MC_CS = 192,
+    WSG_MC_SS = 198,
+    WSG_SIGMASK = 304,
+    WSG_INFO = 312,
+    WSG_INFO_SIGNO = 0,
+    WSG_INFO_CODE = 8,
+    WSG_FRAME_SIZE = 448,
+    WSG_V_GPRS = 0,
+    WSG_V_FPK = 128,
+    WSG_V_RIP = 136,
+    WSG_V_EXPECT = 144,
+    WSG_V_MASK = 152,
+    WSG_V_XMM = 160,
+    WSG_V_SIZE = 416,
+    WSG_MAX_DEPTH = 8,
+    /* SS_DISABLE: the frame records "no alternate stack was in use". */
+    WSG_SS_DISABLE = 2,
+    /* The two selectors the kernel puts in sigcontext. */
+    WSG_CS = 0x33,
+    WSG_SS = 0x2b,
+    /* 0x0600f000: the marker return address pushed for an action without
+     * SA_RESTORER. It is never executed (a lifted `ret` returns from the wasm
+     * frame); it only has to be a value no guest image names as code. */
+    WSG_TRAMPOLINE = 0x0600f000,
+    /* The mask staging word: linear 0x190 in the backend's scratch page, right
+     * after the 136-byte state block (0x100..0x188) and below the process
+     * strings at 0x200. rt_sigprocmask(2) is handed its *guest* address
+     * (l->sig_mask_off), so the write path is the one any guest buffer takes. */
+    WSG_MASK_LINEAR = 0x190,
+};
+
+/* struct sigaction flags the engine reads (asm/signal.h on x86-64). */
+enum WSigFlags {
+    WSA_RESTORER = 0x04000000,
+    WSA_RESTART = 0x10000000,
+    WSA_NODEFER = 0x40000000,
+};
+
+/* The two bits Linux never lets a guest block: SIGKILL and SIGSTOP. */
+#define WSG_UNBLOCKABLE ((i64)((1ull << 8) | (1ull << 18)))
+
+/* Push the linear-memory offset of the guest address in `addr_local`, validated
+ * for `width` bytes: the soft-MMU translation (__w_xlate answers a miss with the
+ * frozen bad-address diagnostic) or the 1:1 identity. The frame and the save
+ * region are guest addresses because the handler sees the frame as memory. */
+static void!error wl_sig_lin(WModule *m, WLower *l, u32 addr_local, u32 width)
+{
+    try w_op_local_get(m, addr_local);
+    if (l->soft_mmu) {
+        try w_op_i64_const(m, (i64)width);
+        try w_op_call(m, l->xlate_helper);
+    }
+    return w_op(m, WOP_I32_WRAP_I64);
+}
+
+/* i64.store of the i64 local `src` at (lin + off). */
+static void!error wl_sig_st(WModule *m, u32 lin, u64 off, u32 src)
+{
+    try w_op_local_get(m, lin);
+    try w_op_local_get(m, src);
+    return w_op_store(m, WOP_I64_STORE, 3, off);
+}
+
+/* i64.store of the constant `v` at (lin + off). */
+static void!error wl_sig_stc(WModule *m, u32 lin, u64 off, i64 v)
+{
+    try w_op_local_get(m, lin);
+    try w_op_i64_const(m, v);
+    return w_op_store(m, WOP_I64_STORE, 3, off);
+}
+
+/* The 2- and 4-byte fields of the ucontext and siginfo. */
+static void!error wl_sig_st16(WModule *m, u32 lin, u64 off, i32 v)
+{
+    try w_op_local_get(m, lin);
+    try w_op_i32_const(m, v);
+    return w_op_store(m, WOP_I32_STORE16, 1, off);
+}
+
+static void!error wl_sig_st32(WModule *m, u32 lin, u64 off, i32 v)
+{
+    try w_op_local_get(m, lin);
+    try w_op_i32_const(m, v);
+    return w_op_store(m, WOP_I32_STORE, 2, off);
+}
+
+/* Copy one word of the state block (linear `from`) into (lin + off). */
+static void!error wl_sig_save_word(WModule *m, u32 lin, u64 off, u64 from)
+{
+    try w_op_local_get(m, lin);
+    try w_op_i32_const(m, (i32)(u32)from);
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    return w_op_store(m, WOP_I64_STORE, 3, off);
+}
+
+/* Copy one word of (lin + off) back into the state block at `to`. */
+static void!error wl_sig_back_word(WModule *m, u32 lin, u64 to, u64 off)
+{
+    try w_op_i32_const(m, (i32)(u32)to);
+    try w_op_local_get(m, lin);
+    try w_op_load(m, WOP_I64_LOAD, 3, off);
+    return w_op_store(m, WOP_I64_STORE, 3, 0);
+}
+
+/* The XMM halves of the same two directions. */
+static void!error wl_sig_save_xmm(WModule *m, u32 lin, u64 off, u64 from)
+{
+    try w_op_local_get(m, lin);
+    try w_op_i32_const(m, (i32)(u32)from);
+    try w_op_simd_mem(m, (u32)WS_V128_LOAD, 0, 0);
+    return w_op_simd_mem(m, (u32)WS_V128_STORE, 0, off);
+}
+
+static void!error wl_sig_back_xmm(WModule *m, u32 lin, u64 to, u64 off)
+{
+    try w_op_i32_const(m, (i32)(u32)to);
+    try w_op_local_get(m, lin);
+    try w_op_simd_mem(m, (u32)WS_V128_LOAD, 0, off);
+    return w_op_simd_mem(m, (u32)WS_V128_STORE, 0, 0);
+}
+
+/* Install the mask in `mask_local` as the blocked mask, through the guest's own
+ * rt_sigprocmask(2) -- the kernel owns the mask, the engine only asks for the
+ * transition the delivery implies (x64_sig_set_mask). The word is staged at the
+ * module's own mask address, so the guest address handed to the kernel is a
+ * valid buffer in both memory shapes. */
+static void!error wl_sig_setmask(WModule *m, WLower *l, u32 mask_local)
+{
+    try w_op_i32_const(m, (i32)(u32)WSG_MASK_LINEAR);
+    try w_op_local_get(m, mask_local);
+    try w_op_store(m, WOP_I64_STORE, 3, 0);
+    try w_op_i64_const(m, 14);                  /* rt_sigprocmask */
+    try w_op_i64_const(m, 2);                   /* SIG_SETMASK */
+    try w_op_i64_const(m, (i64)l->sig_mask_off);
+    try w_op_i64_const(m, 0);
+    try w_op_i64_const(m, 8);                   /* sigset_t size */
+    try w_op_i64_const(m, 0);
+    try w_op_i64_const(m, 0);
+    try w_op_call(m, l->syscall_helper);
+    return w_op_drop(m);
+}
+
+/* The terminating default action: exit_group(128 + sig), the status every Unix
+ * reports for a process killed by signal `sig` (x64_sig_terminate). A host that
+ * implements exit_group does not return; a host that does return lands on
+ * `unreachable`, which is the honest answer to "the process must be gone". */
+static void!error wl_sig_terminate(WModule *m, WLower *l, u32 sig_local)
+{
+    try w_op_i64_const(m, 231);                 /* exit_group */
+    try w_op_i64_const(m, 128);
+    try w_op_local_get(m, sig_local);
+    try w_op(m, WOP_I64_ADD);
+    u32 k = 0;
+    while (k < 5) {
+        try w_op_i64_const(m, 0);
+        k++;
+    }
+    try w_op_call(m, l->syscall_helper);
+    try w_op_drop(m);
+    return w_op_unreachable(m);
+}
+
+/* Save the interrupted context -- the state block the caller spilled -- into the
+ * private region at `lin_save`. `rip_local` is the deliver helper's second
+ * parameter: the guest rip at the boundary, which the state block does not carry
+ * (wl_spill writes the GPRs, the flag word and the XMM file only). */
+static void!error wl_sig_save_ctx(WModule *m, WLower *l, u32 lin_save,
+                                  u32 rip_local, u32 mask_local)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try wl_sig_save_word(m, lin_save, (u64)k * 8ull,
+                             l->state_base + (u64)k * 8ull);
+        k++;
+    }
+    try wl_sig_save_word(m, lin_save, (u64)WSG_V_FPK, l->state_base + 128ull);
+    try wl_sig_st(m, lin_save, (u64)WSG_V_RIP, rip_local);
+    try w_op_local_get(m, lin_save);
+    try w_op_global_get(m, (u32)WG_EXPECT);
+    try w_op_store(m, WOP_I64_STORE, 3, (u64)WSG_V_EXPECT);
+    try w_op_call(m, l->sig_blocked_import);
+    try w_op_local_set(m, mask_local);
+    try wl_sig_st(m, lin_save, (u64)WSG_V_MASK, mask_local);
+    k = 0;
+    while (k < 16) {
+        try wl_sig_save_xmm(m, lin_save, (u64)WSG_V_XMM + (u64)k * 16ull,
+                            l->xmm_base + (u64)k * 16ull);
+        k++;
+    }
+    return 0;
+}
+
+/* The inverse: the interrupted context back into the state block, the XMM file,
+ * the blocked mask and WG_EXPECT. `mask_local` is scratch. */
+static void!error wl_sig_restore_ctx(WModule *m, WLower *l, u32 lin_save,
+                                     u32 mask_local)
+{
+    u32 k = 0;
+    while (k < 16) {
+        try wl_sig_back_word(m, lin_save, l->state_base + (u64)k * 8ull,
+                             (u64)k * 8ull);
+        k++;
+    }
+    try wl_sig_back_word(m, lin_save, l->state_base + 128ull, (u64)WSG_V_FPK);
+    k = 0;
+    while (k < 16) {
+        try wl_sig_back_xmm(m, lin_save, l->xmm_base + (u64)k * 16ull,
+                            (u64)WSG_V_XMM + (u64)k * 16ull);
+        k++;
+    }
+    try w_op_local_get(m, lin_save);
+    try w_op_load(m, WOP_I64_LOAD, 3, (u64)WSG_V_MASK);
+    try w_op_local_set(m, mask_local);
+    try wl_sig_setmask(m, l, mask_local);
+    try w_op_local_get(m, lin_save);
+    try w_op_load(m, WOP_I64_LOAD, 3, (u64)WSG_V_EXPECT);
+    try w_op_global_set(m, (u32)WG_EXPECT);
+    return 0;
+}
+
+/* __w_sig_int(nr) -> i32: the calls a signal may interrupt -- the class whose
+ * exit is a delivery point with an -EINTR decision (x64_sig_interruptible, the
+ * same list, same numbers). */
+static void!error wl_emit_sig_int(WModule *m, WLower *l)
+{
+    /* No locals at all: the only value is the parameter and the i32 the OR-chain
+     * accumulates on the operand stack. */
+    try w_begin_body(m, l->sig_int_helper, 0, 0);
+    u32 nrs[14] = {0, 1, 7, 271, 35, 230, 61, 42, 43, 45, 47, 34, 130, 202};
+    u32 k = 0;
+    while (k < 14) {
+        try w_op_local_get(m, 0);
+        try w_op_i64_const(m, (i64)nrs[k]);
+        try w_op(m, WOP_I64_EQ);
+        if (k != 0)
+            try w_op(m, WOP_I32_OR);
+        k++;
+    }
+    return w_end_body(m);
+}
+
+/* __w_sig_wants(nr, r) -> i32: 1 when the result must become -EINTR after a
+ * handler ran (x64_sig_wants_eintr). A negative result is the host's own errno:
+ * -EINTR is already the answer, any other errno is the answer. A non-negative
+ * result only means "interrupted" for the calls whose success value is the
+ * timeout expiring -- nanosleep and clock_nanosleep returning 0, poll and ppoll
+ * returning 0 -- and for pause/rt_sigsuspend, which return only on a signal. */
+static void!error wl_emit_sig_wants(WModule *m, WLower *l)
+{
+    WLocal locs[1] = {0};
+    locs[0].count = 1;
+    locs[0].type = WT_I32;
+    try w_begin_body(m, l->sig_wants_helper, locs, 1);
+    /* r == -EINTR */
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, -4);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 1);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* r < 0: an errno the host chose */
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_LT_S);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 0);
+    try w_op_return(m);
+    try w_op_end(m);
+    try w_op_i32_const(m, 0);
+    try w_op_local_set(m, 2);
+    /* the four timeout-shaped calls: interrupted iff they returned 0 */
+    u32 to_nrs[4] = {35, 230, 7, 271};
+    u32 k = 0;
+    while (k < 4) {
+        try w_op_local_get(m, 0);
+        try w_op_i64_const(m, (i64)to_nrs[k]);
+        try w_op(m, WOP_I64_EQ);
+        if (k != 0)
+            try w_op(m, WOP_I32_OR);
+        k++;
+    }
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_local_set(m, 2);
+    try w_op_end(m);
+    /* pause / rt_sigsuspend: always */
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 34);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 130);
+    try w_op(m, WOP_I64_EQ);
+    try w_op(m, WOP_I32_OR);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 1);
+    try w_op_local_set(m, 2);
+    try w_op_end(m);
+    try w_op_local_get(m, 2);
+    return w_end_body(m);
+}
+
+/* __w_sigcall(nr, a1..a6, rip) -> i64: the delivery point, the emitted form of
+ * x64_sigcall(). One pending-and-unblocked signal per boundary, the -EINTR /
+ * SA_RESTART decision around it, and a bounded restart loop (8 attempts, the
+ * reference's number).
+ *
+ * The caller (wl_syscall) has already spilled the guest state into the state
+ * block and reloads it afterwards, which is why the delivery can run a handler
+ * at all: the helper enters the guest's own function through call_indirect, and
+ * a wasm callee reads its register file from that block. */
+static void!error wl_emit_sig_call(WModule *m, WLower *l)
+{
+    WLocal locs[2] = {0};
+    locs[0].count = 2;              /* 8 r, 9 sig */
+    locs[0].type = WT_I64;
+    locs[1].count = 4;              /* 10 attempt, 11 handled, 12 interr, 13 want */
+    locs[1].type = WT_I32;
+    try w_begin_body(m, l->sig_call_helper, locs, 2);
+    /* interruptible = __w_sig_int(nr) */
+    try w_op_local_get(m, 0);
+    try w_op_call(m, l->sig_int_helper);
+    try w_op_local_set(m, 12);
+    /* The pre-call probe: a signal already pending before an interruptible call
+     * is delivered instead of the call being made, and the call answers -EINTR.
+     * That is what makes pause()/rt_sigsuspend() and a blocked read() return
+     * promptly even when the host's own call would not be interrupted. */
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_local_get(m, 12);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_call(m, l->sig_pending_import);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_call(m, l->sig_take_import);
+    try w_op_local_set(m, 9);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 9);
+    try w_op_local_get(m, 7);
+    try w_op_call(m, l->sig_deliver_helper);
+    try w_op_i32_const(m, 0);
+    try w_op(m, WOP_I32_NE);
+    try w_op_global_get(m, l->g_sig_restart);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i64_const(m, -4);
+    try w_op_return(m);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_i32_const(m, 0);
+    try w_op_local_set(m, 10);
+    try w_op_block(m, (u8)WT_VOID);
+    try w_op_loop(m, (u8)WT_VOID);
+    /* r = __w_syscall(nr, a1..a6) */
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 3);
+    try w_op_local_get(m, 4);
+    try w_op_local_get(m, 5);
+    try w_op_local_get(m, 6);
+    try w_op_call(m, l->syscall_helper);
+    try w_op_local_set(m, 8);
+    /* Inside a handler nothing is delivered: the bit stays queued for the
+     * interrupted boundary (x64_sigcall's first rule). */
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 8);
+    try w_op_return(m);
+    try w_op_end(m);
+    try w_op_call(m, l->sig_take_import);
+    try w_op_local_set(m, 9);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 8);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* handled = __w_sig_deliver(sig, rip); a consumed signal is not an
+     * interruption. */
+    try w_op_local_get(m, 9);
+    try w_op_local_get(m, 7);
+    try w_op_call(m, l->sig_deliver_helper);
+    try w_op_local_set(m, 11);
+    try w_op_local_get(m, 11);
+    try w_op_i32_const(m, 0);
+    try w_op(m, WOP_I32_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 8);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* want = interruptible ? __w_sig_wants(nr, r) : 0 */
+    try w_op_i32_const(m, 0);
+    try w_op_local_set(m, 13);
+    try w_op_local_get(m, 12);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 0);
+    try w_op_local_get(m, 8);
+    try w_op_call(m, l->sig_wants_helper);
+    try w_op_local_set(m, 13);
+    try w_op_end(m);
+    try w_op_local_get(m, 13);
+    try w_op_i32_const(m, 0);
+    try w_op(m, WOP_I32_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 8);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* SA_RESTART: retry the interrupted call, at most 8 times in all. */
+    try w_op_global_get(m, l->g_sig_restart);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_local_get(m, 10);
+    try w_op_i32_const(m, 8);
+    try w_op(m, WOP_I32_LT_S);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 10);
+    try w_op_i32_const(m, 1);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_local_set(m, 10);
+    try w_op_br(m, 1);
+    try w_op_end(m);
+    try w_op_i64_const(m, -4);
+    try w_op_return(m);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_i64_const(m, -4);
+    try w_op_return(m);
+    return w_end_body(m);
+}
+
+/* __w_sigreturn() -> (): the guest's own rt_sigreturn(15), reached from a
+ * handler that returns through its restorer (musl's and glibc's both issue the
+ * syscall) instead of through `ret`. The syscall site calls this while
+ * g_sig_depth != 0 and then returns from the handler's wasm frame, so the
+ * restorer code after the syscall never runs.
+ *
+ * The frame is found from the interrupted rsp: the handler's own rsp is the
+ * frame address, so the outermost `ret`/syscall has already popped pretcode and
+ * the runtime's private copy sits at (rsp - 8 - 416) & ~15 -- the same address
+ * the delivery saved. g_sig_restored tells the delivery not to restore again. */
+static void!error wl_emit_sig_return(WModule *m, WLower *l)
+{
+    WLocal locs[2] = {0};
+    locs[0].count = 4;              /* 0 rsp, 1 frame, 2 save, 3 mask */
+    locs[0].type = WT_I64;
+    locs[1].count = 1;              /* 4 lin_save */
+    locs[1].type = WT_I32;
+    try w_begin_body(m, l->sig_return_helper, locs, 2);
+    /* No delivery, no frame: the site only calls this inside a handler, but a
+     * guest that reaches syscall 15 by another route gets "restored nothing". */
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_return(m);
+    try w_op_end(m);
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 32ull));
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    try w_op_local_set(m, 0);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 8);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_local_set(m, 1);
+    try w_op_local_get(m, 1);
+    try w_op_i64_const(m, (i64)WSG_V_SIZE);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_i64_const(m, -16);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 2);
+    try wl_sig_lin(m, l, 2, (u32)WSG_V_SIZE);
+    try w_op_local_set(m, 4);
+    try wl_sig_restore_ctx(m, l, 4, 3);
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_global_set(m, l->g_sig_depth);
+    try w_op_i64_const(m, 1);
+    try w_op_global_set(m, l->g_sig_restored);
+    return w_end_body(m);
+}
+
+/* __w_sig_deliver(sig, rip) -> i32: one signo, one handler run, the emitted form
+ * of x64_sig_deliver + x64_sig_call_handler. Returns 1 when a handler ran and 0
+ * when the signal was consumed without one, which is what the boundary's -EINTR
+ * decision reads. */
+static void!error wl_emit_sig_deliver(WModule *m, WLower *l)
+{
+    WLocal locs[2] = {0};
+    locs[0].count = 9;              /* 2 handler .. 10 scratch */
+    locs[0].type = WT_I64;
+    locs[1].count = 3;              /* 11 lin_frame, 12 lin_save, 13 slot */
+    locs[1].type = WT_I32;
+    try w_begin_body(m, l->sig_deliver_helper, locs, 2);
+    /* 1..64 */
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_LT_S);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 64);
+    try w_op(m, WOP_I64_GT_S);
+    try w_op(m, WOP_I32_OR);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 0);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* SIGKILL and SIGSTOP ignore the disposition. There is no stop model here,
+     * so SIGSTOP takes the terminating default -- the same documented deviation
+     * the reference engine states. */
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 9);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 19);
+    try w_op(m, WOP_I64_EQ);
+    try w_op(m, WOP_I32_OR);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_sig_terminate(m, l, 0);
+    try w_op_end(m);
+    /* The depth guard: a signal arriving with 8 handlers on the guest stack is
+     * consumed, never recursed into (X64_SIG_MAX_DEPTH). */
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, (i64)WSG_MAX_DEPTH);
+    try w_op(m, WOP_I64_GE_S);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 0);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* handler, flags, restorer, setmask -- the kernel's answers, from the host
+     * row the adapter owns. */
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 0);
+    try w_op_call(m, l->sig_info_import);
+    try w_op_local_set(m, 2);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 1);
+    try w_op_call(m, l->sig_info_import);
+    try w_op_local_set(m, 3);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 2);
+    try w_op_call(m, l->sig_info_import);
+    try w_op_local_set(m, 4);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 3);
+    try w_op_call(m, l->sig_info_import);
+    try w_op_local_set(m, 5);
+    /* SIG_IGN */
+    try w_op_local_get(m, 2);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 0);
+    try w_op_return(m);
+    try w_op_end(m);
+    /* SIG_DFL: the four signals signal(7) says are ignored by default are
+     * consumed, every other one terminates with 128 + sig. */
+    try w_op_local_get(m, 2);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    u32 ign[4] = {17, 18, 23, 28};
+    u32 k = 0;
+    while (k < 4) {
+        try w_op_local_get(m, 0);
+        try w_op_i64_const(m, (i64)ign[k]);
+        try w_op(m, WOP_I64_EQ);
+        if (k != 0)
+            try w_op(m, WOP_I32_OR);
+        k++;
+    }
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_i32_const(m, 0);
+    try w_op_return(m);
+    try w_op_end(m);
+    try wl_sig_terminate(m, l, 0);
+    try w_op_end(m);
+    /* g_sig_restart = (flags & SA_RESTART) != 0 */
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, (i64)WSA_RESTART);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I64_EXTEND_I32_U);
+    try w_op_global_set(m, l->g_sig_restart);
+    /* frame = (rsp - 448) & ~15; save = (frame - 416) & ~15 */
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 32ull));
+    try w_op_load(m, WOP_I64_LOAD, 3, 0);
+    try w_op_i64_const(m, (i64)WSG_FRAME_SIZE);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_i64_const(m, -16);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 6);
+    try w_op_local_get(m, 6);
+    try w_op_i64_const(m, (i64)WSG_V_SIZE);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_i64_const(m, -16);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 7);
+    try wl_sig_lin(m, l, 6, (u32)WSG_FRAME_SIZE);
+    try w_op_local_set(m, 11);
+    try wl_sig_lin(m, l, 7, (u32)WSG_V_SIZE);
+    try w_op_local_set(m, 12);
+    /* The interrupted context, then the new blocked mask. */
+    try wl_sig_save_ctx(m, l, 12, 1, 8);
+    /* newmask = (saved | setmask) & ~UNBLOCKABLE, plus this signo unless
+     * SA_NODEFER. */
+    try w_op_local_get(m, 8);
+    try w_op_local_get(m, 5);
+    try w_op(m, WOP_I64_OR);
+    try w_op_i64_const(m, ~WSG_UNBLOCKABLE);
+    try w_op(m, WOP_I64_AND);
+    try w_op_local_set(m, 9);
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, (i64)WSA_NODEFER);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 9);
+    try w_op_i64_const(m, 1);
+    try w_op_local_get(m, 0);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op(m, WOP_I64_SHL);
+    try w_op(m, WOP_I64_OR);
+    try w_op_local_set(m, 9);
+    try w_op_end(m);
+    /* The frame: zeroed, then the kernel's fields. */
+    u64 z = 0;
+    while (z < (u64)WSG_FRAME_SIZE) {
+        try w_op_local_get(m, 11);
+        try w_op_i64_const(m, 0);
+        try w_op_store(m, WOP_I64_STORE, 3, z);
+        z += 8;
+    }
+    /* pretcode: the guest's own restorer when the action names one, else the
+     * runtime trampoline marker. */
+    try w_op_local_get(m, 3);
+    try w_op_i64_const(m, (i64)WSA_RESTORER);
+    try w_op(m, WOP_I64_AND);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op_local_get(m, 4);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_NE);
+    try w_op(m, WOP_I32_AND);
+    try w_op_if(m, (u8)WT_I64);
+    try w_op_local_get(m, 4);
+    try w_op_else(m);
+    try w_op_i64_const(m, (i64)WSG_TRAMPOLINE);
+    try w_op_end(m);
+    try w_op_local_set(m, 10);
+    try wl_sig_st(m, 11, (u64)WSG_PRETCODE, 10);
+    try wl_sig_stc(m, 11, (u64)WSG_UC + 24ull, (i64)WSG_SS_DISABLE);
+    /* uc_mcontext's sigcontext: the interrupted register file. */
+    u32 g = 8;
+    while (g < 16) {
+        try wl_sig_save_word(m, 11, (u64)WSG_MCONTEXT + (u64)(g - 8) * 8ull,
+                             l->state_base + (u64)g * 8ull);
+        g++;
+    }
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RDI, l->state_base + 7ull * 8ull);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RSI, l->state_base + 6ull * 8ull);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RBP, l->state_base + 5ull * 8ull);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RBX, l->state_base + 3ull * 8ull);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RDX, l->state_base + 2ull * 8ull);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RAX, l->state_base);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RCX, l->state_base + 8ull);
+    try wl_sig_save_word(m, 11, (u64)WSG_MC_RSP, l->state_base + 4ull * 8ull);
+    try wl_sig_st(m, 11, (u64)WSG_MC_RIP, 1);
+    /* EFLAGS: the packed flag word is CF/ZF/SF/OF/PF in bits 0..4, so the
+     * architectural word is 0x202 plus each bit moved to its RFLAGS position. */
+    try w_op_i64_const(m, 0x202);
+    u32 fbits[5] = {1, 2, 4, 8, 16};
+    u32 fshl[5] = {0, 5, 7, 11, 0};
+    u32 fshr[5] = {0, 0, 0, 0, 2};
+    k = 0;
+    while (k < 5) {
+        try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
+        try w_op_load(m, WOP_I64_LOAD, 3, 0);
+        try w_op_i64_const(m, (i64)fbits[k]);
+        try w_op(m, WOP_I64_AND);
+        if (fshl[k] != 0) {
+            try w_op_i64_const(m, (i64)fshl[k]);
+            try w_op(m, WOP_I64_SHL);
+        } else if (fshr[k] != 0) {
+            try w_op_i64_const(m, (i64)fshr[k]);
+            try w_op(m, WOP_I64_SHR_U);
+        }
+        try w_op(m, WOP_I64_OR);
+        k++;
+    }
+    try w_op_local_set(m, 10);
+    try wl_sig_st(m, 11, (u64)WSG_MC_EFLAGS, 10);
+    try wl_sig_st16(m, 11, (u64)WSG_MC_CS, (i32)WSG_CS);
+    try wl_sig_st16(m, 11, (u64)WSG_MC_SS, (i32)WSG_SS);
+    /* The pre-handler mask, and the siginfo the kernel would build. */
+    try wl_sig_st(m, 11, (u64)WSG_SIGMASK, 8);
+    try w_op_local_get(m, 11);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I32_WRAP_I64);
+    try w_op_store(m, WOP_I32_STORE, 2, (u64)WSG_INFO + (u64)WSG_INFO_SIGNO);
+    try wl_sig_st32(m, 11, (u64)WSG_INFO + (u64)WSG_INFO_CODE, 0x80);
+    /* depth++, and the handler's entry state: rsp at pretcode, %rdi the signo,
+     * %rsi &siginfo, %rdx &ucontext, expectation pretcode. */
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_global_set(m, l->g_sig_depth);
+    /* The mask install first, and the handler's entry registers after it: the
+     * install is a syscall, and a syscall under --host-signals spills the
+     * register file out of the wasm locals and reloads it (__w_sigcall), so a
+     * state block written before it would be overwritten with the interrupted
+     * registers again. Written after it, the block is the last word before the
+     * callee's own wl_enter reloads it -- which is the same convention every
+     * lifted call site follows. */
+    try wl_sig_setmask(m, l, 9);
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 32ull));
+    try w_op_local_get(m, 6);
+    try w_op_store(m, WOP_I64_STORE, 3, 0);
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 7ull * 8ull));
+    try w_op_local_get(m, 0);
+    try w_op_store(m, WOP_I64_STORE, 3, 0);
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 6ull * 8ull));
+    try w_op_local_get(m, 6);
+    try w_op_i64_const(m, (i64)WSG_INFO);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_store(m, WOP_I64_STORE, 3, 0);
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 2ull * 8ull));
+    try w_op_local_get(m, 6);
+    try w_op_i64_const(m, (i64)WSG_UC);
+    try w_op(m, WOP_I64_ADD);
+    try w_op_store(m, WOP_I64_STORE, 3, 0);
+    /* The expectation the handler's `ret` is checked against is the frame's
+     * pretcode word, read back here: local 10 held it when the frame was built
+     * but is the flag accumulator by now. */
+    try w_op_local_get(m, 11);
+    try w_op_load(m, WOP_I64_LOAD, 3, (u64)WSG_PRETCODE);
+    try w_op_global_set(m, (u32)WG_EXPECT);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, l->g_sig_restored);
+    /* Enter the handler exactly like a guest call: resolve the address to a
+     * funcref slot and call it. An action whose address is not a lifted entry
+     * is the same reason-4 trap every other unresolvable transfer takes, never a
+     * silent skip. */
+    try w_op_local_get(m, 2);
+    try w_op_call(m, l->slot_helper);
+    try w_op_local_set(m, 13);
+    try w_op_local_get(m, 13);
+    try w_op_i32_const(m, (i32)l->nfn);
+    try w_op(m, WOP_I32_GE_U);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 2);
+    try w_op_i64_const(m, (i64)WT_BAD_TARGET);
+    try w_op_call(m, l->trap_import);
+    try w_op_unreachable(m);
+    try w_op_end(m);
+    try w_op_local_get(m, 13);
+    try w_op_call_indirect(m, l->void_ty, 0);
+    /* The handler has returned here (a lifted `ret` returns from its wasm frame,
+     * never to pretcode). Unless it restored itself through rt_sigreturn, the
+     * interrupted context comes back now. */
+    try w_op_global_get(m, l->g_sig_depth);
+    try w_op_i64_const(m, 1);
+    try w_op(m, WOP_I64_SUB);
+    try w_op_global_set(m, l->g_sig_depth);
+    try w_op_global_get(m, l->g_sig_restored);
+    try w_op_i64_const(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try wl_sig_restore_ctx(m, l, 12, 10);
+    try w_op_end(m);
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, l->g_sig_restored);
+    try w_op_i32_const(m, 1);
+    return w_end_body(m);
+}
+
+/* The five bodies, in declaration order (module.c6 declares __w_sigcall,
+ * __w_sig_deliver, __w_sigreturn, __w_sig_int, __w_sig_wants after __w_resume,
+ * so no existing function index or code-section entry moves). */
+void!error wl_emit_sig_helpers(WModule *m, WLower *l)
+{
+    try wl_emit_sig_call(m, l);
+    try wl_emit_sig_deliver(m, l);
+    try wl_emit_sig_return(m, l);
+    try wl_emit_sig_int(m, l);
+    return wl_emit_sig_wants(m, l);
 }
 
 /* Emit an address into WL_TMP (a store already needs it there). */
@@ -5524,6 +6429,37 @@ static void!error wl_ret(WModule *m, WLower *l, WInsn *ins)
 static void!error wl_syscall(WModule *m, WLower *l, WInsn *ins)
 {
     try wl_set_rip(m, ins->addr);
+    /* --host-signals: this is the delivery point (docs/signals-direct.md). Two
+     * things change at the site and nothing else does:
+     *
+     *   rt_sigreturn(15). Only a handler returns through it, and a handler's
+     *   restorer runs with the interrupted rsp already popped to pretcode, so
+     *   the runtime's private context is findable from the state block. The
+     *   site publishes the current state, asks __w_sigreturn to restore it and
+     *   then returns from *this* wasm frame: that is what abandons the
+     *   restorer's trailing code (musl's `hlt`) and lands back in
+     *   __w_sig_deliver's call_indirect, which is exactly where the handler's
+     *   `ret` would have landed.
+     *
+     *   everything else. The state is spilled (a handler is a guest call and a
+     *   wasm callee reads its registers from the state block), __w_sigcall runs
+     *   the call plus the take/deliver/-EINTR/SA_RESTART logic, and the result
+     *   is reloaded into rax exactly as before. */
+    if (l->host_signals) {
+        try wl_get_gpr(m, WK_RAX);
+        try w_op_i64_const(m, 15);
+        try w_op(m, WOP_I64_EQ);
+        try w_op_global_get(m, l->g_sig_depth);
+        try w_op_i64_const(m, 0);
+        try w_op(m, WOP_I64_NE);
+        try w_op(m, WOP_I32_AND);
+        try w_op_if(m, (u8)WT_VOID);
+        try wl_flags_materialise(m, l);
+        try wl_spill(m, l);
+        try w_op_call(m, l->sig_return_helper);
+        try w_op_return(m);
+        try w_op_end(m);
+    }
     try wl_get_gpr(m, WK_RAX);
     try wl_get_gpr(m, WK_RDI);
     try wl_get_gpr(m, WK_RSI);
@@ -5531,7 +6467,16 @@ static void!error wl_syscall(WModule *m, WLower *l, WInsn *ins)
     try wl_get_gpr(m, WK_R10);
     try wl_get_gpr(m, WK_R8);
     try wl_get_gpr(m, WK_R9);
-    try w_op_call(m, l->syscall_helper);
+    if (l->host_signals) {
+        /* The eighth argument is the guest rip the frame records. */
+        try w_op_local_get(m, (u32)WL_RIP);
+        try wl_flags_materialise(m, l);
+        try wl_spill(m, l);
+        try w_op_call(m, l->sig_call_helper);
+        try wl_reload(m, l);
+    } else {
+        try w_op_call(m, l->syscall_helper);
+    }
     try w_op_local_set(m, wl_local(WK_RAX));
     l->syscalls++;
     return 0;
