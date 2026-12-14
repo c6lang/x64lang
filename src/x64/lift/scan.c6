@@ -434,8 +434,11 @@ static void!error lf_decode_function(Prog *p, LiftMod *m, Func *f)
  * Nops have no effect, so a lifted function may step over them and continue at
  * the entry they lead to (x64.lower tail-calls it). Only nops are skipped: any
  * other byte is code this model cannot name, and the caller keeps its hard
- * error. The walk is bounded by one alignment slot (16 bytes), which is the
- * largest fill a coherent linker emits here. */
+ * error. The walk is bounded by LF_PAD_MAX (one page): glibc aligns these
+ * implementations to 64 bytes, and libc.so.6 puts 0x37 bytes of 11-byte NOPs
+ * between its `cmp; jb __chk_fail` wrapper at 0xa3ac0 and the entry at
+ * 0xa3b00, well past the old 16-byte slot. The result still has to be a lifted
+ * entry, so extending the walk cannot turn non-code into an edge. */
 static u64 lf_padding_entry(LiftMod *m, u64 addr)
 {
     if (!lf_has_abs(m, addr))
@@ -447,7 +450,7 @@ static u64 lf_padding_entry(LiftMod *m, u64 addr)
     u8[:] code = x64.elf.bytes_of(m->elf, sec);
     u64 off = vaddr - sec->addr;
     u64 pos = off;
-    u64 limit = off + 16;
+    u64 limit = off + (u64)LF_PAD_MAX;
     while (pos < limit && pos < code.len) {
         Insn ins = {0};
         ins.fixup = x64.machine.fixup_none();
@@ -706,6 +709,8 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
                                         "inside this function", ins->addr,
                                         ins->raw));
             ins->fall_entry = next;
+            /* Publish the same resolved edge to the plan/direct backend. */
+            f->fall_entry = next;
         }
         /* A reloc-free direct branch to address 0 has no lifted block to fall
          * into: the lowering ends it in `unreachable` (call) or `ret void`

@@ -340,6 +340,9 @@ struct WFunc {
      * an index into WImage.mod, i.e. the linker's module id. 0 is the main
      * program, so a one-module plan sets 0 in every row. */
     u32 mod;
+    /* Func.fall_entry: the lifted entry a terminal conditional branch falls
+     * through into when that edge leaves the function. Zero normally. */
+    u64 fall_entry;
 };
 
 /* One of the lifter's block-level entries (PlanBlock), as the builder consumes
@@ -535,6 +538,9 @@ struct WFnState {
      * them out of that module's ELF, so a two-module program decodes each body
      * from its own image. */
     u32 mod;
+    /* WFunc.fall_entry: the external fall-through entry of a terminal
+     * conditional branch, resolved once by the lifter. */
+    u64 fall_entry;
     bool reach;
     /* D3 S6: this slot was seeded only because an IFUNC resolver *may* return
      * this address. It is a hint, not an edge: if the module cannot lift the body
@@ -3324,6 +3330,8 @@ static void!error wm_views(WFnState *f, WInsn **out)
         wm_view(&f->insn[i], &v[i]);
         i++;
     }
+    if (f->fall_entry != 0 && f->ninsn > 0)
+        v[f->ninsn - 1].fall_addr = f->fall_entry;
     *out = v;
     return 0;
 }
@@ -3954,6 +3962,15 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
             return err((u32)drc,
                        wm_walk_msg[0] == 0 ? "decode failed" : wm_walk_msg);
         }
+        /* The untaken edge of a terminal conditional branch is a real edge to
+         * the entry lf_mark_leaders resolved, so that body must be emitted. */
+        if (f->fall_entry != 0) {
+            u32 fs = wm_fn_slot(fns, n, f->fall_entry);
+            if (fs != (u32)WBN_NONE && !fns[fs].reach) {
+                fns[fs].reach = 1;
+                stack[sp++] = fs;
+            }
+        }
         /* What each GPR holds, when this function materialised its value with
          * a RIP-relative LEA. A register the function overwrites any other way
          * is cleared, so a stale address can never become an edge. */
@@ -4579,6 +4596,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         stt[i].size = fns[i].size;
         stt[i].skip = fns[i].skip;
         stt[i].mod = fns[i].mod;
+        stt[i].fall_entry = fns[i].fall_entry;
         i++;
     }
     st->nfn_total = nfn;

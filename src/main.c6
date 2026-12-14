@@ -138,6 +138,10 @@ struct Cli {
      * plain serial loop; values above 1 only take effect once the program
      * has at least LF_MIN_PARALLEL_FUNCS lifted functions. */
     u64 lift_jobs;
+    /* --max-blocks <n>: override the compiled block-table bound
+     * (LF_MAX_BLOCK_ENTRIES, 33,554,432). 0 means the default; a positive
+     * value is the hard cap on recorded leader rows for this run. */
+    u64 max_blocks;
     /* --c99-max-includes: the per-TU budget on x64c_proto_*.h headers
      * (docs/c99-design.md 6.2 rule 9). Zero means the default (start at 64),
      * never "unlimited": an explicit value is a hard budget, while the default
@@ -214,7 +218,8 @@ static void usage(void)
     printf("               [--lib <path>]... [--lib-path <dir>]... [--lift-all]\n");
     printf("               [--dump-ir] [--stats] [--dump-symbols]\n");
     printf("               [--cache-dir <dir>] [--no-cache] [--argv a,b,c]\n");
-    printf("               [--lift-jobs <n>] [--c99-max-ops <n>] [--c99-jobs <n>]\n");
+    printf("               [--lift-jobs <n>] [--max-blocks <n>]\n");
+    printf("               [--c99-max-ops <n>] [--c99-jobs <n>]\n");
     printf("               [--c99-max-includes <n>] [--c99-stream] [--c99-progress]\n");
     printf("               [--c99-target=<native|c6os>]\n");
     printf("\n");
@@ -280,6 +285,9 @@ static void usage(void)
     printf("                   pass is still serial. The output is byte-identical at\n");
     printf("                   any count; a module below 64 lifted functions runs\n");
     printf("                   serially regardless\n");
+    printf("  --max-blocks <n>   hard cap on recorded block leaders (default\n");
+    printf("                   33554432); a run that needs more fails with the\n");
+    printf("                   block-limit error instead of truncating\n");
     printf("  --c99-jobs <n>     with --backend=c99: the -j hint recorded for the\n");
     printf("                   generated Makefile (default: no explicit -j)\n");
     printf("  --c99-max-includes <n>  with --backend=c99: the budget on how many\n");
@@ -845,6 +853,20 @@ static int parse_args(int argc, char **argv, Cli *c)
                 fprintf(stderr,
                         "x64lang: --lift-jobs needs a positive worker count, got '%s'\n",
                         argv[i + 1]);
+                return 2;
+            }
+            i += 2;
+            continue;
+        }
+        if (strcmp(arg, "--max-blocks") == 0) {
+            int rc = need_arg(argc, i, "--max-blocks", "a positive block count");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->max_blocks) != 0
+                || c->max_blocks == 0 || c->max_blocks > 0xffffffffull) {
+                fprintf(stderr,
+                        "x64lang: --max-blocks needs a positive count up to %llu, got '%s'\n",
+                        (unsigned long long)0xffffffffull, argv[i + 1]);
                 return 2;
             }
             i += 2;
@@ -1881,6 +1903,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     x64.link.set_force_tcb(lk->nmod > 1);
     x64.lift.set_skip_undecodable(c->skip_undecodable);
     x64.lift.set_recover_entries(c->recover_entries);
+    x64.lift.set_max_blocks(c->max_blocks);
     /* --stats also turns on the synthesis gate's per-event diagnostics
      * (lf_synth_note in lift/discover.c6): default silent, one greppable line
      * per refused/declined entry when the flag is on. */
@@ -1989,6 +2012,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
          * PlanFunc.mod (lift/dispatch.c6's concatenation loop), so the backend
          * reads each body out of its own ELF instead of assuming module 0. */
         fns[i].mod = plan.funcs[i].mod;
+        fns[i].fall_entry = plan.funcs[i].fall_entry;
         i++;
     }
     WBlk *blks = 0;
@@ -2570,6 +2594,7 @@ static int run(Cli *c)
 
     x64.lift.set_skip_undecodable(c->skip_undecodable);
     x64.lift.set_recover_entries(c->recover_entries);
+    x64.lift.set_max_blocks(c->max_blocks);
     /* --stats also turns on the synthesis gate's per-event diagnostics
      * (lf_synth_note in lift/discover.c6): default silent, one greppable line
      * per refused/declined entry when the flag is on. */
