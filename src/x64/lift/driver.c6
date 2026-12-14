@@ -188,6 +188,28 @@ struct LfDataTail {
     char owner[MAX_NAME];
 };
 
+/* One row of LiftMod's page-bucket containment index. `fi` is an index into
+ * funcs[], and `next` is the next node's index + 1 (0 ends the chain). The
+ * chain is per 4 KiB guest page and stores every function whose open interval
+ * (addr, addr + size) touches that page; the query re-checks the exact
+ * condition against the live Func, because lf_decode_function may shrink a
+ * function's size after it was indexed. */
+struct LfHoldNode {
+    u32 fi;
+    u32 next;
+};
+
+/* One code relocation, placed at its guest-absolute address and carrying its
+ * original index in the module's relocation table. Sorted once before the
+ * fixup pre-scan (see lf_prepare_code_relocs), so a function only visits the
+ * relocations whose place falls inside its own [addr, addr + size) instead of
+ * scanning all of `nreloc` for every function. The original index is kept so
+ * the visiting order can still be restored to the relocation-table order. */
+struct LfCodeReloc {
+    u64 abs;
+    u32 idx;
+};
+
 struct LiftMod {
     Module *mod;                    /* x64.link view (base/id/name/elf) */
     Elf *elf;
@@ -206,6 +228,24 @@ struct LiftMod {
     u32 *fidx;
     u32 fidx_cap;
     u32 fidx_n;
+    /* `page -> functions whose body touches that page`, the answer to "which
+     * lifted function contains this address?" (lf_func_holding). The same
+     * quadratic survey asks it once per pointer slot / R_X86_64_RELATIVE
+     * addend; see the block comment beside lf_func_holding. hold_keys/head are
+     * an open-addressing map from a 4 KiB page number to a node chain; hold_n
+     * is the number of funcs[] entries represented (a mismatch means rebuild
+     * lazily). hold_off records that the index could not be built (OOM or a
+     * pathological page span) so the query falls back to the exact linear scan
+     * instead of retrying on every ask. */
+    u64 *hold_keys;
+    u32 *hold_head;
+    u32 hold_cap;
+    u32 hold_used;
+    u32 hold_n;
+    u32 hold_nnodes;
+    u32 hold_capnodes;
+    bool hold_off;
+    struct LfHoldNode *hold_nodes;
     u32 scan_next;
     u32 id;
     bool has_text;
@@ -232,6 +272,14 @@ struct LiftMod {
      * Zero means no jump-table case label was seen. */
     u64 *tablocks;
     u32 ntablock;
+    /* P6k: code relocations sorted by absolute place, shared read-only by the
+     * --lift-jobs pre-scan workers (the parent builds it in lf_prescan before
+     * spawning). `crel_off` marks an allocation failure, which leaves the
+     * original full-table scan in lf_fill_fixups in place. */
+    struct LfCodeReloc *crel;
+    u32 ncrel;
+    bool crel_built;
+    bool crel_off;
 };
 
 struct DispCase {
@@ -409,6 +457,15 @@ struct Prog {
      * path stays byte-for-byte what it was: the flag only ever *adds* rows to
      * p->skips, and a program that decodes fully gets none. */
     bool skip_undecodable;
+    /* --recover-entries: the opt-in policy that turns a branch target which is
+     * not a lifted function entry into a recorded, named skip instead of
+     * aborting the whole lift (see lf_record_entry_skip in discover.c6). Off by
+     * default, because the default lift's contract is that a direct branch
+     * target has to be an entry -- tests/insns.sh pins that refusal for a body
+     * whose call leaves every module image -- and a program that never reaches
+     * the case keeps byte-for-byte the artifact it had. `--strict-entries` is
+     * the explicit spelling of the default, so a script can pin it. */
+    bool recover_entries;
     /* --lift-jobs: how many workers the per-function plan passes may use. 1
      * (the default) keeps every pass serial and is the reference the parallel
      * path must reproduce byte-for-byte; see lf_prescan in fixups.c6. Copied
@@ -434,11 +491,36 @@ struct Prog {
      * it would understate the lifted module. 0 on every path that predates the
      * --skip-undecodable .plt rule, so the default stats are untouched. */
     u32 nstub_skips;
+    /* How many of the rows above are --recover-entries rows for a branch
+     * *target* that could not become a lifted entry (lf_record_entry_skip).
+     * Such an address was never a seed, so Prog.total_funcs does not hold it
+     * either: the `functions = total_funcs - (nskips - nstub_skips -
+     * nent_skips)` correction keeps the stats line describing the lifted
+     * module. 0 on every run without --recover-entries. */
+    u32 nent_skips;
     u32 capskips;
+    /* The open-addressed memo that keeps one recovered target to one row:
+     * `nent_skips` can be large (a data rectangle that many bodies branch
+     * into), and a linear dedup per event would be quadratic. Empty unless
+     * --recover-entries recorded something. */
+    u64 *ent_seen;
+    u32 ent_cap;
+    u32 ent_n;
     Fixup *fixups;                  /* insn_cap slots, one function's worth */
     u64 *xblocks;                   /* block labels named only by data tables */
     u32 nxblocks;
     u32 capxblocks;
+    /* P6k: open-addressing membership set over xblocks, so the pre-scan's
+     * per-leader question "was this label named by a data table?" is O(1)
+     * instead of walking the whole xblocks list (Chromium records hundreds of
+     * thousands of extra labels). `xb_idx` is index+1 (0 = empty); `xb_n`
+     * equals nxblocks while the set is current. On allocation failure `xb_off`
+     * keeps the original linear scan in charge. */
+    u64 *xb_keys;
+    u32 *xb_idx;
+    u32 xb_cap;
+    u32 xb_n;
+    bool xb_off;
     /* Does any decoded instruction in this image use the SSE square root
      * (0f 51)? Set by the pre-scan, read once by lf_emit_globals: the four
      * @llvm.sqrt declarations are emitted only when 0f 51 is actually lifted,
@@ -685,6 +767,15 @@ struct Plan {
      * enters. See lf_plan_inits in src/x64/lift/initfini.c6. */
     PlanInit *inits;
     u32 ninits;
+    /* --recover-entries: the branch targets discovery could not seed, ascending
+     * and unique. They are rows of `skips` too (the report names the address
+     * and the reason); this table exists for the direct backend's one question
+     * "is this tail-jump target a hole the plan already named?", whose answer
+     * is the dispatcher's reason-4 trap instead of a hard refusal. Empty on
+     * every run without the flag, so a lift that never meets the case carries
+     * no table at all. */
+    u64 *ent_targets;
+    u32 nent_targets;
 };
 
 /* Diagnostics for errors that are not about one instruction; 512 bytes is the
@@ -904,6 +995,12 @@ static Section *lf_plt_section(LiftMod *m, u64 vaddr);
  * per-stub alias table the direct backend carries in Plan.plts, resolved by the
  * same lf_plt_lookup the IR chain's fixup pre-scan uses. */
 static void!error lf_plan_plts(Prog *p, Plan *out);
+/* Defined with the recoverable-entry policy in src/x64/lift/discover.c6 and
+ * called by lift_plan (dispatch.c6): the ascending, unique list of branch
+ * targets --recover-entries recorded as holes, so the direct backend can answer
+ * "is this tail-jump target a hole the plan already named?" without parsing the
+ * report text. An empty list on every lift without the flag. */
+static void!error lf_plan_entry_targets(Prog *p, Plan *out);
 /* Defined in src/x64/lift/export.c6 and called by lift_plan (dispatch.c6): the
  * dispatcher merge of lf_build_dispatch without its case rows -- the plan needs
  * the count, and sorting the leader array in place is the only side effect it

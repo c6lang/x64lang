@@ -81,6 +81,12 @@ struct Cli {
      * incomplete on stderr: the default path is untouched (no row, no line,
      * same bytes). See lf_undecodable_feature in src/x64/lift/discover.c6. */
     bool skip_undecodable;
+    /* --recover-entries: record a branch target that is not a lifted function
+     * entry as a named skip row and keep lifting, instead of aborting the whole
+     * survey. Opt-in, and --strict-entries is the explicit spelling of the
+     * default (the old behaviour, reproducible for a negative control). See
+     * lf_record_entry_skip in src/x64/lift/discover.c6. */
+    bool recover_entries;
     /* --module: lift one DSO on its own instead of a whole program. Undefined
      * symbols and missing DT_NEEDED become loader rows, no entry function is
      * required and no @_start is emitted. Off by default, so the whole-program
@@ -165,6 +171,19 @@ struct Cli {
      * global. The IR chain gets the same semantics from x64_runtime.c's signal
      * engine (X64_SIG_ENGINE), which is why the flag is refused elsewhere. */
     bool host_signals;
+    /* --direct-stack-guard: leave W_STACK_IMAGE_GUARD bytes between the last
+     * --soft-mmu guest window and the interior re-entry table. A direct module
+     * bakes one process image at the top of the stack window, but a host that
+     * starts it with a longer argv/envp/auxv rewrites that image at the same
+     * rsp and grows the stack window upward by the difference (c6os's
+     * directProcessImage/directStackRowGrowth contract). The table used to be
+     * placed immediately at wm_page_up(win_end), i.e. exactly the bytes that
+     * growth reaches, so the trailing zeros of a longer image overwrote the
+     * first delta rows and every interior lookup then missed -- the observed
+     * reason-4 traps at setjmp continuations and table-indirect call targets.
+     * The flag reserves the documented room; off by default, so every existing
+     * artifact keeps its bytes (the negative control included). */
+    bool direct_stack_guard;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
     /* --soft-mmu-outline: outline the soft-MMU probe into the runtime helper
@@ -223,6 +242,11 @@ static void usage(void)
     printf("                   -EINTR / honour SA_RESTART around the interrupted call\n");
     printf("                   (docs/signals-direct.md). Off by default: without it the\n");
     printf("                   artifact has no signal import and no signal code at all.\n");
+    printf("  --direct-stack-guard  with --soft-mmu: reserve 64 KiB between the last\n");
+    printf("                   guest window and the interior re-entry table, so a host\n");
+    printf("                   that rewrites the direct module's process image with a\n");
+    printf("                   longer argv/envp cannot overwrite the table (the c6os\n");
+    printf("                   adapter grows the stack row by that difference).\n");
     printf("  --module         lift <exe> as one self-contained DSO instead of a whole\n");
     printf("                   program: no entry function is required and none is emitted,\n");
     printf("                   undefined symbols and missing DT_NEEDED become explicit\n");
@@ -323,6 +347,12 @@ static void usage(void)
     printf("  --skip-undecodable  record and leave out every seed whose body does\n");
     printf("                   not decode instead of aborting; the artifact is\n");
     printf("                   reported as incomplete (off by default)\n");
+    printf("  --recover-entries  with --backend=direct: record a branch target that\n");
+    printf("                   is not a lifted function entry as a skip row and keep\n");
+    printf("                   lifting; a branch to one traps (reason 4) (off by\n");
+    printf("                   default)\n");
+    printf("  --strict-entries   refuse such a target: the explicit spelling of the\n");
+    printf("                   default (last flag wins)\n");
     printf("  --dump-symbols   print each module's header, sections and symbols\n");
     printf("  --cache-dir <dir> enable the on-disk lift cache under <dir> (off by default)\n");
     printf("  --no-cache       never read, write or delete lift-cache entries\n");
@@ -784,8 +814,26 @@ static int parse_args(int argc, char **argv, Cli *c)
             i++;
             continue;
         }
+        if (strcmp(arg, "--direct-stack-guard") == 0) {
+            c->direct_stack_guard = 1;
+            i++;
+            continue;
+        }
         if (strcmp(arg, "--skip-undecodable") == 0) {
             c->skip_undecodable = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--recover-entries") == 0) {
+            c->recover_entries = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--strict-entries") == 0) {
+            /* The explicit spelling of the default, so a script can pin the
+             * pre---recover-entries behaviour even after passing the other
+             * flag (last one wins, like every other boolean here). */
+            c->recover_entries = 0;
             i++;
             continue;
         }
@@ -1832,6 +1880,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * the direct backend never goes through lift_program. */
     x64.link.set_force_tcb(lk->nmod > 1);
     x64.lift.set_skip_undecodable(c->skip_undecodable);
+    x64.lift.set_recover_entries(c->recover_entries);
     /* --stats also turns on the synthesis gate's per-event diagnostics
      * (lf_synth_note in lift/discover.c6): default silent, one greppable line
      * per refused/declined entry when the flag is on. */
@@ -1896,7 +1945,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * trace of a skipped seed would be `skipped=<n>` -- a number a reader could
      * easily take for a CPU-feature detail. Nothing is printed when nothing was
      * skipped, so the default run's stderr is unchanged. */
-    if (c->skip_undecodable && plan.nskip_rows != 0) {
+    if ((c->skip_undecodable || c->recover_entries) && plan.nskip_rows != 0) {
         const char *row = plan.skip_rows;
         while (row != 0 && *row != 0) {
             const char *end = row;
@@ -1907,11 +1956,18 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
             fputc('\n', stderr);
             row = *end == 0 ? end : end + 1;
         }
-        fprintf(stderr,
-                "x64lang: incomplete: --skip-undecodable left %u seeded "
-                "function(s) out of this artifact; it does not implement them, "
-                "and a call to one traps (reason 4)\n",
-                (unsigned)plan.nskip_rows);
+        if (c->skip_undecodable)
+            fprintf(stderr,
+                    "x64lang: incomplete: --skip-undecodable left %u seeded "
+                    "function(s) out of this artifact; it does not implement them, "
+                    "and a call to one traps (reason 4)\n",
+                    (unsigned)plan.nskip_rows);
+        else
+            fprintf(stderr,
+                    "x64lang: incomplete: --recover-entries recorded %u branch "
+                    "target(s) that are not lifted entries; a branch to one traps "
+                    "(reason 4)\n",
+                    (unsigned)plan.nskip_rows);
     }
     /* The plan crosses into x64.wasm.module as plain arrays: no lifter type is
      * visible on the other side of the backend boundary. The block table rides
@@ -1955,6 +2011,11 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * with nothing to apply -- every static build -- passes an all-zero WLoad,
      * which emits no instruction and keeps the artifact byte-identical. */
     WLoad load = {0};
+    /* --recover-entries: the plan's own u64 array, handed over as-is (the
+     * layout is identical and the plan outlives every wm_build call in this
+     * function), so a run that recorded nothing adds no allocation at all. */
+    load.ent_targets = plan.ent_targets;
+    load.nent_targets = plan.nent_targets;
     if (plan.nrelocs != 0) {
         WReloc *rows = calloc((usize)plan.nrelocs, sizeof(WReloc));
         if (rows == 0)
@@ -2075,6 +2136,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     soft.keep_ptload = c->keep_ptload ? 1 : 0;
     soft.resume_chain = c->resume_chain ? 1 : 0;
     soft.host_signals = c->host_signals ? 1 : 0;
+    soft.direct_stack_guard = c->direct_stack_guard ? 1 : 0;
     if (c->soft_mmu)
         direct_soft_windows(&soft, lk);
     /* --argv: the module bakes the initial stack, so the process arguments are
@@ -2279,6 +2341,15 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
                     "body_oob_funcs=%u\n", (unsigned)plan.synth_oob,
                     (unsigned)plan.synth_oob_funcs, (unsigned)plan.body_oob,
                     (unsigned)plan.body_oob_funcs);
+        /* --recover-entries: how many branch targets discovery recorded as
+         * holes instead of aborting the survey, and how many skip rows the
+         * artifact carries in total (the report names each one). A line of its
+         * own for the same reason as synth_refused: the frozen shape above must
+         * not grow, and a run without the flag prints nothing. */
+        if (plan.nent_targets != 0)
+            fprintf(stderr,
+                    "x64lang: stats recover_entries targets=%u skipped=%u\n",
+                    (unsigned)plan.nent_targets, (unsigned)plan.skips);
         /* The coverage table is x64.wasm.lower's dispatch table, so this number
          * is the set of opcodes the backend can encode, not a list beside it. */
         fprintf(stderr, "x64lang: stats coverage=%u opcodes\n",
@@ -2435,6 +2506,14 @@ static int run(Cli *c)
 
     if (c->output == 0 && !c->dump_ir && !c->dump)
         return cli_error("-o <out.ll> is required (try --help)");
+    /* --recover-entries is a *discovery* policy the direct backend lowers: a
+     * call to a recorded target becomes its table dispatch and a tail jump the
+     * dispatcher's reason-4 trap. The IR chain's own lowering makes "call
+     * target is not a lifted function entry" a hard error, so accepting the
+     * flag here would move the same refusal a few passes later without changing
+     * the answer; refuse by name instead of pretending. */
+    if (c->recover_entries)
+        return cli_error("--recover-entries is the direct backend's discovery policy; the IR chain still refuses an unresolved call target");
 
     x64.link.link_resolve_needed(&lk) catch ex {
         return fail_input(c->input, "cannot resolve DT_NEEDED", ex.msg);
@@ -2490,6 +2569,7 @@ static int run(Cli *c)
     }
 
     x64.lift.set_skip_undecodable(c->skip_undecodable);
+    x64.lift.set_recover_entries(c->recover_entries);
     /* --stats also turns on the synthesis gate's per-event diagnostics
      * (lf_synth_note in lift/discover.c6): default silent, one greppable line
      * per refused/declined entry when the flag is on. */
@@ -2718,6 +2798,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "x64lang: --host-signals is a direct-backend option; "
                         "the IR chain delivers signals through x64_runtime.c's "
                         "signal engine (X64_SIG_ENGINE)\n");
+        return 2;
+    }
+    /* --direct-stack-guard reserves room in the direct backend's soft-MMU
+     * linear-memory layout, which the IR chain does not use. Refuse it by name
+     * outside that one shape; off (the default) changes no byte. */
+    if (c.direct_stack_guard && (c.backend != BACKEND_DIRECT || !c.soft_mmu)) {
+        fprintf(stderr, "x64lang: --direct-stack-guard requires --backend=direct "
+                        "and --soft-mmu (it moves the direct module's interior "
+                        "re-entry table in the soft-MMU linear-memory layout)\n");
         return 2;
     }
     /* A slot window only means something for a module that publishes into the

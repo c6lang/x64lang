@@ -21,9 +21,18 @@ static void!error lf_finish_funcs(Prog *p)
         LiftMod *m = &p->mods[mid];
         if (m->nfunc > 1)
             qsort(m->funcs, m->nfunc, sizeof(Func), cmp_func);
-        /* funcs[] just moved under the address index, which addresses entries
-         * by index: drop it and let the next lf_func_in rebuild. */
+        /* funcs[] just moved under the address indexes, which address entries
+         * by index: drop both and let the next lf_func_in / lf_func_holding
+         * rebuild them. */
         lf_fidx_free(m);
+        lf_hold_free(m);
+        /* The code-relocation slice is keyed by Func.addr, so it has to go
+         * with the sort (lf_prescan rebuilds it for the sorted table). */
+        free(m->crel);
+        m->crel = 0;
+        m->ncrel = 0;
+        m->crel_built = 0;
+        m->crel_off = 0;
         /* Ranges are sorted by address. A function fully inside an earlier one
          * is legal: a mid-function entry is decoded from a suffix of its
          * containing symbol (and `--lift-all` lifts the containing symbol
@@ -739,8 +748,15 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
                  * `target` (x64.lower keeps the fall-through as its other
                  * successor); XBEGIN has no such lowering, and any target
                  * that is not a lifted entry is still the hard error below. */
+                /* --recover-entries: a taken edge discovery recorded as a
+                 * hole (lf_record_entry_skip) is exactly the case the direct
+                 * backend lowers to the reason-4 trap (blocks.c6's wb_tail ->
+                 * wl_ent_unimpl), so it is not "outside this function" any
+                 * more. XBEGIN keeps its refusal: it has no second-successor
+                 * lowering to trap from. */
                 if (ins->mnem == M_XBEGIN
-                    || x64.machine.find_func_at(l, target) == 0)
+                    || (x64.machine.find_func_at(l, target) == 0
+                        && !(p->recover_entries && lf_ent_seen(p, target))))
                     return err(x64.machine.TARGET,
                                diag.at_insn("branch target is outside this function",
                                             ins->addr, ins->raw));
@@ -758,7 +774,11 @@ static void!error lf_mark_leaders(Prog *p, LiftMod *m, Func *f)
                  * model cannot name, so it stays the hard error instead of
                  * becoming a guessed call. */
                 Fixup *fx = x64.machine.fixup_at(l, ins->fixup);
-                if (!x64.lower.is_null_direct_branch(ins)
+                /* A --recover-entries hole is named by address, so the direct
+                 * backend already knows how to lower the jump (the reason-4
+                 * trap); every other unwhitelisted kind keeps the hard error. */
+                bool named_hole = p->recover_entries && lf_ent_seen(p, target);
+                if (!named_hole && !x64.lower.is_null_direct_branch(ins)
                     && (fx == 0 || (fx->kind != x64.machine.FX_FUNC
                                     && fx->kind != x64.machine.FX_RT
                                     && fx->kind != x64.machine.FX_SLOT

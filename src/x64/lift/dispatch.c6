@@ -986,15 +986,24 @@ static void!error lf_emit_functions_parallel(Prog *p, u32 jobs)
         LfWorker *w = &workers[wi];
         w->job = job;
         w->prog = *p;
-        /* The shallow copy shares funcs[] but must not share the address index
-         * (LiftMod.fidx): a worker that rebuilt it would free the table the
-         * parent still points at. Each worker starts without one and builds
-         * its own on first use. */
+        /* The shallow copy shares funcs[] but must not share the address
+         * indexes (LiftMod.fidx and the page containment index): a worker
+         * that rebuilt one would free the table the parent still points at.
+         * Each worker starts without them and builds its own on first use. */
         u32 mi = 0;
         while (mi < w->prog.nmod) {
             w->prog.mods[mi].fidx = 0;
             w->prog.mods[mi].fidx_cap = 0;
             w->prog.mods[mi].fidx_n = 0;
+            w->prog.mods[mi].hold_keys = 0;
+            w->prog.mods[mi].hold_head = 0;
+            w->prog.mods[mi].hold_cap = 0;
+            w->prog.mods[mi].hold_used = 0;
+            w->prog.mods[mi].hold_n = 0;
+            w->prog.mods[mi].hold_nnodes = 0;
+            w->prog.mods[mi].hold_capnodes = 0;
+            w->prog.mods[mi].hold_off = 0;
+            w->prog.mods[mi].hold_nodes = 0;
             mi++;
         }
         w->l = *p->l;
@@ -1247,6 +1256,11 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     /* The synthesis gate's refusal memo (Prog.synth_abs): grown on demand, so it
      * is freed here with the other tables, never inside the gate. */
     defer free(p->synth_abs);
+    /* --recover-entries' dedup memo (Prog.ent_seen), grown on demand. */
+    defer free(p->ent_seen);
+    defer free(p->xblocks);
+    defer free(p->xb_keys);
+    defer free(p->xb_idx);
     Lifter l = {0};
     try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
     p->lift_all = lift_all;
@@ -1254,6 +1268,8 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
      * discover.c6, set once before any lift), copied onto the Prog so every
      * pass below reads one field instead of the global. */
     p->skip_undecodable = lf_undecodable;
+    /* --recover-entries' policy, same shape (one static in discover.c6). */
+    p->recover_entries = lf_recover_entries;
     /* --module: a DSO has no process entry (e_entry is 0 for a shared object)
      * and must not be required to have one. Discovery starts from the
      * exported/symbol-table functions instead, and no @_start is emitted:
@@ -1271,8 +1287,11 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     try lf_mark_range(p);
     /* The statistic describes the lifted module: a --lift-all CPU-feature
      * skip has no body there, so it is not one of the functions. It is
-     * reported separately instead (the `; skipped` lines and --stats). */
-    l.stats.functions = (u64)(p->total_funcs - (p->nskips - p->nstub_skips));
+     * reported separately instead (the `; skipped` lines and --stats). A
+     * .plt-stub row and a --recover-entries target row are not seeds either,
+     * so both come back out of the hole count (nstub_skips/nent_skips). */
+    l.stats.functions = (u64)(p->total_funcs
+                              - (p->nskips - p->nstub_skips - p->nent_skips));
     try lf_prescan(p, 1);
     /* A .plt skip recorded by the pre-scan (rather than by discovery) lands after
      * the sort at lf_finish_skips above; re-sorting keeps the IR header's row order
@@ -1460,6 +1479,11 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all,
     /* The synthesis gate's refusal memo (Prog.synth_abs): grown on demand, so it
      * is freed here with the other tables, never inside the gate. */
     defer free(p->synth_abs);
+    /* --recover-entries' dedup memo (Prog.ent_seen), grown on demand. */
+    defer free(p->ent_seen);
+    defer free(p->xblocks);
+    defer free(p->xb_keys);
+    defer free(p->xb_idx);
     /* Runs before the defers above (LIFO), so `p` is still alive here. */
     bool planned = 0;
     defer lf_plan_partial(p, out, planned);
@@ -1473,6 +1497,8 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all,
      * discover.c6, set once before any lift), copied onto the Prog so every
      * pass below reads one field instead of the global. */
     p->skip_undecodable = lf_undecodable;
+    /* --recover-entries' policy, same shape (one static in discover.c6). */
+    p->recover_entries = lf_recover_entries;
     /* --lift-jobs: only the per-function passes below read this, and jobs == 1
      * (the CLI default) keeps every one of them serial, so the default lift is
      * the same program it was before the flag existed. */
@@ -1533,6 +1559,11 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all,
      * for every lift that predates the --skip-undecodable .plt rule (cmp_skip is a
      * total order: (module, address) is unique per row by lf_record_skip's dedup). */
     lf_finish_skips(p);
+    /* --recover-entries: the ascending, unique target list the direct backend
+     * turns into reason-4 traps. Built after the final sort, from the rows just
+     * re-sorted, so the table and the report cannot disagree. Empty (and no
+     * allocation) on every lift without the flag. */
+    try lf_plan_entry_targets(p, out);
     if (p->nskips != 0) {
         u64 need = (u64)p->nskips * 320 + 1;
         char *rows = malloc((usize)need);
@@ -1638,6 +1669,9 @@ void lift_plan_free(Plan *plan)
     free(plan->reloc_rows);
     free(plan->copies);
     free(plan->plts);
+    free(plan->ent_targets);
+    plan->ent_targets = 0;
+    plan->nent_targets = 0;
     /* D3 S6: the IFUNC rows own one candidate list each, so the row loop comes
      * before the array is released. */
     u32 ii = 0;
