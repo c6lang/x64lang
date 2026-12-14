@@ -346,7 +346,8 @@ void!error link_assign_bases(Linker *lk)
      * place here would refuse exactly the closures this slice makes room for
      * (a module cursor that has advanced past 0x20000000 moves TLS, it does
      * not fail the placement). */
-    static const char *const WIN_NAME[4] = {"heap", "mmap", "rt", "stack"};
+    static const char *const WIN_NAME[5] = {"heap", "mmap", "rt", "stack",
+                                           "soft-mmap"};
     /* The mmap window comes from x64.machine, not from the constants: the
      * native C99 host moves it out of the low layout entirely (see
      * x64.machine.set_native_mmap_window), and a module placed where the
@@ -358,14 +359,24 @@ void!error link_assign_bases(Linker *lk)
      * that reason. These four rows are a per-window overlap test, not a
      * layout, so their order here carries no meaning: the emitted window
      * table is sorted by base in x64.lift.lf_win_order. */
-    const u64 WIN_BASE[4] = {
+    u64 WIN_BASE[5] = {
         (u64)HEAP_BASE, x64.machine.mmap_window_base(), (u64)RT_BASE,
-        140737471643648ull
+        140737471643648ull, 0ull
     };
-    const u64 WIN_SIZE[4] = {
+    u64 WIN_SIZE[5] = {
         (u64)HEAP_SIZE, x64.machine.mmap_window_size(), (u64)RT_SIZE,
-        (u64)STACK_SIZE
+        (u64)STACK_SIZE, 0ull
     };
+    /* In --soft-mmu the mmap row sits at soft_mmu_mmap_base() (0x80000000),
+     * inside the upward module cursor for a Chrome-sized closure. Reserve it so
+     * an ET_DYN base steps past it and TLS is placed clear of it too; the
+     * non-soft four rows stay byte-identical. */
+    u32 nwin = 4;
+    if (lk_soft_mmu_win) {
+        WIN_BASE[4] = x64.machine.soft_mmu_mmap_base();
+        WIN_SIZE[4] = x64.machine.soft_mmu_mmap_size();
+        nwin = 5;
+    }
     /* The ET_DYN cursor: module i's base is where the previous module's own
      * span ended, rounded to a page, with MODULE_SLOT as the *minimum* stride
      * so a small module leaves exactly the 16 MiB window it always did. That
@@ -377,6 +388,7 @@ void!error link_assign_bases(Linker *lk)
     while (i < lk->nmod) {
         Module *m = &lk->mods[i];
         u64 base = 0;
+        bool stepped = 0;
         u64 size = m->elf->image_size;
         u64 span = (size + (u64)PAGE_SIZE - 1ull) & ~((u64)PAGE_SIZE - 1ull);
         if (m->elf->type == (u16)ET_EXEC) {
@@ -389,6 +401,14 @@ void!error link_assign_bases(Linker *lk)
             }
         } else {
             base = cursor;
+            /* The soft-MMU mmap row is the one fixed window inside the module
+             * cursor's range: step over it rather than letting wm_layout find
+             * the overlap at emit time. */
+            if (lk_soft_mmu_win
+                    && lk_overlap(base, size, WIN_BASE[4], WIN_SIZE[4])) {
+                base = WIN_BASE[4] + WIN_SIZE[4];
+                stepped = 1;
+            }
         }
         u32 j = 0;
         while (j < i) {
@@ -402,7 +422,7 @@ void!error link_assign_bases(Linker *lk)
             j++;
         }
         u32 w = 0;
-        while (w < 4) {
+        while (w < nwin) {
             if (lk_overlap(base, size, WIN_BASE[w], WIN_SIZE[w])) {
                 snprintf(g_msg, sizeof(g_msg),
                          "module '%s' at 0x%016llx overlaps the %s window at 0x%016llx",
@@ -420,7 +440,10 @@ void!error link_assign_bases(Linker *lk)
          * --lib still puts the DSO at 0x11000000. */
         if (span < (u64)MODULE_SLOT)
             span = (u64)MODULE_SLOT;
-        cursor = cursor + span;
+        if (stepped)
+            cursor = base + span;
+        else
+            cursor = cursor + span;
         i++;
     }
     /* The static TLS window: keep the historic 0x20000000 whenever the module
@@ -433,9 +456,13 @@ void!error link_assign_bases(Linker *lk)
         lk->tls_window = (u64)TLS_BASE;
     } else {
         lk->tls_window = cursor;
+        if (lk_soft_mmu_win
+                && lk_overlap(lk->tls_window, (u64)TLS_SIZE,
+                              WIN_BASE[4], WIN_SIZE[4]))
+            lk->tls_window = WIN_BASE[4] + WIN_SIZE[4];
     }
     u32 w2 = 0;
-    while (w2 < 4) {
+    while (w2 < nwin) {
         if (lk_overlap(lk->tls_window, (u64)TLS_SIZE, WIN_BASE[w2], WIN_SIZE[w2])) {
             snprintf(g_msg, sizeof(g_msg),
                      "the static TLS window at 0x%016llx overlaps the %s window "

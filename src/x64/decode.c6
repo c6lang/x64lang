@@ -1383,6 +1383,74 @@ struct Insn {
     u8[:] raw;     /* the instruction bytes, a view into the caller's buffer */
 };
 
+/* Why the direct backend cannot lower a decoded instruction, or 0 when it can.
+ *
+ * This is the decoder-level mirror of x64.wasm.lower's 128-bit subset and
+ * WD_ROWS dispatch, used by --skip-undecodable during discovery to condemn a
+ * body whose first non-lowerable instruction would otherwise only fail much
+ * later in emission. It lives here rather than importing x64.wasm.lower into
+ * x64.lift so the lift module keeps its small import graph. The cases are:
+ *
+ *   - M_VEX: only VEX.128, VEX vzeroall (the one VEX.256 form the direct
+ *     lowering implements, as a full vector clear), and the SSE ids wl_sse
+ *     dispatches. EVEX, VEX.256 arithmetic, VEX broadcasts, and the string
+ *     compares are refused;
+ *   - M_SSE: the same SSE id set;
+ *   - the block-owned counter branches and the WD_ROWS mnemonics 1..45 and
+ *     60..110 plus pushf/popf/rdpkru/wrpkru (130..133);
+ *   - the AVX2/BMI/k-register/movbe ids 112..126 have no WD_ROWS row.
+ *
+ * Without the flag the emission path still reports the exact instruction and
+ * bytes; this predicate only decides the skip, never changes what is emitted. */
+const char *decode_direct_reason(const Insn *in)
+{
+    int m = (int)in->mnem;
+    if (m == (int)M_VEX) {
+        if (in->evex != 0)
+            return "direct backend: EVEX is unsupported";
+        if (in->vlen != 16 && in->sse_op != (u8)SS_VZEROALL)
+            return "direct backend: VEX.256 is unsupported";
+    } else if (m != (int)M_SSE) {
+        if (m == (int)M_JRCXZ || m == (int)M_LOOPNE || m == (int)M_LOOPE
+            || m == (int)M_LOOP)
+            return 0;
+        if (m == (int)M_X87) {
+            /* The D9 F0..FF group: only the nine modelled members lower; the
+             * rest (fptan, fxtract, fsin, fcos, fsincos, fdecstp, fincstp)
+             * stay named refusals in wl_x87, so a survey skip must name them
+             * here instead of failing later at emission. */
+            if ((u32)in->x87_op == (u32)X87_TRANS_REG) {
+                u32 member = (u32)(in->aux.imm & 0x0fu);
+                if (member != 0 && member != 1 && member != 3 && member != 5
+                    && member != 8 && member != 9 && member != 10
+                    && member != 12 && member != 13)
+                    return "direct backend: x87 transcendental is unsupported";
+            }
+            return 0;
+        }
+        if (m >= (int)M_ANDN && m <= (int)M_KTEST)
+            return "direct backend: BMI/AVX2/k-register/movbe is unsupported";
+        if ((m >= 1 && m <= 45) || (m >= 60 && m <= 110)
+            || (m >= (int)M_PUSHF && m <= (int)M_WRPKRU))
+            return 0;
+        return "direct backend: mnemonic is unsupported";
+    }
+    u8 op = in->sse_op;
+    if (op == (u8)SS_VPBROADCASTB || op == (u8)SS_VPBROADCASTD
+        || op == (u8)SS_VBROADCASTSS)
+        return "direct backend: AVX broadcast is unsupported";
+    if (op == (u8)SS_VPBROADCASTW || op == (u8)SS_VPBROADCASTQ)
+        return "direct backend: EVEX broadcast is unsupported";
+    if (op == (u8)SS_PCMPSTRI || op == (u8)SS_PCMPSTRM)
+        return "direct backend: string compare is unsupported";
+    if (op <= (u8)SS_SHUFPS || op == (u8)SS_VZEROUPPER
+        || op == (u8)SS_VZEROALL || op == (u8)SS_PALIGNR
+        || op == (u8)SS_MOVNTPS_ST
+        || (op >= (u8)SS_PINSRW && op <= (u8)SS_PMULLD))
+        return 0;
+    return "direct backend: SSE/EVEX opcode is unsupported";
+}
+
 /* Decoder cursor over (buffer, guest base address). */
 struct Cur {
     u8[:] buf;
