@@ -985,6 +985,17 @@ static void!error lf_emit_functions_parallel(Prog *p, u32 jobs)
         LfWorker *w = &workers[wi];
         w->job = job;
         w->prog = *p;
+        /* The shallow copy shares funcs[] but must not share the address index
+         * (LiftMod.fidx): a worker that rebuilt it would free the table the
+         * parent still points at. Each worker starts without one and builds
+         * its own on first use. */
+        u32 mi = 0;
+        while (mi < w->prog.nmod) {
+            w->prog.mods[mi].fidx = 0;
+            w->prog.mods[mi].fidx_cap = 0;
+            w->prog.mods[mi].fidx_n = 0;
+            mi++;
+        }
         w->l = *p->l;
         w->l.out = 0;
         w->insns = calloc((usize)p->l->insn_cap, sizeof(Insn));
@@ -1232,6 +1243,9 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     defer lf_free_ifuncs(p);
     defer free(p->plt_aliases);
     defer free(p->skips);
+    /* The synthesis gate's refusal memo (Prog.synth_abs): grown on demand, so it
+     * is freed here with the other tables, never inside the gate. */
+    defer free(p->synth_abs);
     Lifter l = {0};
     try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
     p->lift_all = lift_all;
@@ -1349,15 +1363,34 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
  * default failure path -- one message, no numbers -- is unchanged. */
 static void lf_plan_partial(Prog *p, Plan *out, bool planned)
 {
+    /* Carried on every path, not only the snapshot one: it counts work
+     * discovery refused, and that answer is the same whether the plan finished
+     * or died part-way. Nothing else in the plan reads it, so a lift with no
+     * contradicted synthesis reports 0 and prints nothing. */
+    out->refused_synth = p->synth_refused;
+    out->synth_seeds = p->synth_seeds;
+    out->synth_midboundary = p->synth_midboundary;
+    /* Same contract for the out-of-image branches (lf_oob_note): per-branch and
+     * per-condemned-body, and true of the discovery pass whether the plan
+     * finished or not. */
+    out->synth_oob = p->synth_oob;
+    out->synth_oob_funcs = p->synth_oob_funcs;
+    out->body_oob = p->body_oob;
+    out->body_oob_funcs = p->body_oob_funcs;
     if (!p->skip_undecodable || planned)
         return;
     /* Split the rows by class: a .plt row is a stub the module does not
      * implement, a seeded row is a function whose body the decoder (or the
      * bounding rule) refused. The prefixes are the literals those recorders
-     * write, so the split is exactly what the report prints per row. */
+     * write, so the split is exactly what the report prints per row. The two
+     * out-of-image classes are not a missing *encoding*: the body is a hole
+     * because it is not code, so they get rows of their own instead of
+     * inflating cpu-feature. */
     u32 undec = 0;
     u32 unbound = 0;
     u32 feature = 0;
+    u32 synth_oob = 0;
+    u32 body_oob = 0;
     u32 i = 0;
     while (i < p->nskips) {
         const char *f = p->skips[i].feature;
@@ -1365,6 +1398,10 @@ static void lf_plan_partial(Prog *p, Plan *out, bool planned)
             undec++;
         else if (strncmp(f, "unbounded: ", 11) == 0)
             unbound++;
+        else if (strncmp(f, "synth-no-image: ", 16) == 0)
+            synth_oob++;
+        else if (strncmp(f, "body-no-image: ", 15) == 0)
+            body_oob++;
         else if (strncmp(f, "plt stub names non-function", 27) != 0)
             feature++;
         i++;
@@ -1377,6 +1414,8 @@ static void lf_plan_partial(Prog *p, Plan *out, bool planned)
     out->partial_undecodable = undec;
     out->partial_unbounded = unbound;
     out->partial_feature_skips = feature;
+    out->partial_synth_oob = synth_oob;
+    out->partial_body_oob = body_oob;
 }
 
 void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out)
@@ -1415,6 +1454,9 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all, Plan *out
     defer lf_free_ifuncs(p);
     defer free(p->plt_aliases);
     defer free(p->skips);
+    /* The synthesis gate's refusal memo (Prog.synth_abs): grown on demand, so it
+     * is freed here with the other tables, never inside the gate. */
+    defer free(p->synth_abs);
     /* Runs before the defers above (LIFO), so `p` is still alive here. */
     bool planned = 0;
     defer lf_plan_partial(p, out, planned);
