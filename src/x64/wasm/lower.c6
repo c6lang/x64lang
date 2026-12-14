@@ -5607,7 +5607,41 @@ enum WSse {
     WS_PSUBW = 164,
     /* movlps m64, xmm -- the low-half store; WS_MOVHPS_ST above is the high
      * half of the same pair, so the two cases must not be merged. */
-    WS_MOVLPS_ST = 165,};
+    WS_MOVLPS_ST = 165,
+    /* The eight saturating packed add/subtract forms. Four pairs, and no pair
+     * may be merged: the byte and word members differ in lane width, the
+     * `_s`/`_u` members differ in which bound clamps (paddusb of 0xff+0x80 is
+     * 0xff, paddsb of the same two bytes is 0x7f), and add versus sub differ in
+     * direction. Every one of them is a single wasm SIMD instruction here --
+     * the engine's saturating lane op is the same operation the encoding names,
+     * bound for bound -- which is exactly why the ids stay eight separate rows
+     * instead of collapsing into WS_PADDW/WS_PSUBW above, which wrap. The
+     * numbers are the decoder's, because wm_view copies Insn.sse_op straight
+     * through (see the note above 136). */
+    WS_PSUBUSB = 166,
+    WS_PSUBUSW = 167,
+    WS_PADDUSB = 168,
+    WS_PADDUSW = 169,
+    WS_PSUBSB = 170,
+    WS_PSUBSW = 171,
+    WS_PADDSB = 172,
+    WS_PADDSW = 173,
+    /* The packed integer multiply family (docs/semantics.md 2.36). Eight more
+     * wire values copied straight from the decoder, for the same reason as the
+     * eight above: each is a different instruction and none may alias another.
+     * Five of them are one wasm SIMD op each (mul on words, mul on dwords, the
+     * q15 rounded high multiply, and the dot product that is pmaddwd exactly);
+     * the other three are short sequences built from extmul/extend/narrow and
+     * the pairwise adds, because the engine has no "multiply and keep the high
+     * half" and no horizontal byte sum. */
+    WS_PMULLW = 174,
+    WS_PMULHUW = 175,
+    WS_PMULHW = 176,
+    WS_PMADDWD = 177,
+    WS_PSADBW = 178,
+    WS_PMADDUBSW = 179,
+    WS_PMULHRSW = 180,
+    WS_PMULLD = 181,};
 
 static u32 wl_xmm(u8 reg) { return (u32)WL_XMM_BASE + (u32)reg; }
 
@@ -5881,6 +5915,153 @@ static void!error wl_packed_bin(WModule *m, WLower *l, WInsn *ins, u32 op,
     try wl_sse_first(m, ins);
     try wl_sse_val128(m, l, ins, &ins->src, aligned);
     try w_op_simd(m, op);
+    return wl_xmm_put(m, ins->dst.reg);
+}
+
+/* Shift the v128 on the stack by a constant lane count. */
+static void!error wl_v128_shift(WModule *m, u32 op, u32 n)
+{
+    try w_op_i32_const(m, (i32)n);
+    return w_op_simd(m, op);
+}
+
+/* pmulhrsw (66 0f 38 0b): (a*b + 0x4000) >> 15, keeping the low 16 bits.
+ *
+ * The engine does have i16x8.q15mulr_sat_s, which is this arithmetic -- but it
+ * *saturates*, and hardware pmulhrsw does not: 0x8000 x 0x8000 gives 32768,
+ * which x86 truncates to 0x8000 and q15mulr clamps to 0x7fff. That single lane
+ * is exactly what the fixture's A/B pair produces (native
+ * `pmulhrsw_ab:...0080...`, saturating form `...ff7f...`), so the opcode alone
+ * would be wrong by one bit on the most negative input. Instead the products are
+ * formed widening (four lanes at a time), biased and shifted in 32-bit lanes
+ * where nothing can overflow, and the low two bytes of each lane are gathered by
+ * a byte shuffle -- a gather, not a narrow, so no clamping happens. */
+static void!error wl_pmulhrsw(WModule *m, WLower *l, WInsn *ins)
+{
+    static const u8 bias[16] = {0x00, 0x40, 0, 0, 0x00, 0x40, 0, 0,
+                                0x00, 0x40, 0, 0, 0x00, 0x40, 0, 0};
+    static const u8 low16[16] = {0, 1, 4, 5, 8, 9, 12, 13,
+                                 16, 17, 20, 21, 24, 25, 28, 29};
+    try wl_sse_first(m, ins);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, (u32)WS_I32X4_EXTMUL_HIGH_I16X8_S);
+    try w_op_simd_imm128(m, (u32)WS_V128_CONST, bias);
+    try w_op_simd(m, (u32)WS_I32X4_ADD);
+    try wl_v128_shift(m, (u32)WS_I32X4_SHR_S, 15);
+    try w_op_local_set(m, (u32)WL_V128TMP2);
+    try wl_sse_first(m, ins);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, (u32)WS_I32X4_EXTMUL_LOW_I16X8_S);
+    try w_op_simd_imm128(m, (u32)WS_V128_CONST, bias);
+    try w_op_simd(m, (u32)WS_I32X4_ADD);
+    try wl_v128_shift(m, (u32)WS_I32X4_SHR_S, 15);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, low16);
+    return wl_xmm_put(m, ins->dst.reg);
+}
+
+/* pmulhuw (66 0f e4) and pmulhw (66 0f e5): the high half of eight word
+ * products. The engine multiplies *widening*, four lanes at a time, so each half
+ * of the source is multiplied into 32-bit products, shifted down by 16, and the
+ * two halves are put back together with `narrow` -- which clamps, but cannot
+ * actually clamp here: a shifted product is at most 0xffff (unsigned) or within
+ * -32768..32767 (signed). One temp holds the high half while the low half is
+ * computed, because `narrow` takes the vector that supplies its *low* lanes
+ * first. */
+static void!error wl_mul_high(WModule *m, WLower *l, WInsn *ins, bool is_signed)
+{
+    u32 lo = is_signed ? (u32)WS_I32X4_EXTMUL_LOW_I16X8_S
+                       : (u32)WS_I32X4_EXTMUL_LOW_I16X8_U;
+    u32 hi = is_signed ? (u32)WS_I32X4_EXTMUL_HIGH_I16X8_S
+                       : (u32)WS_I32X4_EXTMUL_HIGH_I16X8_U;
+    u32 sh = is_signed ? (u32)WS_I32X4_SHR_S : (u32)WS_I32X4_SHR_U;
+    u32 nr = is_signed ? (u32)WS_I16X8_NARROW_I32X4_S : (u32)WS_I16X8_NARROW_I32X4_U;
+    try wl_sse_first(m, ins);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, hi);
+    try wl_v128_shift(m, sh, 16);
+    try w_op_local_set(m, (u32)WL_V128TMP);
+    try wl_sse_first(m, ins);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, lo);
+    try wl_v128_shift(m, sh, 16);
+    try w_op_local_get(m, (u32)WL_V128TMP);
+    try w_op_simd(m, nr);
+    return wl_xmm_put(m, ins->dst.reg);
+}
+
+/* pmaddubsw (66 0f 38 04): unsigned bytes times signed bytes, adjacent pairs
+ * added and saturated to words. The mixed signedness is why this cannot use
+ * `extmul` (which is all-signed or all-unsigned): the two operands are widened
+ * separately, first unsigned and second signed, and multiplied as words. That
+ * multiply is exact -- a byte pair is at most 255*127 = 32385 and at least
+ * 255*(-128) = -32640, both inside i16 -- so the only place saturation can
+ * happen is the pair sum, which is exactly where hardware puts it. The byte
+ * masks pick every other *word* out of the two half-vectors: 0,1 4,5 8,9 ...
+ * for the even words and 2,3 6,7 ... for the odd ones, with 16..31 reaching the
+ * second operand. */
+static void!error wl_pmaddubsw(WModule *m, WLower *l, WInsn *ins)
+{
+    static const u8 ev[16] = {0, 1, 4, 5, 8, 9, 12, 13,
+                              16, 17, 20, 21, 24, 25, 28, 29};
+    static const u8 od[16] = {2, 3, 6, 7, 10, 11, 14, 15,
+                              18, 19, 22, 23, 26, 27, 30, 31};
+    try wl_sse_first(m, ins);
+    try w_op_simd(m, (u32)WS_I16X8_EXTEND_LOW_I8X16_U);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, (u32)WS_I16X8_EXTEND_LOW_I8X16_S);
+    try w_op_simd(m, (u32)WS_I16X8_MUL);
+    try w_op_local_set(m, (u32)WL_V128TMP);
+    try wl_sse_first(m, ins);
+    try w_op_simd(m, (u32)WS_I16X8_EXTEND_HIGH_I8X16_U);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, (u32)WS_I16X8_EXTEND_HIGH_I8X16_S);
+    try w_op_simd(m, (u32)WS_I16X8_MUL);
+    try w_op_local_set(m, (u32)WL_V128TMP2);
+    try w_op_local_get(m, (u32)WL_V128TMP);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, ev);
+    try w_op_local_get(m, (u32)WL_V128TMP);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, od);
+    try w_op_simd(m, (u32)WS_I16X8_ADD_SAT_S);
+    return wl_xmm_put(m, ins->dst.reg);
+}
+
+/* psadbw (66 0f f6): eight absolute byte differences summed into each qword.
+ * |a-b| comes out of two saturating unsigned subtracts and a max (one of the
+ * two is always zero, so the max is the difference's magnitude). Two
+ * extadd_pairwise rounds then fold 16 bytes into four dwords -- 4 bytes each --
+ * and the dwords are zipped to [0,2,1,3] before being widened to qwords and
+ * added, so the sum of lanes 0,1 lands in lane 0 and 2,3 in lane 1. Widening
+ * and adding without that zip would pair 0 with 2 and 1 with 3, which is the
+ * wrong half of the destination. */
+static void!error wl_psadbw(WModule *m, WLower *l, WInsn *ins)
+{
+    static const u8 zip[16] = {0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15};
+    try wl_sse_first(m, ins);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try w_op_simd(m, (u32)WS_I8X16_SUB_SAT_U);
+    try w_op_local_set(m, (u32)WL_V128TMP);
+    try wl_sse_val128(m, l, ins, &ins->src, 1);
+    try wl_sse_first(m, ins);
+    try w_op_simd(m, (u32)WS_I8X16_SUB_SAT_U);
+    try w_op_local_get(m, (u32)WL_V128TMP);
+    try w_op_simd(m, (u32)WS_I8X16_MAX_U);
+    try w_op_simd(m, (u32)WS_I16X8_EXTADD_PAIRWISE_I8X16_U);
+    try w_op_simd(m, (u32)WS_I32X4_EXTADD_PAIRWISE_I16X8_U);
+    try w_op_local_set(m, (u32)WL_V128TMP2);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, zip);
+    try w_op_local_set(m, (u32)WL_V128TMP2);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_simd(m, (u32)WS_I64X2_EXTEND_LOW_I32X4_U);
+    try w_op_local_set(m, (u32)WL_V128TMP);
+    try w_op_local_get(m, (u32)WL_V128TMP2);
+    try w_op_simd(m, (u32)WS_I64X2_EXTEND_HIGH_I32X4_U);
+    try w_op_local_get(m, (u32)WL_V128TMP);
+    try w_op_simd(m, (u32)WS_I64X2_ADD);
     return wl_xmm_put(m, ins->dst.reg);
 }
 
@@ -6566,6 +6747,42 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
      * The same two-operand shape as paddb/paddd, on the word lane type. */
     case WS_PADDW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_ADD, 1);
     case WS_PSUBW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_SUB, 1);
+    /* The eight saturating forms, four of them byte lanes and four word lanes,
+     * each a single wasm SIMD instruction because the engine's saturating lane
+     * arithmetic is the same clamp the encoding names. `1` is the legacy m128
+     * alignment rule (probed: 66 0f d9 at an 8-mod-16 address is #GP(0)). The
+     * rows must not be folded into the wrapping pair above: paddusb of
+     * 0xff + 0x80 is 0xff where paddb would say 0x7f, and paddsb of the same two
+     * bytes is 0x7f -- three different answers from one operand pair, all of
+     * them in tests/fixtures/ssetsat.c. */
+    case WS_PSUBUSB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_SUB_SAT_U, 1);
+    case WS_PSUBUSW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_SUB_SAT_U, 1);
+    case WS_PADDUSB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_ADD_SAT_U, 1);
+    case WS_PADDUSW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_ADD_SAT_U, 1);
+    case WS_PSUBSB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_SUB_SAT_S, 1);
+    case WS_PSUBSW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_SUB_SAT_S, 1);
+    case WS_PADDSB: return wl_packed_bin(m, l, ins, (u32)WS_I8X16_ADD_SAT_S, 1);
+    case WS_PADDSW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_ADD_SAT_S, 1);
+    /* The multiply family (docs/semantics.md 2.36). pmullw and pmulld are the
+     * engine's own lane-wise multiply at the two widths -- the low half is what
+     * `mul` keeps, so no extra work is needed, and the two must not be merged:
+     * 66 0f d5 multiplies word lanes, 66 0f 38 40 dword lanes, and on the same
+     * bytes the answers differ (1*2 = 2 in the dword form, 0 in the word form).
+     * pmulhrsw looks like a one-opcode case -- the engine has the q15 rounded
+     * multiply -- but that opcode saturates where x86 truncates, so it is built
+     * from extmul and a byte gather instead (see wl_pmulhrsw).
+     * pmaddwd is the dot product, whose operand grouping
+     * (word pairs into dwords) is the encoding's definition. The three left are
+     * sequences: the high-half pair, the mixed-sign saturating pair, and the
+     * horizontal byte sum. All eight read the memory side as aligned m128. */
+    case WS_PMULLW: return wl_packed_bin(m, l, ins, (u32)WS_I16X8_MUL, 1);
+    case WS_PMULLD: return wl_packed_bin(m, l, ins, (u32)WS_I32X4_MUL, 1);
+    case WS_PMULHRSW: return wl_pmulhrsw(m, l, ins);
+    case WS_PMADDWD: return wl_packed_bin(m, l, ins, (u32)WS_I32X4_DOT_I16X8_S, 1);
+    case WS_PMULHUW: return wl_mul_high(m, l, ins, 0);
+    case WS_PMULHW: return wl_mul_high(m, l, ins, 1);
+    case WS_PMADDUBSW: return wl_pmaddubsw(m, l, ins);
+    case WS_PSADBW: return wl_psadbw(m, l, ins);
     /* The three packs. `narrow` is the instruction with exactly this shape: two
      * vectors in, one vector of half-width lanes out, the first operand's lanes
      * in the low half -- which is what wl_sse_first + wl_sse_val128 push, so the

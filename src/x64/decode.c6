@@ -1091,6 +1091,71 @@ enum SseOp {
      * it (probed, exactly as for 0f 17 mod = 3), so it is refused by name
      * rather than decoded. */
     SS_MOVLPS_ST = 165,   /* 0f 13 /r (mem)  movlps m64, xmm */
+    /* The saturating half of the packed-integer set: the eight encodings whose
+     * lane arithmetic *clamps* instead of wrapping. They have the shape of
+     * paddw/psubw (163/164, which wrap) and differ from it in exactly that one
+     * detail, so each keeps its own id and none may be lowered as a plain
+     * add/sub. Measured on hardware before the lowering was written, in both
+     * operand orders and both lane widths (docs/semantics.md 2.35,
+     * tests/fixtures/ssetsat.c):
+     *   66 0f d8  psubusb  bytes, unsigned: 0x00 - 0xff is 0x00, not 0x01
+     *   66 0f d9  psubusw  words, unsigned: 0x8001 - 0x807f is 0x0000
+     *   66 0f dc  paddusb  bytes, unsigned: 0xff + 0x80 is 0xff
+     *   66 0f dd  paddusw  words, unsigned: 0x807f + 0x8001 is 0xffff
+     *   66 0f e8  psubsb   bytes, signed:   0x7f - 0xff is 0x80 (-128)
+     *   66 0f e9  psubsw   words, signed:   0x8000 - 0x0001 is 0x8000
+     *   66 0f ec  paddsb   bytes, signed:   0x7f + 0x01 is 0x7f (127)
+     *   66 0f ed  paddsw   words, signed:   0x01ff + 0x7fff is 0x7fff
+     * All eight take an xmm register or an *aligned* m128: `66 0f d9` through an
+     * address that is 8 mod 16 dies with #GP(0) on the host CPU (native status
+     * 139), the same rule the pack family and psubd already carry. The 66-less
+     * spellings of these bytes are the MMX members of the same names, and this
+     * model has no MMX register file, so they are not decoded here at all --
+     * they keep the caller's generic refusal, exactly like pminub/pmaxub. */
+    SS_PSUBUSB = 166,   /* 66 0f d8 /r  psubusb xmm, xmm/m128 (aligned) */
+    SS_PSUBUSW = 167,   /* 66 0f d9 /r  psubusw xmm, xmm/m128 (aligned) */
+    SS_PADDUSB = 168,   /* 66 0f dc /r  paddusb xmm, xmm/m128 (aligned) */
+    SS_PADDUSW = 169,   /* 66 0f dd /r  paddusw xmm, xmm/m128 (aligned) */
+    SS_PSUBSB = 170,    /* 66 0f e8 /r  psubsb  xmm, xmm/m128 (aligned) */
+    SS_PSUBSW = 171,    /* 66 0f e9 /r  psubsw  xmm, xmm/m128 (aligned) */
+    SS_PADDSB = 172,    /* 66 0f ec /r  paddsb  xmm, xmm/m128 (aligned) */
+    SS_PADDSW = 173,    /* 66 0f ed /r  paddsw  xmm, xmm/m128 (aligned) */
+    /* The packed integer multiply family: the second-largest group of SSE2/SSSE3
+     * encodings Chromium still stops on (Chrome chain 64,779 instructions;
+     * pmaddwd alone is 20,060). All eight are two-operand and all eight read the
+     * memory side as an *aligned* m128, measured with -DMISALIGNED_* legs of
+     * tests/fixtures/sse2mul.c: pmullw, pmulld and pmaddubsw each died with
+     * #GP(0) (native status 139) at an 8-mod-16 address. What makes them eight
+     * separate ids rather than one "multiply" is which part of the product comes
+     * back and how the lanes are grouped -- measured, not assumed:
+     *   d5 keeps the LOW 16 bits of each word product (0x1234*0xabcd -> 0x4fa4);
+     *   e4/e5 keep the HIGH 16 bits, unsigned and signed respectively, and on the
+     *      same lane pair they differ: 0x7fff*0xffff gives 0x7ffe under e4 and
+     *      0xffff under e5;
+     *   f5 multiplies word pairs and ADDS the two products into one dword, so the
+     *      destination has four lanes, not eight (0x8000*0x8000 + 0x7fff*0xffff =
+     *      0x3fff8001);
+     *   f6 is horizontal, not per-lane: eight absolute byte differences summed
+     *      into a qword, with the qword's other six bytes zeroed (0x037b for the
+     *      fixture's first half);
+     *   0f38 04 multiplies unsigned bytes against *signed* ones -- the only
+     *      non-commutative member here -- pairs them into words and saturates at
+     *      +-32767 (255*127 + 255*127 = 0x7fff);
+     *   0f38 0b is the rounding high form: (a*b + 0x4000) >> 15, so 1*32767 gives
+     *      1 where e4/e5 give 0;
+     *   0f38 40 is the dword form of d5: 1*2 = 2 where a word-lane multiply of
+     *      the same bytes gives 0.
+     * The 0x66-less spellings of the five 0f members are the MMX instructions of
+     * the same names and are refused by name; there is no MMX or unprefixed form
+     * of the three 0f 38 members. */
+    SS_PMULLW = 174,    /* 66 0f d5 /r  pmullw   xmm, xmm/m128 (aligned) */
+    SS_PMULHUW = 175,   /* 66 0f e4 /r  pmulhuw  xmm, xmm/m128 (aligned) */
+    SS_PMULHW = 176,    /* 66 0f e5 /r  pmulhw   xmm, xmm/m128 (aligned) */
+    SS_PMADDWD = 177,   /* 66 0f f5 /r  pmaddwd  xmm, xmm/m128 (aligned) */
+    SS_PSADBW = 178,    /* 66 0f f6 /r  psadbw   xmm, xmm/m128 (aligned) */
+    SS_PMADDUBSW = 179, /* 66 0f 38 04 /r pmaddubsw xmm, xmm/m128 (aligned) */
+    SS_PMULHRSW = 180,  /* 66 0f 38 0b /r pmulhrsw  xmm, xmm/m128 (aligned) */
+    SS_PMULLD = 181,    /* 66 0f 38 40 /r pmulld    xmm, xmm/m128 (aligned) */
 };
 
 /* `Insn.vreg` value for a form that does not use VEX.vvvv (2-operand

@@ -87,6 +87,38 @@ static const char *mmx_refusal(u8 op2)
                       "this model)";
     case 0xfd: return "0f fd without 66 is the MMX paddw (#UD: no MMX file in "
                       "this model)";
+    /* The eight saturating add/subtract bytes. Each one is also an MMX
+     * instruction of the identical mnemonic, so the refusal has to say which:
+     * the numbers are the ones objdump prints for `0f <byte> /r`. */
+    case 0xd8: return "0f d8 without 66 is the MMX psubusb (#UD: no MMX file in "
+                      "this model)";
+    case 0xd9: return "0f d9 without 66 is the MMX psubusw (#UD: no MMX file in "
+                      "this model)";
+    case 0xdc: return "0f dc without 66 is the MMX paddusb (#UD: no MMX file in "
+                      "this model)";
+    case 0xdd: return "0f dd without 66 is the MMX paddusw (#UD: no MMX file in "
+                      "this model)";
+    case 0xe8: return "0f e8 without 66 is the MMX psubsb (#UD: no MMX file in "
+                      "this model)";
+    case 0xe9: return "0f e9 without 66 is the MMX psubsw (#UD: no MMX file in "
+                      "this model)";
+    case 0xec: return "0f ec without 66 is the MMX paddsb (#UD: no MMX file in "
+                      "this model)";
+    case 0xed: return "0f ed without 66 is the MMX paddsw (#UD: no MMX file in "
+                      "this model)";
+    /* The five multiply bytes, same rule: without 0x66 they are the MMX
+     * instructions objdump names below, and the model has no MMX register file to
+     * put the product in. */
+    case 0xd5: return "0f d5 without 66 is the MMX pmullw (#UD: no MMX file in "
+                      "this model)";
+    case 0xe4: return "0f e4 without 66 is the MMX pmulhuw (#UD: no MMX file in "
+                      "this model)";
+    case 0xe5: return "0f e5 without 66 is the MMX pmulhw (#UD: no MMX file in "
+                      "this model)";
+    case 0xf5: return "0f f5 without 66 is the MMX pmaddwd (#UD: no MMX file in "
+                      "this model)";
+    case 0xf6: return "0f f6 without 66 is the MMX psadbw (#UD: no MMX file in "
+                      "this model)";
     default: return "unsupported MMX opcode without 66";
     }
 }
@@ -472,6 +504,37 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
     case 0xfb:
     case 0xda:
     case 0xde:
+    /* The saturating add/subtract family joins the same two-operand integer
+     * set because the operand shape is identical (dst is an xmm and also the
+     * first source, src is an xmm or an aligned m128); what differs is the data
+     * result, which is why each byte keeps its own SseOp and its own lowering
+     * row. `named` is on: the 0x66-less spelling of each of these bytes is the
+     * MMX instruction of exactly the same mnemonic (0f d8 = MMX psubusb, ...,
+     * 0f ed = MMX paddsw, confirmed against objdump), and this model has no MMX
+     * register file, so the unprefixed form is refused *by name* like the pack
+     * family above rather than by the caller's generic error. F2/F3 spell
+     * nothing at these bytes and keep the generic error either way. */
+    case 0xd8:
+    case 0xd9:
+    case 0xdc:
+    case 0xdd:
+    case 0xe8:
+    case 0xe9:
+    case 0xec:
+    case 0xed:
+    /* The five multiply/add-multiply members join the same group for the same
+     * reason: identical operand shape (xmm destination that is also the first
+     * source, xmm or aligned m128 second source), different data. d5/e4/e5 differ
+     * from one another only in which half of the product survives and whether the
+     * multiply is signed, f5 also regroups into dword lanes, and f6 is horizontal
+     * -- so all five need their own SseOp even though they decode identically.
+     * All five are `named`: without 0x66 each byte is the MMX instruction of the
+     * same mnemonic, which this model cannot execute (no MMX register file). */
+    case 0xd5:
+    case 0xe4:
+    case 0xe5:
+    case 0xf5:
+    case 0xf6:
     case 0xd1:
     case 0xd2:
     case 0xea:
@@ -517,6 +580,30 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
         case 0xfb: op = SS_PSUBQ; break;
         case 0xda: op = SS_PMINUB; break;
         case 0xde: op = SS_PMAXUB; break;
+        /* The saturating add/subtract family: same operand shape as paddw/psubw
+         * above, but the lane result is clamped to the lane's range instead of
+         * wrapping, so none of these eight may share a lowering with them.
+         * d8/d9/dc/dd clamp as *unsigned* (0 and 0xff / 0xffff), e8/e9/ec/ed as
+         * *signed* (-0x80 / -0x8000 and 0x7f / 0x7fff); which side each one
+         * clamps at was measured on hardware in both operand orders
+         * (tests/fixtures/ssetsat.c, docs/semantics.md 2.35). */
+        case 0xd8: op = SS_PSUBUSB; named = 1; break;
+        case 0xd9: op = SS_PSUBUSW; named = 1; break;
+        case 0xdc: op = SS_PADDUSB; named = 1; break;
+        case 0xdd: op = SS_PADDUSW; named = 1; break;
+        case 0xe8: op = SS_PSUBSB; named = 1; break;
+        case 0xe9: op = SS_PSUBSW; named = 1; break;
+        case 0xec: op = SS_PADDSB; named = 1; break;
+        case 0xed: op = SS_PADDSW; named = 1; break;
+        /* The multiply family (docs/semantics.md 2.36). Same group, five ids:
+         * which half of the product survives, whether the multiply is signed,
+         * and whether the lanes regroup or reduce horizontally are the content
+         * of each encoding. */
+        case 0xd5: op = SS_PMULLW; named = 1; break;
+        case 0xe4: op = SS_PMULHUW; named = 1; break;
+        case 0xe5: op = SS_PMULHW; named = 1; break;
+        case 0xf5: op = SS_PMADDWD; named = 1; break;
+        case 0xf6: op = SS_PSADBW; named = 1; break;
         case 0xd1: op = SS_PSRLW; break;
         case 0xd2: op = SS_PSRLD; break;
         case 0xea: op = SS_PMINSW; break;
@@ -967,6 +1054,26 @@ static int!error sse_form(Cur *c, Insn *out, u8 op2, u8 rex, bool p66, u8 rep)
                 try read_rm_xmm(c, rex, &out->src, &reg);
                 op_xmm(&out->dst, reg);
                 out->sse_op = SS_PMINUD;
+                return 1;
+            }
+            /* SSSE3/SSE4.1's three multiply members. The operand shape is the
+             * pshufb/pminud one -- xmm destination that is also the first source,
+             * xmm or *aligned* m128 second source -- so they share the read here
+             * and differ only in the id. 0x04 is pmaddubsw (unsigned x signed
+             * byte pairs, saturating words), 0x0b is pmulhrsw (the rounding high
+             * word product) and 0x40 is pmulld (the dword form of pmullw). 0x0b
+             * sits one byte from the SSSE3 horizontal group (0x01 phaddw .. 0x07
+             * phsubsw), which is exactly why the mnemonics were confirmed with
+             * objdump on tests/fixtures/sse2mul.c rather than taken from the
+             * opcode table by eye. None of the three has a 66-less spelling: 0f
+             * 38 without the prefix is refused above, so no mmx_refusal entry is
+             * needed. */
+            if (op3 == 0x04 || op3 == 0x0b || op3 == 0x40) {
+                try read_rm_xmm(c, rex, &out->src, &reg);
+                op_xmm(&out->dst, reg);
+                out->sse_op = op3 == 0x04 ? SS_PMADDUBSW
+                                          : (op3 == 0x0b ? SS_PMULHRSW
+                                                         : SS_PMULLD);
                 return 1;
             }
             /* A real 0f 38 member outside the subset: fall back to the

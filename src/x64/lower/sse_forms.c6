@@ -697,6 +697,222 @@ test "新增 SSE 形式的下降: 精度、车道宽度、对齐与 sqrt 的正�
     return 0;
 }
 
+/* The eight saturating packed add/subtract forms (docs/semantics.md 2.35). The
+ * whole content of these encodings is the clamp, so the shape checks below are
+ * the checks that matter: the arithmetic happens one lane size *wider* than the
+ * encoding (so it cannot overflow), the bound compares are *signed* in both
+ * families, the bounds are the lane's own limits, and the wrapping same-width
+ * add/sub appears nowhere. A lowering that just emitted `add <16 x i8>` would
+ * still build and still run — it would print 0x7f where hardware prints 0xff,
+ * which is what tests/fixtures/ssetsat.c catches on hardware values and these
+ * lines catch in the IR. */
+test "SSE2 饱和加减的下降: 加宽运算、带符号钳位、截窄回原车道，且不得回绕" {
+    /* 66 0f dc c1 = paddusb %xmm1,%xmm0: 16 unsigned byte lanes. zext to i16
+     * keeps every sum exact (max 510); the clamp is signed, its upper bound is
+     * 255, and trunc returns to the byte lanes. */
+    u8 au[4] = {0x66, 0x0f, 0xdc, 0xc1};
+    u8[:] auv = {au, 4};
+    int rc = sse_case(auv, "= zext <16 x i8>", "= add <16 x i16>",
+                      "= icmp sgt <16 x i16>", 100);
+    if (rc != 0)
+        return err(rc, "paddusb 必须加宽到 <16 x i16> 相加，并用带符号上界比较");
+    rc = sse_case(auv, "<i16 255", "trunc <16 x i16>", "to <16 x i8>", 110);
+    if (rc != 0)
+        return err(rc, "paddusb 的上界必须是 255，且最后截窄回 <16 x i8>");
+    rc = sse_absent(auv, "add <16 x i8>", 120);
+    if (rc != 0)
+        return err(rc, "paddusb 里不得出现 byte 车道的回绕加法");
+    /* 66 0f d8 c1 = psubusb: same width, same unsigned clamp, but it is the
+     * *lower* bound 0 that a borrowed subtraction hits. An unsigned compare
+     * would wrap 0x00-0xff back into range and print 0x01. */
+    u8 su[4] = {0x66, 0x0f, 0xd8, 0xc1};
+    u8[:] suv = {su, 4};
+    rc = sse_case(suv, "= zext <16 x i8>", "= sub <16 x i16>",
+                  "= icmp slt <16 x i16>", 130);
+    if (rc != 0)
+        return err(rc, "psubusb 必须加宽相减，并用带符号下界比较");
+    rc = sse_case(suv, "<i16 0", "select <16 x i1>", "to <16 x i8>", 140);
+    if (rc != 0)
+        return err(rc, "psubusb 的下界必须是 0，钳位必须是逐车道 select");
+    rc = sse_absent(suv, "sub <16 x i8>", 150);
+    if (rc != 0)
+        return err(rc, "psubusb 里不得出现 byte 车道的回绕减法");
+    /* 66 0f ec c1 = paddsb: the *signed* byte family. sext is what makes the
+     * lane's signedness the only difference from paddusb, and the bounds are
+     * 127 / -128 instead of 255 / 0. */
+    u8 as[4] = {0x66, 0x0f, 0xec, 0xc1};
+    u8[:] asv = {as, 4};
+    rc = sse_case(asv, "= sext <16 x i8>", "= add <16 x i16>", "<i16 127", 160);
+    if (rc != 0)
+        return err(rc, "paddsb 必须符号扩展到 <16 x i16> 相加，上界 127");
+    rc = sse_case(asv, "= icmp slt <16 x i16>", "<i16 -128", "to <16 x i8>", 170);
+    if (rc != 0)
+        return err(rc, "paddsb 的下界必须是 -128");
+    /* 66 0f e8 c1 = psubsb: signed bytes, subtract, the same two bounds. */
+    u8 ss[4] = {0x66, 0x0f, 0xe8, 0xc1};
+    u8[:] ssv = {ss, 4};
+    rc = sse_case(ssv, "= sext <16 x i8>", "= sub <16 x i16>", "<i16 -128", 180);
+    if (rc != 0)
+        return err(rc, "psubsb 必须符号扩展相减，下界 -128");
+    rc = sse_absent(ssv, "sub <16 x i8>", 190);
+    if (rc != 0)
+        return err(rc, "psubsb 里不得出现 byte 车道的回绕减法");
+    /* The four word-lane members: 66 0f dd (paddusw), 0f d9 (psubusw), 0f ed
+     * (paddsw), 0f e9 (psubsw). Widened to <8 x i32>, bounded at 65535/0 and
+     * 32767/-32768, truncated back to <8 x i16>. */
+    u8 dw[4] = {0x66, 0x0f, 0xdd, 0xc1};
+    u8[:] dwv = {dw, 4};
+    rc = sse_case(dwv, "= zext <8 x i16>", "= add <8 x i32>", "<i32 65535", 200);
+    if (rc != 0)
+        return err(rc, "paddusw 必须加宽到 <8 x i32> 相加，上界 65535");
+    rc = sse_absent(dwv, "add <8 x i16>", 210);
+    if (rc != 0)
+        return err(rc, "paddusw 不得复用 paddw 的回绕加法");
+    u8 sw[4] = {0x66, 0x0f, 0xd9, 0xc1};
+    u8[:] swv = {sw, 4};
+    rc = sse_case(swv, "= zext <8 x i16>", "= sub <8 x i32>", "= icmp slt <8 x i32>", 220);
+    if (rc != 0)
+        return err(rc, "psubusw 必须加宽相减并带下界比较");
+    rc = sse_case(swv, "<i32 0", "trunc <8 x i32>", "to <8 x i16>", 230);
+    if (rc != 0)
+        return err(rc, "psubusw 的下界是 0，结果截窄回 <8 x i16>");
+    u8 aw[4] = {0x66, 0x0f, 0xed, 0xc1};
+    u8[:] awv = {aw, 4};
+    rc = sse_case(awv, "= sext <8 x i16>", "= add <8 x i32>", "<i32 32767", 240);
+    if (rc != 0)
+        return err(rc, "paddsw 必须符号扩展相加，上界 32767（不是 paddw 的 0x8000）");
+    rc = sse_case(awv, "<i32 -32768", "to <8 x i16>", "select <8 x i1>", 250);
+    if (rc != 0)
+        return err(rc, "paddsw 的下界必须是 -32768，钳位逐车道");
+    u8 sww[4] = {0x66, 0x0f, 0xe9, 0xc1};
+    u8[:] swwv = {sww, 4};
+    rc = sse_case(swwv, "= sext <8 x i16>", "= sub <8 x i32>", "<i32 -32768", 260);
+    if (rc != 0)
+        return err(rc, "psubsw 必须符号扩展相减，下界 -32768");
+    rc = sse_absent(swwv, "sub <8 x i16>", 270);
+    if (rc != 0)
+        return err(rc, "psubsw 不得复用 psubw 的回绕减法");
+    /* Memory forms: the m128 is the *aligned* one. Hardware takes #GP(0) at an
+     * 8-mod-16 address (probed: native status 139), so the alignment test and the
+     * reason-6 trap have to be in the IR — an unaligned load would run quietly and
+     * be wrong. */
+    u8 am[4] = {0x66, 0x0f, 0xdc, 0x00};
+    u8[:] amv = {am, 4};
+    rc = sse_case(amv, "= and i64 %t", ", 15", "i64 6)", 280);
+    if (rc != 0)
+        return err(rc, "paddusb 的内存形式必须先查 16 字节对齐（reason 6）");
+    u8 sm[4] = {0x66, 0x0f, 0xd9, 0x00};
+    u8[:] smv = {sm, 4};
+    rc = sse_case(smv, "= and i64 %t", ", 15", "i64 6)", 290);
+    if (rc != 0)
+        return err(rc, "psubusw 的内存形式必须先查 16 字节对齐（reason 6）");
+    return 0;
+}
+
+/* The eight packed integer multiply encodings (docs/semantics.md 2.36). What
+ * these lines check is that each encoding got *its own* arithmetic: the half of
+ * the product that survives, the signedness of the widening, the lane width, and
+ * whether the products are summed across lanes. A lowering that answered
+ * pmulhuw with pmulhw's sext would still build and run -- and print 0xffff where
+ * hardware prints 0x0000 for the same lanes, which is the difference
+ * tests/fixtures/sse2mul.c pins on hardware values and these lines pin in the
+ * IR. */
+test "整数乘加八条的下降: 取半/符号/车道宽/水平求和各不相同，且不得互换" {
+    /* pmullw keeps the low 16 bits, so a plain word-lane multiply is exact. */
+    u8 lw[4] = {0x66, 0x0f, 0xd5, 0xc1};
+    u8[:] lwv = {lw, 4};
+    u8 rc = sse_case(lwv, "= mul <8 x i16>", "to <8 x i16>", "= zext <8 x i16>", 300);
+    if (rc != 0)
+        return err(rc, "pmullw 必须是 word 车道的 mul，加宽后截窄");
+    rc = sse_absent(lwv, "mul <4 x i32>", 310);
+    if (rc != 0)
+        return err(rc, "pmullw 不得用 dword 车道的乘法");
+    /* pmulld is the dword form: same bytes, different lane width, different
+     * answer (1*2 = 2 here, 0 in the word form). */
+    u8 ld[5] = {0x66, 0x0f, 0x38, 0x40, 0xc1};
+    u8[:] ldv = {ld, 5};
+    rc = sse_case(ldv, "= mul <4 x i32>", "= mul <4 x i32>", "= zext <4 x i32>", 320);
+    if (rc != 0)
+        return err(rc, "pmulld 必须是 dword 车道的 mul");
+    rc = sse_absent(ldv, "mul <8 x i16>", 330);
+    if (rc != 0)
+        return err(rc, "pmulld 不得退化成 pmullw 的 word 乘法");
+    /* pmulhw: signed widening, high half. pmulhuw: unsigned widening, high half.
+     * The two differ in exactly one line, which is why both are checked against
+     * each other's widening. */
+    u8 hw[4] = {0x66, 0x0f, 0xe5, 0xc1};
+    u8[:] hwv = {hw, 4};
+    rc = sse_case(hwv, "= sext <8 x i16>", "= mul <8 x i32>", "= lshr <8 x i32>", 340);
+    if (rc != 0)
+        return err(rc, "pmulhw 必须符号扩展后相乘再取高 16 位");
+    rc = sse_absent(hwv, "= zext <8 x i16>", 350);
+    if (rc != 0)
+        return err(rc, "pmulhw 不得按无符号扩展（那是 pmulhuw）");
+    u8 hu[4] = {0x66, 0x0f, 0xe4, 0xc1};
+    u8[:] huv = {hu, 4};
+    rc = sse_case(huv, "= zext <8 x i16>", "= lshr <8 x i32>", "to <8 x i16>", 360);
+    if (rc != 0)
+        return err(rc, "pmulhuw 必须无符号扩展后相乘再取高 16 位");
+    rc = sse_absent(huv, "= sext <8 x i16>", 370);
+    if (rc != 0)
+        return err(rc, "pmulhuw 不得按有符号扩展（那是 pmulhw）");
+    /* pmaddwd: the products are summed in adjacent pairs, so the destination has
+     * four lanes -- the pair-sum shuffle and the <4 x i32> add are the whole
+     * difference from a plain word multiply. */
+    u8 mw[4] = {0x66, 0x0f, 0xf5, 0xc1};
+    u8[:] mwv = {mw, 4};
+    rc = sse_case(mwv, "= mul <8 x i32>", "shufflevector <8 x i32>", "= add <4 x i32>", 380);
+    if (rc != 0)
+        return err(rc, "pmaddwd 必须把 word 积按相邻对相加成 dword 车道");
+    /* pmaddubsw: first operand unsigned, second signed, and the pair sum is
+     * clamped to the signed word range. */
+    u8 ub[5] = {0x66, 0x0f, 0x38, 0x04, 0xc1};
+    u8[:] ubv = {ub, 5};
+    rc = sse_case(ubv, "= zext <16 x i8>", "= sext <16 x i8>", "= mul <16 x i32>", 390);
+    if (rc != 0)
+        return err(rc, "pmaddubsw 必须第一操作数无符号、第二有符号地相乘");
+    rc = sse_case(ubv, "<i32 32767", "<i32 -32768", "= icmp sgt <8 x i32>", 400);
+    if (rc != 0)
+        return err(rc, "pmaddubsw 的配对和必须钳到 ±32767");
+    rc = sse_absent(ubv, "= mul <8 x i16>", 410);
+    if (rc != 0)
+        return err(rc, "pmaddubsw 不得在 word 车道里直接相乘（配对和会溢出）");
+    /* pmulhrsw: the 0x4000 bias before an arithmetic shift is what separates it
+     * from pmulhw, and the shift must be arithmetic so a negative product stays
+     * negative. */
+    u8 hr[5] = {0x66, 0x0f, 0x38, 0x0b, 0xc1};
+    u8[:] hrv = {hr, 5};
+    rc = sse_case(hrv, "= mul <8 x i32>", "<i32 16384", "= ashr <8 x i32>", 420);
+    if (rc != 0)
+        return err(rc, "pmulhrsw 必须加 0x4000 后算术右移 15");
+    rc = sse_absent(hrv, "= lshr <8 x i32>", 430);
+    if (rc != 0)
+        return err(rc, "pmulhrsw 的移位必须是算术右移，否则负数变正数");
+    /* psadbw: horizontal, two qword lanes, absolute differences -- the shape
+     * nothing else in the family has. */
+    u8 sd[4] = {0x66, 0x0f, 0xf6, 0xc1};
+    u8[:] sdv = {sd, 4};
+    rc = sse_case(sdv, "= ashr <16 x i16>", "= xor <16 x i16>", "to <2 x i64>", 440);
+    if (rc != 0)
+        return err(rc, "psadbw 必须逐字节取绝对差再水平求和进两个 qword");
+    rc = sse_absent(sdv, "= mul", 450);
+    if (rc != 0)
+        return err(rc, "psadbw 不是乘法");
+    /* Memory forms read an aligned m128: hardware takes #GP(0) at 8 mod 16, so
+     * the alignment test and the reason-6 trap must be in the IR. */
+    u8 mm[4] = {0x66, 0x0f, 0xd5, 0x00};
+    u8[:] mmv = {mm, 4};
+    rc = sse_case(mmv, "= and i64 %t", ", 15", "i64 6)", 460);
+    if (rc != 0)
+        return err(rc, "pmullw 的内存形式必须先查 16 字节对齐（reason 6）");
+    u8 md[5] = {0x66, 0x0f, 0x38, 0x40, 0x00};
+    u8[:] mdv = {md, 5};
+    rc = sse_case(mdv, "= and i64 %t", ", 15", "i64 6)", 470);
+    if (rc != 0)
+        return err(rc, "pmulld 的内存形式必须先查 16 字节对齐（reason 6）");
+    return 0;
+}
+
 test "新增 SSE 浮点下降: fadd/fcmp/select，且 sqrt 走 llvm.sqrt" {
     /* 66 0f 58 c1 = addpd %xmm1,%xmm0: a real vector floating-point add. */
     u8 a[4] = {0x66, 0x0f, 0x58, 0xc1};

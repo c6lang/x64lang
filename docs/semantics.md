@@ -1860,6 +1860,129 @@ CF|PF|**AF**|ZF|SF|OF ——它写了一个没人建模的位（AF），却漏�
 6 条 rsp 步进记录）；`tests/fixtures/pushf_model.c` + `lifted_only pushfmodel`
 （未建模位的契约；lifted-only 因为原生腿会 SIGTRAP）；direct 后端用
 `--backend=direct` + `tests/direct_host.mjs` 跑同一 fixture 与原生逐字节比对。
+### 2.35 SSE2 的饱和加减八条（`66 0f d8/d9/dc/dd` + `e8/e9/ec/ed`）
+
+Chrome 链剩下的最大一块纯数据缺口：光 `66 0f d9`（psubusw）在普查里就 17,270 条，八条合计
+29,922 条（`scripts/x64-census/gap-tables.txt` 的 legacy SSE 行；VEX 形另算、不归本节）。
+八条的内容只有一个词：**饱和**。同样两个操作数，§2.32 的 `paddw`/`psubw` 回绕，这里钳住——
+`0x7fff + 0x0001` 在那边是 `0x8000`，在这边是 `0x7fff`。
+
+真值先在本机（AVX2，`/tmp/gt`）跑原生 ELF 得到，`tests/fixtures/ssetsat.c` 就是那张表：
+八个家族 × 5 条记录（X/Y 两序、P/Q 两序、`(%rdi)` 内存形且 `%xmm1` 先灌 `0xdeadc0de`），
+共 40 行，退出码 250。操作数是可辨识的非零值：
+
+```
+X = 00 01 7f 80 ff fe 01 81 8f 90 10 00 7f ff 00 80
+Y = ff 01 01 7f 80 ff fe 01 81 90 0f ff 7f 00 80 01
+P = 7f 80 ff 01  ×4        Q = 01 80 80 7f  ×4      （车道按小端读：P 的 word0 = 0x807f）
+```
+
+| 编码 | 助记符 | 车道 | 钳位 | 决定性真值（硬件实测，括号里是「不钳位会得」） |
+| --- | --- | --- | --- | --- |
+| `66 0f d8 /r` | psubusb | 16×u8 | 0..255 | `P−Q` byte3 `0x01−0x7f`=`0x00`（回绕 `0x82`）；`X−Y` byte0 `0x00−0xff`=`0x00`（`0x01`） |
+| `66 0f d9 /r` | psubusw | 8×u16 | 0..65535 | `Q−P` word0 `0x8001−0x807f`=`0x0000`（回绕 `0xff82`）；word1 `0x7f80−0x01ff`=`0x7d81`（不钳、原样出） |
+| `66 0f dc /r` | paddusb | 16×u8 | 0..255 | `P+Q` byte1 `0x80+0x80`=`0xff`（回绕 `0x00`）；byte3 `0x01+0x7f`=`0x80`（不到界，原样） |
+| `66 0f dd /r` | paddusw | 8×u16 | 0..65535 | `P+Q` word0 `0x807f+0x8001`=`0xffff`（回绕 `0x0080`）；word1 `0x01ff+0x7f80`=`0x817f` |
+| `66 0f e8 /r` | psubsb | 16×i8 | −128..127 | `Q−P` byte2 `0x80−0xff`=`0x81`(=−127)；`P−Q` byte3 `0x01−0x7f`=`0x82`(=−126)，都不到界 |
+| `66 0f e9 /r` | psubsw | 8×i16 | −32768..32767 | `Q−P` word0 `0x8001−0x807f`=`0xff82`(=−126)；`P−Q` word1 `0x01ff−0x7f80`=`0x827f` |
+| `66 0f ec /r` | paddsb | 16×i8 | −128..127 | `P+Q` byte0 `0x7f+0x01`=`0x7f`（回绕 `0x80`）；byte1 `0x80+0x80`=`0x80`(=−128，回绕 `0x00`) |
+| `66 0f ed /r` | paddsw | 8×i16 | −32768..32767 | `P+Q` word0 `0x807f+0x8001`=`0x8000`(=−32768，回绕 `0x0080`)；word1 `0x01ff+0x7f80`=`0x7fff` |
+
+三条规则被这张表钉死：**往哪边钳**由前缀字节决定（`d8/d9/dc/dd` 无符号、`e8/e9/ec/ed` 有符号，
+同一个 `0x80+0x80` 在 `paddusb` 是 `0xff`、在 `paddsb` 是 `0x80`）；**两个方向都要钳**（上界见
+`paddsb`，下界见 `psubusb`，所以每个家族都跑 X/Y 与 P/Q 两个顺序）；**内存形是 `m128` 对齐形**——
+`-DMISALIGNED_PSUBUSW` 那条腿把 `(%rdi)` 挪到 8 mod 16 的地址，原生直接吃 `#GP(0)`（退出 139、
+stdout 0 字节），提升后是 `reason 6 (misaligned SSE memory operand)`、退出 132，与 §2.13、§2.32
+同一条规则。
+
+**id**：`SS_PSUBUSB..SS_PADDSW` = 166..173，`WS_*` 逐值相等（`wm_view` 原样搬运 `sse_op`，见 §9.1）。
+八条各有各的 id，一条也不并进 `paddw`/`psubw`：那会把饱和静默丢掉、数字看着仍然像样。
+IR 侧（`sse_sat_bin`）把每条加宽一倍做**不会溢出**的加减，再用**带符号**比较钳上界/下界、
+截窄回目的车道——无符号族里也用带符号比较是必须的：借位的结果在加宽后是负数，
+用无符号比较会被绕回范围内。direct 侧一条 x86 指令对一条 wasm 指令，因为 wasm 本来就有饱和车道算术：
+`i8x16.sub_sat_u`=`fd 73`、`i8x16.add_sat_u`=`fd 70`、`i8x16.sub_sat_s`=`fd 72`、
+`i8x16.add_sat_s`=`fd 6f`、`i16x8.sub_sat_u`=`fd 93`、`i16x8.add_sat_u`=`fd 90`、
+`i16x8.sub_sat_s`=`fd 92`、`i16x8.add_sat_s`=`fd 8f`（编号由 Node 的 V8 在每个码点上报的
+助记符确认，行为由 `tests/fixtures/ssetsat.c` 的三方比对确认）。i32x4/i64x2 没有饱和车道算术，
+本节也不需要它们。
+
+**没有 0x66 的拼写**（`0f d8/d9/dc/dd/e8/e9/ec/ed`）是 MMX 同名指令，本模型没有 MMX 寄存器堆，
+一律按名字拒绝（`src/x64/decode/sse.c6` 的 `mmx_refusal` 表，八条逐一点名）。`f3`/`f2` 的拼写在
+这些字节上不表示任何指令，保留调用方的通用错误。
+
+**测试**：`src/x64/decode/sse_forms.c6`（八条的 id/长度/操作数形状、`m128` 形式、REX、以及
+`0f d8` 等的具名 MMX 拒绝）；`src/x64/wasm/module.c6`（八个 id 与解码器一致、且不与回绕的
+`paddb/paddw/psubb/psubw` 同值）；`tests/fixtures/ssetsat.c` + `tests/insns.sh` 的
+`differential ssetsat`（原生差分逐字节 40 行 + 退出码）与 `trap_check ssetsat_mis … 139 6`；
+`tests/run.sh` 的 `d2_case ssetsat ssetsat 250`（direct 后端产物与原生 stdout 相等）。
+
+### 2.36 SSE2/SSSE3/SSE4.1 的整数乘加八条（`66 0f d5/e4/e5/f5/f6` + `0f 38 04/0b/40`）
+
+Chrome 链上第二大的一块纯数据缺口，比 §2.35 还大一倍：八条合计 64,779 条，其中
+`pmaddwd` 20,060、`pmullw` 5,907、`psadbw` 5,553、`pmaddubsw` 3,966、`pmulld` 2,938
+（`scripts/x64-census/gap-tables.txt` 的 legacy SSE 行；VEX 形是另一个 worker 的地盘，
+不计入本节）。
+
+这八条都叫「乘」，但没有两条可以合并：区别在于**取积的哪一半**、**按什么符号扩宽**、
+**车道多宽**、以及**是否跨车道求和**。八条全部是真值先行，`tests/fixtures/sse2mul.c`
+是那张表：A/B（word 极值对）、X/Y（正负混合）、U/V（`pmaddubsw` 的非交换对）、
+M/N（dword 极值对），每条指令 5 个记录（两序 + `(%rdi)` 内存形且 `%xmm1` 先灌
+`0xdeadbeef`），共 40 行，退出码 236。助记符逐条用 `objdump -d` 核对过——`66 0f 38 0b`
+离 SSSE3 的水平加组（`0x01 phaddw` … `0x07 phsubsw`）只差一个字节，不能凭表认。
+
+A 的 word 车道是 `0001 ffff 8000 7fff 0100 ff00 1234 abcd`，B 是
+`7fff 0001 8000 ffff ffff 0100 abcd 1234`。同一对车道，三种取半法给三个不同答案：
+
+| 编码 | 助记符 | A/B 原生真值（前 4 个 word） | 钉住的规则 |
+|---|---|---|---|
+| `66 0f d5` | pmullw | `ff7f ffff 0000 0180` | 取积的**低** 16 位：`0x7fff*0xffff` 得 `0x8001` |
+| `66 0f e5` | pmulhw | `0000 ffff 0040 ffff` | 取**有符号**积的高 16 位：`0xffff` 当 -1，故得 `0xffff` |
+| `66 0f e4` | pmulhuw | `0000 0000 0040 fe7f` | 取**无符号**积的高 16 位：同一个 `0xffff` 当 65535，故得 `0x0000` |
+| `66 0f f5` | pmaddwd | `fe7f0000 0180ff3f 00fffeff 489f06f4` | 两个 word 积**相加**成一个 dword：车道 0 是 `1*32767 + (-1)*1 = 32766` |
+| `66 0f f6` | psadbw | `7b03000000000000 0c03000000000000` | **水平**：8 个字节绝对差求和进一个 qword，另一个 qword 同理，高 6 字节清零 |
+| `66 0f 38 04` | pmaddubsw | `ff7f 7fff 0081 8080` | 第一操作数**无符号**、第二**有符号**，配对求和后饱和到 ±32767 |
+| `66 0f 38 0b` | pmulhrsw | `0100 0000 0080 ffff` | `(a*b + 0x4000) >> 15`，取低 16 位，**不饱和** |
+| `66 0f 38 40` | pmulld | `02000000 01000080 00000000 01000080` | dword 车道的低 32 位：同一对字节下 `pmullw` 给 `0000`，这里给 `00000002` |
+
+三条最容易做错、也全部由真值钉死的规则：
+
+1. **`pmulhrsw` 不饱和。** `0x8000 * 0x8000 = 2^30`，`(2^30 + 0x4000) >> 15 = 0x8000`——
+   硬件把这个值原样留在 word 车道上（原生 `pmulhrsw_ab:01000000**0080**ffff…`）。
+   wasm SIMD 有 `i16x8.q15mulr_sat_s`，算术完全相同但它**饱和**，同一车道给 `0x7fff`
+   （direct 后端第一版就是这样，被三方比对逐字节抓出来：`0080` vs `ff7f`）。
+   正确做法是逐半用 `extmul` 在 32 位车道里加偏置再算术右移，最后用**字节 gather**
+   取每车道低两字节——gather 不钳位，narrow 会。
+2. **`pmaddubsw` 非交换。** 第一操作数无符号、第二有符号，所以 `_uv` 与 `_vu` 故意
+   给不同字节（车道 0：`0x7fff` vs `0x017e`）。wasm 的 `extmul` 只有全 signed 或
+   全 unsigned 两种，因此两个操作数要**分别**扩宽（`extend_low/high_i8x16_u` 与
+   `_s`）再在 word 车道相乘；乘积本身精确（`255*127 = 32385`、`255*(-128) = -32640`
+   都在 i16 内），唯一会溢出的是配对求和，而那正是硬件饱和的地方——`i16x8.add_sat_s`。
+3. **`psadbw` 是水平的，且写两个车道。** 八条里唯一输入字节、输出两个 qword 的一条。
+   配对求和不能跨 qword 边界，否则两个 qword 的内容会互换；direct 后端把四个 dword
+   先 zip 成 `[0,2,1,3]` 再扩宽相加，就是为了让 0+1 落在车道 0、2+3 落在车道 1。
+
+解码侧：八条各占一个 `SseOp`，id 追加在 `SS_PMULLW = 174 … SS_PMULLD = 181`
+（§2.35 的 166-173 之后），不得重排。`0f d5/e4/e5/f5/f6` 的**无 66 形**是同名 MMX
+指令，模型没有 MMX 寄存器堆，因此保留**具名**拒绝
+（`0f d5 without 66 is the MMX pmullw (#UD: no MMX file in this model)`）；
+`0f 38` 三条没有无前缀形，`0f 38` 本身仍走 caller 的通用拒绝。
+
+direct 后端的码点（V8 探针逐条报名字确认）：`pmullw` = `i16x8.mul`（`fd 95 01`）、
+`pmulld` = `i32x4.mul`（`fd b5 01`）、`pmaddwd` = `i32x4.dot_i16x8_s`（`fd ba 01`，
+一条就够，分组正是编码的定义）、`pmulhuw`/`pmulhw` = 两个 `extmul` + 移位 + `narrow`
+（`fd bc/bd/be/bf`、`fd a8/aa`、`fd 85/86`）、`pmaddubsw` = 两对 `extend` + `mul` +
+字节 shuffle + `add_sat_s`、`pmulhrsw` = 两个 `extmul` + `i32x4.add` + `shr_s` + 字节
+gather、`psadbw` = `sub_sat_u` ×2 + `max_u` + 两轮 `extadd_pairwise` + zip + `extend`
++ `i64x2.add`。IR 侧则全部是纯 IR（加宽 → 乘 → 带符号钳位 → 截窄），不引入 intrinsic。
+
+八条的 m128 都是**对齐**形：`-DMISALIGNED_PMULLW` / `-DMISALIGNED_PMULLD` /
+`-DMISALIGNED_PMADDUBSW` 三条腿各让一条指令访问 8 mod 16 地址，原生一律 `#GP(0)`
+（状态 139、stdout 空），提升侧必须在同一处停下并给 reason 6。
+
+回归：`tests/insns.sh` 的 `differential sse2mul`（40 条逐字节 + 退出码 236）与
+`sse2mul_mis_w` / `sse2mul_mis_d` / `sse2mul_mis_ubsw` 三条 `trap_check`，
+`tests/run.sh` 的 `d2_case … sse2mul 236`，以及 `src/x64/wasm/module.c6` 里
+「八条 id 与解码器逐值一致且两两不相等」的 in-tree test。
 
 ## 3. flags
 
