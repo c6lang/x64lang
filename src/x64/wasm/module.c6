@@ -945,6 +945,13 @@ struct WScratch {
     u64 cap_view;
 };
 
+/* The largest --lift-jobs split this backend makes. A cap, not an allocation:
+ * one fork per range, so the bound is about not turning a 1500-body program
+ * into 1500 processes. */
+#define WM_MAX_EMIT_JOBS 32
+/* The one decode/view working set, at module (file) scope and reused by every
+ * body of every module a program has. A --lift-jobs child inherits it warm: the
+ * pools live in the process image, so a forked worker pays no setup at all. */
 static struct WScratch g_scratch;
 
 /* Grow `*buf` to hold at least `need` elements of `esz` bytes, doubling so a
@@ -1136,7 +1143,8 @@ static void!error wm_lock_split(u8[:] code, u64 base, Insn *ins, u32 *np, u32 ca
 /* Decode one function's bytes into Insn[]. The instruction count is bounded by
  * the byte count (every instruction is at least one byte). The buffer belongs to
  * g_scratch: it stays valid until the next wm_decode, which is exactly as long as
- * the caller may look at f->insn (one body). */
+ * the caller may look at f->insn (one body). A --lift-jobs child owns a private
+ * copy of g_scratch, so the same invariant holds one process at a time. */
 static void!error wm_decode(WImage *img, WFnState *f, u64 limit_size)
 {
     u64 size = f->size != 0 ? f->size : limit_size;
@@ -2781,6 +2789,19 @@ static u32 wm_envc = 1;
  * host's entropy. */
 static const u64 W_AT_RANDOM_SEED = 0x9e3779b97f4a7c15ull;
 
+/* --lift-jobs for the direct backend's *emission* pass. It is a process-mode
+ * knob like --argv because wm_build/wm_build_program take the plan, not the
+ * CLI: run_direct sets it once, before the module is built, and every later
+ * build in the process reads it. 0 and 1 both mean "serial", which is the
+ * default and the path every unit test and the IR chain take. */
+static u32 wm_lift_jobs = 1;
+
+void wm_set_lift_jobs(u32 n)
+{
+    wm_lift_jobs = n == 0 ? 1 : n;
+    return;
+}
+
 void!error wm_set_proc(char **argv, u32 nargv)
 {
     if (nargv > (u32)W_PROC_MAX)
@@ -3266,8 +3287,8 @@ static void!error wm_window_table(WModule *m, WMem *mem)
 
 /* The per-function view buffer, so the lowering and the block model see WInsn
  * and nothing of x64.decode. It lives in g_scratch with the decode it views (so
- * it costs the program one buffer of the largest body's instruction count, not
- * one per function). */
+ * it costs one buffer of the largest body's instruction count, not one per
+ * function). */
 static void!error wm_views(WFnState *f, WInsn **out)
 {
     WInsn *v = g_scratch.view;
@@ -3349,19 +3370,33 @@ static int wm_try_body(WModule *m, WLower *l, WInsn *views, WBlocks *wb, u64 beg
  * with that state instead of the one the guest restored. Such a point keeps the
  * honest reason-4 trap, and the lifter's own answer (a continuation in _start)
  * does not occur in any image this backend is verified against. */
-static double wm_ms_views, wm_ms_analyse, wm_ms_body;
-static u64 wm_n_body;
+/* The scratch bundles one lowering pass borrows from x64.wasm.blocks: the
+ * temporary arena, the four-array block pool and the label-stack/chain pool.
+ * They are process-wide (blocks.c6's wb_arena_def/wb_anapool/wb_ev_def) for the
+ * serial path, and one set per --lift-jobs worker for the parallel one, which is
+ * why the pass takes them as one opaque pointer: 0 means "the defaults".
+ *
+ * Opaque because a static function here must not name these struct types in its
+ * parameter list -- c6c mangles such a parameter into a method-style symbol and
+ * the call site and the definition disagree under a multi-unit build (the same
+ * reason blocks.c6's pool helpers take `void *`). */
+struct WmBundles {
+    struct WBArena ar;
+    struct WBAnapool an;
+    struct WBEvpool ev;
+};
 
 static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
-                             WCover *cov, WDirectStats *st)
+                             WCover *cov, WDirectStats *st, void *bundles)
 {
+    struct WmBundles *bn = (struct WmBundles *)bundles;
     double t0 = x64.lift.lf_now_ms();
     WInsn *views = 0;
     try wm_views(f, &views);
-    wm_ms_views += x64.lift.lf_now_ms() - t0;
-    /* No release: the views live in g_scratch and the next body overwrites
-     * them. `free` on them would corrupt the next body under a libc whose free
-     * actually works. */
+    l->ms_views += x64.lift.lf_now_ms() - t0;
+    /* No release: the views live in the function's scratch slot and the next
+     * body overwrites them. `free` on them would corrupt the next body under a
+     * libc whose free actually works. */
     WBlocks wb = {0};
     /* The candidate list is the lifter's `named` leaders for this function; the
      * block model answers, per candidate, which block id (if any) it gave that
@@ -3374,9 +3409,13 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
     }
     defer free(xid);
     double t1 = x64.lift.lf_now_ms();
+    /* 0 bundles are wb_analyse's process-wide defaults: this body (the serial
+     * path, a survey, and a --lift-jobs child, which owns its own copy of every
+     * global) shares the pools every earlier body in this process used. */
     try wb_analyse(views, f->ninsn, f->addr, f->addr + f->size, f->resume,
-                   f->nresume, xid, &wb);
-    wm_ms_analyse += x64.lift.lf_now_ms() - t1;
+                   f->nresume, xid, bn == 0 ? 0 : &bn->ar,
+                   bn == 0 ? 0 : &bn->an, bn == 0 ? 0 : &bn->ev, &wb);
+    l->ms_analyse += x64.lift.lf_now_ms() - t1;
     defer wb_free(&wb);
     f->nblocks = wb.n;
     u32 nent = 0;
@@ -3430,8 +3469,8 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
     double t2 = x64.lift.lf_now_ms();
     int rc = wm_try_body(m, l, views, &wb, f->addr, f->addr + f->size, dispatch,
                          reenter, ent, nent, bmsg, sizeof(bmsg));
-    wm_ms_body += x64.lift.lf_now_ms() - t2;
-    wm_n_body++;
+    l->ms_body += x64.lift.lf_now_ms() - t2;
+    l->n_body++;
     if (rc != 0) {
         if (dispatch || rc != (int)UNRESOLVED)
             return err((u32)rc, bmsg[0] == 0 ? "the lowering refused a body" : bmsg);
@@ -3464,9 +3503,10 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
 }
 
 static int wm_try_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
-                          WCover *cov, WDirectStats *st, char *msg, usize nmsg)
+                          WCover *cov, WDirectStats *st, void *bundles,
+                          char *msg, usize nmsg)
 {
-    wm_emit_fn(m, l, f, is_entry, cov, st) catch ex {
+    wm_emit_fn(m, l, f, is_entry, cov, st, bundles) catch ex {
         if (msg != 0 && ex.msg != 0)
             snprintf(msg, nmsg, "%s", ex.msg);
         return (int)ex.id;
@@ -3966,6 +4006,528 @@ static void!error wm_mark_reachable(WImage *img, WFnState *fns, u32 n, u32 entry
     return 0;
 }
 
+/* ---- --lift-jobs: the body loop across workers ------------------------- */
+
+/* Why processes and not threads.
+ *
+ * The direct lowering reports every failure through c6's `err()`/`try`/`catch`,
+ * and c6 keeps that error in *process-wide* statics (c6c's lib/rt.c6:
+ * `static int c6c_err_flag`, next to c6c_err_id/c6c_err_msg). Each fallible call
+ * site is compiled to `__tcc_err_flag_get()` plus a branch, so two threads that
+ * are inside fallible code at the same time see each other's errors: a raise in
+ * one thread makes another thread's successful call look like a failure, and
+ * whichever thread runs `catch` first takes the id and the message and clears
+ * the flag. That is not a rare diagnostic glitch here, because the block model
+ * uses a failure as *control flow*: wb_emit deliberately raises UNRESOLVED for a
+ * structured shape it cannot express and module.c6 retries the same body in the
+ * dispatcher shape. On the busybox input that happens for 373 of 1503 bodies, so
+ * a thread-based worker pool would race on the error slot a quarter of the time.
+ *
+ * fork() sidesteps the whole class of problem: a child has its own copy of every
+ * global (the error slot included), its own heap and its own scratch, so it runs
+ * the *serial* body loop unchanged over its range. The parent still owns the
+ * plan and the artifact: it splits the range, starts one child per range and
+ * joins their output in range order. fork() is safe at this point because the
+ * emit phase starts with no other thread alive (lift_plan joined the prescan
+ * workers), so no lock can be held by a thread the child does not have.
+ *
+ * Cost: one fork (~0.3 ms) and one copy of the range's code bytes out of a
+ * shared mapping (~15 us per MB). The child inherits the parent's warm scratch
+ * (the decode/view slot, the block model's pools, the lifter's prescan buffers)
+ * copy-on-write, so no worker pays a setup cost -- the pooling a thread design
+ * would have needed is what fork gives for free.
+ *
+ * A child that fails (a body the lowering refuses) reports failure and exits;
+ * the parent then joins nothing and reruns the serial loop, which produces both
+ * the artifact and the diagnostic. So "jobs > 1 never changes the output" holds
+ * on the failure path too, by construction. */
+
+/* What one child hands back. Written into the child's shared mapping and
+ * published by the final `done` store; the parent reads it only after waitpid,
+ * which is a full barrier. */
+struct WmForkOut {
+    u32 done;           /* 0 while running, 1 on success, 2 on failure */
+    u32 nbodies;        /* bodies this range appended to its chain */
+    u64 min_body;
+    u64 max_body;
+    u64 code_len;       /* bytes in the code area */
+    u32 insns;
+    u32 syscalls;
+    u32 traps;
+    u32 uses_x87;
+    u32 uses_trans;
+    u32 nres;           /* rows in the re-entry area */
+    u32 blocks;
+    u32 nblocks_model;
+    u32 nfn_structured;
+    u32 nfn_dispatcher;
+    u32 nfn_irreducible;
+    u32 nfn_indirect;
+    double ms_views;
+    double ms_analyse;
+    double ms_body;
+    u64 n_body;
+    double ms_total;    /* this child's whole range, for the timing line */
+};
+
+/* The smallest program worth splitting. A child costs one fork and one copy of
+ * its range's bytes; below a few dozen bodies that is more than the bodies. 64
+ * is ~4% of the busybox plan, i.e. about 20 ms of emission on this host. */
+#define WM_EMIT_MIN_BODIES 64
+/* Ranges per --lift-jobs worker. The split is static (a child gets a contiguous
+ * run of the declaration order, so the join stays a concatenation), and body
+ * cost is not proportional to body bytes -- a dispatcher-shaped body with many
+ * blocks costs several times what a straight-line body of the same size does --
+ * so a `jobs`-way split leaves the slowest range dictating the wall. Cutting
+ * `RANGES` ranges per worker shortens the longest range by the same factor; the
+ * price is one more fork (~0.3 ms) and one more 8 MiB reservation per range. */
+#define WM_EMIT_RANGES_PER_JOB 2u
+/* The range cap. Fork is cheap but not free, and every range carries a mapping
+ * reservation, so 64 is the useful ceiling on a 44-core host. */
+#define WM_MAX_EMIT_RANGES 64
+/* The shared code area's size: eight times the range's x86 bytes (the wasm
+ * bodies of every image measured so far are under 4.5x) plus a fixed slack. A
+ * range that somehow exceeded it reports failure and the serial loop runs, so
+ * the reservation can never truncate a build. */
+#define WM_FORK_CODE_SLACK (8ull << 20)
+#define WM_FORK_CODE_RATIO 8ull
+/* The mapping's layout: the header, then the code area, the re-entry rows and
+ * the coverage bits at 16-byte boundaries. */
+#define WM_FORK_HEAD 128ull
+#define WM_FORK_PROT 3l                 /* PROT_READ|PROT_WRITE */
+#define WM_FORK_FLAGS 0x21l             /* MAP_SHARED|MAP_ANONYMOUS */
+
+/* The serial body loop over one range, used by a fork child. No survey branch
+ * and no diagnostics: a child either emits every body in its range or reports
+ * the error id, and the parent's serial retry is what words a message. */
+static int wm_emit_body_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
+                              u32 lo, u32 hi, u32 entry_slot, WCoverSet *cover,
+                              WDirectStats *st)
+{
+    u32 i = lo;
+    while (i < hi) {
+        WFnState *f = &stt[i];
+        u32 glob = i;
+        i++;
+        if (f->idx == 0)
+            continue;
+        WCover *cov = f->mod < (u32)W_MAX_MODULES ? &cover->mod[f->mod] : 0;
+        char msg[192] = {0};
+        int rc = wm_try_decode(img, f, msg, sizeof(msg));
+        if (rc == 0)
+            rc = wm_try_emit_fn(m, l, f, glob == entry_slot, cov, st, 0, msg,
+                                sizeof(msg));
+        f->insn = 0;
+        f->ninsn = 0;
+        if (rc != 0)
+            return rc;
+    }
+    return 0;
+}
+
+/* Bytes of bitmap a WCoverSet spans, i.e. the area a child copies back: the same
+ * total wm_cover_setup allocates, module by module. */
+static u64 wm_cover_bytes(WCoverSet *set)
+{
+    u64 n = 0;
+    u32 i = 0;
+    while (i < (u32)W_MAX_MODULES) {
+        if (set->mod[i].bits != 0)
+            n += (set->mod[i].len + 7ull) / 8ull;
+        i++;
+    }
+    return n;
+}
+
+/* One child: emit [lo,hi) on the state it inherited and write the range's
+ * output into the shared mapping. Never returns: `_exit` keeps the parent's
+ * stdio buffers and atexit handlers from running a second time. */
+static void wm_fork_child(WImage *img, WModule *m, WLower *l, WFnState *stt,
+                          u32 lo, u32 hi, u32 entry_slot, WCoverSet *cover,
+                          WDirectStats *st, struct WmForkOut *out, u8 *code,
+                          u64 code_cap, u8 *rows, u8 *covp)
+{
+    /* The child's copy of the module is private: empty the chain so it holds
+     * exactly this range's bodies, and tell w_begin_body that the bodies before
+     * the range were already emitted (they were -- by the parent's prologue and
+     * by the earlier ranges; in this process they are simply not in the chain).
+     * Both edits only ever touch the child's own copy. */
+    m->code.head = 0;
+    m->code.tail = 0;
+    m->code.len = 0;
+    m->code.count = 0;
+    u32 base = stt[lo].idx - m->nimport;
+    m->nbodies = base;
+    m->min_body = 0;
+    m->max_body = 0;
+    l->insns = 0;
+    l->syscalls = 0;
+    l->traps = 0;
+    l->uses_x87 = 0;
+    l->uses_trans = 0;
+    l->n_body = 0;
+    l->ms_views = 0;
+    l->ms_analyse = 0;
+    l->ms_body = 0;
+    l->nres = 0;
+    u32 blocks0 = st->blocks;
+    u32 model0 = st->nblocks_model;
+    u32 s0 = st->nfn_structured;
+    u32 d0 = st->nfn_dispatcher;
+    u32 irr0 = st->nfn_irreducible;
+    u32 ind0 = st->nfn_indirect;
+    double t_child = x64.lift.lf_now_ms();
+    int rc = wm_emit_body_range(img, m, l, stt, lo, hi, entry_slot, cover, st);
+    out->ms_total = x64.lift.lf_now_ms() - t_child;
+    if (rc != 0) {
+        out->done = 2;
+        _exit(2);
+    }
+    /* The code bytes, in chain order. This is the only payload that crosses the
+     * process boundary. */
+    u64 at = 0;
+    struct WChunk *ch = m->code.head;
+    while (ch != 0) {
+        if (at + ch->len > code_cap) {
+            out->done = 2;
+            _exit(3);
+        }
+        memcpy(code + at, ch->p, (usize)ch->len);
+        at += ch->len;
+        ch = ch->next;
+    }
+    out->code_len = at;
+    /* The re-entry rows: (addr, slot) pairs, 16 bytes each. */
+    u32 r = 0;
+    while (r < l->nres) {
+        *(u64 *)(rows + (u64)r * 16ull) = l->res_addr[r];
+        *(u32 *)(rows + (u64)r * 16ull + 8ull) = l->res_slot[r];
+        r++;
+    }
+    out->nres = l->nres;
+    /* The coverage bits this range set. The parent's bitmap is empty before the
+     * split, so these are the range's own marks and OR is the serial result. */
+    u64 co = 0;
+    u32 mi = 0;
+    while (mi < (u32)W_MAX_MODULES) {
+        if (cover->mod[mi].bits != 0) {
+            u64 bytes = (cover->mod[mi].len + 7ull) / 8ull;
+            memcpy(covp + co, cover->mod[mi].bits, (usize)bytes);
+            co += bytes;
+        }
+        mi++;
+    }
+    out->nbodies = m->nbodies - base;
+    out->min_body = m->min_body;
+    out->max_body = m->max_body;
+    out->insns = l->insns;
+    out->syscalls = l->syscalls;
+    out->traps = l->traps;
+    out->uses_x87 = l->uses_x87 ? 1u : 0u;
+    out->uses_trans = l->uses_trans ? 1u : 0u;
+    out->blocks = st->blocks - blocks0;
+    out->nblocks_model = st->nblocks_model - model0;
+    out->nfn_structured = st->nfn_structured - s0;
+    out->nfn_dispatcher = st->nfn_dispatcher - d0;
+    out->nfn_irreducible = st->nfn_irreducible - irr0;
+    out->nfn_indirect = st->nfn_indirect - ind0;
+    out->ms_views = l->ms_views;
+    out->ms_analyse = l->ms_analyse;
+    out->ms_body = l->ms_body;
+    out->n_body = l->n_body;
+
+    /* Publish last: done=1 is what the parent reads as "this range is whole". */
+    out->done = 1;
+    _exit(0);
+}
+
+/* Where a range's three areas sit in its mapping. The child gets them as
+ * pointers; the parent recomputes the same numbers from the same inputs, so
+ * neither side has to send the other an address. */
+static void wm_fork_offsets(WFnState *stt, u32 lo, u32 hi, u32 capres,
+                            u64 cov_bytes, u64 *code_off, u64 *code_cap,
+                            u64 *rows_off, u64 *cov_off, u64 *len)
+{
+    u64 x86 = 1;
+    u32 i = lo;
+    while (i < hi) {
+        x86 += stt[i].size != 0 ? stt[i].size : 1;
+        i++;
+    }
+    *code_cap = x86 * WM_FORK_CODE_RATIO + WM_FORK_CODE_SLACK;
+    *code_off = WM_FORK_HEAD;
+    u64 r = *code_off + *code_cap;
+    r = (r + 15ull) & ~15ull;
+    *rows_off = r;
+    u64 v = r + (u64)capres * 16ull;
+    v = (v + 15ull) & ~15ull;
+    *cov_off = v;
+    *len = (v + cov_bytes + 4095ull) & ~4095ull;
+    return;
+}
+
+/* Place one range's mapping and start its child. Returns 0 when the caller must
+ * give up (mmap or fork failed), with *pidp left 0. */
+static int wm_fork_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
+                         u32 lo, u32 hi, u32 entry_slot, WCoverSet *cover,
+                         WDirectStats *st, u64 cov_bytes, u8 **basep,
+                         u64 *lenp, int *pidp)
+{
+    u64 code_off = 0;
+    u64 code_cap = 0;
+    u64 rows_off = 0;
+    u64 cov_off = 0;
+    u64 len = 0;
+    wm_fork_offsets(stt, lo, hi, l->capres, cov_bytes, &code_off, &code_cap,
+                    &rows_off, &cov_off, &len);
+    u8 *base = (u8 *)mmap(0, (unsigned long)len, WM_FORK_PROT, WM_FORK_FLAGS,
+                          -1, 0);
+    if (base == 0 || (i64)base == -1)
+        return 0;
+    *basep = base;
+    *lenp = len;
+    *pidp = 0;
+    int p = fork();
+    if (p < 0) {
+        munmap(base, (unsigned long)len);
+        return 0;
+    }
+    *pidp = p;
+    if (p != 0)
+        return 1;
+    /* Child: the inherited state, this range, this mapping. */
+    struct WmForkOut *out = (struct WmForkOut *)base;
+    wm_fork_child(img, m, l, stt, lo, hi, entry_slot, cover, st, out,
+                  base + code_off, code_cap, base + rows_off, base + cov_off);
+    _exit(4);
+}
+
+/* The parallel body loop. Returns 1 when every range was emitted and joined --
+ * `m`, `l`, `cover` and `st` then hold exactly what the serial loop would have
+ * left -- and 0 when the caller must run the serial loop (in which case nothing
+ * was joined). A raise is OOM while appending the joined bytes, which is fatal
+ * for the build either way.
+ *
+ * Determinism: the split is a contiguous partition of the declaration order,
+ * weighted by the plan's function sizes, so it depends only on the plan; the
+ * join walks the ranges in order; a range's bytes are appended as they came out
+ * of that range's serial loop. Two runs at one job count, and runs at different
+ * job counts, therefore append the same bytes in the same order. */
+static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
+                                         WFnState *stt, u32 nfn, u32 entry_slot,
+                                         WCoverSet *cover, WDirectStats *st,
+                                         bool survey)
+{
+    if (wm_lift_jobs <= 1 || survey)
+        return 0;
+    u32 jobs = wm_lift_jobs > (u32)WM_MAX_EMIT_JOBS
+                   ? (u32)WM_MAX_EMIT_JOBS
+                   : wm_lift_jobs;
+    u32 nrange = jobs * WM_EMIT_RANGES_PER_JOB;
+    if (nrange > (u32)WM_MAX_EMIT_RANGES)
+        nrange = (u32)WM_MAX_EMIT_RANGES;
+    /* The emitted bodies in declaration order and their running size sum: the
+     * split weights and the stt position of every range boundary. */
+    u32 nbody = 0;
+    u32 i = 0;
+    while (i < nfn) {
+        if (stt[i].idx != 0)
+            nbody++;
+        i++;
+    }
+    if (nbody < (u32)WM_EMIT_MIN_BODIES)
+        return 0;
+    if (nrange > nbody)
+        nrange = nbody;
+    u32 nr = nrange;
+    u64 cov_bytes = wm_cover_bytes(cover);
+    u32 *bod = calloc((usize)nbody, sizeof(u32));
+    u64 *cum = calloc((usize)nbody + 1ull, sizeof(u64));
+    u32 *rlo = calloc((usize)nr, sizeof(u32));
+    u32 *rhi = calloc((usize)nr, sizeof(u32));
+    u8 **base = calloc((usize)nr, sizeof(u8 *));
+    u64 *maplen = calloc((usize)nr, sizeof(u64));
+    int *pid = calloc((usize)nr, sizeof(int));
+    if (bod == 0 || cum == 0 || rlo == 0 || rhi == 0 || base == 0
+            || maplen == 0 || pid == 0) {
+        free(bod);
+        free(cum);
+        free(rlo);
+        free(rhi);
+        free(base);
+        free(maplen);
+        free(pid);
+        return 0;
+    }
+    u32 nb = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].idx != 0) {
+            bod[nb] = i;
+            cum[nb + 1] = cum[nb] + (stt[i].size != 0 ? stt[i].size : 1);
+            nb++;
+        }
+        i++;
+    }
+    /* Contiguous ranges of the declaration order, balanced by body bytes. The
+     * guard keeps at least one body for every later range, so jobs <= nbody
+     * makes every range non-empty. */
+    u64 total = cum[nbody];
+    u32 at = 0;
+    u32 c = 0;
+    int ok = 1;
+    u32 started = 0;
+    double t_par = x64.lift.lf_now_ms();
+    while (c < nr && ok) {
+        u32 a = at;
+        if (c + 1u == nr) {
+            /* The last range takes the remainder: a weighted stop can land one
+             * body short of the end, and a body nobody emits is a hole. */
+            at = nbody;
+        } else {
+            u64 want = (total - cum[a]) / (u64)(nr - c);
+            if (want == 0)
+                want = 1;
+            u32 last = nbody - (nr - c - 1u);
+            while (at < last && cum[at + 1] - cum[a] < want)
+                at++;
+            if (at == a)
+                at++;
+        }
+        rlo[c] = bod[a];
+        rhi[c] = at < nbody ? bod[at] : nfn;
+        if (!wm_fork_range(img, m, l, stt, rlo[c], rhi[c], entry_slot, cover,
+                           st, cov_bytes, &base[c], &maplen[c], &pid[c])) {
+            ok = 0;
+        } else {
+            started++;
+        }
+        c++;
+    }
+    /* Join every child that exists, whatever happened: a mapping outlives its
+     * process, but a pid does not. */
+    c = 0;
+    while (c < started) {
+        int status = 0;
+        int w = waitpid(pid[c], &status, 0);
+        if (w != pid[c] || (status & 0x7f) != 0 || ((status >> 8) & 0xff) != 0)
+            ok = 0;
+        c++;
+    }
+    if (started != nr)
+        ok = 0;
+    x64.lift.lf_timing_note("emit.fork", x64.lift.lf_now_ms() - t_par);
+    double t_join = x64.lift.lf_now_ms();
+    /* X64LANG_TIMING, parent side: what the split cost in wall clock (fork,
+     * wait, and the children's own emission) plus the spread of the children's
+     * ranges. The children's ms are their own serial work, so max/min says
+     * whether the split was balanced; the difference between this line and
+     * direct.emit is the join's copy. */
+    {
+        double wmax = 0;
+        double wmin = -1;
+        u32 j = 0;
+        while (j < nr) {
+            if (base[j] == 0) {
+                j++;
+                continue;
+            }
+            struct WmForkOut *o = (struct WmForkOut *)base[j];
+            if (o->ms_total > wmax)
+                wmax = o->ms_total;
+            if (wmin < 0 || o->ms_total < wmin)
+                wmin = o->ms_total;
+            j++;
+        }
+        x64.lift.lf_timing_note("emit.workers", wmax);
+        x64.lift.lf_timing_note("emit.worker_min", wmin < 0 ? 0 : wmin);
+    }
+    if (ok) {
+        c = 0;
+        while (c < nr && ok) {
+            struct WmForkOut *out = (struct WmForkOut *)base[c];
+            if (out->done != 1)
+                ok = 0;
+            c++;
+        }
+    }
+    if (ok) {
+        c = 0;
+        while (c < nr) {
+            struct WmForkOut *out = (struct WmForkOut *)base[c];
+            u64 code_off = 0;
+            u64 code_cap = 0;
+            u64 rows_off = 0;
+            u64 cov_off = 0;
+            u64 len = 0;
+            wm_fork_offsets(stt, rlo[c], rhi[c], l->capres, cov_bytes, &code_off,
+                            &code_cap, &rows_off, &cov_off, &len);
+            /* The code chain: this range's bodies, in declaration order. */
+            if (out->code_len != 0)
+                try w_chain_bytes(&m->code, base[c] + code_off, out->code_len);
+            m->nbodies += out->nbodies;
+            if (out->nbodies != 0) {
+                if (m->min_body == 0 || out->min_body < m->min_body)
+                    m->min_body = out->min_body;
+                if (out->max_body > m->max_body)
+                    m->max_body = out->max_body;
+            }
+            /* The lowering's counters and its re-entry rows: same order, same
+             * duplicates (wl_resume_add keeps the first row for an address in
+             * both paths). */
+            l->insns += out->insns;
+            l->syscalls += out->syscalls;
+            l->traps += out->traps;
+            l->uses_x87 = l->uses_x87 || out->uses_x87 != 0;
+            l->uses_trans = l->uses_trans || out->uses_trans != 0;
+            l->ms_views += out->ms_views;
+            l->ms_analyse += out->ms_analyse;
+            l->ms_body += out->ms_body;
+            l->n_body += out->n_body;
+            u32 r = 0;
+            while (r < out->nres) {
+                u64 addr = *(u64 *)(base[c] + rows_off + (u64)r * 16ull);
+                u32 slot = *(u32 *)(base[c] + rows_off + (u64)r * 16ull + 8ull);
+                wl_resume_add(l, addr, slot);
+                r++;
+            }
+            /* Coverage: the bitmaps are the same layout the parent's set uses,
+             * and each range marked only its own functions, so ORing them is the
+             * serial answer. */
+            u64 b = 0;
+            while (b < cov_bytes && cover->mem != 0) {
+                cover->mem[b] = (u8)(cover->mem[b] | base[c][cov_off + b]);
+                b++;
+            }
+            /* The stats are body-local counters; every field the parent fills
+             * before or after the loop (nfn_total, nfn_emitted, the module rows,
+             * data_bytes) is left alone. */
+            st->blocks += out->blocks;
+            st->nblocks_model += out->nblocks_model;
+            st->nfn_structured += out->nfn_structured;
+            st->nfn_dispatcher += out->nfn_dispatcher;
+            st->nfn_irreducible += out->nfn_irreducible;
+            st->nfn_indirect += out->nfn_indirect;
+            c++;
+        }
+    }
+    c = 0;
+    while (c < nr) {
+        if (base[c] != 0)
+            munmap(base[c], (unsigned long)maplen[c]);
+        c++;
+    }
+    x64.lift.lf_timing_note("emit.merge", x64.lift.lf_now_ms() - t_join);
+    free(bod);
+    free(cum);
+    free(rlo);
+    free(rhi);
+    free(base);
+    free(maplen);
+    free(pid);
+    return ok;
+}
+
 /* Build one program into a caller-owned module. `survey` changes two things and
  * nothing else: every function is analysed instead of only the reachable ones,
  * and a function the lowering refuses is counted and replaced by an
@@ -3977,6 +4539,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
 {
     if (nfn == 0)
         return err(SHAPE, "the program has no functions to emit");
+    double t_prog = x64.lift.lf_now_ms();
     WFunc *fns = calloc((usize)nfn, sizeof(WFunc));
     if (fns == 0)
         return err(OOM, "out of memory for the function table");
@@ -4529,9 +5092,23 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
      * after the two helpers and before the guest functions. */
     if (soft.on)
         try wl_emit_xlate(m, &l);
+    /* --lift-jobs: try the body range across workers first. Success means every
+     * body is already in `m` (spliced in worker order) with `l`, `cover` and
+     * `st` merged; failure means nothing was joined and the serial loop below is
+     * the whole build, byte for byte, including its diagnostics. */
+    /* X64LANG_TIMING: the prologue (the fixed sections, the names, the helper
+     * bodies declared before the guest functions) is parent work and stays
+     * serial, so it is measured apart from the body phase. */
+    x64.lift.lf_timing_note("emit.setup", x64.lift.lf_now_ms() - t_prog);
+    double t_bodies = x64.lift.lf_now_ms();
+    int par0 = wm_emit_bodies_parallel(img, m, &l, stt, nfn, entry_slot, &cover,
+                                       st, survey) catch ex {
+        return err(ex.id, ex.msg == 0 ? "cannot join the lift workers" : ex.msg);
+    };
+    bool par = par0 != 0;
     u32 emitted = 0;
     i = 0;
-    while (i < nfn) {
+    while (!par && i < nfn) {
         if (stt[i].idx == 0) {
             i++;
             continue;
@@ -4570,7 +5147,8 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         char emsg[192] = {0};
         /* A body only ever marks coverage in the bitmap of its own module. */
         WCover *cov = f->mod < (u32)W_MAX_MODULES ? &cover.mod[f->mod] : 0;
-        int erc = wm_try_emit_fn(m, &l, f, is_entry, cov, st, emsg, sizeof(emsg));
+        int erc = wm_try_emit_fn(m, &l, f, is_entry, cov, st, 0, emsg,
+                                 sizeof(emsg));
         if (erc != 0) {
             bad = 1;
             st->nfn_refused++;
@@ -4626,6 +5204,11 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         f->ninsn = 0;
         i++;
     }
+    /* X64LANG_TIMING: the body phase (parallel or serial) against the epilogue
+     * below -- the wrapper, the x87/transcendental helpers, the slot and resume
+     * helpers, the data image and the initial stack. The epilogue runs after the
+     * last body by construction, so it is serial too. */
+    x64.lift.lf_timing_note("emit.phase", x64.lift.lf_now_ms() - t_bodies);
     try wm_body_wrapper(m, img, &mem, load, &l, wrapper, stt[entry_slot].idx,
                         stt[entry_slot].addr + (u64)stt[entry_slot].size,
                         stt, nfn);
@@ -4709,8 +5292,9 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     if (x64.lift.lf_timing_wanted()) {
         fprintf(stderr,
                 "x64lang: timing emit.views=%.1f emit.analyse=%.1f "
-                "emit.body=%.1f bodies=%llu\n", wm_ms_views, wm_ms_analyse,
-                wm_ms_body, (unsigned long long)wm_n_body);
+                "emit.body=%.1f bodies=%llu\n", l.ms_views, l.ms_analyse,
+                l.ms_body, (unsigned long long)l.n_body);
+        x64.lift.lf_timing_note("emit.tail", x64.lift.lf_now_ms() - t_bodies);
     }
     return 0;
 }
