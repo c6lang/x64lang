@@ -3189,6 +3189,67 @@ static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
     return 0;
 }
 
+/* --skip-undecodable also covers a PLT stub whose GOT slot names a symbol that
+ * is not a function: an assembly symbol (`WelsPrefetchZero_mmx` in
+ * libopenh264.so.7 is the one that stops a Chromium survey) carries STT_NOTYPE
+ * and no size, so the front end has nothing to bound a body with and refuses to
+ * guess one. The honest hole is the *stub*: it has no body of its own either
+ * (its whole semantics are `jmp *slot(%rip)`), so it is recorded here and left
+ * unimplemented, and a branch to it is the dispatcher's reason-4 trap -- the
+ * same shape lf_record_skip gives a seed whose bytes do not decode, and the same
+ * row format, so it lands in the `skipped=` count, the `x64lang: incomplete:`
+ * line and Plan.skip_rows without a second report. No `Func` exists for a stub,
+ * hence its own recorder rather than a shared one. */
+static void!error lf_record_plt_skip(Prog *p, LiftMod *m, u64 stub,
+                                     const char *name, const char *feature)
+{
+    /* One row per stub address: lf_plt_lookup is called by the discovery walk,
+     * the fixup pre-scan and the plan, and one hole must stay one line. */
+    u32 dup = 0;
+    while (dup < p->nskips) {
+        if (p->skips[dup].mod == m->id && p->skips[dup].addr == stub)
+            return 0;
+        dup++;
+    }
+    if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
+        return err(x64.machine.TOO_MANY,
+                   diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));
+    if (p->nskips >= p->capskips) {
+        u32 cap = p->capskips == 0 ? 16 : p->capskips * 2;
+        if (cap > (u32)LF_MAX_FUNCS_TOTAL)
+            cap = (u32)LF_MAX_FUNCS_TOTAL;
+        SkipFunc *grown = realloc(p->skips, (usize)cap * sizeof(SkipFunc));
+        if (grown == 0)
+            return err(x64.machine.OOM,
+                       diag.plain("out of memory for the skipped-function report"));
+        p->skips = grown;
+        p->capskips = cap;
+    }
+    SkipFunc *s = &p->skips[p->nskips];
+    s->mod = m->id;
+    /* Both addresses are the stub itself: it is the address a branch reaches and
+     * the address the module does not implement. There are no unsupported opcode
+     * bytes to quote -- nothing was decoded -- so `nbytes` stays 0, exactly as
+     * for an lf_gap_unbounded row, and the row's `[]` says so. */
+    s->addr = stub;
+    s->where = stub;
+    s->nbytes = 0;
+    snprintf(s->feature, sizeof(s->feature), "%s", feature);
+    /* Named by the symbol the slot carries, sanitized the way every IR-visible
+     * name is; a slot with no symbol name keeps the address-shaped fallback
+     * lf_record_skip uses so the row is never anonymous. */
+    if (name != 0 && name[0] != 0)
+        x64.machine.sanitize(s->name, name, sizeof(s->name));
+    else
+        snprintf(s->name, sizeof(s->name), "sub_%016llx", (unsigned long long)stub);
+    p->nskips++;
+    /* Counted apart from the seeded-function rows: this address was never a seed,
+     * so Prog.total_funcs does not include it and the IR chain's function count
+     * must not subtract it either. */
+    p->nstub_skips++;
+    return 0;
+}
+
 /* Deterministic report order: module id, then function address. */
 static int cmp_skip(const void *pa, const void *pb)
 {

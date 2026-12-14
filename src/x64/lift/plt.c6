@@ -57,6 +57,13 @@ static void lf_plt_alias_name(char *out, usize cap, u64 stub)
     snprintf(out, cap, "x64_plt_%016llx", stub);
 }
 
+/* A --skip-undecodable skip row's reason text for a stub whose GOT slot names a
+ * non-function. It is a literal and not a format of lf_msg because err() keeps
+ * the pointer it is handed (the refusal above must stay word-for-word) and the
+ * row copies whatever it is given; the wording repeats the refusal so one grep
+ * finds both the hard error and the recorded skip. */
+static const char lf_plt_nonfunc[] = "plt stub names non-function";
+
 static void!error lf_plt_alias_add(Prog *p, u32 mod, u64 stub, u64 slot)
 {
     u32 i = 0;
@@ -232,7 +239,22 @@ static void!error lf_plt_lookup(Prog *p, LiftMod *m, u64 target, PltHit *out)
             snprintf(lf_msg, sizeof(lf_msg),
                      "%s: PLT stub at 0x%016llx names non-function '%s'",
                      m->mod->name, target, name);
-            return err(x64.machine.FIXUP, lf_msg);
+            if (!p->skip_undecodable)
+                return err(x64.machine.FIXUP, lf_msg);
+            /* --skip-undecodable: the same hole, recorded instead of fatal. A
+             * STT_NOTYPE symbol has neither a function type nor a size, so there
+             * is no body to bound and no range worth guessing -- what the flag
+             * leaves out is the *stub*, which never had a body of its own. It
+             * gets a named skip row and no seed, which turns every branch that
+             * named it into the dispatcher's reason-4 trap (the fixup pre-scan,
+             * the plan's .plt rows and the IR chain's call lowering all follow
+             * `noimpl`). With the flag off this site is still the hard error it
+             * has always been, word for word. */
+            try lf_record_plt_skip(p, m, target, name, lf_plt_nonfunc);
+            out->hit = 1;
+            out->noimpl = 1;
+            x64.machine.sanitize(out->name, name, MAX_NAME);
+            return 0;
         }
         out->mod = view.mod;
         out->addr = view.addr;
@@ -301,6 +323,17 @@ static void!error lf_plan_plt_add(Prog *p, LiftMod *m, u64 stub, PltHit *hit,
     if (hit->rt != 0) {
         row->kind = 2;
         x64.machine.sanitize(row->name, hit->rt, MAX_NAME);
+        return 0;
+    }
+    if (hit->noimpl) {
+        /* --skip-undecodable: the slot names a STT_NOTYPE symbol, so no body was
+         * seeded and none is guessed. The row carries no target on purpose: the
+         * backend's branch-to-stub path must take its "not a lifted body" answer,
+         * which for a call is the table dispatch whose unknown arm is the reason-4
+         * trap (x64.wasm.lower's wl_branch_slot), and for a tail jump the stub's
+         * own skip row (wl_plt_unimpl). `name` is the symbol the slot names. */
+        row->kind = 5;
+        x64.machine.sanitize(row->name, hit->name, MAX_NAME);
         return 0;
     }
     if (hit->has_import) {
@@ -423,6 +456,9 @@ static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
     PltHit hit = {0};
     try lf_plt_lookup(p, m, target, &hit);
     if (hit.hit) {
+        if (hit.noimpl)
+            return 0;   /* --skip-undecodable: no seed, and the branch itself is
+                         * lowered to the dispatcher's reason-4 trap (fixups) */
         if (hit.ifunc)
             return 0;   /* the resolver is seeded by lf_collect_ifuncs */
         if (hit.rt != 0)
