@@ -165,6 +165,19 @@ struct Cli {
      * global. The IR chain gets the same semantics from x64_runtime.c's signal
      * engine (X64_SIG_ENGINE), which is why the flag is refused elsewhere. */
     bool host_signals;
+    /* --direct-stack-guard: leave W_STACK_IMAGE_GUARD bytes between the last
+     * --soft-mmu guest window and the interior re-entry table. A direct module
+     * bakes one process image at the top of the stack window, but a host that
+     * starts it with a longer argv/envp/auxv rewrites that image at the same
+     * rsp and grows the stack window upward by the difference (c6os's
+     * directProcessImage/directStackRowGrowth contract). The table used to be
+     * placed immediately at wm_page_up(win_end), i.e. exactly the bytes that
+     * growth reaches, so the trailing zeros of a longer image overwrote the
+     * first delta rows and every interior lookup then missed -- the observed
+     * reason-4 traps at setjmp continuations and table-indirect call targets.
+     * The flag reserves the documented room; off by default, so every existing
+     * artifact keeps its bytes (the negative control included). */
+    bool direct_stack_guard;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
     /* --soft-mmu-outline: outline the soft-MMU probe into the runtime helper
@@ -223,6 +236,11 @@ static void usage(void)
     printf("                   -EINTR / honour SA_RESTART around the interrupted call\n");
     printf("                   (docs/signals-direct.md). Off by default: without it the\n");
     printf("                   artifact has no signal import and no signal code at all.\n");
+    printf("  --direct-stack-guard  with --soft-mmu: reserve 64 KiB between the last\n");
+    printf("                   guest window and the interior re-entry table, so a host\n");
+    printf("                   that rewrites the direct module's process image with a\n");
+    printf("                   longer argv/envp cannot overwrite the table (the c6os\n");
+    printf("                   adapter grows the stack row by that difference).\n");
     printf("  --module         lift <exe> as one self-contained DSO instead of a whole\n");
     printf("                   program: no entry function is required and none is emitted,\n");
     printf("                   undefined symbols and missing DT_NEEDED become explicit\n");
@@ -781,6 +799,11 @@ static int parse_args(int argc, char **argv, Cli *c)
         }
         if (strcmp(arg, "--host-signals") == 0) {
             c->host_signals = 1;
+            i++;
+            continue;
+        }
+        if (strcmp(arg, "--direct-stack-guard") == 0) {
+            c->direct_stack_guard = 1;
             i++;
             continue;
         }
@@ -2075,6 +2098,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     soft.keep_ptload = c->keep_ptload ? 1 : 0;
     soft.resume_chain = c->resume_chain ? 1 : 0;
     soft.host_signals = c->host_signals ? 1 : 0;
+    soft.direct_stack_guard = c->direct_stack_guard ? 1 : 0;
     if (c->soft_mmu)
         direct_soft_windows(&soft, lk);
     /* --argv: the module bakes the initial stack, so the process arguments are
@@ -2718,6 +2742,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "x64lang: --host-signals is a direct-backend option; "
                         "the IR chain delivers signals through x64_runtime.c's "
                         "signal engine (X64_SIG_ENGINE)\n");
+        return 2;
+    }
+    /* --direct-stack-guard reserves room in the direct backend's soft-MMU
+     * linear-memory layout, which the IR chain does not use. Refuse it by name
+     * outside that one shape; off (the default) changes no byte. */
+    if (c.direct_stack_guard && (c.backend != BACKEND_DIRECT || !c.soft_mmu)) {
+        fprintf(stderr, "x64lang: --direct-stack-guard requires --backend=direct "
+                        "and --soft-mmu (it moves the direct module's interior "
+                        "re-entry table in the soft-MMU linear-memory layout)\n");
         return 2;
     }
     /* A slot window only means something for a module that publishes into the
