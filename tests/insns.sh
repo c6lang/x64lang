@@ -21,6 +21,7 @@
 #   ./tests/insns.sh        # exit 0 and "PASS: insns differential"
 #
 # run ./build.sh first; the tools can be overridden: GCC=... CLANG=... OPT=...
+# NODE=...
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -1234,6 +1235,297 @@ lifted_only rdssp "rdssp is the shadow-stack-disabled zero model" \
 # compare.
 lifted_only incssp "incssp is the shadow-stack-less no-op model" \
     tests/fixtures/incssp.c 0
+
+# --- 2f. the contradicted synthesis (the Chromium tail-jump wall) -----------
+# tests/fixtures/tjvet_lib.c + tests/fixtures/tjvet_main.c are the two-module
+# shape the Chromium survey stopped on: reachable code materialises a 32-bit
+# value that happens to be the guest address of a byte *inside another module's
+# instruction*, in a DSO whose .dynsym is its only symbol table. The lift used to
+# synthesise a function there; its first bytes were the operand of the
+# instruction that covers them, and the invented body tail-jumped 604 MB out of
+# every image:
+#
+#   x64lang: mainc: tail jump target is not a lifted function entry
+#            at 0x0000000011001001 [64 e9 ff ff f7 db]
+#
+# The rule that refuses it is the synthesis gate, lf_synth_entry_gate
+# (src/x64/lift/discover.c6): a synthesised entry has to survive the same
+# symbol-table check a branch target survives. This leg is a three-way
+# differential -- the native ELF, the IR chain's module and the direct backend's
+# module have to print the same bytes and exit the same status -- plus assertions
+# on *why* the entry was refused: `--stats` has to report it with
+# kind=inside-symbol, the executable segment it sits in (seg=PF_RX), the sized
+# function that owns the byte, and the exact bytes, because a fixture whose
+# address stopped landing inside the instruction would otherwise pass without
+# testing anything. The program also *calls* the owning function with %eax
+# poisoned, so the same bytes are simultaneously a live function entry and a
+# refused mid-instruction address, and a wrong lift changes stdout.
+say "tjvet: a materialised address inside another module's instruction"
+TJV="$BUILD/tjvet"
+rm -rf "$TJV"
+mkdir -p "$TJV"
+if ! lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
+        -Wl,-soname,libtjvet.so -s tests/fixtures/tjvet_lib.c \
+        -o "$TJV/libtjvet.so" >"$TJV/lib.gcc.log" 2>&1; then
+    bad "tjvet: cannot build the stripped DSO $(tail -2 "$TJV/lib.gcc.log")"
+elif ! lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start -Wl,-z,nopack-relative-relocs \
+        -Wl,--unresolved-symbols=ignore-all "-Wl,-rpath,\$ORIGIN" -L"$TJV" \
+        tests/fixtures/tjvet_main.c -ltjvet -o "$TJV/tjvet" \
+        >"$TJV/main.gcc.log" 2>&1; then
+    bad "tjvet: cannot build the program $(tail -2 "$TJV/main.gcc.log")"
+else
+    ok "built $TJV/tjvet and the stripped $TJV/libtjvet.so"
+    # The two premises of the fixture, asserted rather than assumed: the DSO has
+    # no .symtab (so .dynsym is the table the lift reads) and tjvet_host is a
+    # sized STT_FUNC row in it (so the module can contradict the address).
+    if readelf -SW "$TJV/libtjvet.so" | grep -q '\.symtab'; then
+        bad "tjvet: the DSO still has a .symtab, so it is not the stripped case"
+    else
+        ok "tjvet: the DSO is stripped: .dynsym is the only symbol table"
+    fi
+    if readelf -sW "$TJV/libtjvet.so" | grep -qE 'FUNC +GLOBAL +DEFAULT +[0-9]+ +tjvet_host$'; then
+        ok "tjvet: .dynsym carries the sized tjvet_host row"
+    else
+        bad "tjvet: no sized tjvet_host row in .dynsym: nothing contradicts the address"
+    fi
+    native_rc=0
+    lock "$TJV/tjvet" >"$TJV/native.out" 2>"$TJV/native.err" || native_rc=$?
+    ok "native reference: $(tr '\n' ' ' <"$TJV/native.out")exit $native_rc"
+    # --- the direct backend: the refusal is what this leg pins ---------------
+    if lock "$X64LANG" "$TJV/tjvet" --lib "$TJV/libtjvet.so" --backend=direct \
+            --soft-mmu --stats -o "$TJV/direct.wasm" \
+            >"$TJV/direct.out" 2>"$TJV/direct.err"; then
+        ok "the direct backend lifted the two-module program ($(wc -c <"$TJV/direct.wasm") bytes)"
+    else
+        bad "tjvet: the direct backend refused the program: $(tail -1 "$TJV/direct.err")"
+    fi
+    # The gate's own named line: it must say *which* rule refused the entry and
+    # *where* the address is, because that is the whole difference between a
+    # data value that looked like code and a real coverage gap. seg=PF_RX pins
+    # the fact the segment check alone cannot separate this address from real
+    # code -- the symbol table can. sym/off pin that the byte is inside
+    # tjvet_host, and bytes= pins the instruction it is the operand of.
+    refused=$(grep -E '^x64lang: synth_refused abs=' "$TJV/direct.err" | tail -1)
+    case $refused in
+    *"kind=inside-symbol"*"seg=PF_RX"*"section=.text"*"sym=tjvet_host off=0x1"*"bytes=64 e9 ff ff f7 db"*)
+        ok "the gate refused the entry: $refused" ;;
+    "")
+        bad "tjvet: nothing was refused: the materialised address no longer lands inside an instruction, so this leg tests nothing" ;;
+    *)
+        bad "tjvet: the refusal is not the named, evidenced one: $refused" ;;
+    esac
+    totals=$(grep -E '^x64lang: stats synth_refused=' "$TJV/direct.err" | tail -1)
+    if [ "$totals" = "x64lang: stats synth_refused=1 synth_seeds=1 synth_midboundary=0" ]; then
+        ok "the gate judged one seed, refused it, and allowed no invented boundary"
+    else
+        bad "tjvet: unexpected gate totals: ${totals:-<none>}"
+    fi
+    # The refusal must not change what the program does: tjvet_main poisons %eax
+    # before the call, so the callee's own `mov $0xffffe964,%eax` has to
+    # overwrite it on all three paths. The stdout comparison below is the check;
+    # this only names the value in the log.
+    if grep -qx 'host=4294961508' "$TJV/native.out"; then
+        ok "native: the poisoned call returned the callee's own immediate"
+    else
+        bad "tjvet: native host= line is not 0xffffe964: $(tr '\n' ' ' <"$TJV/native.out")"
+    fi
+    if command -v "$NODE" >/dev/null; then
+        if lock "$NODE" tests/direct_host.mjs "$TJV/direct.wasm" \
+                --expect-exit "$native_rc" --save-out "$TJV/direct.out" \
+                --save-err "$TJV/direct.gerr" >"$TJV/direct.run.log" 2>&1; then
+            ok "the direct module exited $native_rc"
+        else
+            bad "tjvet: the direct module did not exit $native_rc"
+            tail -3 "$TJV/direct.run.log" | sed 's/^/     /'
+        fi
+        # --- the IR chain, the reference for the same two ELFs ---------------
+        if lock ./scripts/build-wasm.sh "$TJV/tjvet" "$TJV/ir.wasm" \
+                --lib "$TJV/libtjvet.so" >"$TJV/ir.log" 2>&1; then
+            if lock "$NODE" tests/run_host.mjs "$TJV/ir.wasm" \
+                    --expect-exit "$native_rc" --save-out "$TJV/ir.out" \
+                    --save-err "$TJV/ir.err" >"$TJV/ir.run.log" 2>&1; then
+                ok "the IR chain's module exited $native_rc"
+            else
+                bad "tjvet: the IR chain's module did not exit $native_rc"
+                tail -3 "$TJV/ir.run.log" | sed 's/^/     /'
+            fi
+        else
+            bad "tjvet: build-wasm.sh could not lift the pair the IR way"
+            tail -3 "$TJV/ir.log" | sed 's/^/     /'
+        fi
+        for ref in ir direct; do
+            if cmp -s "$TJV/native.out" "$TJV/$ref.out"; then
+                ok "$ref: stdout is byte-for-byte the native reference"
+            else
+                bad "$ref: stdout differs from native"
+                diff -u "$TJV/native.out" "$TJV/$ref.out" | head -12
+            fi
+        done
+        if [ -f "$TJV/ir.wasm" ] && [ -f "$TJV/direct.wasm" ]; then
+            if cmp -s "$TJV/ir.out" "$TJV/direct.out"; then
+                ok "ir and direct agree on every byte of stdout"
+            else
+                bad "tjvet: the two backends disagree"
+            fi
+        fi
+    else
+        ok "node is not installed: the three lifted runs are skipped"
+    fi
+fi
+
+# --- 2g. a synthesised body that branches out of every image ----------------
+# tests/fixtures/tjwild_lib.c + tests/fixtures/tjwild_main.c are the wall the
+# Chromium survey hit *after* the synthesis gate: an address in executable bytes
+# that no symbol claims at all (a stripped DSO's .dynsym is its only table), so
+# the gate cannot contradict it, and the body discovery bounds for it decodes
+# `e8 01 00 00 49` -- a `call` to an address in no module image:
+#
+#   x64lang: call target is not a lifted function entry at 0x0000000011001000
+#            [e8 01 00 00 49]; outside every module image
+#
+# A direct branch cannot leave every image and still be an edge of the loaded
+# program, so the instruction stream is data, not code. This leg pins the three
+# answers that follow from it, because they must not drift apart:
+#
+#   1  the default lift still *hard-refuses* it (the flag is what tolerates a
+#      hole; nothing may make an unnamed data rectangle executable by default);
+#   2  --skip-undecodable records the body as a hole of its own class,
+#      `synth-no-image`, so the artifact says `incomplete` and a call to it is
+#      the dispatcher's reason-4 trap -- never a guessed body;
+#   3  the program's own stdout is still byte-for-byte the native reference,
+#      because a value that looked like a code address must not change what the
+#      program does.
+say "tjwild: a synthesised body whose call leaves every module image"
+TJW="$BUILD/tjwild"
+rm -rf "$TJW"
+mkdir -p "$TJW"
+if ! lock "$GCC" -shared -fPIC -O1 -nostdlib -Wl,-z,nopack-relative-relocs \
+        -Wl,-soname,libtjwild.so -s tests/fixtures/tjwild_lib.c \
+        -o "$TJW/libtjwild.so" >"$TJW/lib.gcc.log" 2>&1; then
+    bad "tjwild: cannot build the stripped DSO $(tail -2 "$TJW/lib.gcc.log")"
+else
+    ok "built the stripped $TJW/libtjwild.so"
+    # The named address is derived, not hardcoded: the second module lands at
+    # MODULE_BASE + MODULE_SLOT (0x11000000, x64/link.c6) and the blob is the
+    # first byte of its .text.
+    tjw_text=$(readelf -SW "$TJW/libtjwild.so" | \
+        awk '{for (i = 1; i <= NF; i++) if ($i == ".text") { print $(i + 2); exit }}')
+    case $tjw_text in
+    ""|*[!0-9a-fA-F]*)
+        tjw_text=""
+        bad "tjwild: cannot read .text's address out of readelf" ;;
+    *) ;;
+    esac
+    if [ -n "$tjw_text" ]; then
+        tjw_addr=$((0x11000000 + 0x$tjw_text))
+        tjw_named=$(printf '0x%x' "$tjw_addr")
+        # The diagnostics print 16 hex digits (`0x%016llx`), so the pattern the
+        # assertions grep for is padded; the -D value may be short.
+        tjw_hex=$(printf '%016x' "$tjw_addr")
+        ok "tjwild: the unnamed blob is at $tjw_named (module base + .text +0x0)"
+        # The premise the whole leg rests on: nothing in the DSO's symbol tables
+        # names that address, and its first bytes are the wild call.
+        if readelf -sW "$TJW/libtjwild.so" | grep -qiE "FUNC.*$tjw_text\$"; then
+            bad "tjwild: a symbol still covers the blob's address: the gate would contradict it"
+        else
+            ok "tjwild: no symbol names the blob, so its body can only be synthesised"
+        fi
+        if lock "$GCC" -pie -O1 -nostdlib -Wl,-e,_start \
+                -Wl,-z,nopack-relative-relocs -Wl,--unresolved-symbols=ignore-all \
+                "-Wl,-rpath,\$ORIGIN" -L"$TJW" -DTJWILD_NAMED="$tjw_named" \
+                tests/fixtures/tjwild_main.c -ltjwild -o "$TJW/tjwild" \
+                >"$TJW/main.gcc.log" 2>&1; then
+            ok "built $TJW/tjwild"
+        else
+            bad "tjwild: cannot build the program $(tail -2 "$TJW/main.gcc.log")"
+        fi
+    fi
+fi
+if [ -x "$TJW/tjwild" ]; then
+    native_rc=0
+    lock "$TJW/tjwild" >"$TJW/native.out" 2>"$TJW/native.err" || native_rc=$?
+    ok "native reference: $(tr '\n' ' ' <"$TJW/native.out")exit $native_rc"
+    # (1) default: a hard refusal, and one that says where the target is.
+    if lock "$X64LANG" "$TJW/tjwild" --lib "$TJW/libtjwild.so" --backend=direct \
+            --soft-mmu -o "$TJW/default.wasm" \
+            >"$TJW/default.out" 2>"$TJW/default.err"; then
+        bad "tjwild: the default lift accepted a body whose call leaves every image"
+    else
+        ok "the default lift refuses the unnamed body (no artifact written)"
+        if grep -q "call target is not a lifted function entry at 0x$tjw_hex.*outside every module image" \
+                "$TJW/default.err"; then
+            ok "the refusal names the wild call and its class: $(tail -1 "$TJW/default.err")"
+        else
+            bad "tjwild: the refusal is not the classified one: $(tail -1 "$TJW/default.err")"
+        fi
+    fi
+    # The IR chain shares the lifter, so it has to refuse the same byte.
+    if lock ./scripts/build-wasm.sh "$TJW/tjwild" "$TJW/ir-default.wasm" \
+            --lib "$TJW/libtjwild.so" >"$TJW/ir-default.log" 2>&1; then
+        bad "tjwild: the IR chain accepted the unnamed body by default"
+    else
+        ok "the IR chain refuses it too, by the same rule"
+    fi
+    # (2) --skip-undecodable: a named hole of its own class, and an artifact.
+    if lock "$X64LANG" "$TJW/tjwild" --lib "$TJW/libtjwild.so" --backend=direct \
+            --soft-mmu --skip-undecodable --stats -o "$TJW/direct.wasm" \
+            >"$TJW/skip.out" 2>"$TJW/skip.err"; then
+        ok "the flagged lift produced an artifact ($(wc -c <"$TJW/direct.wasm") bytes) marked incomplete"
+    else
+        bad "tjwild: the flagged lift still refused: $(tail -1 "$TJW/skip.err")"
+    fi
+    # The event line names the body, that it was synthesised, where the seed
+    # came from, the branch's kind, its target and its bytes -- the evidence a
+    # survey classifies the wall by.
+    ev=$(grep -E '^x64lang: synth_oob insn=' "$TJW/skip.err" | tail -1)
+    case $ev in
+    *"insn=0x$tjw_hex"*"synth=1 src=code-ref kind=call"*"bytes=e8 01 00 00 49"*)
+        ok "the out-of-image branch is named: $ev" ;;
+    "")
+        bad "tjwild: no synth_oob event: the wall moved, so this leg tests nothing" ;;
+    *)
+        bad "tjwild: the synth_oob event is not the expected one: $ev" ;;
+    esac
+    # Its own skip class, so the report says *why* the body is a hole.
+    row=$(grep -E '^x64lang: skipped sub_.*synth-no-image:' "$TJW/skip.err" | tail -1)
+    case $row in
+    *"at 0x$tjw_hex"*"synth-no-image: 1 branch(es) out of every image, first a call to 0x"*)
+        ok "the hole is its own class: $row" ;;
+    *)
+        bad "tjwild: the skip row is not the synth-no-image one: ${row:-<none>}" ;;
+    esac
+    if grep -q '^x64lang: incomplete: --skip-undecodable left 1 seeded function' \
+            "$TJW/skip.err"; then
+        ok "the artifact says it is incomplete and that a call traps (reason 4)"
+    else
+        bad "tjwild: no incomplete line for the named hole"
+    fi
+    totals=$(grep -E '^x64lang: stats synth_oob=' "$TJW/skip.err" | tail -1)
+    if [ "$totals" = "x64lang: stats synth_oob=1 synth_oob_funcs=1 body_oob=0 body_oob_funcs=0" ]; then
+        ok "one branch in one synthesised body, and no symbol-backed body decoded out"
+    else
+        bad "tjwild: unexpected out-of-image totals: ${totals:-<none>}"
+    fi
+    # (3) behaviour: the same stdout, and no body for the hole in the plan.
+    if command -v "$NODE" >/dev/null; then
+        if lock "$NODE" tests/direct_host.mjs "$TJW/direct.wasm" \
+                --expect-exit "$native_rc" --save-out "$TJW/direct.out" \
+                --save-err "$TJW/direct.gerr" >"$TJW/direct.run.log" 2>&1; then
+            ok "the direct module exited $native_rc"
+        else
+            bad "tjwild: the direct module did not exit $native_rc"
+            tail -3 "$TJW/direct.run.log" | sed 's/^/     /'
+        fi
+        if cmp -s "$TJW/native.out" "$TJW/direct.out"; then
+            ok "direct: stdout is byte-for-byte the native reference"
+        else
+            bad "tjwild: stdout differs from native"
+            diff -u "$TJW/native.out" "$TJW/direct.out" | head -12
+        fi
+    else
+        ok "node is not installed: the lifted run is skipped"
+    fi
+fi
 
 # --- 3. verdict -----------------------------------------------------------
 if [ "$FAILED" -ne 0 ]; then

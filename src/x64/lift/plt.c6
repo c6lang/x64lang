@@ -445,6 +445,87 @@ static void!error lf_plan_plts(Prog *p, Plan *out)
     return 0;
 }
 
+/* The classification is appended to diag.at_insn's text, so the message needs a
+ * buffer of its own: err() keeps the pointer it is handed, and diag's buffer
+ * would be reused by the next at_insn call before the CLI prints it. */
+static char lf_target_msg[640];
+
+/* ---- where a branch target actually is -----------------------------------
+ *
+ * "not a lifted function entry" is one sentence for three different facts, and
+ * a survey that only sees that sentence cannot tell a real coverage gap from a
+ * pointer that was never code. docs/semantics.md 1 pins the contract -- a branch
+ * target has to be a lifted entry, and a target that is not one is a hard error
+ * -- so the classification below is *diagnostic*: it names where the address is
+ * without changing which targets are refused.
+ *
+ *   outside every module image      the address belongs to no loaded module at
+ *                                   all (an invented body's wild tail jump, or
+ *                                   generated code this model cannot see)
+ *   in <mod>, <section>+0x.., not executable
+ *                                   inside the image but in a PF_W/PF_R-only
+ *                                   section: data, never a fetch target
+ *   in <mod>, <exec>+0x.., inside <sized func>+0x..
+ *                                   executable bytes inside a declared function
+ *   in <mod>, <exec>+0x.., no sized function covers it
+ *                                   executable bytes that some real entry could
+ *                                   start at, but none does
+ *
+ * The first two say "this cannot be code"; the last two say "this image has
+ * executable bytes here and the lift has no entry" -- the case that stays a
+ * hard error because accepting it would mean guessing a function body.
+ *
+ * `out` is always terminated. `abs` is the guest (post-base) address. */
+static void lf_target_class(Prog *p, u64 abs, char *out, usize cap)
+{
+    LiftMod *m = lf_module_of(p, abs);
+    if (m == 0) {
+        snprintf(out, cap, "outside every module image");
+        return;
+    }
+    u64 v = m->elf->image_base + (abs - m->mod->base);
+    Section *sec = lf_exec_section_at(m, v);
+    if (sec == 0) {
+        /* Name the allocated section that does hold the byte, if any: "in
+         * .data+0x10" is the evidence that this was a data pointer. */
+        Section *any = 0;
+        u32 i = 0;
+        while (i < m->elf->nsec) {
+            Section *c = &m->elf->secs[i];
+            if ((c->flags & (u64)SHF_ALLOC) != 0 && x64.elf.has_bytes(m->elf, c)
+                && v >= c->addr && v - c->addr < c->size)
+                any = c;
+            i++;
+        }
+        if (any != 0)
+            snprintf(out, cap,
+                     "in %s, %s+0x%llx, which is not an executable section",
+                     m->mod->name, any->name,
+                     (unsigned long long)(v - any->addr));
+        else
+            snprintf(out, cap,
+                     "in %s, but no allocated section with file bytes holds it",
+                     m->mod->name);
+        return;
+    }
+    Symbol *s = lf_symbol_holding(m, v);
+    if (s != 0 && v != s->value)
+        snprintf(out, cap,
+                 "in %s, %s+0x%llx, inside the sized function %s+0x%llx",
+                 m->mod->name, sec->name, (unsigned long long)(v - sec->addr),
+                 s->name == 0 ? "<unnamed>" : s->name,
+                 (unsigned long long)(v - s->value));
+    else if (s != 0)
+        snprintf(out, cap,
+                 "in %s, %s+0x%llx, at the sized function %s's entry",
+                 m->mod->name, sec->name, (unsigned long long)(v - sec->addr),
+                 s->name == 0 ? "<unnamed>" : s->name);
+    else
+        snprintf(out, cap,
+                 "in %s, %s+0x%llx, and no sized function covers it",
+                 m->mod->name, sec->name, (unsigned long long)(v - sec->addr));
+}
+
 static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
 {
     u64 target = (u64)ins->dst.disp;
@@ -482,13 +563,24 @@ static void!error lf_follow_branch(Prog *p, LiftMod *m, Insn *ins, bool cand)
          * that must stay a hard error. */
         if (target == 0)
             return 0;
-        if (!tail)
-            return err(x64.machine.CALL,
-                       diag.at_insn("call target is not a lifted function entry",
-                                    ins->addr, ins->raw));
-        return err(x64.machine.TARGET,
-                   diag.at_insn("tail jump target is not a lifted function entry",
-                                ins->addr, ins->raw));
+        /* The class is appended after the bytes, so the text a caller greps
+         * for ("... is not a lifted function entry") keeps its exact prefix and
+         * the sentence after it says whether the address is in no image at all
+         * or in one but not in code (lf_target_class). */
+        char cls[288] = {0};
+        lf_target_class(p, target, cls, sizeof(cls));
+        if (!tail) {
+            snprintf(lf_target_msg, sizeof(lf_target_msg), "%s; %s",
+                     diag.at_insn("call target is not a lifted function entry",
+                                  ins->addr, ins->raw),
+                     cls);
+            return err(x64.machine.CALL, lf_target_msg);
+        }
+        snprintf(lf_target_msg, sizeof(lf_target_msg), "%s; %s",
+                 diag.at_insn("tail jump target is not a lifted function entry",
+                              ins->addr, ins->raw),
+                 cls);
+        return err(x64.machine.TARGET, lf_target_msg);
     }
     try lf_seed_at(p, tm->id, target, what, eid, 0, cand);
     return 0;
@@ -516,11 +608,13 @@ static void!error lf_follow_cond_branch(Prog *p, LiftMod *m, Insn *ins,
     LiftMod *tm = lf_module_of(p, target);
     if (tm == 0) {
         char bytes[32] = {0};
+        char cls[288] = {0};
         lf_fmt_bytes(bytes, sizeof(bytes), ins->raw, 0);
+        lf_target_class(p, target, cls, sizeof(cls));
         snprintf(lf_msg, sizeof(lf_msg),
                  "%s: conditional branch at 0x%016llx targets 0x%016llx, which "
-                 "is outside every module image [%s]", m->mod->name, ins->addr,
-                 target, bytes);
+                 "is not a lifted function entry (%s) [%s]", m->mod->name,
+                 ins->addr, target, cls, bytes);
         return err(x64.machine.TARGET, lf_msg);
     }
     try lf_seed_at(p, tm->id, target, "conditional branch target",
@@ -582,6 +676,66 @@ static void!error lf_scan_func(Prog *p, LiftMod *m, Func *f)
         try lf_record_skip(p, m, f, where, feature, bytes, nbytes);
         return 0;
     };
+    /* --skip-undecodable's class for a body that decodes out of every module
+     * image (lf_oob_note). A direct branch cannot leave every image and still
+     * be an edge of the loaded program, so the instruction stream that
+     * produced one is data, not code the module has. The whole body is
+     * condemned before anything is followed or counted: no branch is seeded, no
+     * instruction is counted, and the function becomes an ordinary skip row --
+     * no body, so a call to it is the dispatcher's reason-4 trap. The row's
+     * class says which kind of body it was (`synth-no-image` for an entry the
+     * lift synthesised, `body-no-image` for a symbol-backed one whose extent
+     * ran into data), and the event count is the whole body's, not the first
+     * one's, so a survey can measure the distribution instead of guessing it
+     * from one wall.
+     *
+     * The entry function keeps its hard error: a program whose own entry is a
+     * hole has no honest behaviour to fall back on, the same rule the decode
+     * failure above follows. With the flag off nothing here runs at all, so the
+     * default lift still stops on lf_follow_branch's hard error. */
+    if (p->skip_undecodable && !(m->id == 0 && f->addr == l->entry)) {
+        u32 hit = 0;
+        u64 first_where = 0;
+        u64 first_target = 0;
+        const char *first_kind = "call";
+        u8 first_bytes[8] = {0};
+        u8 first_nbytes = 0;
+        u32 j = 0;
+        while (j < l->ninsn) {
+            Insn *b = &l->insns[j];
+            j++;
+            if (!lf_branch_leaves_images(p, b))
+                continue;
+            if (hit == 0) {
+                u8 n = 0;
+                while (n < 8 && n < b->len) {
+                    first_bytes[n] = b->raw[n];
+                    n++;
+                }
+                first_nbytes = n;
+                first_where = b->addr;
+                first_target = (u64)b->dst.disp;
+                first_kind = lf_branch_kind(b);
+            }
+            lf_oob_note(m, f->addr, f->synth != 0, f->synthdata != 0, b);
+            hit++;
+        }
+        if (hit != 0) {
+            if (f->synth != 0) {
+                p->synth_oob += hit;
+                p->synth_oob_funcs++;
+            } else {
+                p->body_oob += hit;
+                p->body_oob_funcs++;
+            }
+            char feat[96] = {0};
+            lf_oob_feature(feat, sizeof(feat), f->synth != 0, hit, first_kind,
+                           first_target);
+            try lf_record_skip(p, m, f, first_where, feat, first_bytes,
+                               first_nbytes);
+            return 0;
+        }
+    }
     l->stats.instructions += (u64)l->ninsn;
     u32 k = 0;
     while (k < l->ninsn) {

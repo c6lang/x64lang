@@ -26,16 +26,112 @@ static LiftMod *lf_module_of(Prog *p, u64 abs)
     return 0;
 }
 
-static Func *lf_func_in(Prog *p, u32 mod, u64 abs)
+/* ---- address index over the function table --------------------------------
+ *
+ * "Is `abs` already a lifted entry?" is the hottest question of discovery: one
+ * ask per address materialisation (lf_seed_code_ref), one per pointer-shaped
+ * word (lf_seed_pointer_value) and one per new seed (lf_add_func_named's
+ * de-duplication). Answering it by scanning funcs[] is O(nfunc) per ask, and on
+ * a stripped image the number of asks is the same order as the table itself --
+ * a direct-mapped 1.5 GiB Chromium survey spent hours in these scans while the
+ * lifted-function count stood still. LiftMod.fidx is a flat open-addressing
+ * table of `index + 1` (0 = empty), rebuilt lazily from funcs[] whenever
+ * fidx_n disagrees with nfunc. Appends keep it in step through lf_fidx_put;
+ * a reorder (lf_finish_funcs sorts funcs[] in place) drops it. Nothing about
+ * *which* addresses are entries is decided here -- every answer is the one the
+ * linear scan gave, only not in O(nfunc). */
+static u32 lf_addr_hash(u64 a, u32 cap)
 {
-    LiftMod *m = &p->mods[mod];
+    a ^= a >> 33;
+    a *= 0xff51afd7ed558ccdull;
+    a ^= a >> 29;
+    return (u32)a & (cap - 1);
+}
+
+static void lf_fidx_free(LiftMod *m)
+{
+    free(m->fidx);
+    m->fidx = 0;
+    m->fidx_cap = 0;
+    m->fidx_n = 0;
+}
+
+/* Rebuild for the current funcs[0..nfunc). `want` is the entry count the caller
+ * is about to need room for, so an insert at the load-factor limit grows once.
+ * On allocation failure the index stays absent and lf_func_in_mod falls back to
+ * the scan: correct, only slower. */
+static void lf_fidx_build(LiftMod *m, u32 want)
+{
+    lf_fidx_free(m);
+    u64 cap64 = 64;
+    while (cap64 < (u64)want * 2 + 8)
+        cap64 *= 2;
+    if (cap64 > (u64)0x40000000u)
+        return;
+    u32 cap = (u32)cap64;
+    u32 *tab = malloc((usize)cap * sizeof(u32));
+    if (tab == 0)
+        return;
+    memset(tab, 0, (usize)cap * sizeof(u32));
     u32 i = 0;
     while (i < m->nfunc) {
-        if (m->funcs[i].addr == abs)
-            return &m->funcs[i];
+        u32 h = lf_addr_hash(m->funcs[i].addr, cap);
+        while (tab[h] != 0)
+            h = (h + 1) & (cap - 1);
+        tab[h] = i + 1;
         i++;
     }
+    m->fidx = tab;
+    m->fidx_cap = cap;
+    m->fidx_n = m->nfunc;
+}
+
+static Func *lf_func_in_mod(LiftMod *m, u64 abs)
+{
+    if (m->fidx == 0 || m->fidx_n != m->nfunc) {
+        lf_fidx_build(m, m->nfunc);
+        if (m->fidx == 0) {
+            u32 k = 0;
+            while (k < m->nfunc) {
+                if (m->funcs[k].addr == abs)
+                    return &m->funcs[k];
+                k++;
+            }
+            return 0;
+        }
+    }
+    u32 mask = m->fidx_cap - 1;
+    u32 h = lf_addr_hash(abs, m->fidx_cap);
+    while (m->fidx[h] != 0) {
+        Func *f = &m->funcs[m->fidx[h] - 1];
+        if (f->addr == abs)
+            return f;
+        h = (h + 1) & mask;
+    }
     return 0;
+}
+
+/* Record the entry just appended at index `idx`. A gap (or no index at all)
+ * just leaves the index stale: the next lookup rebuilds it. */
+static void lf_fidx_put(LiftMod *m, u32 idx)
+{
+    if (m->fidx == 0 || m->fidx_n != idx)
+        return;
+    if ((m->fidx_n + 1) * 4 >= m->fidx_cap * 3) {
+        lf_fidx_build(m, m->fidx_n + 1);
+        return;
+    }
+    u32 mask = m->fidx_cap - 1;
+    u32 h = lf_addr_hash(m->funcs[idx].addr, m->fidx_cap);
+    while (m->fidx[h] != 0)
+        h = (h + 1) & mask;
+    m->fidx[h] = idx + 1;
+    m->fidx_n++;
+}
+
+static Func *lf_func_in(Prog *p, u32 mod, u64 abs)
+{
+    return lf_func_in_mod(&p->mods[mod], abs);
 }
 
 /* The sized STT_FUNC symbol at absolute address `abs`, when it starts inside
@@ -1296,12 +1392,9 @@ static const char *lf_tail_msg(LiftMod *m, u64 abs, const char *what)
 static void!error lf_add_func_named(Prog *p, LiftMod *m, const char *name, u64 abs,
                                     u64 size)
 {
-    u32 i = 0;
-    while (i < m->nfunc) {
-        if (m->funcs[i].addr == abs)
-            return 0;
-        i++;
-    }
+    /* Idempotent by address: the one lookup every seed path goes through. */
+    if (lf_func_in_mod(m, abs) != 0)
+        return 0;
     /* Backstop for every seed path: a data tail never becomes a code entry.
      * The callers that own a hard edge already said so with lf_tail_msg; this
      * keeps a future pass that forgets the check from silently re-creating the
@@ -1319,9 +1412,16 @@ static void!error lf_add_func_named(Prog *p, LiftMod *m, const char *name, u64 a
     f->mod = m->id;
     f->skip = 0;
     f->cand = 0;
+    /* Every entry is symbol-backed or pass-named until lf_synth_seed marks the
+     * ones it bounded itself (Func.synth in x64/machine.c6). The slot can come
+     * from a grown array, so the two bytes are initialised here rather than
+     * assumed zero. */
+    f->synth = 0;
+    f->synthdata = 0;
     x64.machine.sanitize(f->name, name, MAX_NAME);
     m->nfunc++;
     p->total_funcs++;
+    lf_fidx_put(m, m->nfunc - 1);
     return 0;
 }
 
@@ -1550,6 +1650,332 @@ static void!error lf_synth_bounds(LiftMod *m, u64 abs, u64 byte_cap, u32 insn_ma
     return 0;
 }
 
+/* ---- the synthesis gate ---------------------------------------------------
+ *
+ * A synthesised entry is the lifter's one guess about code: an address that
+ * reachable code materialised (`lf_seed_code_ref`) or that a pointer-shaped data
+ * word named (`lf_seed_data_refs`) in a module whose symbol table has no sized
+ * STT_FUNC row for it. `lf_synth_seed` is the only place such an entry is ever
+ * registered, and this gate is the check it has to pass. Both checks are rules
+ * the *branch* half of discovery already applies to a real target, so a guess
+ * can never be looser than a fact:
+ *
+ *   1  the bytes are executable. `lf_exec_section_at` (SHF_ALLOC|SHF_EXEC) is
+ *      the section-level answer; when the image carries program headers, the
+ *      PT_LOAD segment that maps the byte has to say PF_X too (`lf_in_exec`).
+ *      A PF_W/PF_R-only home is data by the loader's own tables -- a value that
+ *      looked like an address, not code -- and is refused as
+ *      `no-executable-section` / `not-in-exec-segment`;
+ *   2  no sized STT_FUNC already owns the bytes at a non-boundary offset
+ *      (`lf_entry_inside`, exactly what `lf_seed_at` asks before it seeds a
+ *      branch target, and the reason a mid-function entry has one definition).
+ *      A body synthesised from the middle of a declared function can only invent
+ *      control flow: the bytes it decodes are another instruction's operand.
+ *      Refused as `inside-symbol` (the symbol's body does not reach `abs` on an
+ *      instruction boundary) or `symbol-body` (the body cannot be bounded:
+ *      two symbols claim the range, its extent leaves the section, or it does
+ *      not decode).
+ *
+ * The answers, and what a caller does with them:
+ *
+ *   1  allowed, nothing claims the bytes -- `lf_synth_bounds` bounds the body
+ *      from CFI/section-end/caps and registers it;
+ *   2  allowed, a proven instruction boundary inside a sized symbol -- the same
+ *      mid-function entry a branch gets (case 2 of `lf_entry_inside`); declining
+ *      it would move images the lift already accepts, so it is allowed and
+ *      counted as `synth_midboundary`;
+ *   0  refused -- nothing is registered, and the caller keeps its own diagnostic
+ *      (a speculative pass drops the address; a real branch reports it as the
+ *      non-entry it is). This is *not* a skip row and not a hole in the program:
+ *      the function that owns those bytes is lifted from its own entry.
+ *
+ * Chromium reaches case 0 through libcap.so.2, a stripped image, so its .dynsym
+ * is the one table x64.elf reads. Reachable chromium code materialises the
+ * 32-bit constant 0x6df0e708 (`mov $0x6df0e708,%eax`, the return value of a
+ * malloc_stats shim), which happens to be the guest address of libcap+0x4708:
+ * the second byte of `cap_prctlw`'s `call __errno_location@plt` displacement,
+ *
+ *     4702: e9 f9 eb ff ff    jmp    3300 <prctl@plt>
+ *     4707: e8 64 e9 ff ff    call   3070 <__errno_location@plt>
+ *     470c: f7 db             neg    %ebx
+ *
+ * Synthesising an entry there decoded `64 e9 ff ff f7 db` as `gs jmp rel32` to
+ * 604 MB below the module, and the survey died on the tail jump of a function
+ * that does not exist. cap_prctlw itself is lifted from 0x46c0, so refusing the
+ * invented entry loses nothing. The address *is* in libcap's PF_X segment: the
+ * segment check cannot separate it from real code, which is why the symbol-table
+ * check is the one that matters and the segment check is defence in depth.
+ *
+ * Both diagnostics below are `--stats`-only (`set_synth_diag`): a default lift
+ * prints nothing, like the rest of the stats block. Their first field is what a
+ * survey greps, and `kind`/`seg`/`section`/`sym`/`off`/`bytes` are the evidence
+ * that lets a reader tell a real function from a data word that looked like one.
+ */
+static int lf_synth_diag = 0;
+
+void set_synth_diag(bool enabled) { lf_synth_diag = enabled ? 1 : 0; }
+
+/* The PF_* class of the PT_LOAD segment that maps `vaddr`: the loader's own
+ * answer to "is this byte executable", and the evidence a refusal quotes. */
+static void lf_seg_class(LiftMod *m, u64 vaddr, char *out, usize cap)
+{
+    u32 i = 0;
+    while (i < m->elf->nseg) {
+        Segment *s = &m->elf->segs[i];
+        i++;
+        if (s->type != (u32)x64.elf.PT_LOAD || s->memsz == 0)
+            continue;
+        if (vaddr < s->vaddr || vaddr - s->vaddr >= s->memsz)
+            continue;
+        char flags[8] = {0};
+        usize at = 0;
+        if ((s->flags & 4u) != 0)
+            flags[at++] = 'R';
+        if ((s->flags & 2u) != 0)
+            flags[at++] = 'W';
+        if ((s->flags & (u32)LF_PF_X) != 0)
+            flags[at++] = 'X';
+        flags[at] = 0;
+        snprintf(out, cap, "PF_%s", at != 0 ? flags : "none");
+        return;
+    }
+    snprintf(out, cap, "no-segment");
+}
+
+static void lf_synth_note(LiftMod *m, u64 abs, bool refused, const char *kind)
+{
+    if (lf_synth_diag == 0)
+        return;
+    u64 v = m->elf->image_base + (abs - m->mod->base);
+    Section *sec = lf_exec_section_at(m, v);
+    Symbol *s = lf_symbol_holding(m, v);
+    char seg[16] = {0};
+    char bytes[32] = {0};
+    lf_seg_class(m, v, seg, sizeof(seg));
+    if (sec != 0 && x64.elf.has_bytes(m->elf, sec)) {
+        u8[:] code = x64.elf.bytes_of(m->elf, sec);
+        lf_fmt_bytes(bytes, sizeof(bytes), code, v - sec->addr);
+    }
+    fprintf(stderr,
+            "x64lang: %s abs=0x%016llx mod=%s kind=%s seg=%s section=%s "
+            "sym=%s off=0x%llx bytes=%s\n",
+            refused ? "synth_refused" : "synth_entry",
+            (unsigned long long)abs, m->mod->name, kind, seg,
+            sec != 0 ? sec->name : "none",
+            s != 0 ? (s->name == 0 ? "<unnamed>" : s->name) : "none",
+            s != 0 ? (unsigned long long)(v - s->value) : 0ull,
+            bytes[0] != 0 ? bytes : "none");
+}
+
+/* Is `abs` already a refused address? The gate is idempotent by address the same
+ * way every seed is: two instructions may materialise the same constant, and a
+ * refusal registers no Func, so without this memo the second attempt would walk
+ * the symbol body again and report the same non-event twice. */
+static bool lf_synth_gate_seen(Prog *p, u64 abs)
+{
+    u32 lo = 0;
+    u32 hi = p->nsynth_abs;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (p->synth_abs[mid] < abs)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < p->nsynth_abs && p->synth_abs[lo] == abs;
+}
+
+/* Record one refused address, keeping the array ascending and unique. A failed
+ * growth only loses the memo for this address -- the refusal itself is already
+ * decided -- so it is not an error: the worst case is a repeated diagnostic and
+ * a count one too high, never a different lift. */
+static void lf_synth_gate_mark(Prog *p, u64 abs)
+{
+    u32 lo = 0;
+    u32 hi = p->nsynth_abs;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (p->synth_abs[mid] < abs)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < p->nsynth_abs && p->synth_abs[lo] == abs)
+        return;
+    if (p->nsynth_abs == p->capsynth_abs) {
+        u32 cap = p->capsynth_abs == 0 ? 8 : p->capsynth_abs * 2;
+        u64 *grown = realloc(p->synth_abs, (usize)cap * sizeof(u64));
+        if (grown == 0)
+            return;
+        p->synth_abs = grown;
+        p->capsynth_abs = cap;
+    }
+    u32 i = p->nsynth_abs;
+    while (i > lo) {
+        p->synth_abs[i] = p->synth_abs[i - 1];
+        i--;
+    }
+    p->synth_abs[lo] = abs;
+    p->nsynth_abs++;
+    return;
+}
+
+/* The gate itself. Returns 1 when `abs` may become a synthesised entry, 0 when it
+ * must not; counts every unique address it judges and reports the two answers a
+ * --stats run can grep (`synth_refused` / `synth_entry`). */
+static int lf_synth_entry_gate(Prog *p, LiftMod *m, u64 abs)
+{
+    if (lf_synth_gate_seen(p, abs))
+        return 0;
+    u64 vaddr = m->elf->image_base + (abs - m->mod->base);
+    p->synth_seeds++;
+    Section *sec = lf_exec_section_at(m, vaddr);
+    if (sec == 0 || !x64.elf.has_bytes(m->elf, sec)) {
+        p->synth_refused++;
+        lf_synth_note(m, abs, 1, "no-executable-section");
+        lf_synth_gate_mark(p, abs);
+        return 0;
+    }
+    /* Only enforced when the image has program headers: a synthetic ELF in the
+     * unit tests carries sections alone, and the section flags are then the only
+     * statement it makes. */
+    if (m->elf->nseg != 0 && !lf_in_exec(m, vaddr)) {
+        p->synth_refused++;
+        lf_synth_note(m, abs, 1, "not-in-exec-segment");
+        lf_synth_gate_mark(p, abs);
+        return 0;
+    }
+    u64 size = 0;
+    Symbol *s = 0;
+    s = lf_entry_inside(m, abs, &size, 0) catch ex {
+        /* The table says these bytes belong to a function and that no
+         * instruction starts here: an entry at `abs` would be invented. */
+        p->synth_refused++;
+        lf_synth_note(m, abs, 1,
+                      ex.id == (int)x64.machine.TARGET ? "inside-symbol"
+                                                       : "symbol-body");
+        lf_synth_gate_mark(p, abs);
+        return 0;
+    };
+    if (s != 0) {
+        p->synth_midboundary++;
+        lf_synth_note(m, abs, 0, "mid-function-boundary");
+    }
+    return 1;
+}
+
+/* Provenance of the seed lf_synth_seed is about to register: 1 when the seed
+ * is a *data word* (lf_try_synth_seed's callers -- a pointer-shaped immediate,
+ * a pointer slot, an R_X86_64_RELATIVE addend), 0 when it is a branch target or
+ * a constructor entry. It is a file-static for the same reason lf_synth_diag
+ * is: it is diagnostic provenance that only the out-of-image-branch report
+ * quotes, and the value is set and restored inside one call, so no lift path
+ * reads a stale one. */
+static int lf_synth_src = 0;
+
+/* Mark a freshly registered entry as synthesised (Func.synth/synthdata in
+ * x64/machine.c6). Called at both registration sites of lf_synth_seed, so every
+ * body discovery bounded itself carries the mark and every symbol-backed body
+ * does not. */
+static void lf_mark_synth(Func *f)
+{
+    f->synth = 1;
+    f->synthdata = lf_synth_src != 0 ? 1 : 0;
+}
+
+/* ---- a synthesised body that branches out of every module image -----------
+ *
+ * A `call`, tail jump or conditional branch whose target belongs to no module
+ * image cannot be an edge of the loaded program: every real direct edge of a
+ * PIE/DSO lands inside some image (the only exceptions are a null weak call,
+ * which is target 0 and handled before this point, and generated code this
+ * model cannot see). When such a branch is decoded inside a body the lift
+ * *synthesised* -- an entry no symbol vouched for -- the body is data that
+ * decoded as instructions, and the branch is the proof.
+ *
+ * The gate above refuses the seeds whose bytes the module contradicts (a
+ * non-executable home, a sized symbol's body at a non-boundary offset). This is
+ * the remaining case, and there is exactly one honest reading of it: a body
+ * whose instruction stream leaves every image is not code the module has, so a
+ * default lift refuses it (the existing hard error, whose text now names where
+ * the target is) and --skip-undecodable records the whole function as a hole,
+ * with its own class so the report says why. Nothing is guessed either way: no
+ * body is emitted for the address, and a call to it is the dispatcher's
+ * reason-4 trap, the same shape as every other skipped function.
+ *
+ * The class is counted twice over: `synth-oob` for a synthesised body (the
+ * data-misread case) and `body-oob` for a symbol-backed body (a real function
+ * whose extent was over-sized into data). Both numbers are in the stats line
+ * and in the partial snapshot, because "how much of this image is not code" is
+ * a measurement, and a reader has to be able to tell the two apart.
+ */
+static const char *lf_branch_kind(Insn *ins)
+{
+    if (ins->mnem == M_JMP)
+        return "tail-jump";
+    if (ins->mnem == M_CALL)
+        return "call";
+    return "cond";
+}
+
+/* True when `ins` is a direct branch whose target is in no module image, which
+ * is exactly the case lf_follow_branch's and lf_follow_cond_branch's
+ * "outside every module image" error describes. A zero target is not one: the
+ * linker resolving an undefined weak function to 0 is a null edge the lowering
+ * already turns into a reason-4 trap, and every lift accepts it. A target that
+ * is already a lifted instruction cannot be out of every image either. */
+static bool lf_branch_leaves_images(Prog *p, Insn *ins)
+{
+    if (ins->mnem != M_CALL && ins->mnem != M_JMP && ins->mnem != M_JCC
+        && ins->mnem != M_JRCXZ && ins->mnem != M_LOOP && ins->mnem != M_LOOPE
+        && ins->mnem != M_LOOPNE)
+        return 0;
+    u64 t = (u64)ins->dst.disp;
+    if (t == 0)
+        return 0;
+    if (x64.machine.find_insn(p->l, t) >= 0)
+        return 0;
+    return lf_module_of(p, t) == 0;
+}
+
+static void lf_oob_note(LiftMod *m, u64 faddr, bool synth, bool synthdata,
+                        Insn *ins)
+{
+    /* The line a survey greps. Default silent, like every other per-event
+     * diagnostic here: it is the measurement opt-in (`--stats`) that asks for
+     * one line per event. mod/func/off name the body, bytes the instruction,
+     * and `src` says whether the body came from a data word or a branch. The
+     * counting is the scanning function's, which sees the whole body. */
+    if (lf_synth_diag != 0) {
+        char bytes[32] = {0};
+        lf_fmt_bytes(bytes, sizeof(bytes), ins->raw, 0);
+        fprintf(stderr,
+                "x64lang: %s insn=0x%016llx mod=%s func=sub_%016llx off=0x%llx "
+                "synth=%u src=%s kind=%s target=0x%016llx bytes=%s\n",
+                synth ? "synth_oob" : "body_oob", (unsigned long long)ins->addr,
+                m->mod->name, (unsigned long long)faddr,
+                (unsigned long long)(ins->addr - faddr), synth ? 1u : 0u,
+                synthdata ? "data-word" : "code-ref", lf_branch_kind(ins),
+                (unsigned long long)(u64)ins->dst.disp,
+                bytes[0] != 0 ? bytes : "none");
+    }
+}
+
+/* The feature text a condemned function is reported with. Two prefixes, so
+ * lf_plan_partial can split the classes apart and a reader can grep one:
+ * "synth-no-image: " (a body the lift synthesised) and "body-no-image: " (a
+ * symbol-backed body that decodes out of every image). Both stay inside
+ * SkipFunc.feature's 96 bytes with the count, the first branch's kind and its
+ * target in the line. */
+static void lf_oob_feature(char *out, usize cap, bool synth, u32 count,
+                           const char *kind, u64 target)
+{
+    snprintf(out, cap,
+             "%s: %u branch(es) out of every image, first a %s to 0x%016llx",
+             synth ? "synth-no-image" : "body-no-image", (unsigned)count, kind,
+             (unsigned long long)target);
+}
+
 /* Seed one synthesised entry at `abs`, and the only place a synthetic entry is
  * ever registered. Idempotent by address, exactly like lf_add_func_sized: a seed
  * an earlier pass already registered only updates its hard/optional mark.
@@ -1578,10 +2004,15 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
     if (!lf_has_abs(m, abs))
         return 0;
     u64 vaddr = m->elf->image_base + (abs - m->mod->base);
-    Section *sec = lf_exec_section_at(m, vaddr);
-    if (sec == 0 || !x64.elf.has_bytes(m->elf, sec))
-        return 0;
     if (lf_plt_section(m, vaddr) != 0)
+        return 0;
+    /* Everything else is the gate's own answer (see its block above): the bytes
+     * have to be executable, and bytes a sized function already owns at a
+     * non-boundary offset are not a second function's entry. Nothing is
+     * registered on a refusal, so the caller keeps its existing diagnostic --
+     * the speculative passes drop the address, and a real branch reports it as
+     * the non-entry it is. */
+    if (lf_synth_entry_gate(p, m, abs) == 0)
         return 0;
     /* The decode arrays are sized from the largest symbol body (lf_insn_cap), so
      * a speculative body may not be longer than that either. Clamping here turns
@@ -1623,6 +2054,7 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
         if (skipped != 0) {
             if (cand)
                 skipped->cand = 1;
+            lf_mark_synth(skipped);
             try lf_record_skip(p, m, skipped, gap.where, gap.feature, gap.bytes,
                                gap.nbytes);
         }
@@ -1630,8 +2062,11 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
     }
     try lf_add_func_named(p, m, name, abs, size);
     Func *f = lf_func_in(p, mod, abs);
-    if (f != 0 && cand)
-        f->cand = 1;
+    if (f != 0) {
+        if (cand)
+            f->cand = 1;
+        lf_mark_synth(f);
+    }
     return 1;
 }
 
@@ -1639,13 +2074,23 @@ static bool!error lf_synth_seed(Prog *p, u32 mod, u64 abs, bool cand)
  * word or a materialised immediate that cannot be bounded is dropped and the
  * caller is told nothing was added. Those passes must never turn a guessed
  * reference into a whole-image failure, so the error is swallowed here instead
- * of being re-raised with the caller's code. */
+ * of being re-raised with the caller's code.
+ *
+ * Every caller of this is a *data word*: a pointer-shaped run-time value
+ * (`lf_seed_code_ref`), a .data/.rodata pointer slot (`lf_seed_data_refs`), or
+ * an R_X86_64_RELATIVE addend (`lf_seed_pointer_value`). The seed it registers
+ * is therefore marked `synthdata`, the provenance an out-of-image branch in
+ * such a body is reported with. */
 static bool lf_try_synth_seed(Prog *p, u32 mod, u64 abs)
 {
     bool made = 0;
+    int saved = lf_synth_src;
+    lf_synth_src = 1;
     lf_synth_seed(p, mod, abs, 1) catch ex {
+        lf_synth_src = saved;
         return 0;
     };
+    lf_synth_src = saved;
     made = 1;
     return made;
 }
@@ -1769,6 +2214,8 @@ static void lf_free_func_tables(Prog *p)
     while (i < p->nmod) {
         free(p->mods[i].funcs);
         p->mods[i].funcs = 0;
+        /* The address index keys funcs[], so it goes with it. */
+        lf_fidx_free(&p->mods[i]);
         i++;
     }
 }
@@ -2842,9 +3289,14 @@ static void!error lf_seed_at(Prog *p, u32 mod, u64 abs, const char *what, int ei
          * that is not executable code at all keeps the diagnostic below. */
         bool made = try lf_synth_seed(p, mod, abs, cand);
         if (!made) {
+            /* A branch target that the gate declined or could not bound: name
+             * where the address is, so the same sentence does not cover a data
+             * pointer and a real code gap (lf_target_class). */
+            char cls[288] = {0};
+            lf_target_class(p, abs, cls, sizeof(cls));
             snprintf(lf_msg, sizeof(lf_msg),
-                     "%s: %s 0x%016llx is not a lifted function entry",
-                     m->mod->name, what, abs);
+                     "%s: %s 0x%016llx is not a lifted function entry (%s)",
+                     m->mod->name, what, abs, cls);
             return err(eid, lf_msg);
         }
     } else {
@@ -3236,15 +3688,16 @@ static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
                                  const char *feature, u8 *bytes, u8 nbytes)
 {
     /* One row per address: a seed can be named by more than one pass, and a
-     * duplicate row would be a second line in the report for one function. */
-    u32 dup = 0;
-    while (dup < p->nskips) {
-        if (p->skips[dup].mod == m->id && p->skips[dup].addr == f->addr) {
-            f->skip = 1;
-            return 0;
-        }
-        dup++;
-    }
+     * duplicate row would be a second line in the report for one function. The
+     * memo is the function's own `skip` flag, which this recorder sets at the
+     * end and every caller checks before it decodes anything (lf_scan_func), so
+     * the first row wins and a second pass costs one load. It used to be a
+     * linear scan of p->skips, which is the same answer at O(n) per row --
+     * quadratic over the report, and this recorder is on the path that a survey
+     * of a stripped image hits thousands of times (--skip-undecodable), so the
+     * flag is the only memo that keeps a large report linear. */
+    if (f->skip)
+        return 0;
     if (p->nskips >= (u32)LF_MAX_FUNCS_TOTAL)
         return err(x64.machine.TOO_MANY,
                    diag.plain("more skipped functions than LF_MAX_FUNCS_TOTAL"));

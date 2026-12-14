@@ -35,6 +35,91 @@
   （§12.3）。唯一例外是 glibc 静态启动的 `call_fini`：它由
   `__cxa_atexit` 注册、只在 `__libc_start_main` 的 LEA 中出现；提升器按该
   符号名播种它，否则正常返回会在 `.fini_array` 前 trap；
+- **合成种子的前置门（`lf_synth_entry_gate`）**：可达代码把某个地址**具体化**
+  进寄存器（`mov $imm32` / `lea`，`lf_seed_code_ref`），或某个指针形状的数据
+  字命名了一个地址（`lf_seed_data_refs`），而在**符号表没有覆盖它的**模块里
+  （stripped 映像只有 `.dynsym`），提升器会把该地址**合成**成一个入口。合成是
+  这里唯一一处「猜代码」，所以它必须过两道和**分支目标**完全相同的检查：
+  1. 字节必须是**可执行的**——拥有它的节要 `SHF_ALLOC|SHF_EXEC`；映像带程序头
+     时，映射该字节的 `PT_LOAD` 还必须带 `PF_X`。落在 `PF_W`/`PF_R` 段里的是
+     数据（一个长得像地址的值，不是代码），拒绝并记 `no-executable-section` /
+     `not-in-exec-segment`；
+  2. **没有有长度的 `STT_FUNC` 已经以「非指令边界」的方式拥有这些字节**——
+     判定就是 `lf_seed_at` 给分支目标用的同一个 `lf_entry_inside`。从一个已声明
+     函数的中段合成入口只会造出控制流：它解出来的字节是另一条指令的操作数。
+     拒绝记 `inside-symbol`（符号体没有在指令边界上到达该地址）或
+     `symbol-body`（符号体本身定不出来：两个符号同界、体越出其可执行节、或
+     体解不出）。
+
+  三种结果：**允许**（没有符号声明这些字节，交给 `lf_synth_bounds` 用 CFI /
+  节尾 / 上限定界）；**允许中段边界**（`lf_entry_inside` 的第 2 种答案，和分支
+  拿到的是同一个中段入口，计数为 `synth_midboundary`）；**拒绝**（什么也不注册，
+  调用方保留自己的诊断）。拒绝**不是** skip 行、也不是程序里的空洞：拥有那些
+  字节的函数会从它自己的入口照常提升。每个被拒绝的地址只判定一次（按地址
+  去重），因为拒绝不注册 `Func`，后续 pass 会再次命名同一个常量。
+
+  证据（chromium + libcap.so.2，本前端实测）：chromium 的分配器 shim 在
+  chromium+0x3c38ca8 处 `b8 08 e7 f0 6d  mov $0x6df0e708,%eax` 返回一个 32 位
+  常量；在程序模型里这个数正好等于 libcap 的基址 0x6df0a000 + 0x4708。而
+  libcap+0x4708 在 `.text`（0x34e0..0x796b）里、由 `PT_LOAD` 的 `R E`
+  （`PF_R|PF_X`，0x3000..0x7975）映射——**它确实在可执行段里**，段级检查分不开
+  它和真代码。真正决定它身份的是符号表：它在 `cap_prctlw`（0x46c0，87 字节）
+  的 +0x48，而 0x4707 是 `e8 64 e9 ff ff  call __errno_location@plt`，0x4708
+  是这条位移的第二个字节；从那里解码得到的 `64 e9 ff ff f7 db` 是
+  `gs jmp rel32`，目标 0x49e8e70d 在 604,504,065 字节之外、不在任何模块映像里。
+  拒绝这个合成入口不丢任何东西：`cap_prctlw` 从 0x46c0 照常提升。
+- **合成种子的具名诊断**：默认静默；`--stats` 打开后，每个被拒绝的地址打印一行
+  `x64lang: synth_refused abs=… mod=… kind=… seg=… section=… sym=… off=… bytes=…`
+  （被允许的中段边界打印 `x64lang: synth_entry abs=…`），并在 stats 行追加
+  `synth_refused=N synth_seeds=M synth_midboundary=K`。`kind` 是拒绝原因，
+  `seg`/`section`/`sym`/`off`/`bytes` 是判定所依据的映像证据。**没有触发这道门的
+  映像**，默认运行的 stderr 与加门之前逐字节相同（诊断只在 `--stats` 下出现）；
+  触发了的映像，差别正是「拒绝一个猜出来的入口」本身，不是诊断文本；
+- **分支目标不可提升时的具名分类**：`call`/尾跳/条件分支的目标不是已提升入口时
+  仍是**硬错误**（见下），但诊断在原有句子之后加上目标**实际在哪**：
+  `outside every module image`（不属于任何模块）、`in <模块>, <节>+0x…, which is
+  not an executable section`（在映像里但不在可执行节）、`in <模块>, <可执行
+  节>+0x…, inside the sized function <符号>+0x…`（可执行字节，落在已声明函数体
+  内）、`in <模块>, <可执行节>+0x…, and no sized function covers it`（可执行
+  字节，没有任何入口）。没有一档被降级成运行期 trap：可执行字节里的空档是真
+  覆盖缺口，降级等于猜函数体；镜像外/非可执行段的目标则从源头就不会被**合成**
+  成入口（上一条）。错误码不变，`… is not a lifted function entry` 这个前缀也
+  不变（测试按它匹配）；
+- **合成体解出的「出映像分支」（`synth-no-image` / `body-no-image`）**：一个
+  直接 `call`/尾跳/条件分支的目标如果**不属于任何模块映像**，它就不可能是这个
+  已加载程序的边——PIE/DSO 的每条真直接边都落在某个映像里（唯一的例外是指向 0
+  的未定义弱符号调用，那是另一条规则：降级为 reason-4 trap，本规则不碰它）。
+  因此产生它的那段指令流**不是这个模块的代码**；当这段指令流属于一个**合成体**
+  （没有任何符号为入口作证，见上两条）时，性质就是 libcap 那一个字节的同一类
+  数据误读，只是晚一道墙：`tjvet` 挡在门口，这里挡在身体里。
+
+  于是语义只有一条：**不为它提升函数体**。默认（不开开关）仍是硬错误——就是
+  上面那条「分支目标不是已提升入口」，只是诊断里带着 `outside every module
+  image` 这个分类；`--skip-undecodable` 把这个**整个函数**记成具名空洞，走的是
+  该开关既有的契约（「函数体解不出就记一行、留空、调用它 trap」），而不是新造
+  一条放宽规则：
+  - skip 行的 feature 前缀是 `synth-no-image: `（合成体，数据误读类）或
+    `body-no-image: `（有符号作证的身体，说明它的体界越进了数据）。两个前缀
+    是两件事，报告里分开计数，读者能一眼分清；
+  - 空洞没有函数体，因此调用它落到 dispatcher 的 **reason 4** trap，和
+    `undecodable:`/`unbounded:` 的每一行同形；产物照旧打 `x64lang:
+    incomplete: --skip-undecodable left N seeded function(s)…`；
+  - 一具身体只记一行，`feature` 里带该体内出映像分支的**总数**和第一条的
+    kind/目标（`synth-no-image: 3 branch(es) out of every image, first a call to
+    0x…`），所以一次测量能拿到分布而不是只拿到撞墙的那一条；
+  - 入口函数永不这样跳过：程序自己的入口是空洞就没有诚实的退化行为，和
+    decode 失败那条规则一致。
+
+  计数分开两处：`synth_oob`/`synth_oob_funcs`（合成体，及其被判空的身体数）与
+  `body_oob`/`body_oob_funcs`（有符号作证的身体）。`--stats` 打印一行
+  `x64lang: stats synth_oob=N synth_oob_funcs=M body_oob=K body_oob_funcs=L`
+  （两个都 0 时不打印），并在每条事件上打印一行
+  `x64lang: synth_oob insn=… mod=… func=sub_… off=… synth=1 src=data-word|code-ref
+  kind=call|tail-jump|cond target=… bytes=…`（`body_oob` 同形，`synth=0`）。
+  `src` 是种子来源：`data-word` 指指针形状的立即数/指针槽/`R_X86_64_RELATIVE`
+  addend（`lf_try_synth_seed` 的每个调用点都是这一类），`code-ref` 指分支目标或
+  构造/析构入口。`--skip-undecodable` 的半途快照也带这两类数
+  （`partial:` 行的 `synth-no-image=`/`body-no-image=`）。
 - **函数中段入口（hot/cold split）**：直接 `call`/`jmp`/条件分支（`jcc`、
   `jrcxz`，`rel8` 与 `rel32` 两种编码）的目标如果严格落在一个**有长度的**
   `STT_FUNC`（含本地 `.cold` 符号）内部而不是符号起点，只要它正好是该符号
