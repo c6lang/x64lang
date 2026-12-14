@@ -6017,8 +6017,11 @@ u32 wl_find_fn(WLower *l, u64 addr)
  *
  * The table is the skipped subset of the plan's functions, in address order, so
  * a lookup is a predecessor search: the last row starting at or below `addr`,
- * then one extent test. A body outside every row is not a skip, which keeps the
- * caller's hard error for an address nothing in the plan explains. */
+ * then one extent test. A synthetic row whose body could not be bounded has
+ * size 0; its start address is still a skipped function, so an exact-address
+ * test must accept it (the range test alone is empty). A body outside every
+ * row is not a skip, which keeps the caller's hard error for an address
+ * nothing in the plan explains. */
 bool wl_in_skipped(WLower *l, u64 addr)
 {
     u32 lo = 0;
@@ -6038,6 +6041,8 @@ bool wl_in_skipped(WLower *l, u64 addr)
     if (!found)
         return 0;
     WSkip *k = &l->skips[best];
+    if (k->size == 0)
+        return addr == k->addr;
     return addr - k->addr < k->size;
 }
 
@@ -6068,6 +6073,8 @@ bool wl_in_skipped(WLower *l, u64 addr)
  * 0 with no error means "neither a body nor an aliased stub": the caller keeps
  * its own miss path (a table dispatch for a call, the hard error for a tail
  * jump), so a program without .plt aliases is byte-identical to before. */
+bool wl_ent_unimpl(WLower *l, u64 addr);
+
 u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
 {
     u32 callee = wl_find_fn(l, addr);
@@ -6083,6 +6090,14 @@ u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
             callee = wl_find_fn(l, e->target);
             if (callee != 0)
                 return callee;
+            /* A stub whose definition the plan deliberately left out (a
+             * skipped CPU-feature body or a recorded entry hole) is the same
+             * hole as the branch target it names: return "no lifted body" so
+             * a call takes the table dispatch's reason-4 trap and a tail jump
+             * is answered by wl_plt_unimpl below, instead of a hard error that
+             * treats an explained hole as an unknown address. */
+            if (wl_in_skipped(l, e->target) || wl_ent_unimpl(l, e->target))
+                return 0;
             snprintf(msg, nmsg,
                      "the .plt stub at 0x%016llx jumps to 0x%016llx, which is "
                      "not a lifted function of this program", addr, e->target);
@@ -6113,14 +6128,19 @@ u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
     return 0;
 }
 
-/* Is `addr` a .plt stub the plan left unimplemented (PlanPlt kind 5, i.e. the
- * --skip-undecodable row for a slot whose symbol is not a function)?
+/* Is a tail jump to `.plt` stub `addr` a trap the plan already explained?
  *
  * The tail-jump miss path asks, because it has to tell two "no lifted body here"
  * answers apart: an address the plan never explained (a hard error -- this
  * backend refuses to branch into a hole it cannot name) and an address the plan
- * *did* explain and deliberately left out (the reason-4 trap, the same answer a
- * tail jump into a --lift-all skipped body gets at x64.wasm.blocks' wb_tail).
+ * *did* explain and deliberately left without a body (the reason-4 trap, the
+ * same answer a tail jump into a --lift-all skipped body gets at
+ * x64.wasm.blocks' wb_tail). The explained stubs are:
+ *   kind 5  --skip-undecodable left a non-function slot unimplemented;
+ *   kind 3  an unresolved weak function slot, which holds 0 at run time and
+ *           is the same address-0 reason-4 trap;
+ *   kind 0  a stub whose definition the plan skipped or recorded as an entry
+ *           hole (wl_branch_slot returns 0 for that target as well).
  * A call needs no helper: wl_branch_slot's 0 already routes it to the table
  * dispatch, whose unknown arm is that same trap. */
 bool wl_plt_unimpl(WLower *l, u64 addr)
@@ -6129,7 +6149,17 @@ bool wl_plt_unimpl(WLower *l, u64 addr)
     while (i < l->nplt) {
         WPlt *e = &l->plt[i];
         i++;
-        if (e->stub == addr && e->kind == 5)
+        if (e->stub != addr)
+            continue;
+        /* kind 5: --skip-undecodable left a non-function slot unimplemented.
+         * kind 3: an unresolved weak function slot holds 0 at run time, which
+         * is the caller's address-0 reason-4 trap.
+         * kind 0: the stub names a definition the plan skipped or recorded as
+         * an entry hole; the branch names a hole the plan explained. */
+        if (e->kind == 5 || e->kind == 3)
+            return 1;
+        if (e->kind == 0
+            && (wl_in_skipped(l, e->target) || wl_ent_unimpl(l, e->target)))
             return 1;
     }
     return 0;
@@ -6778,6 +6808,14 @@ enum WSse {
      * error. The VEX-only ids are deliberately absent; they now reach the
      * default branch and refuse by name, which is what they always should have
      * done. */
+    /* The two AVX state-transition ops. Every other VEX-only id stays absent
+     * on purpose (they reach the default refusal by name), but these two are
+     * representable in this backend's 128-bit file: vzeroupper only clears the
+     * bits 255:128 that the v128 locals do not own (a no-op), and vzeroall
+     * clears all sixteen 128-bit registers (the whole state the model holds).
+     * The ids are the decoder's, like every other row above 128. */
+    WS_VZEROUPPER = 132,
+    WS_VZEROALL = 133,
     WS_PALIGNR = 136,
     WS_MOVNTPS_ST = 139,  /* one id covers both 0f 2b (movntps) and 66 0f 2b (movntpd) */
     WS_PINSRW = 152,
@@ -7838,7 +7876,9 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
      * (x64.lower's IR chain does model the half -- lower/vex.c6's vex_half, one
      * 128-bit lowering per half -- and tests/fixtures/vexwire.c pins its
      * zeroing there; tests/fixtures/vexdirect.c is this backend's 128-bit leg.) */
-    if (ins->mnem == (int)WM_VEX && (ins->evex != 0 || ins->vlen != 16))
+    if (ins->mnem == (int)WM_VEX
+            && (ins->evex != 0
+                || (ins->vlen != 16 && op != (u32)WS_VZEROALL)))
         return err(SHAPE, wl_unsupported(ins));
     switch (op) {
     /* ---- the whole-register moves ------------------------------------ */
@@ -8596,6 +8636,23 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
     case WS_PREFETCH:
         /* A hint: no state, no fault, no memory access. */
         return 0;
+    case WS_VZEROUPPER:
+        /* The model's vector file is sixteen v128 locals, so the upper half
+         * vzeroupper clears is state the module does not own: the visible low
+         * half is unchanged and the reserved bits are already "zero". */
+        return 0;
+    case WS_VZEROALL: {
+        /* vzeroall clears all sixteen architectural registers. The model
+         * holds exactly their low 128 bits, so zero every local; the absent
+         * upper bits are already zero by the same argument as vzeroupper. */
+        u8 reg = 0;
+        while (reg < 16) {
+            try wl_v128_zero(m);
+            try wl_xmm_put(m, reg);
+            reg++;
+        }
+        return 0;
+    }
     default:
         return err(UNSUPPORTED, wl_unsupported(ins));
     }
