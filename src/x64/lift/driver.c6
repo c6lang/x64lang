@@ -23,8 +23,16 @@ enum LiftConst {
      * real shape while keeping the raw record list bounded (24 bytes/row).
      *
      * chrome-probe2: 8,388,608, raised together with LF_MAX_FUNCS_TOTAL so the
-     * function bound is what the probe measures first. */
-    LF_MAX_BLOCK_ENTRIES = 8388608,
+     * function bound is what the probe measures first.
+     *
+     * Limits pass: 33,554,432 (2^25). Chromium reached 14,275,631 block
+     * records before the conditional fall-through refusal, so 2^23 was a real
+     * ceiling and 2^25 leaves >2x headroom. A row is 24 bytes (PlanBlock:
+     * addr, fn_addr, mod+pad, named+pad); the table doubles, so 14.3M rows
+     * cost a 16M-row (384 MiB) allocation and the direct backend's WBlk copy
+     * another 24 B/row. --max-blocks overwrites this default per run (see
+     * set_max_blocks); the bound stays a hard error, never a truncation. */
+    LF_MAX_BLOCK_ENTRIES = 33554432,
     /* Bound on one data-section pointer scan, in bytes. Every parsed image is
      * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
      * keeps a hostile section header from making one pass unbounded. */
@@ -91,6 +99,17 @@ enum LiftConst {
      * entering it mid-frame is the reason-8 trap named in lf_bound_linear,
      * never silent code. */
     LF_SYNTH_NEAR_MAX = 4096,
+    /* How far a conditional branch at the end of a function may walk over
+     * alignment NOPs to the next lifted entry. glibc's checked memory
+     * wrappers are `cmp; jb __chk_fail` (a 9-byte function) followed by the
+     * implementation entry, and .text aligns those implementations to 64
+     * bytes: libc.so.6's memcpy variants put 0x37 bytes (five 11-byte NOPs)
+     * between 0xa3ac9 and 0xa3b00. The old 16-byte bound stopped inside that
+     * run and refused the branch. The walk only ever returns the first non-NOP
+     * address and the caller still requires it to be a lifted entry, so one
+     * page (the largest section alignment) is a safe bound that cannot invent
+     * an edge. */
+    LF_PAD_MAX = 4096,
     /* How many case-label addresses one module's data tables may hand to
      * lf_bound_linear (see lf_note_table_target). The rel32 seeder can name
      * LF_MAX_REL32_ENTRIES of them, but a synthesised body only ever needs the
@@ -132,6 +151,17 @@ enum LiftConst {
     LF_R_32S = 11,
     LF_R_PC64 = 24,
 };
+
+/* --max-blocks <n>: the per-run override of LF_MAX_BLOCK_ENTRIES. One static
+ * set once by the CLI before any lift (the same shape as --recover-entries),
+ * copied onto each Prog in lift_plan/lift_program. 0 means "use the default",
+ * so a library caller that never sets it keeps the compiled bound. */
+static u32 lf_max_blocks;
+void set_max_blocks(u64 n)
+{
+    lf_max_blocks = (n == 0 || n > 0xffffffffull) ? (u32)LF_MAX_BLOCK_ENTRIES
+                                                  : (u32)n;
+}
 
 /* S6l: the floors this module puts under the derived decode-array size must
  * stay under x64.machine's ceiling. lf_insn_cap derives `insn_cap` from the
@@ -477,6 +507,10 @@ struct Prog {
                                      * lift_plan hands the array to the plan */
     u32 nblocks;
     u32 capblocks;
+    /* The run's block-table bound: LF_MAX_BLOCK_ENTRIES unless --max-blocks
+     * set it. One field so every recorder (discover, prescan workers, merge)
+     * enforces the same limit. */
+    u32 max_blocks;
     ExportSym *exports;
     Ifunc *ifuncs;                  /* nifunc rows, see lf_collect_ifuncs */
     PltAlias *plt_aliases;          /* nplt rows: PLT stubs of IFUNC slots */
@@ -576,6 +610,9 @@ struct PlanFunc {
     u64 size;
     u32 mod;
     bool skip;      /* a CPU-feature skip: no body in the IR chain either */
+    /* Func.fall_entry: the lifted entry a terminal conditional branch falls
+     * through into when that edge leaves the function. Zero normally. */
+    u64 fall_entry;
 };
 
 /* The block table's row is `struct PlanBlock`, defined above with the leader

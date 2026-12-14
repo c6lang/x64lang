@@ -327,6 +327,9 @@ build_fixture midjump_bad.c midjump_bad
 # two bytes into an instruction is not a boundary and must stay a hard error.
 build_fixture midjcc.c midjcc
 build_fixture midjcc_bad.c midjcc_bad
+# condpad: the glibc checked-wrapper shape with 0x37 bytes of alignment NOPs
+# between the terminal `jb` and the next lifted entry (libc.so.6 0xa3ac0).
+build_fixture condpad.c condpad
 # midind / midind_bad: an indirect jump/call whose target is a basic-block
 # leader inside the containing function's own body (uya-agent's compiled switch
 # at 0x85b54f dispatches through a table of local labels). The dispatcher must
@@ -5542,6 +5545,10 @@ d2_case "$FIXTURES/movlps" movlps 68 "$D2OUT/stdin-empty.txt"
 # byte/word lane width and the operand order are all visible in the 40 records.
 d2_case "$FIXTURES/ssetsat" ssetsat 250 "$D2OUT/stdin-empty.txt"
 d2_case "$FIXTURES/sse2mul" sse2mul 236 "$D2OUT/stdin-empty.txt"
+# A terminal jcc whose taken and fall-through edges both leave its 9-byte
+# symbol, with 0x37 bytes of NOP padding before the fall-through entry: the
+# libc.so.6 0xa3ac0 checked-wrapper shape that stopped Chromium.
+d2_case "$FIXTURES/condpad" condpad 42 "$D2OUT/stdin-empty.txt"
 # The direct module carries the process-mode initial stack inside its own data
 # section; the IR module gets it from the loader, so the reference run needs the
 # same argv and env spelled out or it would see argc=0.

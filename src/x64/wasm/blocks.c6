@@ -80,8 +80,10 @@ enum WBConst {
      * (plus the dispatcher's loop and trap labels and one `if`). */
     WB_MAX_LABELS = 1024,
     /* chrome-probe2: 8,388,608, following x64.lift's LF_MAX_BLOCK_ENTRIES. A
-     * bound on the growable block table, not a static array. */
-    WB_MAX_BLOCKS = 8388608,
+     * bound on the growable per-function block table, not a static array or a
+     * program-wide count; raised with LF_MAX_BLOCK_ENTRIES to 33,554,432 so a
+     * single pathological body cannot fail before the global table does. */
+    WB_MAX_BLOCKS = 33554432,
     /* Deepest nesting of wb_items_nested that gets a pooled chain buffer. A
      * body nested deeper falls back to a fresh allocation (the old path). */
     WB_NEST_MAX = 64,
@@ -1175,7 +1177,7 @@ static u32 wb_target(WEmit *e, WInsn *in)
  * aliases: a tail jump into a PLT stub (`jmp __libc_start_main@plt`, the shape
  * every musl `_start` ends with) is a jump to the stub's resolved definition, so
  * it takes this same tail-call path instead of the hard error below. */
-static void!error wb_tail(WEmit *e, WInsn *in)
+static void!error wb_tail_to(WEmit *e, WInsn *in, u64 target)
 {
     /* A tail jump into an IFUNC .plt stub: the slot holds the value the guest
      * resolver stored before the entry, so the jump reads it and follows it as a
@@ -1185,13 +1187,13 @@ static void!error wb_tail(WEmit *e, WInsn *in)
      * for a value no lifted entry owns). This is the IR chain's dispatcher thunk
      * for the same slot, and it is why the stub itself needs no body. */
     u64 islot = 0;
-    if (wl_ifunc_slot(e->l, (u64)in->dst.disp, &islot)) {
+    if (wl_ifunc_slot(e->l, target, &islot)) {
         try wl_set_rip(e->m, in->addr);
         try wl_slot_value(e->m, e->l, islot);
         return wl_dispatch_miss(e->m, e->l);
     }
     char msg[WL_MSG] = {0};
-    u32 callee = try wl_branch_slot(e->l, (u64)in->dst.disp, msg, sizeof(msg));
+    u32 callee = try wl_branch_slot(e->l, target, msg, sizeof(msg));
     if (callee == 0) {
         /* A direct branch to address 0: the linker resolved an undefined weak
          * function to null and a static link dropped the relocation that named
@@ -1201,7 +1203,7 @@ static void!error wb_tail(WEmit *e, WInsn *in)
          * seed 0 as an entry (lf_follow_branch). Only exactly 0 qualifies: any
          * other address is a function this plan is missing, and that stays the
          * hard error below. */
-        if (in->dst.disp == 0) {
+        if (target == 0) {
             try wl_set_rip(e->m, in->addr);
             return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
         }
@@ -1218,9 +1220,9 @@ static void!error wb_tail(WEmit *e, WInsn *in)
          * the plan named the hole and deliberately carries no body for it, so the
          * branch traps instead of refusing.
          * Every other unresolvable address keeps the hard error below. */
-        if (wl_in_skipped(e->l, (u64)in->dst.disp)
-            || wl_plt_unimpl(e->l, (u64)in->dst.disp)
-            || wl_ent_unimpl(e->l, (u64)in->dst.disp)) {
+        if (wl_in_skipped(e->l, target)
+            || wl_plt_unimpl(e->l, target)
+            || wl_ent_unimpl(e->l, target)) {
             try wl_set_rip(e->m, in->addr);
             return wl_trap(e->m, e->l, (u32)WT_BAD_TARGET);
         }
@@ -1228,6 +1230,22 @@ static void!error wb_tail(WEmit *e, WInsn *in)
     }
     try wl_set_rip(e->m, in->addr);
     return wl_tailcall(e->m, e->l, callee);
+}
+
+static void!error wb_tail(WEmit *e, WInsn *in)
+{
+    return wb_tail_to(e, in, (u64)in->dst.disp);
+}
+
+/* The fall-through edge of a terminal conditional branch that leaves the
+ * function: a tail call into the entry lf_mark_leaders resolved (over any
+ * alignment padding) and stored in WInsn.fall_addr. Without it the untaken edge
+ * was the reason-1 off-end trap. */
+static void!error wb_cond_fall(WEmit *e, WInsn *in)
+{
+    if (in->fall_addr == 0)
+        return wb_off_end(e);
+    return wb_tail_to(e, in, in->fall_addr);
 }
 
 /* An indirect jump, dispatcher shape only. The target is read through the
@@ -1361,7 +1379,7 @@ static void!error wb_plain(WEmit *e, u32 pos)
             try wb_tail(e, in);
             try w_op_end(e->m);
             if (fall == (u32)WBN_NONE)
-                return wb_off_end(e);
+                return wb_cond_fall(e, in);
             return wb_br(e, fall, 0);
         }
         if (fall != (u32)WBN_NONE && t == fall) {
@@ -1379,7 +1397,7 @@ static void!error wb_plain(WEmit *e, u32 pos)
         try wb_br(e, t, 1);
         try w_op_end(e->m);
         if (fall == (u32)WBN_NONE)
-            return wb_off_end(e);
+            return wb_cond_fall(e, in);
         return wb_br(e, fall, 0);
     }
     case WM_JMP: {
