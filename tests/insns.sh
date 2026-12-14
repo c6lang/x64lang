@@ -442,6 +442,23 @@ differential movupd "SSE2 66 0f 10/11 movupd" tests/fixtures/movupd.c
 # form that read a register instead of 16 bytes cannot pass.
 differential sse2pack "SSE2 66 0f 63/67/6b packs + fd/f9/fa word and dword lanes" tests/fixtures/sse2pack.c
 
+# --- the VEX encodings wired onto the 128-bit lowerings above --------------
+# The three-operand VEX spellings of operations whose 128-bit lowering already
+# existed: vpaddw/vpsubw (0f fd/f9), the packed FP arithmetic (0f 58/59/5c/5d/
+# 5e/5f in both pp = 00 single and pp = 01 double), the eight interleaves (0f
+# 60..6d) and the three packs (0f 63/67/6b). %ymm0 is poisoned, so the records
+# prove VEX.vvvv -- not the destination -- is the operand that plays the legacy
+# destination's role; each record prints 32 bytes, so the VEX.128 upper-half
+# zeroing is checked every time; the 256-bit records show the 128-bit operation
+# applied per lane pair. The memory records read through an address that is
+# 8 mod 16, which the legacy forms fault on and AVX does not -- and the four
+# whose lowering carries the legacy alignment check (vpaddw, vpsubw, vaddps,
+# the packs) are *refused* at that address instead of trapping a program
+# hardware runs, which is why there is no vpaddw_m128 record here. Every
+# expectation in the fixture is checked against the native run first; the
+# native binary prints "selfcheck errors: 00".
+differential vexwire "VEX paddw/psubw, FP arithmetic, unpck/pack (128 and 256)" tests/fixtures/vexwire.c
+
 # --- 0f 13 movlps m64, xmm: the low-half store ------------------------------
 # The mirror of 0f 17 (movhps m64, xmm), which was already modelled, and the
 # encoding Chromium stops on (`0f 13 43 40` = movlps %xmm0,0x40(%rbx)). The
