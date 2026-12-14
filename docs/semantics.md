@@ -191,6 +191,8 @@ r64`（`4d 19` 这类真实出现的编码）的借位链是其中单独钉住�
 | `push r/m16/64` | 64 位模式下默认就是 64 位（裸 `ff /6` 合法，`REX.W` 不改变结果）；`0x66` 且没有 `REX.W` 时是 16 位形式；64 位形式 `rsp -= 8`、8 字节 store，16 位形式 `rsp -= 2`、2 字节 store |
 | `pop r64` | `r = load @x64_addr(rsp)`；`rsp += 8`（`66 58+r` 是 `pop r16`：读 2 字节、`rsp += 2`，寄存器只写低 16 位） |
 | `pop r/m16/64` | `8f /0`，pop 的 ModRM 形式。64 位模式下槽宽默认 64 位（32 位 `pop r/m` 不可编码），`0x66` 时 16 位，但 **`0x66`+`REX.W` 仍是 64 位**（REX.W 胜过 66H，与 `ff /6` 同规则，硬件实测 `66 48 8f c0` 的 rsp 步进是 8）。`mod=3` 与内存目的地都合法；**内存目的地的有效地址用自增后的 `rsp` 计算**（先读旧 `rsp` 的槽、`rsp += 槽宽`，再算 EA 并写入），所以 `popq 8(%rsp)` 写到 `old_rsp + 16`；`tests/fixtures/poprm.c` 用真实 CPU 对比钉住这个顺序（含 16/64 位与 `0x66`+`REX.W` 三种宽度）。`/1../7` 是带字节的 `MODRM` 硬错误 |
+| `pushf` | `9c`：`rsp -= 槽宽`；压出模型 flag 字 **或 bit 1**（硬件把 bit 1 钉死为 1）。槽宽默认 8，`0x66` 下 2；`0x66`+`REX.W` 仍是 8（REX.W 在后胜出），`REX.W` 在 `0x66` 前则被作废、仍是 2——均硬件实测（§2.34） |
+| `popf` | `9d`：读槽宽字节、`rsp += 槽宽`，只回写被建模的六位 `0xcc5`（CF\|PF\|ZF\|SF\|DF\|OF）；未建模的位（AF/TF/IF/IOPL/NT/AC/ID）**静默忽略**，不是陷阱。`0x66` 形式回写同样的六位（§2.34） |
 | `xadd r/m8, r8` | `0f c0`。`temp = dest`；`dest = dest + src`；`src = temp`：**源寄存器也是目的地**，收到目的地的旧值。先写 `src` 再写 `dest`（硬件顺序，`xadd %rax,%rax` 因此留下 `2*old`）。flags 按 `dest + src` 走 ADD（§3.1） |
 | `xadd r/m16/32/64, r16/32/64` | `0f c1`：`0x66` 为 16 位、`REX.W` 为 64 位、否则 32 位；语义同上，宽度决定写回时的高位规则（32 位写零扩展、8/16 位合并） |
 | `leave` | `rsp = rbp`；`pop rbp`（Intel LEAVE） |
@@ -1745,6 +1747,103 @@ subset 缺口，是硬件事实。
 `src/x64/wasm/module.c6`（两个 id 与解码器一致且互不相等）；`tests/fixtures/movlps.c` +
 `tests/insns.sh`（原生差分逐字节）；`tests/run.sh` 的 `d2_case movlps`（direct 后端，退出码 68）。
 
+### 2.34 `9c` / `9d`：`pushf` / `popf`（RFLAGS 镜像进出栈）
+
+`9c` 把 RFLAGS 压栈，`9d` 从栈上读回。两条都没有编码操作数，所以解码器只填
+`dst.size` = **栈槽宽度**：默认 8（64 位模式下不存在 32 位 push），`0x66` 下 2。
+REX.W 与 `0x66` 的先后由既有的前缀循环决定（legacy 前缀会把已见到的 REX 作废），
+各条拼写的 rsp 步进在本机原生 ELF 上实测：
+
+| 编码 | 助记符 | 实测 rsp 步进 |
+| --- | --- | --- |
+| `9c` | pushfq | 8 |
+| `9d` | popfq | 8 |
+| `66 9c` | pushfw | 2 |
+| `66 9d` | popfw | 2 |
+| `48 9c` | pushfq（REX.W 冗余） | 8 |
+| `48 9d` | popfq（REX.W 冗余） | 8 |
+| `66 48 9c` | pushfq（REX.W 在后，胜出） | 8 |
+| `48 66 9c` | pushfw（REX 在 legacy 前缀前是死的） | 2 |
+
+#### pushf：镜像 = 模型 flag 字 + bit 1
+
+模型把六个 flag 存在**真实 RFLAGS 位位置**上的一个字里（`x64.types.FlagBit`：
+CF=0、PF=2、ZF=6、SF=7、DF=10、OF=11，掩码 `0xcc5`），所以 push 出去的值就是
+这个字**或上 bit 1**——硬件把 bit 1 钉死为 1，且**不可清除**（实测：`popf` 的
+操作数里 bit 1 为 0 时，再 `pushf` 读回来 bit 1 仍是 1）。
+
+未建模的位一律读 0：AF(4)、TF(8)、IOPL(12/13)、NT(14)、AC(18)、ID(21)。IF(9)
+读的是**入口字**的值——IR 链的入口字是 `0x202`（§3），因此 `pushf` 的镜像里
+IF 读 1；direct 后端的入口字是 `0x002`，因此读 0。这个差异**与 pushf/popf 无关**
+（是两侧入口 flag 字的历史差异）：`tests/fixtures/pushf.c` 的比较掩码把 bit 9
+排除在外，`pushf_model.c` 则以各自入口字为基准断言"其余位不变"，所以两条腿在
+两个后端上都成立。要让两个后端在 `pushf` 的镜像上逐位相同，得先统一入口字，
+那是另一件事。
+
+本机原生（`gcc -O1` 静态 ELF，用户态 CPL3）实测的镜像：
+
+| 情形 | 原生镜像 | 掩码 `0xcc7` 后 |
+| --- | --- | --- |
+| 静止（`cld; xor %eax,%eax`） | `0x0000000000000206` | `0x046` |
+| `add $1,$1`（结果 2） | `0x0000000000000202` | `0x002` |
+| `add $-1,$1`（结果 0，带进位） | `0x0000000000000257` | `0x047` |
+| `cmp INT64_MIN,-1`（OF+SF） | `0x0000000000000293` | `0x083` |
+| `cmp 0,0`（ZF+PF） | `0x0000000000000246` | `0x046` |
+| `stc` | `0x0000000000000203` | `0x003` |
+| `shl $1`（`0x8000…0`） | CF+PF+ZF+OF | `0x847` |
+
+静止时置位的位是 **9、2、1**：IF、PF、bit 1。AF 在 `add $-1,$1` 和
+`cmp INT64_MIN,-1` 上是 1（`0x257`、`0x293`），但模型不建模 AF，所以那些位在
+lifted 侧读 0——这是**已知且已文档化**的差异，fixture 的比较掩码把 AF 排除。
+
+#### popf：只回写被建模的六位，其余**静默忽略**
+
+`popf` 从栈上读镜像，只把六个被建模的位写回 flag 字：`0xcc5` =
+CF|PF|ZF|SF|DF|OF。其余位保持原值（因此未建模的那些读 0），**不是具名陷阱**：
+`pushf; …; popf` 是真实程序里的日常序列，为不可建模的位陷阱会把整个程序打死，
+而忽略它是无害的——子集里没有任何指令读 AF/TF/IOPL。
+
+**这里修掉了一个真 bug（实测证明，不是猜）**：IR 链原来的掩码是 `0x8d5` =
+CF|PF|**AF**|ZF|SF|OF ——它写了一个没人建模的位（AF），却漏掉了 **DF**，唯一被
+建模的控制位。后果是 `std; pushf; cld; popf` 之后 DF 仍然是 0，而硬件会恢复它
+（实测 `in=0x602 → out=0x602`，DF=1）；direct 后端的 `wl_popf` 本来就按 bit 10
+恢复 DF。掩码改为 `0xcc5` 后两侧与硬件一致，`tests/fixtures/pushf.c` 的 `df_rt` /
+`rt_xor_df` / `rt_set_df` / `rtw_set_df` / `rt_set_all` 记录钉住这条回归。
+
+**原生实测：popf 在 CPL3 到底能写哪些位**（逐位 pop → push → 比对）：
+
+| 位 | 名称 | popf 能写吗 |
+| --- | --- | --- |
+| 0 | CF | **是** |
+| 1 | （保留） | 否：恒为 1，清不掉 |
+| 2 | PF | **是** |
+| 3 / 5 / 15 | 保留 | 否：恒为 0 |
+| 4 | AF | **是** |
+| 6 | ZF | **是** |
+| 7 | SF | **是** |
+| 8 | TF | **是**：写入 1 后进程立刻 SIGTRAP（`pushf_model.c` 的原生腿就是退出 133） |
+| 9 | IF | 否：CPL3 忽略，读回仍是 1 |
+| 10 | DF | **是** |
+| 11 | OF | **是** |
+| 12/13 | IOPL | 否：CPL3 忽略 |
+| 14 | NT | **是** |
+| 16 / 17 | RF / VM | 否：忽略 |
+| 18 | AC | **是**：写入 1 后下一条未对齐访问 SIGBUS |
+| 19 / 20 | VIF / VIP | 否：忽略 |
+| 21 | ID | 否：恒为 1（CPU 支持 CPUID） |
+| 22–31、32–63 | 保留 / 高半 | 否：恒为 0 |
+
+所以"CPL3 下硬件忽略 TF"这句话是**错的**——单步调试正是靠 `popf` 写 TF。
+硬件真正忽略的是 IF、IOPL、RF、VM、VIF、VIP；AF/TF/NT/AC 都是可写的。本模型对
+这六位没有状态，于是选择**静默忽略**（而非具名陷阱），并由
+`tests/fixtures/pushf_model.c` 把"不陷阱、六位照写、其余不变"钉成契约。
+
+**测试**：`tests/fixtures/pushf.c` + `tests/insns.sh` 的 `differential pushf`
+（原生 vs IR 链逐字节 stdout：`lazy_*` 惰性 flags 落地、`rt_*`/`df_rt` 往返、
+6 条 rsp 步进记录）；`tests/fixtures/pushf_model.c` + `lifted_only pushfmodel`
+（未建模位的契约；lifted-only 因为原生腿会 SIGTRAP）；direct 后端用
+`--backend=direct` + `tests/direct_host.mjs` 跑同一 fixture 与原生逐字节比对。
+
 ## 3. flags
 
 在**指令宽度**（i8/i16/i32/i64）上计算，然后合并进 `rflags`：16 位形式的
@@ -1793,7 +1892,9 @@ ZF/SF/PF 取最终结果 `r`；OF 仍用上面的加法/减法公式，但代入
 
 DF 是唯一被建模的**控制位**：`cld`/`std` 改它（§2.8），字符串指令读它。
 其余控制位（IF/TF/IOPL……）仍从入口值 `0x202` 继承，因为子集里没有指令读它们；
-`lahf`/`pushf`/`popf` 被拒绝而不是伪造。
+`lahf`/`sahf` 被拒绝而不是伪造。`pushf`/`popf` 已建模（§2.34）：`pushf` 压出的是
+这个字**或上 bit 1**，`popf` 只写回 `0xcc5`（CF|PF|ZF|SF|DF|OF），未建模的位
+（AF/TF/IF/IOPL/NT/AC/ID）在镜像里读 0 或继承入口字，写入则**静默忽略**。
 
 `cmpxchg` 的 flags 是 `累加器 - temp` 的**减法**结果（`temp` 是目的操作数的
 原值），与 `cmp` 共用同一段发射代码：相等时差值 0，于是 ZF=1、CF=0、SF=0、
