@@ -1,0 +1,66 @@
+/* oracle.c6 — byte-level decode oracle for the x64lang instruction census.
+ *
+ * Reads one instruction per stdin line: whitespace-separated hex bytes.
+ * Prints one line per input:
+ *   OK <len> <mnem-id> <sse_op> <x87_op> <vlen> <vex> <locked> <rep> <seg> <addr32>
+ *   ERR <id> <message>
+ * The message is what x64.decode itself reports (diag.at_insn text), so the
+ * census can classify refusals by the decoder's own words.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+import x64.types;
+import x64.decode;
+
+static char g_line[4096];
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    while (fgets(g_line, sizeof g_line, stdin)) {
+        u8 buf[64] = {0};
+        int n = 0;
+        int bad = 0;
+        for (char *p = g_line; *p;) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')
+                p++;
+            if (*p == 0)
+                break;
+            if (!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1])) {
+                bad = 1;
+                break;
+            }
+            int hi = isdigit((unsigned char)p[0]) ? p[0] - '0'
+                                                  : (tolower(p[0]) - 'a' + 10);
+            int lo = isdigit((unsigned char)p[1]) ? p[1] - '0'
+                                                  : (tolower(p[1]) - 'a' + 10);
+            if (n >= 64) {
+                bad = 1;
+                break;
+            }
+            buf[n++] = (u8)((hi << 4) | lo);
+            p += 2;
+        }
+        if (bad || n == 0) {
+            printf("PARSE\n");
+            fflush(stdout);
+            continue;
+        }
+        u8[:] view = {buf, (u64)n};
+        Insn ins = {0};
+        x64.decode.decode(view, 0, 0x401000, &ins) catch ex {
+            printf("ERR %s\n", ex.msg ? ex.msg : "?");
+            continue;
+        };
+        printf("OK %u %d %u %u %u %u %u %u %u %u\n", ins.len, ins.mnem,
+               (unsigned)ins.sse_op, (unsigned)ins.x87_op, (unsigned)ins.vlen,
+               (unsigned)ins.vex, (unsigned)ins.locked, (unsigned)ins.rep,
+               (unsigned)ins.seg, (unsigned)ins.addr32);
+    }
+    fflush(stdout);
+    return 0;
+}
