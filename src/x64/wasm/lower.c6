@@ -442,10 +442,11 @@ struct WInsn {
     u8[:] raw;      /* the instruction bytes, a view into the ELF image */
 };
 
-/* Guest-state local layout. module.c6 declares WL_NLOCALS i64 locals from
- * wl_local_groups(), so the two files cannot disagree about the count. All of
- * them are i64 on purpose: one RLE run keeps the local declaration a constant
- * shape for every function in the module. */
+/* Guest-state local layout. module.c6 declares WL_NLOCALS locals from
+ * wl_local_groups(), so the two files cannot disagree about the count. The
+ * runs are sized once per function (i64, v128, i64, and -- peephole only --
+ * two i32 base locals), keeping the local declaration a constant shape for
+ * every function in the module. */
 enum WLayout {
     WL_GPR_BASE = 0,
     WL_RIP = 16,
@@ -490,7 +491,16 @@ enum WLayout {
     WL_X5 = 53,
     WL_X6 = 54,
     WL_X7 = 55,
-    WL_NLOCALS = 56,
+    /* The peephole pass's two constant address bases: i32 locals (linear
+     * memory addresses are i32), declared as an extra fourth run only when the
+     * peephole is enabled, so --no-peephole keeps the old locals declaration
+     * and indices byte for byte. They sit after every earlier local so no
+     * existing index changes. */
+    WL_STBASE = 56,
+    WL_XBASE = 57,
+    WL_XBASE2 = 58,   /* xmm_base + 128: keeps the upper eight lanes' offsets < 128 */
+    WL_FBASE = 59,    /* state_base + 128: the flag word's own zero offset */
+    WL_NLOCALS = 60,
 };
 
 /* The lazy flag state word: bits 0..7 are the kind, bits 8..15 the operand
@@ -619,6 +629,10 @@ struct WLower {
      * linear memory, has `win_count` rows, and `xlate_helper` is the in-module
      * __w_xlate(addr, width) -> host offset the miss path calls. */
     bool soft_mmu;
+    /* --no-peephole clears this: the direct backend's emitter-level shrink
+     * (state-block spills addressed through two base locals instead of 32
+     * i32.const literals per spill/reload, plus encode.c6's body peephole). */
+    bool peephole;
     u32 xlate_helper;
     u64 win_table;
     u32 win_count;
@@ -917,25 +931,33 @@ static char *wl_unsupported(WInsn *ins)
     return g_refusal;
 }
 
-/* The locals declaration vector module.c6 hands to w_begin_body: one run of
- * WL_NLOCALS i64 locals. */
-void wl_local_groups(WLocal *out, u32 *n)
+/* The locals declaration vector module.c6 hands to w_begin_body: four RLE runs
+ * when the peephole's base locals are on (the fourth is two i32 slots), three
+ * otherwise -- flag-off keeps the exact old declaration bytes. */
+void wl_local_groups(WLocal *out, u32 *n, bool peephole)
 {
     /* Local indices are the enum WLayout values, so the runs below have to
      * stay in the same order: 30 i64 (the GPRs, rip, the scratch slots, the
      * lazy flag state and two SSE scratches), then two v128 scratch slots and
-     * the sixteen v128 XMM registers, then the eight i64 x87 scratches. A
-     * function's local declaration is one RLE vector, so the shape is a module
-     * constant even for a function that never touches the vector or the x87
-     * file. The third run is what keeps WL_XMM_BASE = 32: slots appended
-     * after the vector file cannot renumber the ones declared before it. */
+     * the sixteen v128 XMM registers, then the eight i64 x87 scratches, and
+     * finally the two i32 base locals (peephole only). A function's local
+     * declaration is one RLE vector, so the shape is a module constant even
+     * for a function that never touches the vector or the x87 file. The third
+     * run is what keeps WL_XMM_BASE = 32: slots appended after the vector file
+     * cannot renumber the ones declared before it. */
     out[0].count = (u32)WL_V128TMP;      /* i64 locals: 0 .. 29 */
     out[0].type = WT_I64;
     out[1].count = 18;                   /* WL_V128TMP, WL_V128TMP2, XMM */
     out[1].type = WT_V128;
-    out[2].count = (u32)(WL_NLOCALS - WL_X0);   /* x87 scratches: 48 .. 55 */
+    out[2].count = (u32)(WL_STBASE - WL_X0);    /* x87 scratches: 48 .. 55 */
     out[2].type = WT_I64;
-    *n = 3;
+    if (peephole) {
+        out[3].count = 4;                /* WL_STBASE/XL/X2/FLAG */
+        out[3].type = WT_I32;
+        *n = 4;
+    } else {
+        *n = 3;
+    }
 }
 
 static u32 wl_local(u8 reg)
@@ -2973,9 +2995,47 @@ static void!error wl_carry_write(WModule *m, WLower *l, u32 mode)
 
 /* Write the 16 GPRs and the packed flag word to the shared state block. The
  * packed word must be current, so the caller materialises first. */
+/* Materialise the two constant address bases once per lifted body (peephole
+ * path): WL_STBASE holds state_base and WL_XBASE holds xmm_base, so every
+ * spill/reload access is local.get + a memarg offset instead of a fresh
+ * i32.const literal. Called from both body-entry shapes before the first
+ * reload; a zeroed/flag-off WLower never emits it. */
+static void!error wl_base_init(WModule *m, WLower *l)
+{
+    if (!l->peephole)
+        return 0;
+    try w_op_i32_const(m, (i32)(u32)l->state_base);
+    try w_op_local_set(m, (u32)WL_STBASE);
+    try w_op_i32_const(m, (i32)(u32)(l->state_base + 128ull));
+    try w_op_local_set(m, (u32)WL_FBASE);
+    try w_op_i32_const(m, (i32)(u32)l->xmm_base);
+    try w_op_local_set(m, (u32)WL_XBASE);
+    try w_op_i32_const(m, (i32)(u32)(l->xmm_base + 128ull));
+    return w_op_local_set(m, (u32)WL_XBASE2);
+}
+
 static void!error wl_spill(WModule *m, WLower *l)
 {
     u32 k = 0;
+    if (l->peephole) {
+        while (k < 16) {
+            try w_op_local_get(m, (u32)WL_STBASE);
+            try w_op_local_get(m, (u32)(WL_GPR_BASE + k));
+            try w_op_store(m, WOP_I64_STORE, 3, (u64)k * 8ull);
+            k++;
+        }
+        try w_op_local_get(m, (u32)WL_FBASE);
+        try w_op_local_get(m, (u32)WL_FPK);
+        try w_op_store(m, WOP_I64_STORE, 3, 0);
+        k = 0;
+        while (k < 16) {
+            try w_op_local_get(m, k < 8 ? (u32)WL_XBASE : (u32)WL_XBASE2);
+            try w_op_local_get(m, (u32)(WL_XMM_BASE + k));
+            try w_op_simd_mem(m, (u32)WS_V128_STORE, 0, (u64)(k & 7u) * 16ull);
+            k++;
+        }
+        return 0;
+    }
     while (k < 16) {
         try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
         try w_op_local_get(m, (u32)(WL_GPR_BASE + k));
@@ -3002,6 +3062,27 @@ static void!error wl_spill(WModule *m, WLower *l)
 static void!error wl_reload(WModule *m, WLower *l)
 {
     u32 k = 0;
+    if (l->peephole) {
+        while (k < 16) {
+            try w_op_local_get(m, (u32)WL_STBASE);
+            try w_op_load(m, WOP_I64_LOAD, 3, (u64)k * 8ull);
+            try w_op_local_set(m, (u32)(WL_GPR_BASE + k));
+            k++;
+        }
+        k = 0;
+        while (k < 16) {
+            try w_op_local_get(m, k < 8 ? (u32)WL_XBASE : (u32)WL_XBASE2);
+            try w_op_simd_mem(m, (u32)WS_V128_LOAD, 0, (u64)(k & 7u) * 16ull);
+            try w_op_local_set(m, (u32)(WL_XMM_BASE + k));
+            k++;
+        }
+        try w_op_local_get(m, (u32)WL_FBASE);
+        try w_op_load(m, WOP_I64_LOAD, 3, 0);
+        try w_op_local_set(m, (u32)WL_FPK);
+        try w_op_i64_const(m, (i64)FK_MAT);
+        try w_op_local_set(m, (u32)WL_FK);
+        return 0;
+    }
     while (k < 16) {
         try w_op_i32_const(m, (i32)(u32)(l->state_base + (u64)k * 8ull));
         try w_op_load(m, WOP_I64_LOAD, 3, 0);
@@ -6570,6 +6651,7 @@ static void!error wl_syscall(WModule *m, WLower *l, WInsn *ins)
  * sentinel and skips the check (the process entry frame). */
 void!error wl_enter(WModule *m, WLower *l, u64 entry)
 {
+    try wl_base_init(m, l);
     try wl_reload(m, l);
     try wl_set_rip(m, entry);
     try wl_flags_set(m, (u32)FK_MAT, 8);
@@ -6614,6 +6696,7 @@ void!error wl_enter(WModule *m, WLower *l, u64 entry)
 void!error wl_prologue(WModule *m, WLower *l, u64 entry)
 {
     u32 k = 0;
+    try wl_base_init(m, l);
     while (k < 16) {
         try w_op_i64_const(m, 0);
         try w_op_local_set(m, (u32)(WL_GPR_BASE + k));

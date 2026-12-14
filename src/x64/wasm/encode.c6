@@ -618,6 +618,10 @@ struct WModule {
     WVec body;
     bool open;
     u32 open_fn;
+    /* --no-peephole turns this off. The direct backend enables it on the
+     * command line; a zeroed WModule (the encoder unit tests) keeps the old
+     * bytes, which is why every existing byte pin is unchanged. */
+    bool peephole;
     /* Counters that become the sections' leading vector counts. */
     u32 ntype;
     u32 nimport;
@@ -1251,6 +1255,560 @@ void!error w_begin_body(WModule *m, u32 fn, const WLocal *locals, u32 nlocals)
  * the instruction stream, which is exactly what the spec's body size counts, so
  * the declared length and the emitted length are the same number by
  * construction. */
+/* ---- peephole / stackifier ----------------------------------------------
+ *
+ * A byte-level pass over the instruction stream of one body, run at
+ * w_end_body when m->peephole is set. Every rewrite is a local equivalence
+ * on the wasm operand stack and locals, never a data-flow assumption:
+ *
+ *   local.set X; local.get X        -> local.tee X
+ *   local.get X; local.set X        -> (nothing)
+ *   local.tee X; drop               -> local.set X
+ *   local.get X; drop               -> (nothing)
+ *   local.get X; local.tee X        -> local.get X
+ *   i64.const 0xffffffff; i64.and   -> i32.wrap_i64; i64.extend_i32_u
+ *   i64.extend_i32_s/u; i32.wrap_i64 -> (nothing)
+ *   i64.const c1; i64.const c2; f   -> i64.const (c1 f c2)  (non-trapping f)
+ *   i32.const c1; i32.const c2; f   -> i32.const (c1 f c2)  (non-trapping f)
+ *   i64.const c; i64.eqz            -> i32.const (c == 0)
+ *   i32.const c; i32.eqz            -> i32.const (c == 0)
+ *   i64.const c; i32.wrap_i64       -> i32.const (c & 0xffffffff)
+ *   i32.const c; i64.extend_i32_s/u -> i64.const ...
+ *   i64.const c; i64.extend8/16/32_s -> i64.const ...
+ *   i64.const 0; i64.{add,sub,or,xor,shl,shr_s,shr_u,rotl,rotr} -> (nothing)
+ *   i64.const 0; i64.eq / i64.ne    -> i64.eqz / i64.eqz; i32.eqz
+ *   i32.const 0; i32.{...}; i32.eq/ne similarly
+ *
+ * A rewrite is emitted only when it is strictly shorter, so the pass runs to
+ * a fixed point in a few rounds (a set/get pair that became a tee can feed
+ * the tee/drop rule, for example). The decoder refuses an opcode outside the
+ * encoder's own emitted set and then leaves that body completely untouched:
+ * an unparsed body can never be corrupted. */
+
+struct PeepInsn {
+    u32 op;
+    u32 len;
+    u64 x;
+    u64 v;
+};
+
+static WVec g_peep = {0};
+
+static bool pe_uleb(const u8 *p, u64 at, u64 end, u64 *out, u64 *next)
+{
+    u64 r = 0;
+    u32 sh = 0;
+    u64 i = at;
+    while (i < end && sh < 64) {
+        u8 b = p[i];
+        i++;
+        r |= (u64)(b & 0x7f) << sh;
+        sh += 7;
+        if ((b & 0x80) == 0) {
+            *out = r;
+            *next = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static bool pe_sleb(const u8 *p, u64 at, u64 end, u64 *out, u64 *next, u32 maxb)
+{
+    u64 r = 0;
+    u32 sh = 0;
+    u32 k = 0;
+    u64 i = at;
+    while (i < end && k < maxb) {
+        u8 b = p[i];
+        i++;
+        k++;
+        r |= (u64)(b & 0x7f) << sh;
+        sh += 7;
+        if ((b & 0x80) == 0) {
+            if (sh < 64 && (b & 0x40) != 0)
+                r |= (u64)(~0ull) << sh;
+            *out = r;
+            *next = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Decode one instruction at p[at..end). Returns 0 for anything outside the
+ * direct encoder's opcode set (a malformed or foreign stream): the caller
+ * then abandons the whole body rather than guessing a length. */
+static bool pe_insn(const u8 *p, u64 at, u64 end, struct PeepInsn *o)
+{
+    if (at >= end)
+        return 0;
+    u64 i = at;
+    u32 op = (u32)p[i];
+    i++;
+    u64 x = 0;
+    u64 v = 0;
+    u64 nx = 0;
+    if (op == 0x02 || op == 0x03 || op == 0x04) {
+        if (i >= end)
+            return 0;
+        x = (u64)p[i];
+        i++;
+    } else if (op == 0x0c || op == 0x0d || op == 0x10) {
+        if (!pe_uleb(p, i, end, &x, &nx))
+            return 0;
+        i = nx;
+    } else if (op == 0x0e) {
+        u64 n = 0;
+        if (!pe_uleb(p, i, end, &n, &nx))
+            return 0;
+        i = nx;
+        u64 k = 0;
+        while (k <= n) {
+            if (!pe_uleb(p, i, end, &x, &nx))
+                return 0;
+            i = nx;
+            k++;
+        }
+    } else if (op == 0x11) {
+        if (!pe_uleb(p, i, end, &x, &nx))
+            return 0;
+        i = nx;
+        if (!pe_uleb(p, i, end, &x, &nx))
+            return 0;
+        i = nx;
+    } else if (op >= 0x20 && op <= 0x24) {
+        if (!pe_uleb(p, i, end, &x, &nx))
+            return 0;
+        i = nx;
+    } else if (op >= 0x28 && op <= 0x3e) {
+        u64 a = 0;
+        if (!pe_uleb(p, i, end, &a, &nx))
+            return 0;
+        i = nx;
+        if (!pe_uleb(p, i, end, &a, &nx))
+            return 0;
+        i = nx;
+    } else if (op == 0x41) {
+        if (!pe_sleb(p, i, end, &v, &nx, 5))
+            return 0;
+        i = nx;
+    } else if (op == 0x42) {
+        if (!pe_sleb(p, i, end, &v, &nx, 10))
+            return 0;
+        i = nx;
+    } else if (op == 0x43) {
+        if (i + 4ull > end)
+            return 0;
+        i += 4ull;
+    } else if (op == 0x44) {
+        if (i + 8ull > end)
+            return 0;
+        i += 8ull;
+    } else if (op == 0xfc) {
+        if (!pe_uleb(p, i, end, &x, &nx))
+            return 0;
+        i = nx;
+        if (x > 7)
+            return 0;
+    } else if (op == 0xfd) {
+        if (!pe_uleb(p, i, end, &x, &nx))
+            return 0;
+        i = nx;
+        if (x == 0 || x == 11) {
+            u64 a = 0;
+            if (!pe_uleb(p, i, end, &a, &nx))
+                return 0;
+            i = nx;
+            if (!pe_uleb(p, i, end, &a, &nx))
+                return 0;
+            i = nx;
+        } else if (x == 12 || x == 13) {
+            if (i + 16ull > end)
+                return 0;
+            i += 16ull;
+        } else if (x >= 21 && x <= 34) {
+            if (i >= end)
+                return 0;
+            i++;
+        }
+    } else if (op >= 0x45 && op <= 0xc4) {
+        /* no immediates */
+    } else if (op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0b
+            || op == 0x0f || op == 0x1a || op == 0x1b) {
+        /* no immediates */
+    } else {
+        return 0;
+    }
+    if (i > end)
+        return 0;
+    o->op = op;
+    o->len = (u32)(i - at);
+    o->x = x;
+    o->v = v;
+    return 1;
+}
+
+static void!error pe_emit_uleb(WVec *v, u64 val)
+{
+    u8 tmp[10] = {0};
+    u32 n = uleb_write(tmp, val);
+    return vec_bytes(v, tmp, (u64)n);
+}
+
+static void!error pe_emit_i32(WVec *v, u32 bits)
+{
+    i64 sv = (i64)(i32)bits;
+    try vec_byte(v, WOP_I32_CONST);
+    return vec_i64(v, sv);
+}
+
+static void!error pe_emit_i64(WVec *v, u64 bits)
+{
+    try vec_byte(v, WOP_I64_CONST);
+    return vec_i64(v, (i64)bits);
+}
+
+static void!error pe_emit_local(WVec *v, u32 op, u64 idx)
+{
+    try vec_byte(v, (u8)op);
+    return pe_emit_uleb(v, idx);
+}
+
+static bool pe_fold32(u32 a, u32 b, u32 op, u32 *r)
+{
+    u32 sh = 0;
+    switch (op) {
+    case 0x6a: *r = a + b; return 1;
+    case 0x6b: *r = a - b; return 1;
+    case 0x6c: *r = a * b; return 1;
+    case 0x71: *r = a & b; return 1;
+    case 0x72: *r = a | b; return 1;
+    case 0x73: *r = a ^ b; return 1;
+    case 0x74: *r = a << (b & 31u); return 1;
+    case 0x75: *r = (u32)((i32)a >> (b & 31u)); return 1;
+    case 0x76: *r = a >> (b & 31u); return 1;
+    case 0x77:
+        sh = b & 31u;
+        *r = sh == 0 ? a : ((a << sh) | (a >> (32u - sh)));
+        return 1;
+    case 0x78:
+        sh = b & 31u;
+        *r = sh == 0 ? a : ((a >> sh) | (a << (32u - sh)));
+        return 1;
+    case 0x46: *r = a == b ? 1u : 0u; return 1;
+    case 0x47: *r = a != b ? 1u : 0u; return 1;
+    case 0x48: *r = (i32)a < (i32)b ? 1u : 0u; return 1;
+    case 0x49: *r = a < b ? 1u : 0u; return 1;
+    case 0x4a: *r = (i32)a > (i32)b ? 1u : 0u; return 1;
+    case 0x4b: *r = a > b ? 1u : 0u; return 1;
+    case 0x4c: *r = (i32)a <= (i32)b ? 1u : 0u; return 1;
+    case 0x4d: *r = a <= b ? 1u : 0u; return 1;
+    case 0x4e: *r = (i32)a >= (i32)b ? 1u : 0u; return 1;
+    case 0x4f: *r = a >= b ? 1u : 0u; return 1;
+    default: return 0;
+    }
+}
+
+static bool pe_fold64(u64 a, u64 b, u32 op, u64 *r, bool *is32)
+{
+    u32 sh = 0;
+    *is32 = 0;
+    switch (op) {
+    case 0x7c: *r = a + b; return 1;
+    case 0x7d: *r = a - b; return 1;
+    case 0x7e: *r = a * b; return 1;
+    case 0x83: *r = a & b; return 1;
+    case 0x84: *r = a | b; return 1;
+    case 0x85: *r = a ^ b; return 1;
+    case 0x86: *r = a << (b & 63ull); return 1;
+    case 0x87: *r = (u64)((i64)a >> (b & 63ull)); return 1;
+    case 0x88: *r = a >> (b & 63ull); return 1;
+    case 0x89:
+        sh = (u32)(b & 63ull);
+        *r = sh == 0 ? a : ((a << sh) | (a >> (64u - sh)));
+        return 1;
+    case 0x8a:
+        sh = (u32)(b & 63ull);
+        *r = sh == 0 ? a : ((a >> sh) | (a << (64u - sh)));
+        return 1;
+    case 0x51: *r = a == b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x52: *r = a != b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x53: *r = (i64)a < (i64)b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x54: *r = a < b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x55: *r = (i64)a > (i64)b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x56: *r = a > b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x57: *r = (i64)a <= (i64)b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x58: *r = a <= b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x59: *r = (i64)a >= (i64)b ? 1ull : 0ull; *is32 = 1; return 1;
+    case 0x5a: *r = a >= b ? 1ull : 0ull; *is32 = 1; return 1;
+    default: return 0;
+    }
+}
+
+static bool pe_ident_i64(u32 op)
+{
+    return op == 0x7c || op == 0x7d || op == 0x84 || op == 0x85
+        || op == 0x86 || op == 0x87 || op == 0x88 || op == 0x89
+        || op == 0x8a;
+}
+
+static bool pe_ident_i32(u32 op)
+{
+    return op == 0x6a || op == 0x6b || op == 0x72 || op == 0x73
+        || op == 0x74 || op == 0x75 || op == 0x76 || op == 0x77
+        || op == 0x78;
+}
+
+/* One left-to-right rewrite round. Returns 0 also when the stream could not
+ * be decoded, leaving m->body untouched in that case. */
+static void!error pe_pass(WModule *m, u64 start)
+{
+    u8 *p = m->body.p;
+    u64 end = m->body.len;
+    g_peep.len = 0;
+    u64 i = start;
+    while (i < end) {
+        struct PeepInsn a = {0};
+        struct PeepInsn b = {0};
+        struct PeepInsn c = {0};
+        if (!pe_insn(p, i, end, &a))
+            return 0;
+        u64 i2 = i + (u64)a.len;
+        bool hb = i2 < end && pe_insn(p, i2, end, &b);
+        u64 i3 = hb ? i2 + (u64)b.len : end;
+        bool hc = hb && i3 < end && pe_insn(p, i3, end, &c);
+        u64 adv = (u64)a.len;
+        bool done = 0;
+        if (!done && a.op == 0x42 && a.v == 0xffffffffull && hb && b.op == 0x83) {
+            try vec_byte(&g_peep, WOP_I32_WRAP_I64);
+            try vec_byte(&g_peep, WOP_I64_EXTEND_I32_U);
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && (a.op == 0xac || a.op == 0xad) && hb && b.op == 0xa7) {
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x42 && a.v == 0xffffffffffffffffull
+                && hb && b.op == 0x83) {
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x41 && hb && b.op == 0x71
+                && (u32)a.v == 0xffffffffu) {
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x21 && hb && b.op == 0x20 && a.x == b.x) {
+            try pe_emit_local(&g_peep, 0x22, a.x);
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x20 && hb && b.op == 0x21 && a.x == b.x) {
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x22 && hb && b.op == 0x1a) {
+            try pe_emit_local(&g_peep, 0x21, a.x);
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x22 && hb && b.op == 0x22 && a.x == b.x) {
+            try pe_emit_local(&g_peep, 0x22, a.x);
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x21 && hb && b.op == 0x21 && a.x == b.x) {
+            try vec_byte(&g_peep, WOP_DROP);
+            try pe_emit_local(&g_peep, 0x21, a.x);
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x20 && hb && b.op == 0x1a) {
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x20 && hb && b.op == 0x22 && a.x == b.x) {
+            try pe_emit_local(&g_peep, 0x20, a.x);
+            adv = (u64)a.len + (u64)b.len;
+            done = 1;
+        }
+        if (!done && a.op == 0x42 && a.v == 0 && hb) {
+            if (pe_ident_i64(b.op)) {
+                adv = (u64)a.len + (u64)b.len;
+                done = 1;
+            } else if (b.op == 0x51) {
+                try vec_byte(&g_peep, WOP_I64_EQZ);
+                adv = (u64)a.len + (u64)b.len;
+                done = 1;
+            } else if (b.op == 0x52) {
+                try vec_byte(&g_peep, WOP_I64_EQZ);
+                try vec_byte(&g_peep, WOP_I32_EQZ);
+                adv = (u64)a.len + (u64)b.len;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x41 && (u32)a.v == 0 && hb) {
+            if (pe_ident_i32(b.op)) {
+                adv = (u64)a.len + (u64)b.len;
+                done = 1;
+            } else if (b.op == 0x46) {
+                try vec_byte(&g_peep, WOP_I32_EQZ);
+                adv = (u64)a.len + (u64)b.len;
+                done = 1;
+            } else if (b.op == 0x47) {
+                try vec_byte(&g_peep, WOP_I32_EQZ);
+                try vec_byte(&g_peep, WOP_I32_EQZ);
+                adv = (u64)a.len + (u64)b.len;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x42 && hb && b.op == 0x50) {
+            u32 r32 = a.v == 0 ? 1u : 0u;
+            u32 nlen = 1u + sleb_len((i64)(i32)r32);
+            u64 olen = (u64)a.len + (u64)b.len;
+            if ((u64)nlen < olen) {
+                try pe_emit_i32(&g_peep, r32);
+                adv = olen;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x41 && hb && b.op == 0x45) {
+            u32 r32 = (u32)a.v == 0 ? 1u : 0u;
+            u32 nlen = 1u + sleb_len((i64)(i32)r32);
+            u64 olen = (u64)a.len + (u64)b.len;
+            if ((u64)nlen < olen) {
+                try pe_emit_i32(&g_peep, r32);
+                adv = olen;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x42 && hb && b.op == 0xa7) {
+            u32 r32 = (u32)a.v;
+            u32 nlen = 1u + sleb_len((i64)(i32)r32);
+            u64 olen = (u64)a.len + (u64)b.len;
+            if ((u64)nlen < olen) {
+                try pe_emit_i32(&g_peep, r32);
+                adv = olen;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x41 && hb && (b.op == 0xac || b.op == 0xad)) {
+            u64 r64 = b.op == 0xac ? (u64)(i64)(i32)(u32)a.v : (u64)(u32)a.v;
+            u32 nlen = 1u + sleb_len((i64)r64);
+            u64 olen = (u64)a.len + (u64)b.len;
+            if ((u64)nlen < olen) {
+                try pe_emit_i64(&g_peep, r64);
+                adv = olen;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x42 && hb && (b.op == 0xc2 || b.op == 0xc3
+                || b.op == 0xc4)) {
+            u64 r64 = a.v;
+            if (b.op == 0xc2)
+                r64 = (u64)(i64)(i8)(u8)(r64 & 0xffull);
+            else if (b.op == 0xc3)
+                r64 = (u64)(i64)(i16)(u16)(r64 & 0xffffull);
+            else
+                r64 = (u64)(i64)(i32)(u32)(r64 & 0xffffffffull);
+            u32 nlen = 1u + sleb_len((i64)r64);
+            u64 olen = (u64)a.len + (u64)b.len;
+            if ((u64)nlen < olen) {
+                try pe_emit_i64(&g_peep, r64);
+                adv = olen;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x41 && hb && (b.op == 0xc0 || b.op == 0xc1)) {
+            u32 r32 = (u32)a.v;
+            if (b.op == 0xc0)
+                r32 = (u32)(i32)(i8)(u8)(r32 & 0xffu);
+            else
+                r32 = (u32)(i32)(i16)(u16)(r32 & 0xffffu);
+            u32 nlen = 1u + sleb_len((i64)(i32)r32);
+            u64 olen = (u64)a.len + (u64)b.len;
+            if ((u64)nlen < olen) {
+                try pe_emit_i32(&g_peep, r32);
+                adv = olen;
+                done = 1;
+            }
+        }
+        if (!done && a.op == 0x41 && hb && b.op == 0x41 && hc) {
+            u32 r32 = 0;
+            if (pe_fold32((u32)a.v, (u32)b.v, c.op, &r32)) {
+                u32 nlen = 1u + sleb_len((i64)(i32)r32);
+                u64 olen = (u64)a.len + (u64)b.len + (u64)c.len;
+                if ((u64)nlen < olen) {
+                    try pe_emit_i32(&g_peep, r32);
+                    adv = olen;
+                    done = 1;
+                }
+            }
+        }
+        if (!done && a.op == 0x42 && hb && b.op == 0x42 && hc) {
+            u64 r64 = 0;
+            bool is32 = 0;
+            if (pe_fold64(a.v, b.v, c.op, &r64, &is32)) {
+                u32 nlen = is32 ? (1u + sleb_len((i64)(i32)(u32)r64))
+                                : (1u + sleb_len((i64)r64));
+                u64 olen = (u64)a.len + (u64)b.len + (u64)c.len;
+                if ((u64)nlen < olen) {
+                    if (is32)
+                        try pe_emit_i32(&g_peep, (u32)r64);
+                    else
+                        try pe_emit_i64(&g_peep, r64);
+                    adv = olen;
+                    done = 1;
+                }
+            }
+        }
+        if (!done)
+            try vec_bytes(&g_peep, p + i, (u64)a.len);
+        i += adv;
+    }
+    if (g_peep.len < end - start) {
+        memcpy(p + start, g_peep.p, (usize)g_peep.len);
+        m->body.len = start + g_peep.len;
+    }
+    return 0;
+}
+
+static void!error pe_run(WModule *m)
+{
+    if (m->body.len < 2)
+        return 0;
+    u64 i = 0;
+    u64 ng = 0;
+    u64 nx = 0;
+    if (!pe_uleb(m->body.p, i, m->body.len, &ng, &nx))
+        return 0;
+    i = nx;
+    u32 k = 0;
+    while (k < (u32)ng) {
+        u64 cnt = 0;
+        if (!pe_uleb(m->body.p, i, m->body.len, &cnt, &nx))
+            return 0;
+        i = nx;
+        if (i >= m->body.len)
+            return 0;
+        i++;
+        k++;
+    }
+    if (i >= m->body.len)
+        return 0;
+    u32 round = 0;
+    while (round < 8) {
+        u64 oldlen = m->body.len;
+        try pe_pass(m, i);
+        if (m->body.len >= oldlen)
+            break;
+        round++;
+    }
+    return 0;
+}
+
 /* Close a body: append the function's terminating `end`, then insert the body's
  * size in front of its locals declaration. The caller never writes that final
  * 0x0b itself, so a body cannot be closed without one and the size that gets
@@ -1260,6 +1818,8 @@ void!error w_end_body(WModule *m)
     if (!m->open)
         return err(STATE, "no body is open");
     try vec_byte(&m->body, WOP_END);
+    if (m->peephole)
+        try pe_run(m);
     u64 n = m->body.len;
     if (n > 0xffffffffull)
         return err(SIZE, "function body too large");

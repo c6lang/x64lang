@@ -263,6 +263,10 @@ struct WSoft {
      * the stack window for a longer process image without touching the table.
      * Off by default; off is the byte-identical old placement. */
     bool direct_stack_guard;
+    /* The emitter peephole (encode.c6's body pass and lower.c6's base-local
+     * spill/reload). On by default; --no-peephole clears it and reproduces the
+     * pre-optimization artifact byte for byte. */
+    bool peephole;
     u64 stack_base;
     /* The thread pointer x64.link published (link_tls_tp), or 0 when the
      * program has no static TLS layout at all. The CLI copies it from
@@ -3494,9 +3498,9 @@ static void!error wm_emit_fn(WModule *m, WLower *l, WFnState *f, bool is_entry,
         st->nfn_indirect++;
     if (wb.irreducible)
         st->nfn_irreducible++;
-    WLocal locs[3] = {0};
+    WLocal locs[4] = {0};
     u32 nl = 0;
-    wl_local_groups(locs, &nl);
+    wl_local_groups(locs, &nl, l->peephole);
     u32 insns0 = l->insns;
     u32 syscalls0 = l->syscalls;
     try w_begin_body(m, f->idx, locs, nl);
@@ -4587,6 +4591,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
 {
     if (nfn == 0)
         return err(SHAPE, "the program has no functions to emit");
+    m->peephole = soft.peephole ? 1 : 0;
     double t_prog = x64.lift.lf_now_ms();
     WFunc *fns = calloc((usize)nfn, sizeof(WFunc));
     if (fns == 0)
@@ -5018,6 +5023,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     l.state_base = (u64)W_STATE_BASE;
     l.xmm_base = (u64)W_XMM_BASE;
     l.soft_mmu = soft.on;
+    l.peephole = soft.peephole ? 1 : 0;
     l.xlate_helper = fn_xlate;
     l.win_table = (u64)mem.table_host;
     l.win_count = mem.nwin;
@@ -5189,9 +5195,9 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         if (!decoded) {
             /* survey: the body still has to exist so that the remaining
              * function indices stay aligned with the code section */
-            WLocal locs[3] = {0};
+            WLocal locs[4] = {0};
             u32 nl = 0;
-            wl_local_groups(locs, &nl);
+            wl_local_groups(locs, &nl, m->peephole);
             try w_begin_body(m, f->idx, locs, nl);
             try w_op_unreachable(m);
             try w_end_body(m);
@@ -5245,9 +5251,9 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
                 return err(SHAPE, st->refuse_msg);
             /* The module is not a candidate artifact; keep the body slots
              * aligned so the survey can finish. */
-            WLocal locs[3] = {0};
+            WLocal locs[4] = {0};
             u32 nl = 0;
-            wl_local_groups(locs, &nl);
+            wl_local_groups(locs, &nl, l->peephole);
             w_abort_body(m);
             try w_begin_body(m, f->idx, locs, nl);
             try w_op_unreachable(m);
