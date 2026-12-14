@@ -56,6 +56,242 @@ static void lf_fidx_free(LiftMod *m)
     m->fidx_n = 0;
 }
 
+/* ---- containment index over the function table ------------------------------
+ *
+ * "Is `abs` strictly inside some lifted function's [addr, addr + size)?" is
+ * the second hottest question of discovery, after lf_func_in_mod's "is it an
+ * entry?". Every data-pointer word (ET_EXEC) and every R_X86_64_RELATIVE
+ * addend (ET_DYN) asks it through lf_seed_pointer_value, and lf_seed_data_refs
+ * asks the same question for the sized-symbol table. The linear scan of
+ * funcs[] costs O(nfunc) per ask; Chromium has 150k functions and 924k
+ * relative relocations, so that scan dominated the whole survey (docs/
+ * discovery-func-holding-index.md).
+ *
+ * The index is a page map: each function with size > 1 is appended to a
+ * chain for every 4 KiB guest page its open interval (addr, addr + size)
+ * touches. A query hashes the page of `abs`, walks that page's chain and
+ * re-checks the exact interval against the live Func (the decode tail-cut in
+ * scan.c6 can shrink a size after it was indexed, so stale pointers simply
+ * fail the check; the page chain can only have extras, never a miss). The
+ * map is open addressing with power-of-two capacity just like fidx, and every
+ * append keeps it in step through lf_hold_put. On allocation failure, an
+ * impossible page span or the node cap the index marks itself `hold_off` and
+ * the query falls back to the original linear scan: correctness never depends
+ * on the index. lf_hold_lookup returns the lowest funcs[] index among the
+ * matches, exactly the function the linear scan would have returned first. */
+#define LF_HOLD_PAGE_SHIFT 12
+#define LF_HOLD_MAX_NODES 4194304
+
+static void lf_hold_drop(LiftMod *m)
+{
+    free(m->hold_keys);
+    free(m->hold_head);
+    free(m->hold_nodes);
+    m->hold_keys = 0;
+    m->hold_head = 0;
+    m->hold_nodes = 0;
+    m->hold_cap = 0;
+    m->hold_used = 0;
+    m->hold_n = 0;
+    m->hold_nnodes = 0;
+    m->hold_capnodes = 0;
+}
+
+static void lf_hold_free(LiftMod *m)
+{
+    lf_hold_drop(m);
+    m->hold_off = 0;
+}
+
+/* Give up on the index for this module: the linear fallback answers every
+ * later query, and hold_off stops the lazy rebuild from retrying per ask. */
+static void lf_hold_disable(LiftMod *m)
+{
+    lf_hold_drop(m);
+    m->hold_off = 1;
+}
+
+/* Replace the bucket arrays with a table roomy enough for `want_used` pages,
+ * preserving every existing page -> chain mapping. Returns 0 on allocation
+ * failure and leaves the old table in place. */
+static bool lf_hold_rehash(LiftMod *m, u32 want_used)
+{
+    u64 cap64 = 1024;
+    while (cap64 < (u64)want_used * 2 + 8)
+        cap64 *= 2;
+    if (cap64 > (u64)0x40000000u)
+        return 0;
+    u32 cap = (u32)cap64;
+    u64 *keys = malloc((usize)cap * sizeof(u64));
+    u32 *head = malloc((usize)cap * sizeof(u32));
+    if (keys == 0 || head == 0) {
+        free(keys);
+        free(head);
+        return 0;
+    }
+    memset(head, 0, (usize)cap * sizeof(u32));
+    u32 i = 0;
+    while (i < m->hold_cap) {
+        u32 hd = m->hold_head[i];
+        if (hd != 0) {
+            u64 key = m->hold_keys[i];
+            u32 h = lf_addr_hash(key, cap);
+            while (head[h] != 0)
+                h = (h + 1) & (cap - 1);
+            keys[h] = key;
+            head[h] = hd;
+        }
+        i++;
+    }
+    free(m->hold_keys);
+    free(m->hold_head);
+    m->hold_keys = keys;
+    m->hold_head = head;
+    m->hold_cap = cap;
+    return 1;
+}
+
+/* Add one (page, func index) node. Grows the node array and the hash table as
+ * needed; any cap or allocation failure returns 0 so the caller disables the
+ * index and the scan remains correct. */
+static bool lf_hold_page_add(LiftMod *m, u64 page, u32 fi)
+{
+    if (m->hold_nnodes >= (u32)LF_HOLD_MAX_NODES)
+        return 0;
+    if (m->hold_cap == 0
+        || (u64)(m->hold_used + 1) * 4 >= (u64)m->hold_cap * 3) {
+        u32 want = m->hold_used + 1;
+        if (want < 1024)
+            want = 1024;
+        if (!lf_hold_rehash(m, want))
+            return 0;
+    }
+    if (m->hold_nnodes >= m->hold_capnodes) {
+        u32 cap = m->hold_capnodes == 0 ? 1024 : m->hold_capnodes * 2;
+        if (cap > (u32)LF_HOLD_MAX_NODES)
+            cap = (u32)LF_HOLD_MAX_NODES;
+        if (cap <= m->hold_nnodes)
+            return 0;
+        struct LfHoldNode *grown = realloc(m->hold_nodes,
+                                           (usize)cap * sizeof(struct LfHoldNode));
+        if (grown == 0)
+            return 0;
+        m->hold_nodes = grown;
+        m->hold_capnodes = cap;
+    }
+    u32 mask = m->hold_cap - 1;
+    u32 h = lf_addr_hash(page, m->hold_cap);
+    while (m->hold_head[h] != 0 && m->hold_keys[h] != page)
+        h = (h + 1) & mask;
+    if (m->hold_head[h] == 0) {
+        m->hold_keys[h] = page;
+        m->hold_used++;
+    }
+    m->hold_nodes[m->hold_nnodes].fi = fi;
+    m->hold_nodes[m->hold_nnodes].next = m->hold_head[h];
+    m->hold_head[h] = m->hold_nnodes + 1;
+    m->hold_nnodes++;
+    return 1;
+}
+
+/* Index one function: every page its open interval (addr, addr + size)
+ * touches. A function of size 0 or 1 has no strictly-inside address and adds
+ * nothing. Overflow is flattened to the last address (the unsigned comparison
+ * `abs - addr < size` is then true up to UINT64_MAX); a range that would need
+ * more than the node cap disables the index rather than exhausting memory. */
+static bool lf_hold_index_one(LiftMod *m, u32 idx)
+{
+    Func *f = &m->funcs[idx];
+    if (f->size <= 1 || f->addr == (u64)0xffffffffffffffffu)
+        return 1;
+    u64 lo = f->addr + 1;
+    u64 hi = 0;
+    u64 rem = (u64)0xffffffffffffffffu - f->addr;
+    if (f->size - 1 > rem)
+        hi = (u64)0xffffffffffffffffu;
+    else
+        hi = f->addr + (f->size - 1);
+    u64 pg = lo >> (u32)LF_HOLD_PAGE_SHIFT;
+    u64 last = hi >> (u32)LF_HOLD_PAGE_SHIFT;
+    if (last - pg >= (u64)LF_HOLD_MAX_NODES)
+        return 0;
+    while (1) {
+        if (!lf_hold_page_add(m, pg, idx))
+            return 0;
+        if (pg == last)
+            break;
+        pg++;
+    }
+    return 1;
+}
+
+/* Rebuild the whole index for the current funcs[0..nfunc). */
+static bool lf_hold_build(LiftMod *m)
+{
+    lf_hold_drop(m);
+    if (m->nfunc == 0)
+        return 1;
+    u32 want = m->nfunc > 1024 ? m->nfunc : 1024;
+    if (!lf_hold_rehash(m, want)) {
+        lf_hold_disable(m);
+        return 0;
+    }
+    u32 i = 0;
+    while (i < m->nfunc) {
+        if (!lf_hold_index_one(m, i)) {
+            lf_hold_disable(m);
+            return 0;
+        }
+        i++;
+    }
+    m->hold_n = m->nfunc;
+    return 1;
+}
+
+/* Record the entry just appended at index `idx`; a gap (or no index at all)
+ * leaves it for the next rebuild, exactly like lf_fidx_put. */
+static void lf_hold_put(LiftMod *m, u32 idx)
+{
+    if (m->hold_cap == 0 || m->hold_n != idx)
+        return;
+    if (!lf_hold_index_one(m, idx)) {
+        lf_hold_disable(m);
+        return;
+    }
+    m->hold_n = idx + 1;
+}
+
+static Func *lf_hold_lookup(LiftMod *m, u64 abs)
+{
+    if (m->hold_cap == 0)
+        return 0;
+    u64 page = abs >> (u32)LF_HOLD_PAGE_SHIFT;
+    u32 mask = m->hold_cap - 1;
+    u32 h = lf_addr_hash(page, m->hold_cap);
+    while (m->hold_head[h] != 0) {
+        if (m->hold_keys[h] == page) {
+            u32 best = (u32)0xffffffffu;
+            u32 node = m->hold_head[h] - 1;
+            while (1) {
+                u32 fi = m->hold_nodes[node].fi;
+                Func *f = &m->funcs[fi];
+                if (abs > f->addr && abs - f->addr < f->size
+                    && fi < best)
+                    best = fi;
+                u32 nx = m->hold_nodes[node].next;
+                if (nx == 0)
+                    break;
+                node = nx - 1;
+            }
+            if (best != (u32)0xffffffffu)
+                return &m->funcs[best];
+            return 0;
+        }
+        h = (h + 1) & mask;
+    }
+    return 0;
+}
+
 /* Rebuild for the current funcs[0..nfunc). `want` is the entry count the caller
  * is about to need room for, so an insert at the load-factor limit grows once.
  * On allocation failure the index stays absent and lf_func_in_mod falls back to
@@ -133,6 +369,10 @@ static Func *lf_func_in(Prog *p, u32 mod, u64 abs)
 {
     return lf_func_in_mod(&p->mods[mod], abs);
 }
+
+/* Defined with the containment index at the bottom of the discovery helpers;
+ * lf_seed_data_refs (the sized-symbol path) asks it before that point. */
+static Func *lf_func_holding(Prog *p, LiftMod *m, u64 abs);
 
 /* The sized STT_FUNC symbol at absolute address `abs`, when it starts inside
  * the executable section. Size-0 symbols are not entries: nothing says where
@@ -1422,6 +1662,7 @@ static void!error lf_add_func_named(Prog *p, LiftMod *m, const char *name, u64 a
     m->nfunc++;
     p->total_funcs++;
     lf_fidx_put(m, m->nfunc - 1);
+    lf_hold_put(m, m->nfunc - 1);
     return 0;
 }
 
@@ -2157,8 +2398,73 @@ static void!error lf_record_block_case(Prog *p, LiftMod *m, Func *f, u64 addr,
  * walk never marks it as a leader. lf_mark_leaders consults this small list
  * and promotes the matching instruction to a block leader; lf_prescan_module
  * then records it as a dispatcher case like every other leader. */
+static bool lf_xb_rehash(Prog *p, u32 want)
+{
+    u64 cap64 = 64;
+    while (cap64 < (u64)want * 2 + 8)
+        cap64 *= 2;
+    if (cap64 > (u64)0x40000000u)
+        return 0;
+    u32 cap = (u32)cap64;
+    u64 *keys = calloc((usize)cap, sizeof(u64));
+    u32 *idx = calloc((usize)cap, sizeof(u32));
+    if (keys == 0 || idx == 0) {
+        free(keys);
+        free(idx);
+        return 0;
+    }
+    u32 i = 0;
+    while (i < p->nxblocks) {
+        u64 a = p->xblocks[i];
+        u32 h = lf_addr_hash(a, cap);
+        while (idx[h] != 0)
+            h = (h + 1) & (cap - 1);
+        keys[h] = a;
+        idx[h] = i + 1;
+        i++;
+    }
+    free(p->xb_keys);
+    free(p->xb_idx);
+    p->xb_keys = keys;
+    p->xb_idx = idx;
+    p->xb_cap = cap;
+    p->xb_n = p->nxblocks;
+    return 1;
+}
+
 static void!error lf_add_extra_block(Prog *p, u64 addr)
 {
+    if (!p->xb_off) {
+        if (p->xb_cap == 0
+            || (u64)(p->xb_n + 1) * 4 >= (u64)p->xb_cap * 3) {
+            if (!lf_xb_rehash(p, p->xb_n + 1))
+                p->xb_off = 1;
+        }
+        if (!p->xb_off) {
+            u32 h = lf_addr_hash(addr, p->xb_cap);
+            while (p->xb_idx[h] != 0) {
+                if (p->xb_keys[h] == addr)
+                    return 0;
+                h = (h + 1) & (p->xb_cap - 1);
+            }
+            if (p->nxblocks >= p->capxblocks) {
+                u32 cap = p->capxblocks == 0 ? 64 : p->capxblocks * 2;
+                u64 *grown = realloc(p->xblocks,
+                                     (usize)cap * sizeof(u64));
+                if (grown == 0)
+                    return err(x64.machine.OOM,
+                               diag.plain("out of memory for data-table block labels"));
+                p->xblocks = grown;
+                p->capxblocks = cap;
+            }
+            p->xblocks[p->nxblocks] = addr;
+            p->nxblocks++;
+            p->xb_keys[h] = addr;
+            p->xb_idx[h] = p->nxblocks;
+            p->xb_n++;
+            return 0;
+        }
+    }
     u32 i = 0;
     while (i < p->nxblocks) {
         if (p->xblocks[i] == addr)
@@ -2181,6 +2487,15 @@ static void!error lf_add_extra_block(Prog *p, u64 addr)
 
 static bool lf_has_extra_block(Prog *p, u64 addr)
 {
+    if (!p->xb_off && p->xb_cap != 0 && p->xb_n == p->nxblocks) {
+        u32 h = lf_addr_hash(addr, p->xb_cap);
+        while (p->xb_idx[h] != 0) {
+            if (p->xb_keys[h] == addr)
+                return 1;
+            h = (h + 1) & (p->xb_cap - 1);
+        }
+        return 0;
+    }
     u32 i = 0;
     while (i < p->nxblocks) {
         if (p->xblocks[i] == addr)
@@ -2235,6 +2550,12 @@ static void lf_free_func_tables(Prog *p)
         p->mods[i].tablocks = 0;
         /* The address index keys funcs[], so it goes with it. */
         lf_fidx_free(&p->mods[i]);
+        lf_hold_free(&p->mods[i]);
+        free(p->mods[i].crel);
+        p->mods[i].crel = 0;
+        p->mods[i].ncrel = 0;
+        p->mods[i].crel_built = 0;
+        p->mods[i].crel_off = 0;
         i++;
     }
 }
@@ -2943,15 +3264,8 @@ static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
                     /* A switch-table entry names a case label inside a
                      * lifted function. Record it so the leader pass can
                      * promote the instruction to a dispatcher-visible block. */
-                    u32 fi = 0;
-                    while (fi < m->nfunc) {
-                        Func *f = &m->funcs[fi];
-                        if (abs > f->addr && abs - f->addr < f->size) {
-                            try lf_add_extra_block(p, abs);
-                            break;
-                        }
-                        fi++;
-                    }
+                    if (lf_func_holding(p, m, abs) != 0)
+                        try lf_add_extra_block(p, abs);
                 }
             }
             wi++;
@@ -3004,6 +3318,16 @@ static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
  * classified by the same three rules. */
 static Func *lf_func_holding(Prog *p, LiftMod *m, u64 abs)
 {
+    if (m->nfunc == 0)
+        return 0;
+    if (m->hold_cap != 0 && m->hold_n == m->nfunc)
+        return lf_hold_lookup(m, abs);
+    if (!m->hold_off) {
+        if (lf_hold_build(m) && m->hold_cap != 0)
+            return lf_hold_lookup(m, abs);
+    }
+    /* Fallback: the exact original linear scan (index absent, disabled, or
+     * nfunc == 0). Keeps the answer identical when the index cannot be used. */
     u32 fi = 0;
     while (fi < m->nfunc) {
         Func *f = &m->funcs[fi];

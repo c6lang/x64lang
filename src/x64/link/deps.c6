@@ -456,6 +456,7 @@ void!error link_assign_bases(Linker *lk)
 void!error link_build_scope(Linker *lk)
 {
     bool seen[MODULE_MAX] = {0};
+    lk->sym_epoch++;
     lk->nscope = 0;
     lk->notype = 0;
     if (lk->nmod == 0)
@@ -505,6 +506,131 @@ void!error link_build_scope(Linker *lk)
  * excludes one module from the search; COPY relocations need the definition
  * *outside* the referencing module, whose own .bss placeholder is a defined
  * symbol too. */
+static u32 lk_sym_hash(const char *name)
+{
+    u32 h = 2166136261u;
+    u32 i = 0;
+    while (name[i] != 0) {
+        h ^= (u32)(u8)name[i];
+        h *= 16777619u;
+        i++;
+    }
+    return h;
+}
+
+static bool lk_symidx_rehash(Linker *lk, u32 ncap)
+{
+    struct LkSymEnt *nw = calloc((usize)ncap, sizeof(struct LkSymEnt));
+    if (nw == 0)
+        return 0;
+    u32 i = 0;
+    while (i < lk->sxi_cap) {
+        if (lk->sxi_slots[i].used) {
+            const char *nm = lk->sxi_slots[i].name;
+            u32 h = lk_sym_hash(nm) & (ncap - 1);
+            while (nw[h].used)
+                h = (h + 1) & (ncap - 1);
+            nw[h].name = lk->sxi_slots[i].name;
+            nw[h].mod = lk->sxi_slots[i].mod;
+            nw[h].sym = lk->sxi_slots[i].sym;
+            nw[h].strong = lk->sxi_slots[i].strong;
+            nw[h].used = 1;
+        }
+        i++;
+    }
+    free(lk->sxi_slots);
+    lk->sxi_slots = nw;
+    lk->sxi_cap = ncap;
+    return 1;
+}
+
+static bool lk_symidx_insert(Linker *lk, const char *name, u32 mod, u32 sym,
+                             u8 strong)
+{
+    if (lk->sxi_cap == 0
+        || (u64)(lk->sxi_used + 1) * 2 >= (u64)lk->sxi_cap) {
+        u32 ncap = lk->sxi_cap == 0 ? 1024 : lk->sxi_cap * 2;
+        if (ncap < lk->sxi_cap || ncap > 1073741824u)
+            return 0;
+        if (!lk_symidx_rehash(lk, ncap))
+            return 0;
+    }
+    u32 h = lk_sym_hash(name) & (lk->sxi_cap - 1);
+    while (lk->sxi_slots[h].used) {
+        if (strcmp(lk->sxi_slots[h].name, name) == 0) {
+            if (strong && !lk->sxi_slots[h].strong) {
+                lk->sxi_slots[h].mod = mod;
+                lk->sxi_slots[h].sym = sym;
+                lk->sxi_slots[h].strong = 1;
+            }
+            return 1;
+        }
+        h = (h + 1) & (lk->sxi_cap - 1);
+    }
+    lk->sxi_slots[h].name = name;
+    lk->sxi_slots[h].mod = mod;
+    lk->sxi_slots[h].sym = sym;
+    lk->sxi_slots[h].strong = strong;
+    lk->sxi_slots[h].used = 1;
+    lk->sxi_used++;
+    return 1;
+}
+
+/* Build or validate the lazy scope-name index. Returns 0 after setting
+ * `sxi_off` when memory is exhausted; lk_find_global then runs the original
+ * linear scan, so an OOM slows the lift but never changes an answer. */
+static bool lk_symidx_ensure(Linker *lk)
+{
+    if (lk->sxi_off)
+        return 0;
+    if (lk->sxi_cap != 0 && lk->sxi_nmod == lk->nmod
+        && lk->sxi_nscope == lk->nscope && lk->sxi_epoch == lk->sym_epoch)
+        return 1;
+    free(lk->sxi_slots);
+    lk->sxi_slots = 0;
+    lk->sxi_cap = 0;
+    lk->sxi_used = 0;
+    if (!lk_symidx_rehash(lk, 1024)) {
+        lk->sxi_off = 1;
+        return 0;
+    }
+    u32 si = 0;
+    while (si < lk->nscope) {
+        u32 mid = lk->scope[si];
+        si++;
+        if (mid >= lk->nmod)
+            continue;
+        Module *m = &lk->mods[mid];
+        u32 k = 0;
+        while (k < m->elf->ndynsym) {
+            u32 idx = k;
+            Symbol *s = &m->elf->dynsyms[k];
+            k++;
+            if (s->name == 0)
+                continue;
+            if (s->shndx == (u16)SHN_UNDEF)
+                continue;
+            if (s->bind == (u8)STB_LOCAL)
+                continue;
+            if (lk_vis(m->elf, idx) != (u8)STV_DEFAULT)
+                continue;
+            u8 strong = s->bind == (u8)STB_WEAK ? 0 : 1;
+            if (!lk_symidx_insert(lk, s->name, mid, idx, strong)) {
+                free(lk->sxi_slots);
+                lk->sxi_slots = 0;
+                lk->sxi_cap = 0;
+                lk->sxi_used = 0;
+                lk->sxi_off = 1;
+                return 0;
+            }
+        }
+    }
+    lk->sxi_nmod = lk->nmod;
+    lk->sxi_nscope = lk->nscope;
+    lk->sxi_epoch = lk->sym_epoch;
+    return 1;
+}
+
 static bool!error lk_find_global(Linker *lk, const char *name, u32 skip,
                                  bool skip_set, SymbolView *out)
 {
@@ -512,6 +638,30 @@ static bool!error lk_find_global(Linker *lk, const char *name, u32 skip,
     u32 wmod = 0;
     u32 i = 0;
     if (name == 0) {
+        out->mod = 0;
+        out->sym = 0;
+        out->addr = 0;
+        return 0;
+    }
+    if (!skip_set && lk_symidx_ensure(lk)) {
+        u32 h = lk_sym_hash(name) & (lk->sxi_cap - 1);
+        while (lk->sxi_slots[h].used) {
+            if (strcmp(lk->sxi_slots[h].name, name) == 0) {
+                u32 mid = lk->sxi_slots[h].mod;
+                u32 sym = lk->sxi_slots[h].sym;
+                Module *m = &lk->mods[mid];
+                Symbol *s = &m->elf->dynsyms[sym];
+                out->mod = mid;
+                out->sym = s;
+                out->addr = 0;
+                lk_abs(m, s, &out->addr) catch ex {
+                    return err(ex.id, ex.msg == 0
+                               ? "cannot compute a symbol address" : ex.msg);
+                };
+                return 1;
+            }
+            h = (h + 1) & (lk->sxi_cap - 1);
+        }
         out->mod = 0;
         out->sym = 0;
         out->addr = 0;

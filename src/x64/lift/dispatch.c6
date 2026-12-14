@@ -986,15 +986,24 @@ static void!error lf_emit_functions_parallel(Prog *p, u32 jobs)
         LfWorker *w = &workers[wi];
         w->job = job;
         w->prog = *p;
-        /* The shallow copy shares funcs[] but must not share the address index
-         * (LiftMod.fidx): a worker that rebuilt it would free the table the
-         * parent still points at. Each worker starts without one and builds
-         * its own on first use. */
+        /* The shallow copy shares funcs[] but must not share the address
+         * indexes (LiftMod.fidx and the page containment index): a worker
+         * that rebuilt one would free the table the parent still points at.
+         * Each worker starts without them and builds its own on first use. */
         u32 mi = 0;
         while (mi < w->prog.nmod) {
             w->prog.mods[mi].fidx = 0;
             w->prog.mods[mi].fidx_cap = 0;
             w->prog.mods[mi].fidx_n = 0;
+            w->prog.mods[mi].hold_keys = 0;
+            w->prog.mods[mi].hold_head = 0;
+            w->prog.mods[mi].hold_cap = 0;
+            w->prog.mods[mi].hold_used = 0;
+            w->prog.mods[mi].hold_n = 0;
+            w->prog.mods[mi].hold_nnodes = 0;
+            w->prog.mods[mi].hold_capnodes = 0;
+            w->prog.mods[mi].hold_off = 0;
+            w->prog.mods[mi].hold_nodes = 0;
             mi++;
         }
         w->l = *p->l;
@@ -1249,6 +1258,9 @@ void!error lift_program(Linker *lk, ir.Buf *out, const char *main_path,
     defer free(p->synth_abs);
     /* --recover-entries' dedup memo (Prog.ent_seen), grown on demand. */
     defer free(p->ent_seen);
+    defer free(p->xblocks);
+    defer free(p->xb_keys);
+    defer free(p->xb_idx);
     Lifter l = {0};
     try lf_init_prog(p, lk, out, &l, insns, leaders, fixups);
     p->lift_all = lift_all;
@@ -1469,6 +1481,9 @@ void!error lift_plan(Linker *lk, const char *main_path, bool lift_all,
     defer free(p->synth_abs);
     /* --recover-entries' dedup memo (Prog.ent_seen), grown on demand. */
     defer free(p->ent_seen);
+    defer free(p->xblocks);
+    defer free(p->xb_keys);
+    defer free(p->xb_idx);
     /* Runs before the defers above (LIFO), so `p` is still alive here. */
     bool planned = 0;
     defer lf_plan_partial(p, out, planned);

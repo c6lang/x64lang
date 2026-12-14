@@ -188,6 +188,28 @@ struct LfDataTail {
     char owner[MAX_NAME];
 };
 
+/* One row of LiftMod's page-bucket containment index. `fi` is an index into
+ * funcs[], and `next` is the next node's index + 1 (0 ends the chain). The
+ * chain is per 4 KiB guest page and stores every function whose open interval
+ * (addr, addr + size) touches that page; the query re-checks the exact
+ * condition against the live Func, because lf_decode_function may shrink a
+ * function's size after it was indexed. */
+struct LfHoldNode {
+    u32 fi;
+    u32 next;
+};
+
+/* One code relocation, placed at its guest-absolute address and carrying its
+ * original index in the module's relocation table. Sorted once before the
+ * fixup pre-scan (see lf_prepare_code_relocs), so a function only visits the
+ * relocations whose place falls inside its own [addr, addr + size) instead of
+ * scanning all of `nreloc` for every function. The original index is kept so
+ * the visiting order can still be restored to the relocation-table order. */
+struct LfCodeReloc {
+    u64 abs;
+    u32 idx;
+};
+
 struct LiftMod {
     Module *mod;                    /* x64.link view (base/id/name/elf) */
     Elf *elf;
@@ -206,6 +228,24 @@ struct LiftMod {
     u32 *fidx;
     u32 fidx_cap;
     u32 fidx_n;
+    /* `page -> functions whose body touches that page`, the answer to "which
+     * lifted function contains this address?" (lf_func_holding). The same
+     * quadratic survey asks it once per pointer slot / R_X86_64_RELATIVE
+     * addend; see the block comment beside lf_func_holding. hold_keys/head are
+     * an open-addressing map from a 4 KiB page number to a node chain; hold_n
+     * is the number of funcs[] entries represented (a mismatch means rebuild
+     * lazily). hold_off records that the index could not be built (OOM or a
+     * pathological page span) so the query falls back to the exact linear scan
+     * instead of retrying on every ask. */
+    u64 *hold_keys;
+    u32 *hold_head;
+    u32 hold_cap;
+    u32 hold_used;
+    u32 hold_n;
+    u32 hold_nnodes;
+    u32 hold_capnodes;
+    bool hold_off;
+    struct LfHoldNode *hold_nodes;
     u32 scan_next;
     u32 id;
     bool has_text;
@@ -232,6 +272,14 @@ struct LiftMod {
      * Zero means no jump-table case label was seen. */
     u64 *tablocks;
     u32 ntablock;
+    /* P6k: code relocations sorted by absolute place, shared read-only by the
+     * --lift-jobs pre-scan workers (the parent builds it in lf_prescan before
+     * spawning). `crel_off` marks an allocation failure, which leaves the
+     * original full-table scan in lf_fill_fixups in place. */
+    struct LfCodeReloc *crel;
+    u32 ncrel;
+    bool crel_built;
+    bool crel_off;
 };
 
 struct DispCase {
@@ -462,6 +510,17 @@ struct Prog {
     u64 *xblocks;                   /* block labels named only by data tables */
     u32 nxblocks;
     u32 capxblocks;
+    /* P6k: open-addressing membership set over xblocks, so the pre-scan's
+     * per-leader question "was this label named by a data table?" is O(1)
+     * instead of walking the whole xblocks list (Chromium records hundreds of
+     * thousands of extra labels). `xb_idx` is index+1 (0 = empty); `xb_n`
+     * equals nxblocks while the set is current. On allocation failure `xb_off`
+     * keeps the original linear scan in charge. */
+    u64 *xb_keys;
+    u32 *xb_idx;
+    u32 xb_cap;
+    u32 xb_n;
+    bool xb_off;
     /* Does any decoded instruction in this image use the SSE square root
      * (0f 51)? Set by the pre-scan, read once by lf_emit_globals: the four
      * @llvm.sqrt declarations are emitted only when 0f 51 is actually lifted,
