@@ -2493,6 +2493,45 @@ stderr 恰好一行
 `--soft-mmu`、提升缓存）必须显式配 `--backend=ir`，直出后端按名字拒绝它们，
 不会静默忽略。
 
+#### 9.1.1 数据侧死重：`--keep-ptload` 与 `--resume-chain`
+
+data 段默认只装客**可读**的字节，两处死重因此不再入镜像：
+
+- 覆盖表（§9.1 的 `coverage=<n> opcodes` 就是它）已经证明**可达指令覆盖**的
+  字节不再作为 guest 数据重复一遍，计入 `dropped_code_bytes`；
+- 可执行 `PT_LOAD`（`p_flags & PF_X`）里**只有代码**的那一段整段不入镜像：指令
+  已经在 code 段里，data 段里的同一批字节没有任何读路径，计入
+  `dropped_ptload_bytes`。「只有代码」是条件、不是修辞：`-z noseparate-code`
+  （以及 binutils 2.31 之前）把 `.rodata` 折进 `R E` 段，那一段的文件字节里就有
+  程序的字面量，此时整段照旧保留（`dropped_ptload_bytes=0`，data 段里那一段的
+  字节与改动前逐字节相同），否则字面量读回来全是 NUL——`tests/d5_slim.sh` 用同一个程序的两条链接
+  （默认 separate-code 与 `-Wl,-z,noseparate-code`）把这一对行为钉住。没有节头
+  的镜像同理不猜：整段保留。
+
+`--stats` 的第二条统计行报这几个数（另起一行，冻结的 `stats backend=direct`
+行不增字段）：
+
+```
+x64lang: stats data_bytes=… dropped_code_bytes=… dropped_ptload_bytes=…
+                data_segments=… resume_rows=… resume_table_bytes=…
+```
+
+读**自身 `.text`** 的 guest（把自己的机器码当数据处理：自校验、内嵌反汇编、
+代码扫描）需要旧行为，用 `--keep-ptload` 恢复：此时
+`dropped_ptload_bytes=0`，产物与开启前的发射器**逐字节相同**（同时给上
+`--resume-chain` 就是完整的旧字节）。`--keep-ptload` 只影响 `PF_X` 段：
+`PF_W` 段（`.data`/`.got`/`.bss` 的影子）一个字节也不多不少。
+
+函数内部的重入点表（`__w_resume`，longjmp/siglongjmp 的落点解析）默认不再是
+「每条记录一段 `i64.eq` + `select` 内联链」，而是线性内存里的两张平行数组：
+排好序的 `u32` 差分表 + 对应的 `u16` slot 表，一个 `block`/`loop` 走一遍，
+函数体大小与记录数无关（busybox 的 557 条：旧链 17,765 B → 新体 99 B，加
+3,342 B 数据）。表放在 guest 的窗口之外：soft-MMU 形状是最后一个窗口之后的
+页对齐处（页数按需长），1:1 形状是 `W_LOW_LIMIT`（镜像下限抬到表尾，覆盖它
+的 `PT_LOAD` 是带名字的拒绝，而不是静默覆写）。`--resume-chain` 回到内联链，
+是这条改动的负控：两种编码对同一个 `addr` 必须返回同一个 slot。
+`resume_rows`/`resume_table_bytes` 是实际写出的规模，`--resume-chain` 下为 0。
+
 ## 10. 64 位客址 → 32 位宿主（wasm32）
 
 - 客址始终是 `i64` 上的算术；`x64_addr` 用 `sub` + `icmp ult i64` 判断窗口，
