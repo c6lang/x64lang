@@ -390,6 +390,62 @@ else
     cat "$BUILD/pltvex-build.log"
     bad "cannot build the libpltvex.so fixture"
 fi
+# --- 8x. glibc dynamic-PIE TLS: the direct backend must copy every module's
+# PT_TLS .tdata init image into that module's block in the static-TLS window --
+# the ld.so step the IR chain emits as @x64_load_tls, and the one the direct
+# backend used to lack. Without it a `.tdata`-initialised __thread variable
+# reads 0: glibc's locale pointer (in libc.so.6's .tdata) chained into a
+# null-base dereference, Chrome's "bad guest address 0xa8". This leg lifts a
+# -nostartfiles PIE that reads an initial-exec DSO __thread (tlsdso.c), an errno
+# IE-TLS slot and strerror_r's locale string; it exits 107 only when the copy put
+# all three initializers where the guest reads them. Native exit is 107 too, so
+# the oracle and the assertion are the same number. See docs/chrome-second-wall.md
+# section 8.
+say "8x: the direct backend copies PT_TLS .tdata into the static-TLS window"
+LIBCDIR=$(dirname "$("$GCC" -print-file-name=libc.so.6)")
+if lock "$GCC" -shared -fPIC -O1 -ftls-model=initial-exec \
+        -Wl,-soname,libtlsdso.so tests/fixtures/tlsdso.c \
+        -o "$FIXTURES/libtlsdso.so" >"$BUILD/tlsdso-build.log" 2>&1; then
+    ok "built $FIXTURES/libtlsdso.so"
+else
+    cat "$BUILD/tlsdso-build.log"
+    bad "cannot build the libtlsdso.so fixture"
+fi
+if lock "$GCC" -O1 -fPIE -pie -nostartfiles tests/fixtures/tlsrepro.c \
+        -L"$PWD/$FIXTURES" -ltlsdso -Wl,-rpath,"$PWD/$FIXTURES" \
+        -o "$FIXTURES/tlsrepro" >"$BUILD/tlsrepro-build.log" 2>&1; then
+    ok "built $FIXTURES/tlsrepro"
+else
+    cat "$BUILD/tlsrepro-build.log"
+    bad "cannot build the tlsrepro fixture"
+fi
+if [ -x "$FIXTURES/tlsrepro" ]; then
+    native_rc=0
+    lock "$FIXTURES/tlsrepro" >"$BUILD/tlsrepro.native.out" 2>&1 || native_rc=$?
+    if [ "$native_rc" -eq 107 ]; then
+        ok "tlsrepro exits 107 natively (errno + locale + DSO __thread)"
+    else
+        bad "tlsrepro native exit $native_rc, want 107"
+    fi
+    if lock ./"$BUILD/x64lang" "$FIXTURES/tlsrepro" --backend=direct --soft-mmu \
+            --skip-undecodable --recover-entries \
+            --lib-path "$LIBCDIR" --lib-path "$PWD/$FIXTURES" \
+            -o "$BUILD/tlsrepro.wasm" >"$BUILD/tlsrepro.lift.log" 2>&1; then
+        ok "the direct backend lifted tlsrepro ($(wc -c <"$BUILD/tlsrepro.wasm") bytes)"
+    else
+        cat "$BUILD/tlsrepro.lift.log"
+        bad "the direct backend failed to lift tlsrepro"
+    fi
+    if [ -s "$BUILD/tlsrepro.wasm" ]; then
+        if lock "$NODE" tests/direct_host.mjs "$BUILD/tlsrepro.wasm" \
+                --expect-exit 107 >"$BUILD/tlsrepro.run.log" 2>&1; then
+            ok "the lifted tlsrepro exits 107 (DSO + libc .tdata copied)"
+        else
+            cat "$BUILD/tlsrepro.run.log"
+            bad "the lifted tlsrepro did not exit 107"
+        fi
+    fi
+fi
 # skip0tail: a direct tail jump to a skipped function whose body could not be
 # bounded (its first byte is an SSSE3/SSE4 0f 3a encoding), so its discovery
 # skip row has size 0; --skip-undecodable --lift-all must still lower the jump

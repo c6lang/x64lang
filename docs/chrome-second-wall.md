@@ -493,3 +493,169 @@ stock Chrome 在 wasm32 4 GiB VA 下不可行的结构结论。
 - 结构结论不变：§四的 (a) 类 wasm32 4 GiB VA 上限仍是否决 stock Chrome 的那条，
   本节的修复只是让实验可以继续往下暴露真实缺口。
 
+
+## 八、根因修复：direct 后端缺 PT_TLS `.tdata` 模板复制（2026-12-15）
+
+§7.6 记录的下一缺口是 `x64lang: bad guest address 0x00000000000000a8 width 8`
+（exit 134，stdout 0 B）。本节给出定性证据、根因修复、回归与重 lift/复测结果。
+
+### 8.1 定性 `0xa8`（guest PC → 反汇编）
+
+cage hack 的 bad-addr 导入只报 `(addr,width)`，不含 PC；用 `--trap-dump`
+读 call-boundary 的 GPR 溢出块（guest 线性 `0x100`）再走 `[rbp]`/rsp 栈扫描，
+把 guest PC 映回宿主 ELF 的偏移（chromium PIE 基址 `0x10000000`，libc.so.6
+基址 `0x50f0a000`）。命中 libc.so.6 的
+
+```
+3707d: 48 8b 05 e4 ee 19 00  mov 0x1d5f68(%rip),%rax   # TPOFF64 槽
+37084: 64 48 8b 00           mov %fs:(%rax),%rax       # TLS locale 变量地址
+37088: 48 8b 00              mov (%rax),%rax           # <-- 读到 0（缺口）
+3708b: 48 8b 80 a8 00 00 00  mov 0xa8(%rax),%rax       # <-- bad address 0xa8
+```
+
+`0xa8` 是 glibc `_nl_find_msg` 读 locale 结构的字段偏移；基址来自一个
+`.tdata` 初始化的 `__thread` 变量（`__libc_tsd_LOCALE`/locale 指针），它住在
+libc.so.6 的 PT_TLS 里（vaddr `0x1d2c20`，FileSiz `0x10`），通过 `%fs:TPOFF`
+读取。现场探针（§7.6 的 dh_pc）确认：
+
+- `%fs` 基址正确，TPOFF 槽 `libc+0x1d5f68` 已被重定位解析为 `-0x620`；
+- `%fs + 槽` 得到的地址处 `[addr] = 0`（NULL）——静态 TLS 窗口是**零 RAM**；
+- libc 的 `.tdata` 镜像本身非零（`{0x1d73c0, _res}`，2/2 字非零）。
+
+**判定**：direct 后端保留了 TLS 窗口作为零 RAM，但从不把各模块的 PT_TLS
+`.tdata` 初始镜像复制进该模块的静态 TLS 块。IR 链在 `x64_load_tls`
+（`src/x64/lift/relocs.c6` 的 `lf_emit_load_tls`）里做这件事，direct 后端没有
+等价步骤，于是 `.tdata` 初始化的 glibc `__thread` 变量读到 0，链到空基址加
+`0xa8`。
+
+最小复现：`gcc -nostartfiles` 的 glibc 动态 PIE，构造函数里 `strerror(2)`
+（走 `_nl_find_msg`）即可精确复现 `0xa8`；普通 glibc 程序则在
+`__libc_start_main` 的 `_rtld_global`（另一道后墙，见 §8.6）先停。
+
+### 8.2 修复（根因、ELF 事实驱动）
+
+新增 `src/x64/wasm/module.c6:2094` 的 `wm_body_load_tls(m, img, mem)`：
+
+- 遍历 `wm_nmod(img)` 个模块；对 `e->tls_filesz != 0` 的模块，
+  源地址 `src_host = mem->mod_host[mod] + (e->tls_vaddr - e->image_base)`
+  （模块自身镜像行内的 `.tdata`），
+  目的地址 `dst_host = mem->tls_host + (mem->tls_window + mem->tls_off[mod])
+  - mem->tls_base`（TLS 行 1:1 宿主连续，`tls_host` 是 TP 的宿主偏移）；
+- 按 `wm_body_load_copies` 的形状发 8 字节 + 逐字节复制；
+- 守卫 `if (!mem->soft || mem->tls_host == 0 || wm_nmod(img) <= 1) return 0;`
+  ——单模块产物（如 busybox）不发一个字节，保字节同一。
+
+数据通路：
+- `WSoft` 增 `u64 tls_window; u64 tls_off[W_MAX_MODULES];`（`module.c6:296`），
+  `WMem` 增同名字段（`module.c6:345`）；`wm_layout` 在找到 TLS 行处复制；
+  `src/main.c6` 的 `direct_soft_windows` 从 `link_tls_window(lk)` /
+  `lk->mods[ti].tls_off` 填充。
+- 调用点 `module.c6:2923`，紧跟在 `wm_body_load_time`（重定位 + COPY，
+  `module.c6:2916`）之后、`wm_body_loader_seed`/`wm_body_ifuncs`/
+  `wm_body_inits`/`wm_guest_call(entry)` 之前。**发射顺序证据**：`.tdata`
+  先由 load_time 完成重定位（含 `R_X86_64_64 _res` 这类指针字），再被
+  load_tls 复制，最后才执行第一条 guest 指令——正是 ld.so 的 TLS init 次序。
+- `wm_body_load_tls` 里有一行 `x64lang: tls template ...` 的 stderr 调试输出，
+  受 `X64LANG_TLS_DEBUG` 环境变量门控（默认不发、不改产物字节）。
+
+为什么是根因而非绕过：完全由每个模块自身的 ELF 事实（PT_TLS 的
+`tls_vaddr/tls_filesz/image_base`、`tls_off`、`tls_base`）驱动，不硬编码
+`0xa8`、不向宿主塞假数据，且对任意带 PT_TLS 的 ELF 泛化（musl 以外同样成立）。
+
+### 8.3 回归（不依赖 Chrome）
+
+新增 `tests/fixtures/tlsdso.c`（`__thread int dtv = 0x5678; __thread int dtb;`
+以 `-ftls-model=initial-exec` 编成 DSO，访问走动态 `R_X86_64_TPOFF64`，
+由 x64lang 自己解析）与 `tests/fixtures/tlsrepro.c`（`-nostartfiles` 自定义
+`_start`，读 `__errno_location()`、`strerror_r(2,...)`（libc 的 `.tdata`
+locale 指针）、`get_dtv()`（DSO 的 `.tdata`），三者都对才 exit 107）。
+接进 `tests/run.sh` 的「8x」段（native 107 + 直抬后 107）。
+
+| 二进制 | tlsrepro 裁决 |
+|---|---|
+| 旧（pre-fix，`0f6c2869…`） | `x64lang: bad guest address 0x00000000000000a8 width 8`（exit 134） |
+| 新（本修复） | exit 107（errno + locale + DSO `__thread` 全部读到位） |
+
+`get_dtv() == 0x5678` 即「非零初始化 `__thread` 变量读到位」的断言：它依赖
+load_tls 在 load_time 之后、首条 guest 指令之前执行，次序一旦被无声打断就会
+回落到 exit ≠ 107。
+
+### 8.4 门禁与负控
+
+- `tests/insns.sh` / `program_module.sh` / `split_proto.sh` /
+  `m4_table_dispatch.sh` / `d5_slim.sh` / `direct_host_split.sh`：
+  **549 / 56 / 89 / 31 / 33 + 23**，全 PASS。
+- busybox 负控（`/tmp/guest-build/busybox-lift-input`，静态单模块、无 PT_TLS）
+  四组 flag 产物逐字节同一：
+  `--no-peephole` → `67237c36…`（11,255,904 B）、默认 → `0a87d44e…`
+  （10,237,574 B）、`--no-peephole --direct-stack-guard` → `0b0b0c6f…`
+  （11,255,904 B）、`--direct-stack-guard` → `f215085a…`（10,237,574 B）。
+  **注**：该输入在本次会话中途被外部 `/tmp` 清理删除，上述四组 sha 是在删除
+  前用本修复二进制核对的；最终二进制与那次只差一行 `X64LANG_TLS_DEBUG`
+  门控的 stderr 输出（默认不发、不影响发射字节），故四组不变。
+
+### 8.5 重 lift（`/media/winger/_dde_data/xl-out/tcb/`）
+
+单次 lift，`--split-module 8 --lift-jobs 8`，**wall = 1056 s**，peak RSS 沿用
+§7.4 基线约 16.9 GB（本次未单独插桩）。八片大小与 sha256：
+
+| # | bytes | sha256 |
+|---|---:|---|
+| 0 | 1,026,391,535 | `84df2c0a…88646c` |
+| 1 | 943,350,517 | `ccf144cd…f859c` |
+| 2 | 1,021,603,983 | `0e3ccde7…e8987` |
+| 3 | 955,668,195 | `17131bd0…10e728` |
+| 4 | 927,563,957 | `27e311f1…5f2cda` |
+| 5 | 920,856,836 | `99d82285…f749236` |
+| 6 | 966,263,950 | `d1f0d633…69ae2b` |
+| 7 | 899,679,176 | `a314f576…ae7ef3c8` |
+
+合计 `7,661,378,149 B`（较 §7.4 的 `7,661,377,393 B` 增 `756 B`：这是为 110 个
+模块发出的 `.tdata` 复制指令，属修复的预期增量；busybox 负控零增量已由 8.4 证明）。
+最大片 `1,026,391,535 B < 1,073,741,824 B`（V8 source 上限）。八片各自
+`new WebAssembly.Module` 全部通过（compile 1,508–1,737 ms/片，总计 12,730 ms；
+instantiate ≈198 ms）。`stats: modules=110 direct_functions=531319
+unsupported_insns=0`。
+
+### 8.6 cage hack 复测与新终点
+
+`CAGE_HACK=1 CAGE_BIG256=1 … --timing --trap-dump --expect-exit 134` 于
+`/media/winger/_dde_data/xl-out/tcb/chrome.wasm.0 … .7`：
+
+```
+x64lang: bad guest address 0x0000000000000071 width 1
+```
+
+（exit 134，stdout 0 B；`compile=12,730 ms / instantiate=198 ms / run=405 ms`，
+`table_rows=531319 shared_globals=10`。）`0xa8` 的 locale 空指针已消失，
+末端前移到一个**新缺口：null 基址 + `0x71` 的 1 字节读**。复测的 syscall 前缀
+与 §7.5 同类且更靠后：4×`getrandom(318,len 8)` → `mmap(hint=0xed000000000,
+len=0x800000000,prot=0,flags=0x22)` → `0x800000000`（GigaCage，cage hack 服务）
+→ `prctl(157=PR_SET_VMA,0x53564d41,…)` → **8×**`mprotect(10) prot=3`
+（`0x800001000…`，较旧的 5 次更多）→ 读 `0x71`。
+
+**下一缺口分类**：不是 lifter（代码已解码，`unsupported_insns=0`）；不是
+syscall 覆盖（没有新 syscall 需求）；不是线程模型（尚未创建线程）；不是结构性
+VA（cage hack 已服务 32 GiB VA）。属于**运行时数据未初始化**类——字节读发生在
+clib 的 charset/gconv（栈回溯落在 `iconv_open`/`__gconv_open`）或 Chromium
+早期 init（栈顶混有 chromium text `0x1893xxxx/0x1894xxxx`、`rdi=0x800014020`
+为 live cage 地址）；与 §8.1 的 `_rtld_global` 同族，都是 ld.so/libc 运行期
+初始化状态，而不是 ELF 初始镜像。
+
+**附带发现（独立缺口，不在本次修复内）**：x64lang 把主可执行模块（mod 0）的
+TLS 块放在窗口**底部**，而原生 ld 按 glibc 形态把主块贴在 TP **顶部**、其
+local-exec `__thread` 访问把偏移**静态烘焙**进指令（如 `mov %fs:0; lea -8`），
+不经重定位。于是 main 二进制内的 `__thread` 变量在 x64lang 下会读到错误槽
+（DSO 的 initial-exec `TPOFF64` 由 x64lang 自身解析，不受影响）。Chrome 的
+locale 在 libc（DSO）里，已由本次修复覆盖；这一布局对齐是 TLS 的后续缺口。
+
+### 8.7 状态
+
+- STATUS: 完成 `0xa8` 根因修复，回归/门禁/重 lift/复测齐备。
+- CHANGED: `src/x64/wasm/module.c6`（WSoft/WMem 字段、`wm_body_load_tls`、调用点）、
+  `src/main.c6`（`direct_soft_windows` 填充）、`tests/run.sh`（8x 段）、
+  `tests/fixtures/tlsdso.c`、`tests/fixtures/tlsrepro.c`、本节文档。
+- VERIFIED: 549/56/89/31/33+23 门禁；四负控逐字节同；旧 0xa8 / 新 107 回归；
+  重 lift 八片 `new WebAssembly.Module` 通过；cage hack 终点 `0x71`。
+- REMAINING: §8.6 的 gconv/早期 init null+0x71；§8.6 的主可执行 TLS 布局对齐；
+  §四(a) 的 wasm32 4 GiB 结构性 VA 上限（stock Chrome 仍被其否决）。

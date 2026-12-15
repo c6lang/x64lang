@@ -280,6 +280,21 @@ struct WSoft {
      * (musl's td->self) and into the FS-base global, and `tls_host` below is
      * where it lands in linear memory. */
     u64 tls_base;
+    /* The static-TLS template copy (the direct backend's counterpart of the IR
+     * chain's @x64_load_tls). A loader that starts a dynamically linked program
+     * copies every module's PT_TLS `.tdata` image into that module's block in
+     * the static-TLS window before the first guest instruction, so a `__thread`
+     * variable that has a non-zero initializer reads it. Without this the whole
+     * window is zero RAM and such a variable reads 0 -- glibc's `errno`, its
+     * `__libc_tsd_LOCALE` locale, and every other `.tdata`-initialised
+     * `__thread` slot then chain into a null-base dereference (the Chrome
+     * `bad guest address 0xa8`). The CLI fills these from the link layout:
+     * `tls_window` is link_tls_window() (the guest base of the TLS row) and
+     * `tls_off[mod]` is that module's block offset (link Module.tls_off). All
+     * zero for a one-module program, whose TLS the program sets up itself, so
+     * the byte-identity of every single-module artifact is preserved. */
+    u64 tls_window;
+    u64 tls_off[W_MAX_MODULES];
     u32 nrows;
     WWinRow rows[W_WIN_MAX];        /* host filled by wm_layout */
 };
@@ -321,6 +336,14 @@ struct WMem {
      * means "emit neither store". */
     u64 tls_base;
     u64 tls_host;
+    /* The static-TLS template copy, copied from WSoft by wm_layout. `tls_window`
+     * is the guest base of the TLS row and `tls_off[mod]` that module's block
+     * offset; wm_body_load_tls writes each module's `.tdata` image into
+     * `tls_window + tls_off[mod]` (at host `tls_host + tls_window + tls_off[mod]
+     * - tls_base`, since the row is 1:1 host-contiguous). All zero for a
+     * one-module program, so no byte is emitted. */
+    u64 tls_window;
+    u64 tls_off[W_MAX_MODULES];
     /* S5e: the AT_BASE word the initial stack publishes. A dynamically linked
      * program's auxv names the interpreter's load base, and this link's
      * interpreter is the first non-main module -- the musl libc that also
@@ -764,6 +787,14 @@ static void!error wm_layout(WImage *img, WSoft *soft, WMem *mem)
     mem->stack_host = 0;
     mem->tls_base = soft->tls_base;
     mem->tls_host = 0;
+    mem->tls_window = soft->tls_window;
+    {
+        u32 tk = 0;
+        while (tk < (u32)W_MAX_MODULES) {
+            mem->tls_off[tk] = soft->tls_off[tk];
+            tk++;
+        }
+    }
     /* S5e: AT_BASE. Set before the `!soft->on` return so both layouts publish
      * it, and only when the program really has a second module to name: a
      * one-module build keeps 0 and its auxv bytes never move. */
@@ -2042,6 +2073,68 @@ static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *l
     return wm_body_load_copies(m, img, mem, load, 0, load->ncopies);
 }
 
+/* Copy every module's PT_TLS `.tdata` init image into that module's block in the
+ * static-TLS window -- the direct backend's counterpart of the IR chain's
+ * @x64_load_tls (lift/relocs.c6), and the step a real ld.so performs during TLS
+ * init. The window itself is zero RAM, so `.tbss` needs no work here: only the
+ * p_filesz bytes of each block are written.
+ *
+ * The source is the module's own image row, read *after* wm_body_load_time has
+ * applied the module's relocations, so a `.tdata` word that the ELF carries as
+ * a link-time pointer (glibc libc.so.6 has one, `{0x1d73c0, _res}`) is the
+ * relocated absolute address by the time it is copied -- exactly what ld.so
+ * copies, because it copies the template after relocating the image.
+ *
+ * Every address here is a compile-time constant: the source host offset is the
+ * module's image-row host plus `tls_init`, the destination host offset is the
+ * TLS row's host plus `tls_off`, both page-mapped 1:1, so the same unrolled
+ * 8/1-byte copy wm_body_load_copies uses applies. A program with no multi-module
+ * TCB (mem->tls_host == 0, i.e. every one-module artifact) or with no module
+ * carrying a PT_TLS emits no byte at all. */
+static void!error wm_body_load_tls(WModule *m, WImage *img, WMem *mem)
+{
+    if (!mem->soft || mem->tls_host == 0 || wm_nmod(img) <= 1)
+        return 0;
+    u32 mod = 0;
+    while (mod < wm_nmod(img)) {
+        Elf *e = wm_mod_elf(img, mod);
+        if (e != 0 && e->tls_filesz != 0 && mod < (u32)W_MAX_MODULES) {
+            /* Source: the module's .tdata inside its own image row. tls_init is
+             * the .tdata offset from the module image base, which the image row
+             * maps 1:1 from its host start. */
+            u64 src_host = mem->mod_host[mod] + (e->tls_vaddr - e->image_base);
+            /* Destination: the module's block in the TLS row. The row is 1:1
+             * host-contiguous and tls_base (TP) sits inside it, so the block at
+             * guest (tls_window + tls_off) is at host
+             * tls_host + (tls_window + tls_off - tls_base). */
+            u64 dst_host = mem->tls_host
+                           + (mem->tls_window + mem->tls_off[mod]) - mem->tls_base;
+            if (getenv("X64LANG_TLS_DEBUG") != 0)
+                fprintf(stderr, "x64lang: tls template mod=%u filesz=%llu tls_off=%llu tls_vaddr=0x%llx image_base=0x%llx mod_host=0x%llx src=0x%llx dst=0x%llx tls_host=0x%llx tls_window=0x%llx tls_base=0x%llx nmod=%u\n", (unsigned)mod, (unsigned long long)e->tls_filesz, (unsigned long long)mem->tls_off[mod], (unsigned long long)e->tls_vaddr, (unsigned long long)e->image_base, (unsigned long long)mem->mod_host[mod], (unsigned long long)src_host, (unsigned long long)dst_host, (unsigned long long)mem->tls_host, (unsigned long long)mem->tls_window, (unsigned long long)mem->tls_base, (unsigned)wm_nmod(img));
+            if (dst_host + e->tls_filesz > mem->bytes
+                    || src_host + e->tls_filesz > mem->bytes)
+                return err(RANGE, "a .tdata template does not fit the mapped memory");
+            u64 at = 0;
+            while (at + 8 <= e->tls_filesz) {
+                try w_op_i32_const(m, (i32)(dst_host + at));
+                try w_op_i32_const(m, (i32)(src_host + at));
+                try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
+                try w_op_store(m, (u32)WOP_I64_STORE, 0, 0);
+                at += 8;
+            }
+            while (at < e->tls_filesz) {
+                try w_op_i32_const(m, (i32)(dst_host + at));
+                try w_op_i32_const(m, (i32)(src_host + at));
+                try w_op_load(m, (u32)WOP_I64_LOAD8_U, 0, 0);
+                try w_op_store(m, (u32)WOP_I64_STORE8, 0, 0);
+                at++;
+            }
+        }
+        mod++;
+    }
+    return 0;
+}
+
 /* ---- the loader-domain seed (D3 S5c) ------------------------------------
  *
  * A dynamic loader writes a handful of words into the images it loads that no
@@ -2822,6 +2915,12 @@ static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *loa
     } else {
         try wm_body_load_time(m, img, mem, load);
     }
+    /* The static-TLS template copy: a loader copies every module's .tdata image
+     * into its block before the first guest instruction. Placed after the
+     * load-time relocations (so the template bytes are relocated first) and
+     * before the loader seed / ifuncs / constructors / entry, exactly where
+     * ld.so runs TLS init. Emits nothing for a one-module program. */
+    try wm_body_load_tls(m, img, mem);
     /* S5c: the loader-domain seed. It runs after the plan's rows (they are the
      * linker's, this word is the loader's) and before the guest entry, which is
      * what "the loader had already written it" means for the first guest
