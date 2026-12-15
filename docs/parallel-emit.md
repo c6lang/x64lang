@@ -120,8 +120,8 @@ and the timing fields. The child writes all of it and then publishes by storing
 `done` last; the parent reads it only after `waitpid`, which is a full barrier,
 so no atomic operations are needed.
 
-The code area is sized `x86_bytes * 8 + 8 MiB` (`WM_FORK_CODE_RATIO`,
-`WM_FORK_CODE_SLACK`, `src/x64/wasm/module.c6:3954`). Every image measured so far
+The code area is sized `x86_bytes * 64 + 8 MiB` (`WM_FORK_CODE_RATIO`,
+`WM_FORK_CODE_SLACK`, `src/x64/wasm/module.c6`). Busybox-sized images measured so far
 expands under 4.5x, and the largest single body seen (a `_start` with 4000 calls)
 expands 27x -- the fixed 8 MiB slack covers that. A range that somehow exceeded
 its reservation reports failure, and the parent then runs the serial loop, so the

@@ -267,6 +267,11 @@ struct WSoft {
      * spill/reload). On by default; --no-peephole clears it and reproduces the
      * pre-optimization artifact byte for byte. */
     bool peephole;
+    /* --split-module: K>1 cuts the program into K modules sharing one memory,
+     * table and globals (docs/chrome-multimodule.md). 0 or 1 is the frozen
+     * single-module build; the flag is opt-in so the default artifact bytes
+     * never move. */
+    u32 split_modules;
     u64 stack_base;
     /* The thread pointer x64.link published (link_tls_tp), or 0 when the
      * program has no static TLS layout at all. The CLI copies it from
@@ -569,11 +574,31 @@ struct WFnState {
     /* The funcref slot of this body: index into WLower.fns, i.e. the value
      * __w_slot answers for this function's entry, which is what __w_resume has
      * to return for one of its interior blocks. Not the wasm function index
-     * (that one is offset by the imports). */
+     * (that one is offset by the imports). In a split build this is the
+     * function's global slot in the shared table (its ordinal among every
+     * emitted function). */
     u32 tab_slot;
+    /* The split module (0..K-1) whose body this is; 0 for a single-module
+     * build. Only the wrapper's guest calls (entry/ifuncs/inits) read it, to
+     * pick a direct call for a local body and a shared-table call otherwise. */
+    u32 slice;
     Insn *insn;     /* decoded once per pass, freed after the function */
     u32 ninsn;
 };
+
+/* Call a guest function from a helper body (the wrapper's entry/ifunc/init
+ * calls). A single-module build, and a split module whose target is in its own
+ * slice, emits the direct `call` it always did; a split module calling another
+ * slice's body goes through the shared table at the target's global slot (the
+ * same () -> () call_indirect every indirect transfer uses). */
+static void!error wm_guest_call(WModule *m, WLower *l, WFnState *f)
+{
+    if (l->split_modules != 0 && f->slice != l->split_index) {
+        try w_op_i32_const(m, (i32)f->tab_slot);
+        return w_op_call_indirect(m, l->void_ty, 0);
+    }
+    return w_op_call(m, f->idx);
+}
 
 /* One program's code, as the builder needs it: either a set of ELFs (bytes come
  * from the executable section that contains the address, in the module the plan
@@ -1957,22 +1982,16 @@ static void!error wm_slot_host(WImage *img, WMem *mem, u32 mod, u64 guest,
  * and no loop is emitted: a 1,540-row program adds ~20 KB of wrapper body, and a
  * program with no rows adds no byte at all, which is what keeps every static
  * artifact identical. */
-static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *load)
+static void!error wm_body_load_relocs(WModule *m, WImage *img, WMem *mem,
+                                      WLoad *load, u32 lo, u32 hi)
 {
-    u32 i = 0;
-    while (load != 0 && i < load->nrelocs) {
+    u32 i = lo;
+    while (load != 0 && i < hi) {
         WReloc *r = &load->relocs[i];
         i++;
-        /* lf_plan_relocs only produces widths 4 and 8; anything else would have
-         * been refused at plan time, so the `4` below is unreachable in
-         * practice and is the narrower write when it is not. */
         u64 w = r->width == 8 ? 8ull : 4ull;
         u64 host = 0;
         try wm_slot_host(img, mem, r->mod, r->addr, w, &host);
-        /* The store's address operand is an i32 in wasm32 (it is the linear
-         * memory offset), and the value is what the row says: an i64 for an
-         * 8-byte row, an i32 for a 4-byte one -- the same split the IR chain's
-         * @x64_apply_relocs emits with its body8/body4 labels. */
         try w_op_i32_const(m, (i32)host);
         if (w == 8) {
             try w_op_i64_const(m, (i64)r->value);
@@ -1982,12 +2001,14 @@ static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *l
             try w_op_store(m, (u32)WOP_I32_STORE, 0, 0);
         }
     }
-    /* The COPY second pass. Both ends are inside images that are already in
-     * linear memory, so this is a run of load/store pairs rather than a host
-     * memcpy: eight bytes at a time, then a byte tail (a COPY has no alignment
-     * guarantee). */
-    i = 0;
-    while (load != 0 && i < load->ncopies) {
+    return 0;
+}
+
+static void!error wm_body_load_copies(WModule *m, WImage *img, WMem *mem,
+                                      WLoad *load, u32 lo, u32 hi)
+{
+    u32 i = lo;
+    while (load != 0 && i < hi) {
         WCopy *c = &load->copies[i];
         i++;
         u64 dh = 0;
@@ -1996,8 +2017,6 @@ static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *l
         try wm_slot_host(img, mem, c->src_mod, c->src, c->size, &sh);
         u64 at = 0;
         while (at + 8 <= c->size) {
-            /* i64.store pops [dst: i32, value: i64], so the destination goes on
-             * first and the load's result lands on top of it. */
             try w_op_i32_const(m, (i32)(dh + at));
             try w_op_i32_const(m, (i32)(sh + at));
             try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
@@ -2013,6 +2032,14 @@ static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *l
         }
     }
     return 0;
+}
+
+static void!error wm_body_load_time(WModule *m, WImage *img, WMem *mem, WLoad *load)
+{
+    if (load == 0)
+        return 0;
+    try wm_body_load_relocs(m, img, mem, load, 0, load->nrelocs);
+    return wm_body_load_copies(m, img, mem, load, 0, load->ncopies);
 }
 
 /* ---- the loader-domain seed (D3 S5c) ------------------------------------
@@ -2598,7 +2625,7 @@ static void!error wm_body_ifuncs(WModule *m, WImage *img, WMem *mem, WLoad *load
         try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
         try w_op_i64_const(m, (i64)l->stack_top);
         try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
-        try w_op_call(m, stt[slot].idx);
+        try wm_guest_call(m, l, &stt[slot]);
         /* The slot's store: the resolver's SysV return value is %rax, which is
          * the first word of the spilled state block. wm_slot_host maps the guest
          * slot into this module's image, so the store lands where the guest's
@@ -2661,7 +2688,7 @@ static void!error wm_init_push_state(WModule *m, WLower *l)
 
 /* One constructor call on that scratch state. rsp is re-established every time
  * because the callee's `ret` pops one word. */
-static void!error wm_init_call(WModule *m, WLower *l, u32 idx)
+static void!error wm_init_call(WModule *m, WLower *l, WFnState *f)
 {
     try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
     try w_op_i64_const(m, (i64)l->stack_top);
@@ -2672,7 +2699,7 @@ static void!error wm_init_call(WModule *m, WLower *l, u32 idx)
     try w_op_global_set(m, (u32)WG_PENDING);
     try w_op_i64_const(m, 0);
     try w_op_global_set(m, (u32)WG_DF);
-    return w_op_call(m, idx);
+    return wm_guest_call(m, l, f);
 }
 
 static void!error wm_body_inits(WModule *m, WImage *img, WMem *mem, WLoad *load,
@@ -2693,7 +2720,7 @@ static void!error wm_body_inits(WModule *m, WImage *img, WMem *mem, WLoad *load,
                      (unsigned long long)r->addr, (unsigned)r->mod);
             return err(SHAPE, wm_msg);
         }
-        try wm_init_call(m, l, stt[slot].idx);
+        try wm_init_call(m, l, &stt[slot]);
     }
     /* Leave the shared globals in their entry state: the guest entry's prologue
      * establishes its own registers, but it inherits these three. */
@@ -2722,8 +2749,8 @@ static void!error wm_body_inits(WModule *m, WImage *img, WMem *mem, WLoad *load,
  * this wrapper, and the guest entry only runs once its GOT and its COPY
  * placeholders hold what a dynamic loader would have written. */
 static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *load,
-                                  WLower *l, u32 fn, u32 entry_fn, u64 entry_end,
-                                  WFnState *stt, u32 nfn)
+                                  WLower *l, u32 fn, WFnState *entry_f,
+                                  u64 entry_end, WFnState *stt, u32 nfn)
 {
     try w_begin_body(m, fn, 0, 0);
     /* S5a: the TCB, before anything else this body does. A loader that starts a
@@ -2763,7 +2790,20 @@ static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *loa
             try wm_body_tcb_fields(m, img, mem);
         }
     }
-    try wm_body_load_time(m, img, mem, load);
+    if (l->nload_chunk != 0 || l->ncopy_chunk != 0) {
+        u32 lq = 0;
+        while (lq < l->nload_chunk) {
+            try w_op_call(m, l->load_chunk_base + lq);
+            lq++;
+        }
+        lq = 0;
+        while (lq < l->ncopy_chunk) {
+            try w_op_call(m, l->copy_chunk_base + lq);
+            lq++;
+        }
+    } else {
+        try wm_body_load_time(m, img, mem, load);
+    }
     /* S5c: the loader-domain seed. It runs after the plan's rows (they are the
      * linker's, this word is the loader's) and before the guest entry, which is
      * what "the loader had already written it" means for the first guest
@@ -2782,7 +2822,7 @@ static void!error wm_body_wrapper(WModule *m, WImage *img, WMem *mem, WLoad *loa
      * dynamically linked program's arrays are unreachable for the guest, whose
      * startup reads the loader's record of them instead of the image's. */
     try wm_body_inits(m, img, mem, load, l, stt, nfn);
-    try w_op_call(m, entry_fn);
+    try wm_guest_call(m, l, entry_f);
     if (l->reentry != 0) {
         /* The process entry is the root of the wasm frame chain, so a resume
          * address no frame claimed is an address that is in no live frame at
@@ -4122,6 +4162,10 @@ struct WmForkOut {
     double ms_total;    /* this child's whole range, for the timing line */
 };
 
+/* Sentinel for the parallel body loop's slice filter: emit every function
+ * (single-module build). A --split-module pass names its slice instead. */
+#define WM_ALL_SLICES 0xffffffffu
+
 /* The smallest program worth splitting. A child costs one fork and one copy of
  * its range's bytes; below a few dozen bodies that is more than the bodies. 64
  * is ~4% of the busybox plan, i.e. about 20 ms of emission on this host. */
@@ -4137,12 +4181,14 @@ struct WmForkOut {
 /* The range cap. Fork is cheap but not free, and every range carries a mapping
  * reservation, so 64 is the useful ceiling on a 44-core host. */
 #define WM_MAX_EMIT_RANGES 64
-/* The shared code area's size: eight times the range's x86 bytes (the wasm
- * bodies of every image measured so far are under 4.5x) plus a fixed slack. A
- * range that somehow exceeded it reports failure and the serial loop runs, so
- * the reservation can never truncate a build. */
+/* The shared code area's size: sixty-four times the range's x86 bytes plus a
+ * fixed slack. Busybox-sized images are under 4.5x, but Chromium's 520k-body
+ * ranges (with the current lowering) exceeded the old 8x area and fell back to
+ * serial; 64x keeps the reservation virtual (only the written code pages
+ * commit). A range that somehow exceeded it reports failure and the serial loop
+ * runs, so the reservation can never truncate a build. */
 #define WM_FORK_CODE_SLACK (8ull << 20)
-#define WM_FORK_CODE_RATIO 8ull
+#define WM_FORK_CODE_RATIO 64ull
 /* The mapping's layout: the header, then the code area, the re-entry rows and
  * the coverage bits at 16-byte boundaries. */
 #define WM_FORK_HEAD 128ull
@@ -4154,7 +4200,7 @@ struct WmForkOut {
  * the error id, and the parent's serial retry is what words a message. */
 static int wm_emit_body_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
                               u32 lo, u32 hi, u32 entry_slot, WCoverSet *cover,
-                              WDirectStats *st)
+                              WDirectStats *st, u32 only_slice)
 {
     u32 i = lo;
     while (i < hi) {
@@ -4162,6 +4208,8 @@ static int wm_emit_body_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
         u32 glob = i;
         i++;
         if (f->idx == 0)
+            continue;
+        if (only_slice != WM_ALL_SLICES && f->slice != only_slice)
             continue;
         WCover *cov = f->mod < (u32)W_MAX_MODULES ? &cover->mod[f->mod] : 0;
         char msg[192] = {0};
@@ -4197,7 +4245,7 @@ static u64 wm_cover_bytes(WCoverSet *set)
 static void wm_fork_child(WImage *img, WModule *m, WLower *l, WFnState *stt,
                           u32 lo, u32 hi, u32 entry_slot, WCoverSet *cover,
                           WDirectStats *st, struct WmForkOut *out, u8 *code,
-                          u64 code_cap, u8 *rows, u8 *covp)
+                          u64 code_cap, u8 *rows, u8 *covp, u32 only_slice)
 {
     /* The child's copy of the module is private: empty the chain so it holds
      * exactly this range's bodies, and tell w_begin_body that the bodies before
@@ -4229,7 +4277,8 @@ static void wm_fork_child(WImage *img, WModule *m, WLower *l, WFnState *stt,
     u32 irr0 = st->nfn_irreducible;
     u32 ind0 = st->nfn_indirect;
     double t_child = x64.lift.lf_now_ms();
-    int rc = wm_emit_body_range(img, m, l, stt, lo, hi, entry_slot, cover, st);
+    int rc = wm_emit_body_range(img, m, l, stt, lo, hi, entry_slot, cover, st,
+                                only_slice);
     out->ms_total = x64.lift.lf_now_ms() - t_child;
     if (rc != 0) {
         out->done = 2;
@@ -4298,12 +4347,15 @@ static void wm_fork_child(WImage *img, WModule *m, WLower *l, WFnState *stt,
  * neither side has to send the other an address. */
 static void wm_fork_offsets(WFnState *stt, u32 lo, u32 hi, u32 capres,
                             u64 cov_bytes, u64 *code_off, u64 *code_cap,
-                            u64 *rows_off, u64 *cov_off, u64 *len)
+                            u64 *rows_off, u64 *cov_off, u64 *len,
+                            u32 only_slice)
 {
     u64 x86 = 1;
     u32 i = lo;
     while (i < hi) {
-        x86 += stt[i].size != 0 ? stt[i].size : 1;
+        if (stt[i].idx != 0
+            && (only_slice == WM_ALL_SLICES || stt[i].slice == only_slice))
+            x86 += stt[i].size != 0 ? stt[i].size : 1;
         i++;
     }
     *code_cap = x86 * WM_FORK_CODE_RATIO + WM_FORK_CODE_SLACK;
@@ -4323,7 +4375,7 @@ static void wm_fork_offsets(WFnState *stt, u32 lo, u32 hi, u32 capres,
 static int wm_fork_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
                          u32 lo, u32 hi, u32 entry_slot, WCoverSet *cover,
                          WDirectStats *st, u64 cov_bytes, u8 **basep,
-                         u64 *lenp, int *pidp)
+                         u64 *lenp, int *pidp, u32 only_slice)
 {
     u64 code_off = 0;
     u64 code_cap = 0;
@@ -4331,7 +4383,7 @@ static int wm_fork_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
     u64 cov_off = 0;
     u64 len = 0;
     wm_fork_offsets(stt, lo, hi, l->capres, cov_bytes, &code_off, &code_cap,
-                    &rows_off, &cov_off, &len);
+                    &rows_off, &cov_off, &len, only_slice);
     u8 *base = (u8 *)mmap(0, (unsigned long)len, WM_FORK_PROT, WM_FORK_FLAGS,
                           -1, 0);
     if (base == 0 || (i64)base == -1)
@@ -4350,7 +4402,8 @@ static int wm_fork_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
     /* Child: the inherited state, this range, this mapping. */
     struct WmForkOut *out = (struct WmForkOut *)base;
     wm_fork_child(img, m, l, stt, lo, hi, entry_slot, cover, st, out,
-                  base + code_off, code_cap, base + rows_off, base + cov_off);
+                  base + code_off, code_cap, base + rows_off, base + cov_off,
+                  only_slice);
     _exit(4);
 }
 
@@ -4368,7 +4421,7 @@ static int wm_fork_range(WImage *img, WModule *m, WLower *l, WFnState *stt,
 static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
                                          WFnState *stt, u32 nfn, u32 entry_slot,
                                          WCoverSet *cover, WDirectStats *st,
-                                         bool survey)
+                                         bool survey, u32 only_slice)
 {
     if (wm_lift_jobs <= 1 || survey)
         return 0;
@@ -4383,7 +4436,8 @@ static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
     u32 nbody = 0;
     u32 i = 0;
     while (i < nfn) {
-        if (stt[i].idx != 0)
+        if (stt[i].idx != 0
+            && (only_slice == WM_ALL_SLICES || stt[i].slice == only_slice))
             nbody++;
         i++;
     }
@@ -4414,7 +4468,8 @@ static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
     u32 nb = 0;
     i = 0;
     while (i < nfn) {
-        if (stt[i].idx != 0) {
+        if (stt[i].idx != 0
+            && (only_slice == WM_ALL_SLICES || stt[i].slice == only_slice)) {
             bod[nb] = i;
             cum[nb + 1] = cum[nb] + (stt[i].size != 0 ? stt[i].size : 1);
             nb++;
@@ -4449,7 +4504,8 @@ static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
         rlo[c] = bod[a];
         rhi[c] = at < nbody ? bod[at] : nfn;
         if (!wm_fork_range(img, m, l, stt, rlo[c], rhi[c], entry_slot, cover,
-                           st, cov_bytes, &base[c], &maplen[c], &pid[c])) {
+                           st, cov_bytes, &base[c], &maplen[c], &pid[c],
+                           only_slice)) {
             ok = 0;
         } else {
             started++;
@@ -4513,7 +4569,7 @@ static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
             u64 cov_off = 0;
             u64 len = 0;
             wm_fork_offsets(stt, rlo[c], rhi[c], l->capres, cov_bytes, &code_off,
-                            &code_cap, &rows_off, &cov_off, &len);
+                            &code_cap, &rows_off, &cov_off, &len, only_slice);
             /* The code chain: this range's bodies, in declaration order. */
             if (out->code_len != 0)
                 try w_chain_bytes(&m->code, base[c] + code_off, out->code_len);
@@ -4578,6 +4634,1055 @@ static int!error wm_emit_bodies_parallel(WImage *img, WModule *m, WLower *l,
     free(maplen);
     free(pid);
     return ok;
+}
+
+/* ---- --split-module: several shared-memory modules ---------------------
+ *
+ * The wasm32 code section has a 4 GiB payload limit (a section's length is a
+ * u32 LEB128), and a Chromium-sized program is ~7.5 GB of code. This path cuts
+ * one direct program into K modules that share one linear memory, one funcref
+ * table and the WG_* globals:
+ *
+ *   module 0 (leader)   defines the memory, the table (N rows, one per emitted
+ *                       function in address order), the globals, and every data
+ *                       segment (images, initial stack, window table, x87 image,
+ *                       the interior re-entry table), exports them plus
+ *                       `_start`, and instantiates first.
+ *   module k (follower) imports the table (`env.__indirect_function_table`),
+ *                       the memory (`env.memory`) and every global in WG_* order
+ *                       (`env.__w_g0`...), so its global indices are unchanged;
+ *                       its active element segment fills its own rows of the
+ *                       shared table with its local function indices, and it
+ *                       carries no data segment at all.
+ *
+ * Calls: a direct call to a function of another slice resolves to 0 from
+ * wl_find_fn and becomes the module's existing table dispatch (constant target
+ * -> __w_slot -> call_indirect); a cross-slice tail jump goes through
+ * wl_tailcall_slot. Every module's __w_slot knows every program function (its
+ * WFnEntry.idx is 0 outside the slice, .slot is the global table row), so
+ * indirect calls and interior re-entry resolve the same way everywhere. The
+ * re-entry table is merged across slices and written once into shared memory by
+ * module 0; followers emit only its helper body.
+ *
+ * The split is a contiguous weighted partition of the emitted functions in
+ * address order, so the bytes of a slice depend only on the plan and runs at
+ * any --lift-jobs count are identical (the split path is serial today; body
+ * emission is one pass over all slices, not one full build per slice). */
+
+struct WResRow {
+    u64 addr;
+    u32 slot;
+};
+
+static int wm_cmp_res(const void *pa, const void *pb)
+{
+    const struct WResRow *a = (const struct WResRow *)pa;
+    const struct WResRow *b = (const struct WResRow *)pb;
+    if (a->addr < b->addr)
+        return -1;
+    if (a->addr > b->addr)
+        return 1;
+    if (a->slot < b->slot)
+        return -1;
+    if (a->slot > b->slot)
+        return 1;
+    return 0;
+}
+
+static u32 wm_global_count(WSoft *soft)
+{
+    u32 n = 6;
+    if (soft->on)
+        n += 4;
+    if (soft->host_signals)
+        n += 3;
+    return n;
+}
+
+/* Only the soft-MMU window-table address (WG_WIN_TABLE, global 9) is immutable;
+ * every other WG_* word is a mutable i64. */
+static bool wm_global_mutable(u32 i, WSoft *soft)
+{
+    if (soft->on && i == 9u)
+        return 0;
+    return 1;
+}
+
+/* Emit one slice module's imports, declarations, table/memory/globals, exports,
+ * element segment and name rows, and fill its WLower index fields. No body is
+ * emitted here: the caller emits the helpers and guest bodies afterwards, in
+ * declaration order. */
+/* Split-build chunk sizes for V8's per-function body limit (7,654,321 B):
+ * slot entries per __w_slot chunk and reloc rows per wrapper load-time chunk.
+ * Chromium's 520k entries / 1.01M rows are ~9.35 MB / ~15.2 MB unrolled. */
+#define WM_SLOT_CHUNK 40000u
+#define WM_LOAD_CHUNK 40000u
+#define WM_COPY_CHUNK 256u
+
+struct WSliceCtx {
+    WLoad *load;
+    WFnState *stt;
+    u32 nfn;
+    WSoft *soft;
+    WMem *mem;
+    u32 K;
+    u32 nemit;
+    u32 total_slots;
+    bool has_trans;
+    u32 res_table_host;
+    u32 named_total;
+};
+
+static void!error wm_slice_setup(WModule *m, WLower *l, struct WSliceCtx *cx,
+                                 WFnEntry *fns_tab, u32 k, u32 slice_base,
+                                 u32 slice_count, u32 *wrap_out)
+{
+    WLoad *load = cx->load;
+    WFnState *stt = cx->stt;
+    u32 nfn = cx->nfn;
+    WSoft *soft = cx->soft;
+    WMem *mem = cx->mem;
+    u32 K = cx->K;
+    u32 nemit = cx->nemit;
+    u32 total_slots = cx->total_slots;
+    bool has_trans = cx->has_trans;
+    u32 res_table_host = cx->res_table_host;
+    u32 named_total = cx->named_total;
+    wl_init(l);
+    m->peephole = soft->peephole ? 1 : 0;
+    u32 sig_n = soft->host_signals ? (u32)W_SIG_IMPORTS : 0u;
+    u32 fn_syscall_helper = (u32)W_FN_SYSCALL_HELPER + sig_n;
+    u32 fn_flags_helper = (u32)W_FN_FLAGS_HELPER + sig_n;
+    u32 fn_xlate = (u32)W_FN_XLATE + sig_n;
+    u32 guest_base = (soft->on ? (u32)W_FN_GUEST_BASE_SOFT
+                               : (u32)W_FN_GUEST_BASE) + sig_n;
+    u8 sysargs[7] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    u32 sys_ty = try w_type(m, sysargs, 7, WT_I64);
+    u8 flag_args[5] = {WT_I64, WT_I64, WT_I64, WT_I64, WT_I64};
+    u32 flag_ty = try w_type(m, flag_args, 5, WT_I64);
+    u8 trap_args[2] = {WT_I64, WT_I64};
+    u32 trap_ty = try w_type(m, trap_args, 2, WT_VOID);
+    u32 void_ty = try w_type(m, 0, 0, WT_VOID);
+    try w_import(m, "linux", "syscall", sys_ty);
+    try w_import(m, "env", "__x64_bad_addr", trap_ty);
+    try w_import(m, "env", "__x64_trap", trap_ty);
+    if (soft->host_signals) {
+        u32 ret_i64 = try w_type(m, 0, 0, WT_I64);
+        u32 info_ty = try w_type(m, trap_args, 2, WT_I64);
+        try w_import(m, "env", "__x64_host_signal_take", ret_i64);
+        try w_import(m, "env", "__x64_host_signal_info", info_ty);
+        try w_import(m, "env", "__x64_host_signal_pending", ret_i64);
+        try w_import(m, "env", "__x64_host_signal_blocked", ret_i64);
+    }
+    u32 G = wm_global_count(soft);
+    if (k != 0) {
+        try w_import_table(m, "env", "__indirect_function_table", total_slots, 0, 0);
+        try w_import_memory(m, "env", "memory", mem->pages, 0, 0);
+        u32 gi = 0;
+        while (gi < G) {
+            char gname[32] = {0};
+            snprintf(gname, sizeof(gname), "__w_g%u", (unsigned)gi);
+            try w_import_global_i64(m, "env", gname, wm_global_mutable(gi, soft));
+            gi++;
+        }
+    }
+    try w_func(m, sys_ty);
+    try w_func(m, flag_ty);
+    if (soft->on) {
+        u32 xlat_ty = try w_type(m, trap_args, 2, WT_I64);
+        try w_func(m, xlat_ty);
+    }
+    u32 j = 0;
+    while (j < slice_count) {
+        try w_func(m, void_ty);
+        j++;
+    }
+    u32 wrapper = 0;
+    if (k == 0) {
+        wrapper = guest_base + slice_count;
+        try w_func(m, void_ty);
+    }
+    u32 x87_fn = k == 0 ? wrapper + 1u : guest_base + slice_count;
+    {
+        u8 a1[1] = {WT_I64};
+        u8 a2[2] = {WT_I64, WT_I64};
+        u8 a3[3] = {WT_I64, WT_I64, WT_I64};
+        u8 a4[4] = {WT_I64, WT_I64, WT_I64, WT_I64};
+        u32 ty0 = try w_type(m, 0, 0, WT_I64);
+        u32 ty1 = try w_type(m, a1, 1, WT_I64);
+        u32 ty2 = try w_type(m, a2, 2, WT_I64);
+        u32 ty3 = try w_type(m, a3, 3, WT_I64);
+        u32 ty4 = try w_type(m, a4, 4, WT_I64);
+        u32 tys[16] = {ty1, ty1, ty1, ty0, ty1, flag_ty, ty4, ty3, ty3, ty3,
+                       ty1, ty1, ty2, ty2, ty2, ty3};
+        u32 q = 0;
+        while (q < (u32)XF_COUNT) {
+            try w_func(m, tys[q]);
+            q++;
+        }
+    }
+    u32 ntrans = has_trans ? (u32)XT_NHELP : 0u;
+    u32 trans_fn = x87_fn + (u32)XF_COUNT;
+    if (ntrans != 0) {
+        u8 a2[2] = {WT_I64, WT_I64};
+        u32 ty = try w_type(m, a2, 2, WT_I64);
+        u32 q = 0;
+        while (q < ntrans) {
+            try w_func(m, ty);
+            q++;
+        }
+    }
+    u32 slot_fn = trans_fn + ntrans;
+    u8 slot_arg[1] = {WT_I64};
+    u32 slot_ty = try w_type(m, slot_arg, 1, WT_I32);
+    try w_func(m, slot_ty);
+    try w_func(m, slot_ty);
+    u32 resume_fn = slot_fn + 1;
+    u32 sig_call_fn = 0;
+    u32 sig_deliver_fn = 0;
+    u32 sig_return_fn = 0;
+    u32 sig_int_fn = 0;
+    u32 sig_wants_fn = 0;
+    if (soft->host_signals) {
+        sig_call_fn = resume_fn + 1;
+        sig_deliver_fn = resume_fn + 2;
+        sig_return_fn = resume_fn + 3;
+        sig_int_fn = resume_fn + 4;
+        sig_wants_fn = resume_fn + 5;
+        u8 sig_call_args[8] = {WT_I64, WT_I64, WT_I64, WT_I64,
+                               WT_I64, WT_I64, WT_I64, WT_I64};
+        u32 sig_call_ty = try w_type(m, sig_call_args, 8, WT_I64);
+        u8 sig_del_args[2] = {WT_I64, WT_I64};
+        u32 sig_del_ty = try w_type(m, sig_del_args, 2, WT_I32);
+        u32 sig_int_ty = try w_type(m, sig_del_args, 1, WT_I32);
+        try w_func(m, sig_call_ty);
+        try w_func(m, sig_del_ty);
+        try w_func(m, void_ty);
+        try w_func(m, sig_int_ty);
+        try w_func(m, sig_del_ty);
+    }
+    u32 slot_chunk_base = 0;
+    u32 nslot_chunk = 0;
+    u32 load_chunk_base = 0;
+    u32 nload_chunk = 0;
+    u32 copy_chunk_base = 0;
+    u32 ncopy_chunk = 0;
+    {
+        u32 sch = wl_slot_chunk_size();
+        if (nemit > sch)
+            nslot_chunk = (nemit + sch - 1u) / sch;
+        u32 next_fn = resume_fn + 1u + (soft->host_signals ? 5u : 0u);
+        if (nslot_chunk != 0) {
+            slot_chunk_base = next_fn;
+            u32 q = 0;
+            while (q < nslot_chunk) {
+                try w_func(m, slot_ty);
+                q++;
+            }
+            next_fn += nslot_chunk;
+        }
+        if (k == 0 && load != 0 && load->nrelocs > WM_LOAD_CHUNK) {
+            nload_chunk = (load->nrelocs + WM_LOAD_CHUNK - 1u) / WM_LOAD_CHUNK;
+            ncopy_chunk = load->ncopies == 0
+                              ? 0u
+                              : (load->ncopies + WM_COPY_CHUNK - 1u)
+                                    / WM_COPY_CHUNK;
+            load_chunk_base = next_fn;
+            u32 q = 0;
+            while (q < nload_chunk) {
+                try w_func(m, void_ty);
+                q++;
+            }
+            next_fn += nload_chunk;
+            copy_chunk_base = next_fn;
+            q = 0;
+            while (q < ncopy_chunk) {
+                try w_func(m, void_ty);
+                q++;
+            }
+            next_fn += ncopy_chunk;
+        }
+    }
+    if (k == 0) {
+        try w_table(m, total_slots, 0, 0);
+        try w_memory(m, mem->pages, 0, 0);
+        u32 gi = 0;
+        while (gi < G) {
+            i64 init = 0;
+            if (gi == 4u)
+                init = 0x1f80;
+            else if (soft->on && gi == 9u)
+                init = (i64)mem->table_host;
+            try w_global_i64(m, init, wm_global_mutable(gi, soft));
+            char gname[32] = {0};
+            snprintf(gname, sizeof(gname), "__w_g%u", (unsigned)gi);
+            try w_export(m, gname, WK_GLOBAL, gi);
+            gi++;
+        }
+    }
+    try w_export(m, "memory", WK_MEM, 0);
+    try w_export(m, "__indirect_function_table", WK_TABLE, 0);
+    if (k == 0) {
+        if (soft->on)
+            try w_export(m, "__w_win_table", WK_GLOBAL, (u32)WG_WIN_TABLE);
+        try w_export(m, "_start", WK_FUNC, wrapper);
+    }
+    try w_name_func(m, fn_syscall_helper, "__w_syscall");
+    try w_name_func(m, fn_flags_helper, "__w_flags");
+    if (soft->on)
+        try w_name_func(m, fn_xlate, "__w_xlate");
+    if (k == 0)
+        try w_name_func(m, wrapper, "_start");
+    if (slice_count != 0) {
+        u32 *tbl = calloc((usize)slice_count, sizeof(u32));
+        if (tbl == 0)
+            return err(OOM, "out of memory for the slice funcref table");
+        defer free(tbl);
+        u32 q = 0;
+        while (q < slice_count) {
+            tbl[q] = guest_base + q;
+            q++;
+        }
+        try w_elem(m, slice_base, tbl, slice_count);
+    }
+    l->syscall_import = (u32)W_FN_SYSCALL;
+    l->bad_addr_import = (u32)W_FN_BAD_ADDR;
+    l->trap_import = (u32)W_FN_TRAP;
+    l->syscall_helper = fn_syscall_helper;
+    l->flags_helper = fn_flags_helper;
+    l->mem_limit = mem->bytes;
+    l->stack_top = mem->soft ? mem->stack_top : wm_stack_top();
+    l->state_base = (u64)W_STATE_BASE;
+    l->xmm_base = (u64)W_XMM_BASE;
+    l->soft_mmu = soft->on;
+    l->peephole = soft->peephole ? 1 : 0;
+    l->xlate_helper = fn_xlate;
+    l->win_table = (u64)mem->table_host;
+    l->win_count = mem->nwin;
+    l->win_low = mem->nwin != 0 ? mem->win[0].base : 0ull;
+    l->fns = fns_tab;
+    l->nfn = nemit;
+    l->plt = load != 0 ? load->plts : 0;
+    l->nplt = load != 0 ? load->nplts : 0;
+    l->ent = load != 0 ? load->ent_targets : 0;
+    l->nent = load != 0 ? load->nent_targets : 0;
+    l->void_ty = void_ty;
+    l->x87_fn = x87_fn;
+    l->trans_fn = trans_fn;
+    l->slot_helper = slot_fn;
+    l->resume_helper = resume_fn;
+    l->res_table_host = res_table_host;
+    l->reentry = named_total == 0 ? 0u : 1u;
+    l->host_signals = soft->host_signals;
+    if (soft->host_signals) {
+        l->sig_take_import = (u32)W_FN_SIG_TAKE;
+        l->sig_info_import = (u32)W_FN_SIG_INFO;
+        l->sig_pending_import = (u32)W_FN_SIG_PENDING;
+        l->sig_blocked_import = (u32)W_FN_SIG_BLOCKED;
+        l->sig_call_helper = sig_call_fn;
+        l->sig_deliver_helper = sig_deliver_fn;
+        l->sig_return_helper = sig_return_fn;
+        l->sig_int_helper = sig_int_fn;
+        l->sig_wants_helper = sig_wants_fn;
+        l->g_sig_depth = soft->on ? 10u : 6u;
+        l->g_sig_restart = l->g_sig_depth + 1u;
+        l->g_sig_restored = l->g_sig_depth + 2u;
+    }
+    l->split_modules = K;
+    l->split_index = k;
+    l->res_slot32 = 1;
+    l->slot_chunk_base = slot_chunk_base;
+    l->nslot_chunk = nslot_chunk;
+    l->load_chunk_base = load_chunk_base;
+    l->nload_chunk = nload_chunk;
+    l->copy_chunk_base = copy_chunk_base;
+    l->ncopy_chunk = ncopy_chunk;
+    *wrap_out = wrapper;
+    return 0;
+}
+
+/* The split build's orchestration: the same plan/layout/reachability and body
+ * emission as wm_program_into, across K modules in one pass. */
+static int!error wm_split_into(WModule *mods, u32 K, WImage *img, WFunc *fns_in,
+                               u32 nfn, WBlk *blks, u32 nblks, WLoad *load,
+                               u64 entry, WSoft soft, WDirectStats *st)
+{
+    if (nfn == 0)
+        return err(SHAPE, "the program has no functions to emit");
+    if (K < 2)
+        return err(RANGE, "a split build needs at least two modules");
+    double t_prog = x64.lift.lf_now_ms();
+    WFunc *fns = calloc((usize)nfn, sizeof(WFunc));
+    if (fns == 0)
+        return err(OOM, "out of memory for the function table");
+    defer free(fns);
+    memcpy(fns, fns_in, (usize)nfn * sizeof(WFunc));
+    qsort(fns, nfn, sizeof(WFunc), wm_cmp_fn);
+    WFnState *stt = calloc((usize)nfn, sizeof(WFnState));
+    if (stt == 0)
+        return err(OOM, "out of memory for the function table");
+    defer free(stt);
+    u32 i = 0;
+    while (i < nfn) {
+        stt[i].addr = fns[i].addr;
+        stt[i].size = fns[i].size;
+        stt[i].skip = fns[i].skip;
+        stt[i].mod = fns[i].mod;
+        stt[i].fall_entry = fns[i].fall_entry;
+        i++;
+    }
+    st->nfn_total = nfn;
+    st->nblocks_lift = nblks;
+    st->nmod = wm_nmod(img);
+    i = 0;
+    while (i < nfn) {
+        u32 m2 = stt[i].mod;
+        if (m2 < (u32)W_MAX_MODULES)
+            st->mod_plan[m2]++;
+        i++;
+    }
+    u32 named_total = 0;
+    u32 bi = 0;
+    while (blks != 0 && bi < nblks) {
+        if (blks[bi].named != 0) {
+            u32 slot = wm_fn_slot(stt, nfn, blks[bi].fn_addr);
+            if (slot != (u32)WBN_NONE && blks[bi].addr != stt[slot].addr
+                    && blks[bi].addr > stt[slot].addr
+                    && blks[bi].addr - stt[slot].addr < stt[slot].size) {
+                stt[slot].capresume++;
+                named_total++;
+            }
+        }
+        bi++;
+    }
+    u64 *respool = 0;
+    if (named_total != 0) {
+        respool = calloc((usize)named_total, sizeof(u64));
+        if (respool == 0)
+            return err(OOM, "out of memory for the interior re-entry points");
+    }
+    defer free(respool);
+    u32 roff = 0;
+    i = 0;
+    while (i < nfn) {
+        stt[i].resume = respool == 0 ? 0 : respool + roff;
+        roff += stt[i].capresume;
+        stt[i].nresume = 0;
+        i++;
+    }
+    bi = 0;
+    while (blks != 0 && bi < nblks) {
+        if (blks[bi].named != 0) {
+            u32 slot = wm_fn_slot(stt, nfn, blks[bi].fn_addr);
+            if (slot != (u32)WBN_NONE && blks[bi].addr != stt[slot].addr
+                    && blks[bi].addr > stt[slot].addr
+                    && blks[bi].addr - stt[slot].addr < stt[slot].size
+                    && stt[slot].nresume < stt[slot].capresume)
+                stt[slot].resume[stt[slot].nresume++] = blks[bi].addr;
+        }
+        bi++;
+    }
+    g_unsupported = 0;
+    wl_refusal_reset();
+    st->coverage = wl_coverage();
+    u32 entry_slot = wm_fn_slot(stt, nfn, entry);
+    if (entry_slot == (u32)WBN_NONE)
+        return err(SHAPE, "the ELF entry point is not a function start");
+    wm_mark_reachable(img, stt, nfn, entry_slot, load) catch ex {
+        return err(ex.id, ex.msg);
+    };
+    u32 nm = wm_nmod(img);
+    if (nm > (u32)W_MAX_MODULES)
+        return err(RANGE, "the program has more modules than the image table holds");
+    if (!soft.on && nm > 1u)
+        return err(RANGE, "a multi-module program needs --soft-mmu (module 1 is placed at MODULE_BASE 0x10000000, outside the 1:1 shape's 453 pages)");
+    WMem mem = {0};
+    wm_layout(img, &soft, &mem) catch ex {
+        return err(ex.id, ex.msg);
+    };
+    WReserve resrv = {0};
+    if (named_total != 0 && !soft.resume_chain) {
+        resrv.rows = (u64)named_total;
+        resrv.bytes = resrv.rows * 8ull;
+        if (resrv.bytes / 8ull != resrv.rows)
+            return err(RANGE, "the interior re-entry table size overflows");
+        u64 guard = (mem.soft && soft.direct_stack_guard)
+                    ? (u64)W_STACK_IMAGE_GUARD : 0ull;
+        resrv.host = mem.soft ? wm_page_up(mem.win_end) + guard
+                              : (u64)W_LOW_LIMIT;
+        if (resrv.host < guard)
+            return err(RANGE, "the interior re-entry table guard wraps the address space");
+        u64 end = resrv.host + resrv.bytes;
+        if (end < resrv.host)
+            return err(RANGE, "the interior re-entry table wraps the address space");
+        if (mem.soft) {
+            if (end > mem.bytes) {
+                mem.bytes = (wm_page_up(end) + 0xffffull) & 0xffffffffffff0000ull;
+                if (mem.bytes == 0 || mem.bytes > 0xffffffffull)
+                    return err(RANGE, "the interior re-entry table does not fit wasm32 memory");
+                mem.pages = (u32)(mem.bytes / 65536ull);
+            }
+        } else {
+            mem.low_limit = end;
+        }
+    }
+    u32 sig_n = soft.host_signals ? (u32)W_SIG_IMPORTS : 0u;
+    u32 guest_base = (soft.on ? (u32)W_FN_GUEST_BASE_SOFT
+                              : (u32)W_FN_GUEST_BASE) + sig_n;
+    u32 nemit = 0;
+    i = 0;
+    while (i < nfn) {
+        bool want = soft.lift_all ? (stt[i].skip == 0) : stt[i].reach;
+        if (want)
+            nemit++;
+        i++;
+    }
+    if (nemit == 0)
+        return err(SHAPE, "no function is reachable from the entry");
+    if (K > nemit)
+        return err(RANGE, "--split-module asks for more slices than emitted functions");
+    st->nfn_emitted = nemit;
+    u32 *emit_idx = calloc((usize)nemit, sizeof(u32));
+    if (emit_idx == 0)
+        return err(OOM, "out of memory for the split function list");
+    defer free(emit_idx);
+    u64 *cum = calloc((usize)nemit + 1ull, sizeof(u64));
+    if (cum == 0)
+        return err(OOM, "out of memory for the split weights");
+    defer free(cum);
+    u32 nb = 0;
+    i = 0;
+    while (i < nfn) {
+        bool want = soft.lift_all ? (stt[i].skip == 0) : stt[i].reach;
+        if (want) {
+            emit_idx[nb] = i;
+            cum[nb + 1] = cum[nb] + (stt[i].size != 0 ? stt[i].size : 1);
+            nb++;
+        }
+        i++;
+    }
+    u64 total_w = cum[nemit];
+    u32 *slo = calloc((usize)K + 1ull, sizeof(u32));
+    if (slo == 0)
+        return err(OOM, "out of memory for the slice bounds");
+    defer free(slo);
+    slo[0] = 0;
+    slo[K] = nemit;
+    u32 at = 0;
+    u32 s = 1;
+    while (s < K) {
+        u64 want = total_w * (u64)s / (u64)K;
+        if (want == 0)
+            want = 1;
+        u32 last = nemit - (K - s);
+        while (at < last && cum[at + 1] < want)
+            at++;
+        if (at < s)
+            at = s;
+        if (at > last)
+            at = last;
+        slo[s] = at;
+        s++;
+    }
+    u32 *scount = calloc((usize)K, sizeof(u32));
+    u32 *sbase = calloc((usize)K, sizeof(u32));
+    if (scount == 0 || sbase == 0)
+        return err(OOM, "out of memory for the slice sizes");
+    defer free(scount);
+    defer free(sbase);
+    s = 0;
+    while (s < K) {
+        u32 lo = slo[s];
+        u32 hi = slo[s + 1];
+        sbase[s] = lo;
+        scount[s] = hi - lo;
+        u32 g = lo;
+        while (g < hi) {
+            u32 si = emit_idx[g];
+            stt[si].slice = s;
+            stt[si].tab_slot = g;
+            stt[si].idx = guest_base + (g - lo);
+            g++;
+        }
+        s++;
+    }
+    u32 nreach = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].reach) {
+            nreach++;
+            if (stt[i].mod < (u32)W_MAX_MODULES)
+                st->mod_reached[stt[i].mod]++;
+        }
+        if (stt[i].idx != 0 && stt[i].mod < (u32)W_MAX_MODULES)
+            st->mod_emitted[stt[i].mod]++;
+        i++;
+    }
+    st->nfn_reachable = nreach;
+    u32 *cap = calloc((usize)K, sizeof(u32));
+    u32 *res_off = calloc((usize)K, sizeof(u32));
+    if (cap == 0 || res_off == 0)
+        return err(OOM, "out of memory for the slice re-entry counts");
+    defer free(cap);
+    defer free(res_off);
+    if (named_total != 0) {
+        bi = 0;
+        while (blks != 0 && bi < nblks) {
+            if (blks[bi].named != 0) {
+                u32 slot = wm_fn_slot(stt, nfn, blks[bi].fn_addr);
+                if (slot != (u32)WBN_NONE && blks[bi].addr != stt[slot].addr
+                        && blks[bi].addr > stt[slot].addr
+                        && blks[bi].addr - stt[slot].addr < stt[slot].size) {
+                    u32 sl = stt[slot].slice;
+                    if (sl < K)
+                        cap[sl]++;
+                }
+            }
+            bi++;
+        }
+    }
+    u64 *res_addr_pool = 0;
+    u32 *res_slot_pool = 0;
+    if (named_total != 0) {
+        res_addr_pool = calloc((usize)named_total, sizeof(u64));
+        res_slot_pool = calloc((usize)named_total, sizeof(u32));
+        if (res_addr_pool == 0 || res_slot_pool == 0)
+            return err(OOM, "out of memory for the interior re-entry table");
+        u32 off = 0;
+        s = 0;
+        while (s < K) {
+            res_off[s] = off;
+            off += cap[s];
+            s++;
+        }
+    }
+    defer free(res_addr_pool);
+    defer free(res_slot_pool);
+    u32 nskip = 0;
+    i = 0;
+    while (i < nfn) {
+        if (stt[i].skip)
+            nskip++;
+        i++;
+    }
+    WSkip *sk = 0;
+    if (nskip != 0) {
+        sk = calloc((usize)nskip, sizeof(WSkip));
+        if (sk == 0)
+            return err(OOM, "out of memory for the skipped-function table");
+        u32 ns = 0;
+        i = 0;
+        while (i < nfn) {
+            if (stt[i].skip) {
+                sk[ns].addr = stt[i].addr;
+                sk[ns].size = stt[i].size;
+                ns++;
+            }
+            i++;
+        }
+    }
+    defer free(sk);
+    bool has_trans = wm_scan_trans(img, stt, nfn);
+    u32 ntrans = has_trans ? (u32)XT_NHELP : 0u;
+    WLower *ls = calloc((usize)K, sizeof(WLower));
+    u32 *wrap = calloc((usize)K, sizeof(u32));
+    WFnEntry *tabs = calloc((usize)K * (usize)nemit, sizeof(WFnEntry));
+    if (ls == 0 || wrap == 0 || tabs == 0)
+        return err(OOM, "out of memory for the slice tables");
+    defer free(ls);
+    defer free(wrap);
+    defer free(tabs);
+    struct WSliceCtx ctx = {0};
+    ctx.load = load;
+    ctx.stt = stt;
+    ctx.nfn = nfn;
+    ctx.soft = &soft;
+    ctx.mem = &mem;
+    ctx.K = K;
+    ctx.nemit = nemit;
+    ctx.total_slots = nemit;
+    ctx.has_trans = has_trans;
+    ctx.res_table_host = resrv.host;
+    ctx.named_total = named_total;
+    s = 0;
+    while (s < K) {
+        WModule *m = &mods[s];
+        WLower *l = &ls[s];
+        WFnEntry *ft = tabs + (usize)s * (usize)nemit;
+        u32 g = 0;
+        while (g < nemit) {
+            u32 si = emit_idx[g];
+            ft[g].addr = stt[si].addr;
+            ft[g].slot = g;
+            ft[g].idx = (stt[si].slice == s) ? stt[si].idx : 0u;
+            g++;
+        }
+        wm_slice_setup(m, l, &ctx, ft, s, sbase[s], scount[s],
+                       &wrap[s]) catch ex {
+            return err(ex.id, ex.msg);
+        };
+        /* wl_init inside the setup resets these, so assign the slice's
+         * re-entry storage after it. */
+        if (named_total != 0) {
+            l->res_addr = res_addr_pool + res_off[s];
+            l->res_slot = res_slot_pool + res_off[s];
+        }
+        l->capres = cap[s];
+        l->skips = sk;
+        l->nskips = nskip;
+        s++;
+    }
+    s = 0;
+    while (s < K) {
+        WModule *m = &mods[s];
+        WLower *l = &ls[s];
+        try wm_body_syscall_helper(m, l->syscall_helper, soft.on, l->xlate_helper);
+        try wm_body_flags_helper(m, l->flags_helper);
+        if (soft.on)
+            try wl_emit_xlate(m, l);
+        s++;
+    }
+    WCoverSet cover = {0};
+    try wm_cover_setup(img, &cover);
+    defer free(cover.mem);
+    st->data_bytes = 0;
+    st->dropped_code_bytes = 0;
+    st->data_segments = 0;
+    /* --lift-jobs with --split-module: run the same fork-per-range body loop
+     * slice by slice (each slice's modules already have their helper bodies),
+     * so the K modules are emitted in parallel without sharing the current
+     * module between children. A slice whose worker pass fails keeps its
+     * serial fallback below. */
+    u32 *par_ok = calloc((usize)K, sizeof(u32));
+    if (par_ok == 0)
+        return err(OOM, "out of memory for the split parallel flags");
+    defer free(par_ok);
+    s = 0;
+    while (s < K) {
+        int par0 = wm_emit_bodies_parallel(img, &mods[s], &ls[s], stt, nfn,
+                                           entry_slot, &cover, st, 0, s) catch ex {
+            return err(ex.id, ex.msg == 0 ? "cannot join the lift workers" : ex.msg);
+        };
+        if (par0 != 0)
+            par_ok[s] = 1;
+        s++;
+    }
+    i = 0;
+    while (i < nfn) {
+        WFnState *f = &stt[i];
+        if (f->idx == 0) {
+            i++;
+            continue;
+        }
+        u32 sl = f->slice;
+        if (par_ok[sl]) {
+            i++;
+            continue;
+        }
+        WModule *m = &mods[sl];
+        WLower *l = &ls[sl];
+        bool is_entry = i == entry_slot;
+        char dmsg[192] = {0};
+        int drc = wm_try_decode(img, f, dmsg, sizeof(dmsg));
+        if (drc != 0)
+            return err((u32)drc, dmsg[0] == 0 ? "decode failed" : dmsg);
+        char emsg[192] = {0};
+        WCover *cov = f->mod < (u32)W_MAX_MODULES ? &cover.mod[f->mod] : 0;
+        int erc = wm_try_emit_fn(m, l, f, is_entry, cov, st, 0, emsg,
+                                 sizeof(emsg));
+        if (erc != 0) {
+            st->nfn_refused++;
+            if (f->mod < (u32)W_MAX_MODULES)
+                st->mod_refused[f->mod]++;
+            const char *refused = wl_unsupported_line();
+            if (refused[0] != 0) {
+                st->unsupported++;
+                g_unsupported = refused;
+            }
+            if (st->refuse_first == 0) {
+                st->refuse_first = f->addr;
+                st->refuse_mod = f->mod;
+            }
+            if (emsg[0] != 0)
+                snprintf(st->refuse_msg, sizeof(st->refuse_msg), "%s", emsg);
+            return err((u32)erc, emsg[0] == 0
+                                   ? "the lowering refused a function" : emsg);
+        }
+        f->insn = 0;
+        f->ninsn = 0;
+        i++;
+    }
+    u32 total_res = 0;
+    s = 0;
+    while (s < K) {
+        total_res += ls[s].nres;
+        s++;
+    }
+    u64 *gres_addr = 0;
+    u32 *gres_slot = 0;
+    if (total_res != 0) {
+        struct WResRow *rr = calloc((usize)total_res, sizeof(struct WResRow));
+        if (rr == 0)
+            return err(OOM, "out of memory for the merged re-entry table");
+        u32 p = 0;
+        s = 0;
+        while (s < K) {
+            u32 q = 0;
+            while (q < ls[s].nres) {
+                rr[p].addr = ls[s].res_addr[q];
+                rr[p].slot = ls[s].res_slot[q];
+                p++;
+                q++;
+            }
+            s++;
+        }
+        qsort(rr, total_res, sizeof(struct WResRow), wm_cmp_res);
+        u32 uniq = 0;
+        p = 0;
+        while (p < total_res) {
+            if (uniq == 0 || rr[p].addr != rr[uniq - 1].addr) {
+                rr[uniq] = rr[p];
+                uniq++;
+            }
+            p++;
+        }
+        gres_addr = calloc((usize)uniq, sizeof(u64));
+        gres_slot = calloc((usize)uniq, sizeof(u32));
+        if (gres_addr == 0 || gres_slot == 0) {
+            free(rr);
+            return err(OOM, "out of memory for the merged re-entry table");
+        }
+        p = 0;
+        while (p < uniq) {
+            gres_addr[p] = rr[p].addr;
+            gres_slot[p] = rr[p].slot;
+            p++;
+        }
+        free(rr);
+        total_res = uniq;
+        s = 0;
+        while (s < K) {
+            ls[s].res_addr = gres_addr;
+            ls[s].res_slot = gres_slot;
+            ls[s].nres = total_res;
+            s++;
+        }
+    }
+    defer free(gres_addr);
+    defer free(gres_slot);
+    double ms_views = 0;
+    double ms_analyse = 0;
+    double ms_body = 0;
+    u64 n_body = 0;
+    s = 0;
+    while (s < K) {
+        WModule *m = &mods[s];
+        WLower *l = &ls[s];
+        if (s == 0)
+            try wm_body_wrapper(m, img, &mem, load, l, wrap[s],
+                                &stt[entry_slot],
+                                stt[entry_slot].addr + (u64)stt[entry_slot].size,
+                                stt, nfn);
+        if (l->uses_x87) {
+            try wl_x87_helpers(m, l);
+        } else {
+            u32 q = 0;
+            while (q < (u32)XF_COUNT) {
+                WLocal none[1] = {0};
+                try w_begin_body(m, l->x87_fn + q, none, 0);
+                try w_op_unreachable(m);
+                try w_end_body(m);
+                q++;
+            }
+        }
+        if (ntrans != 0) {
+            if (l->uses_trans) {
+                try wl_xt_helpers(m, l);
+            } else {
+                u32 q = 0;
+                while (q < ntrans) {
+                    WLocal none[1] = {0};
+                    try w_begin_body(m, l->trans_fn + q, none, 0);
+                    try w_op_unreachable(m);
+                    try w_end_body(m);
+                    q++;
+                }
+            }
+        }
+        try wl_emit_slot_helper(m, l);
+        try w_name_func(m, l->slot_helper, "__w_slot");
+        if (s == 0)
+            try wl_emit_resume_helper(m, l);
+        else
+            try wl_emit_resume_helper_nodata(m, l);
+        try w_name_func(m, l->resume_helper, "__w_resume");
+        if (soft.host_signals) {
+            try wl_emit_sig_helpers(m, l);
+            try w_name_func(m, l->sig_call_helper, "__w_sigcall");
+            try w_name_func(m, l->sig_deliver_helper, "__w_sig_deliver");
+        }
+        u32 scq = 0;
+        while (scq < l->nslot_chunk) {
+            try wl_emit_slot_chunk(m, l, scq);
+            scq++;
+        }
+        if (s == 0 && load != 0) {
+            scq = 0;
+            while (scq < l->nload_chunk) {
+                WLocal none[1] = {0};
+                try w_begin_body(m, l->load_chunk_base + scq, none, 0);
+                u32 rlo = scq * WM_LOAD_CHUNK;
+                u32 rhi = rlo + WM_LOAD_CHUNK;
+                if (rhi > load->nrelocs)
+                    rhi = load->nrelocs;
+                try wm_body_load_relocs(m, img, &mem, load, rlo, rhi);
+                try w_end_body(m);
+                scq++;
+            }
+            scq = 0;
+            while (scq < l->ncopy_chunk) {
+                WLocal none[1] = {0};
+                try w_begin_body(m, l->copy_chunk_base + scq, none, 0);
+                u32 clo = scq * WM_COPY_CHUNK;
+                u32 chi = clo + WM_COPY_CHUNK;
+                if (chi > load->ncopies)
+                    chi = load->ncopies;
+                try wm_body_load_copies(m, img, &mem, load, clo, chi);
+                try w_end_body(m);
+                scq++;
+            }
+        }
+        ms_views += l->ms_views;
+        ms_analyse += l->ms_analyse;
+        ms_body += l->ms_body;
+        n_body += l->n_body;
+        s++;
+    }
+    bool any_x87 = 0;
+    s = 0;
+    while (s < K) {
+        if (ls[s].uses_x87)
+            any_x87 = 1;
+        s++;
+    }
+    if (any_x87) {
+        u8 xb[(usize)XM_END - (usize)XM_SLOT] = {0};
+        wl_x87_image(xb);
+        u8[:] xbytes = {xb, (u64)XM_END - (u64)XM_SLOT};
+        try w_data(&mods[0], wl_x87_base(), xbytes);
+    }
+    if (soft.on)
+        try wm_window_table(&mods[0], &mem);
+    u32 dm = 0;
+    while (dm < wm_nmod(img)) {
+        WCover *dc = dm < (u32)W_MAX_MODULES ? &cover.mod[dm] : 0;
+        try wm_data_image(&mods[0], img, dm, &mem, dc, st);
+        dm++;
+    }
+    try wm_initial_stack(&mods[0], &mem, &soft, wm_mod_elf(img, 0));
+    u32 insns = 0;
+    u32 syscalls = 0;
+    s = 0;
+    while (s < K) {
+        insns += ls[s].insns;
+        syscalls += ls[s].syscalls;
+        s++;
+    }
+    st->insns = insns;
+    st->syscalls = syscalls;
+    st->resume_rows = ls[0].res_table_rows;
+    st->resume_table_bytes = ls[0].res_table_bytes;
+    st->funcs = 0;
+    s = 0;
+    while (s < K) {
+        st->funcs += mods[s].nfunc;
+        s++;
+    }
+    st->soft_mmu = soft.on ? 1 : 0;
+    st->windows = mem.nwin;
+    st->mem_pages = mem.pages;
+    if (x64.lift.lf_timing_wanted()) {
+        fprintf(stderr,
+                "x64lang: timing emit.views=%.1f emit.analyse=%.1f "
+                "emit.body=%.1f bodies=%llu\n", ms_views, ms_analyse,
+                ms_body, (unsigned long long)n_body);
+        x64.lift.lf_timing_note("emit.setup", x64.lift.lf_now_ms() - t_prog);
+    }
+    return 0;
+}
+
+/* Build a program as K shared-memory modules (--split-module). The caller owns
+ * the K output buffers (wm_free each non-empty one). */
+int!error wm_build_program_multi(WImage *img, WFunc *fns, u32 nfn, WBlk *blks,
+                                 u32 nblks, WLoad *load, u64 entry, WSoft soft,
+                                 WDirectStats *st, WBytes *outs, u32 K)
+{
+    WModule *mods = calloc((usize)K, sizeof(WModule));
+    if (mods == 0)
+        return err(OOM, "out of memory for the split modules");
+    u32 z = 0;
+    while (z < K) {
+        w_module_new(&mods[z]);
+        outs[z].data = 0;
+        outs[z].len = 0;
+        z++;
+    }
+    wm_split_into(mods, K, img, fns, nfn, blks, nblks, load,
+                  entry, soft, st) catch ex {
+        u32 q = 0;
+        while (q < K) {
+            w_module_free(&mods[q]);
+            q++;
+        }
+        free(mods);
+        return err(ex.id, ex.msg);
+    };
+    st->bytes = 0;
+    z = 0;
+    while (z < K) {
+        mods[z].nblocks = st->blocks;
+        WBytes wasm = {0};
+        w_finish_module(&mods[z], &wasm) catch ex {
+            u32 q = 0;
+            while (q < K) {
+                w_module_free(&mods[q]);
+                q++;
+            }
+            free(mods);
+            return err(ex.id, ex.msg);
+        };
+        WStats ws = {0};
+        w_validate_stats(&mods[z], &ws) catch ex {
+            u32 q = 0;
+            while (q < K) {
+                w_module_free(&mods[q]);
+                q++;
+            }
+            free(mods);
+            return err(SHAPE, "an emitted slice module failed its own validation");
+        };
+        WBytes take = w_take_out(&mods[z]);
+        if (take.data == 0 || take.len != wasm.len) {
+            u32 q = 0;
+            while (q < K) {
+                w_module_free(&mods[q]);
+                q++;
+            }
+            free(mods);
+            return err(STATE, "the finished slice module's bytes went missing");
+        }
+        outs[z].data = take.data;
+        outs[z].len = take.len;
+        st->bytes += take.len;
+        z++;
+    }
+    z = 0;
+    while (z < K) {
+        w_module_free(&mods[z]);
+        z++;
+    }
+    free(mods);
+    return 0;
 }
 
 /* Build one program into a caller-owned module. `survey` changes two things and
@@ -5043,6 +6148,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
         if (stt[i].idx != 0) {
             tab[nt].addr = stt[i].addr;
             tab[nt].idx = stt[i].idx;
+            tab[nt].slot = nt;
             stt[i].tab_slot = nt;
             nt++;
         }
@@ -5163,7 +6269,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
     x64.lift.lf_timing_note("emit.setup", x64.lift.lf_now_ms() - t_prog);
     double t_bodies = x64.lift.lf_now_ms();
     int par0 = wm_emit_bodies_parallel(img, m, &l, stt, nfn, entry_slot, &cover,
-                                       st, survey) catch ex {
+                                       st, survey, WM_ALL_SLICES) catch ex {
         return err(ex.id, ex.msg == 0 ? "cannot join the lift workers" : ex.msg);
     };
     bool par = par0 != 0;
@@ -5270,7 +6376,7 @@ int!error wm_program_into(WModule *m, WImage *img, WFunc *fns_in, u32 nfn,
      * helpers, the data image and the initial stack. The epilogue runs after the
      * last body by construction, so it is serial too. */
     x64.lift.lf_timing_note("emit.phase", x64.lift.lf_now_ms() - t_bodies);
-    try wm_body_wrapper(m, img, &mem, load, &l, wrapper, stt[entry_slot].idx,
+    try wm_body_wrapper(m, img, &mem, load, &l, wrapper, &stt[entry_slot],
                         stt[entry_slot].addr + (u64)stt[entry_slot].size,
                         stt, nfn);
     if (l.uses_x87) {
@@ -5373,6 +6479,7 @@ int!error wm_build_program(WImage *img, WFunc *fns, u32 nfn, WBlk *blks, u32 nbl
                         st);
     if (survey)
         return 0;
+    m.nblocks = st->blocks;
     WBytes wasm = {0};
     try w_finish_module(&m, &wasm);
     WStats ws = {0};

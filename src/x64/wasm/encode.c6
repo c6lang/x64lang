@@ -46,6 +46,7 @@
  */
 module x64.wasm.encode;
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -489,7 +490,7 @@ enum WSimd {
     WS_I64X2_SHR_U = 205,
     WS_I64X2_ADD = 206,
     WS_I64X2_SUB = 209,
-    WS_I64X2_MUL = 212,
+    WS_I64X2_MUL = 213, /* 0xd5; 0xd4 is reserved */
     WS_I64X2_EQ = 214,
     WS_I64X2_LT_S = 216,
     WS_I64X2_GT_S = 217,
@@ -622,9 +623,13 @@ struct WModule {
      * command line; a zeroed WModule (the encoder unit tests) keeps the old
      * bytes, which is why every existing byte pin is unchanged. */
     bool peephole;
-    /* Counters that become the sections' leading vector counts. */
+    /* Counters that become the sections' leading vector counts. `nimport`
+     * counts *function* imports only (it is the function index base bodies
+     * must follow); `nimp_all` counts every row the import section carries,
+     * so a table/memory/global import does not move a function index. */
     u32 ntype;
     u32 nimport;
+    u32 nimp_all;
     u32 nfunc;      /* declared functions, imports excluded */
     u32 instart;
     u32 nexport;
@@ -643,6 +648,10 @@ struct WModule {
     u64 min_body;
     u64 max_body;
     u32 nbodies;
+    /* The block count the caller knows (module.c6's WDirectStats.blocks), set
+     * before w_finish_module so the 4 GiB refusal can name it. Zero for the
+     * encoder unit tests, which never fill it. */
+    u32 nblocks;
 };
 
 /* What w_validate_stats reports. Every size is a byte count in the finished
@@ -1077,7 +1086,78 @@ u32!error w_import(WModule *m, const char *module, const char *name, u32 type)
     try vec_byte(&m->import, WK_FUNC);
     try vec_u32(&m->import, type);
     m->nimport++;
+    m->nimp_all++;
     return m->nextern++;
+}
+
+/* A table import (`min`, optionally capped at `max`): the funcref table a
+ * multi-module direct program shares, defined and exported by module 0 and
+ * imported by every follower. It does not touch the function index space. */
+void!error w_import_table(WModule *m, const char *module, const char *name,
+                          u32 min, u32 max, bool has_max)
+{
+    if (m->nfunc != 0)
+        return err(STATE, "imports must be declared before the first w_func");
+    if (m->table.len != 0)
+        return err(STATE, "this encoder emits one table");
+    try vec_name(&m->import, module);
+    try vec_name(&m->import, name);
+    try vec_byte(&m->import, WK_TABLE);
+    try vec_byte(&m->import, WT_FUNCREF);
+    if (has_max) {
+        try vec_byte(&m->import, 0x01);
+        try vec_u32(&m->import, min);
+        try vec_u32(&m->import, max);
+    } else {
+        try vec_byte(&m->import, 0x00);
+        try vec_u32(&m->import, min);
+    }
+    m->nimp_all++;
+    return 0;
+}
+
+/* A memory import: the shared linear memory, defined and exported by module 0
+ * and imported by every follower. */
+void!error w_import_memory(WModule *m, const char *module, const char *name,
+                           u32 min, u32 max, bool has_max)
+{
+    if (m->nfunc != 0)
+        return err(STATE, "imports must be declared before the first w_func");
+    if (m->memory.len != 0)
+        return err(STATE, "this encoder emits one memory");
+    try vec_name(&m->import, module);
+    try vec_name(&m->import, name);
+    try vec_byte(&m->import, WK_MEM);
+    if (has_max) {
+        try vec_byte(&m->import, 0x01);
+        try vec_u32(&m->import, min);
+        try vec_u32(&m->import, max);
+    } else {
+        try vec_byte(&m->import, 0x00);
+        try vec_u32(&m->import, min);
+    }
+    m->nimp_all++;
+    return 0;
+}
+
+/* An i64 global import: one of the shared x64.wasm.lower WG_* words, defined
+ * and exported by module 0 and imported by every follower. The caller imports
+ * them in index order, so the follower's global index space is the same
+ * WG_* numbering the lowering emits against. */
+void!error w_import_global_i64(WModule *m, const char *module, const char *name,
+                               bool mutable_)
+{
+    if (m->nfunc != 0)
+        return err(STATE, "imports must be declared before the first w_func");
+    if (m->global.len != 0)
+        return err(STATE, "cannot mix defined and imported globals");
+    try vec_name(&m->import, module);
+    try vec_name(&m->import, name);
+    try vec_byte(&m->import, WK_GLOBAL);
+    try vec_byte(&m->import, WT_I64);
+    try vec_byte(&m->import, mutable_ ? 1 : 0);
+    m->nimp_all++;
+    return 0;
 }
 
 /* Declare a function (no body yet). Returns its index in the function index
@@ -2136,6 +2216,24 @@ static u64 chain_section_bytes(const WChain *c)
     return 1ull + (u64)uleb_len(payload) + payload;
 }
 
+/* The one refusal message for a code section that cannot be framed: a wasm
+ * section payload length is a u32 LEB128, so 4,294,967,295 bytes is the hard
+ * ceiling. The message names the exact payload and the counts behind it so a
+ * measurement run does not have to guess which side of the ceiling it hit. The
+ * buffer is static because c6's err() keeps only the pointer. */
+static char w_code_msg[256];
+
+static const char *code_section_over(u64 payload, u32 bodies, u32 funcs,
+                                     u32 blocks)
+{
+    snprintf(w_code_msg, sizeof(w_code_msg),
+             "the code section exceeds the wasm32 4 GiB section length limit "
+             "(code_payload=%llu bytes bodies=%u functions=%u blocks=%u)",
+             (unsigned long long)payload, (unsigned)bodies, (unsigned)funcs,
+             (unsigned)blocks);
+    return w_code_msg;
+}
+
 /* Frame the code section out of the chain: exactly what put_section would write
  * for one WVec payload, except that the payload's first bytes (the body count)
  * live in `c->count` and the rest is spliced chunk by chunk. `out` was reserved
@@ -2146,7 +2244,7 @@ static void!error put_code_section(WVec *out, u8 id, WChain *c, u64 *size_out)
         return 0;
     u64 payload = (u64)uleb_len(c->count) + c->len;
     if (payload > 0xffffffffull)
-        return err(SIZE, "the code section exceeds the wasm32 4 GiB section length limit");
+        return err(SIZE, code_section_over(payload, c->count, 0, 0));
     try vec_byte(out, id);
     try vec_u32(out, (u32)payload);
     try vec_u32(out, c->count);
@@ -2231,7 +2329,7 @@ int!error w_finish_module(WModule *m, WBytes *out)
      * does not become a zero-count section. The code section's count is only
      * recorded: put_code_section writes it during the one splice. */
     try prepend_count(&m->type, m->ntype);
-    try prepend_count(&m->import, m->nimport);
+    try prepend_count(&m->import, m->nimp_all);
     try prepend_count(&m->function, m->nfunc);
     try prepend_count(&m->export, m->nexport);
     try prepend_count(&m->table, 1);
@@ -2247,7 +2345,8 @@ int!error w_finish_module(WModule *m, WBytes *out)
     if (m->code.len != 0) {
         u64 code_payload = (u64)uleb_len(m->code.count) + m->code.len;
         if (code_payload > 0xffffffffull)
-            return err(SIZE, "the code section exceeds the wasm32 4 GiB section length limit");
+            return err(SIZE, code_section_over(code_payload, m->nbodies, m->nfunc,
+                                               m->nblocks));
     }
 
     /* One allocation for the artifact (D5 step 1): the exact length is the sum

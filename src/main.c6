@@ -201,6 +201,11 @@ struct Cli {
      * The flag reserves the documented room; off by default, so every existing
      * artifact keeps its bytes (the negative control included). */
     bool direct_stack_guard;
+    /* --split-module <K>: direct backend only, K>1 emits K wasm modules that
+     * share one memory, table and globals (docs/chrome-multimodule.md), so a
+     * program past wasm32's single 4 GiB code-section limit can be emitted.
+     * Off (0/1) is the frozen single-module build. */
+    u64 split_modules;
     /* X2d opt-in: emit the software-MMU access path. */
     bool soft_mmu;
     /* --soft-mmu-outline: outline the soft-MMU probe into the runtime helper
@@ -270,6 +275,11 @@ static void usage(void)
     printf("                   that rewrites the direct module's process image with a\n");
     printf("                   longer argv/envp cannot overwrite the table (the c6os\n");
     printf("                   adapter grows the stack row by that difference).\n");
+    printf("  --split-module <K>   direct backend: emit K wasm modules (2..64) that\n");
+    printf("                   share one memory, one funcref table and the globals,\n");
+    printf("                   crossing slices through the table; writes <out>.0 ..\n");
+    printf("                   <out>.<K-1> with module 0 defining memory/table/_start.\n");
+    printf("                   Off by default; the single-module artifact is unchanged.\n");
     printf("  --module         lift <exe> as one self-contained DSO instead of a whole\n");
     printf("                   program: no entry function is required and none is emitted,\n");
     printf("                   undefined symbols and missing DT_NEEDED become explicit\n");
@@ -862,6 +872,20 @@ static int parse_args(int argc, char **argv, Cli *c)
         if (strcmp(arg, "--direct-stack-guard") == 0) {
             c->direct_stack_guard = 1;
             i++;
+            continue;
+        }
+        if (strcmp(arg, "--split-module") == 0) {
+            int rc = need_arg(argc, i, "--split-module", "a module count 2..64");
+            if (rc != 0)
+                return rc;
+            if (parse_dec_u64(argv[i + 1], &c->split_modules) != 0
+                || c->split_modules == 0 || c->split_modules > 64) {
+                fprintf(stderr,
+                        "x64lang: --split-module needs a count in 2..64, got '%s'\n",
+                        argv[i + 1]);
+                return 2;
+            }
+            i += 2;
             continue;
         }
         if (strcmp(arg, "--skip-undecodable") == 0) {
@@ -2220,6 +2244,7 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
     soft.host_signals = c->host_signals ? 1 : 0;
     soft.direct_stack_guard = c->direct_stack_guard ? 1 : 0;
     soft.peephole = c->peephole ? 1 : 0;
+    soft.split_modules = (u32)c->split_modules;
     if (c->soft_mmu)
         direct_soft_windows(&soft, lk);
     /* --argv: the module bakes the initial stack, so the process arguments are
@@ -2234,6 +2259,8 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
      * wm_build/wm_build_program take the plan, not the CLI; the IR chain keeps
      * taking it as its own argument. */
     wm_set_lift_jobs((u32)c->lift_jobs);
+    if (c->split_modules > 1 && c->survey)
+        return cli_error("--split-module cannot be combined with --survey");
     WImage img = {0};
     img.e = e;
     {
@@ -2254,6 +2281,69 @@ static int run_direct(Cli *c, Linker *lk, Elf *e)
                          plan.entry, soft, 1, &st, &wasm) catch ex {
             return fail_input(c->input, "cannot survey the program", ex.msg);
         };
+    } else if (c->split_modules > 1) {
+        u32 K = (u32)c->split_modules;
+        WBytes *parts = calloc((usize)K, sizeof(WBytes));
+        if (parts == 0)
+            return cli_error("out of memory for the split module outputs");
+        wm_build_program_multi(&img, fns, plan.nfunc, blks, plan.nblocks, &load,
+                               plan.entry, soft, &st, parts, K) catch ex {
+            u32 q = 0;
+            while (q < K) {
+                if (parts[q].data != 0)
+                    wm_free(parts[q]);
+                q++;
+            }
+            free(parts);
+            const char *line = wm_unsupported_line();
+            if (c->skip_undecodable)
+                fprintf(stderr,
+                        "x64lang: partial: --skip-undecodable planned funcs=%u "
+                        "blocks=%u skipped=%u but wrote no artifact\n",
+                        (unsigned)plan.nfunc, (unsigned)plan.nblocks,
+                        (unsigned)plan.skips);
+            if (line[0] != 0) {
+                fprintf(stderr, "%s: %s\n", c->input, line);
+                return 1;
+            }
+            return fail_input(c->input, "cannot emit wasm directly", ex.msg);
+        };
+        u32 q = 0;
+        int wrc = 0;
+        while (q < K) {
+            char path[4096] = {0};
+            int n = snprintf(path, sizeof(path), "%s.%u", c->output, (unsigned)q);
+            if (n <= 0 || (usize)n >= sizeof(path)) {
+                fprintf(stderr, "x64lang: split module path is too long: %s\n",
+                        c->output);
+                wrc = 1;
+                break;
+            }
+            if (write_direct_path(path, parts[q].data, parts[q].len) != 0) {
+                wrc = 1;
+                break;
+            }
+            fprintf(stderr, "x64lang: wrote %s (%llu bytes of wasm)\n", path,
+                    (unsigned long long)parts[q].len);
+            if (c->stats)
+                fprintf(stderr,
+                        "x64lang: stats split slice=%u bytes=%llu path=%s\n",
+                        (unsigned)q, (unsigned long long)parts[q].len, path);
+            q++;
+        }
+        if (wrc == 0 && c->stats)
+            fprintf(stderr,
+                    "x64lang: stats split modules=%u total_bytes=%llu\n",
+                    (unsigned)K, (unsigned long long)st.bytes);
+        q = 0;
+        while (q < K) {
+            if (parts[q].data != 0)
+                wm_free(parts[q]);
+            q++;
+        }
+        free(parts);
+        if (wrc != 0)
+            return 1;
     } else {
         if (plan.nmod <= 1) {
             wm_build(e, fns, plan.nfunc, blks, plan.nblocks, &load, plan.entry,
@@ -2937,6 +3027,13 @@ int main(int argc, char **argv)
     if (c.slice_table_dispatch && c.backend != BACKEND_IR) {
         fprintf(stderr, "x64lang: --slice-table-dispatch is an IR-path option; "
                         "the direct backend emits a self-contained module\n");
+        return 2;
+    }
+    /* --split-module cuts the direct backend's own module; the IR/C99 paths
+     * already have their own slice shapes (--program-module/--func-range). */
+    if (c.split_modules > 1 && c.backend != BACKEND_DIRECT) {
+        fprintf(stderr, "x64lang: --split-module is a direct-backend option; "
+                        "the IR path slices with --program-module/--func-range\n");
         return 2;
     }
     return run(&c);

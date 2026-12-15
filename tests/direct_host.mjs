@@ -153,6 +153,7 @@ const options = {
     stdinText: null,
     saveMem: null,
     dumpMem: null,
+    parts: [],
 };
 for (let i = 3; i < process.argv.length; i++) {
     const flag = process.argv[i];
@@ -169,6 +170,7 @@ for (let i = 3; i < process.argv.length; i++) {
     case '--stdin-text': options.stdinText = value; break;
     case '--save-mem': options.saveMem = value; break;
     case '--dump-mem': options.dumpMem = value; break;
+    case '--part': options.parts.push(value); break;
     default: usage(`unknown option ${flag}`);
     }
 }
@@ -186,6 +188,10 @@ else if (options.stdinText !== null)
 
 const bytes = readFileSync(wasmPath);
 const module = new WebAssembly.Module(bytes);
+/* --part <file> (repeatable): the follower modules of a --split-module build.
+ * Module 0 (the positional path) defines memory/table/globals and exports
+ * _start; each follower imports them and fills its rows of the shared table. */
+const partModules = options.parts.map((path) => new WebAssembly.Module(readFileSync(path)));
 
 let memoryPages = 0;
 if (!WebAssembly.Module.exports(module).some((entry) => entry.kind === 'memory'))
@@ -799,6 +805,16 @@ try {
     instance = new WebAssembly.Instance(module, imports);
     memory = instance.exports.memory;
     wins = loadWindows(instance);
+    if (partModules.length !== 0) {
+        imports.env.memory = memory;
+        imports.env.__indirect_function_table = instance.exports.__indirect_function_table;
+        for (const [name, val] of Object.entries(instance.exports)) {
+            if (name.startsWith('__w_g') && val instanceof WebAssembly.Global)
+                imports.env[name] = val;
+        }
+        for (const part of partModules)
+            new WebAssembly.Instance(part, imports);
+    }
     if (!hasStart) {
         const entry = instance.exports._start;
         if (entry === undefined)

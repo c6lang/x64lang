@@ -573,7 +573,17 @@ enum WTrap {
  * lifter's own function table (sorted ascending by address). */
 struct WFnEntry {
     u64 addr;
+    /* The function's wasm index in the module that owns it. In a split build
+     * every module's table carries every program function: this is the local
+     * index when the function belongs to this module and 0 when it does not, so
+     * wl_find_fn's 0 answer routes a cross-slice direct call to the shared
+     * table dispatch. Single-module builds always fill it identically. */
     u32 idx;
+    /* The function's slot in the shared funcref table: its ordinal among every
+     * emitted function in address order. __w_slot answers it and every
+     * call_indirect indexes the table with it. In a single-module build the
+     * table has one row per l->fns entry in the same order, so slot == index. */
+    u32 slot;
 };
 
 /* One .plt alias (PlanPlt in x64.lift, D3 S3): the stub address a direct branch
@@ -643,6 +653,31 @@ struct WLower {
     u64 win_low;
     WFnEntry *fns;        /* sorted function table, for call targets */
     u32 nfn;
+    /* Multi-module split (--split-module): 0 in the single-module build, K>1
+     * when the program is cut into K shared-memory/shared-table modules.
+     * `split_index` is this module's slice id (0 is the leader that defines
+     * memory/table/globals). Only module.c6 reads them for setup; the emitter
+     * reads split_modules to decide how an entry/init/ifunc call reaches a
+     * function whose body lives in another slice. */
+    u32 split_modules;
+    u32 split_index;
+    /* The resume table's slot column is u32 in a split build (the shared table
+     * has more than 65,536 slots on Chromium-sized inputs); a single-module
+     * build keeps the frozen u16 layout so its bytes do not move. */
+    bool res_slot32;
+    /* --split-module help for V8's per-function body limit (7,654,321 bytes):
+     * Chromium's 520k-function __w_slot would be a 9.35 MB body and its 1.01M
+     * load-time reloc rows a 15.2 MB wrapper body, both refused by V8 even
+     * though the code section is under 4 GiB. In a split build above the
+     * thresholds module.c6 declares chunk helper functions after the existing
+     * helpers and these fields carry their indices; 0 keeps the old single
+     * unrolled body (and every busybox-sized split artifact byte-identical). */
+    u32 slot_chunk_base;
+    u32 nslot_chunk;
+    u32 load_chunk_base;
+    u32 nload_chunk;
+    u32 copy_chunk_base;
+    u32 ncopy_chunk;
     /* The plan's .plt aliases (module.c6 copies Plan.plts in before the first
      * body is emitted). Only wl_branch_slot reads them, and a program with none
      * -- every static build -- keeps every emitted byte it had before this table
@@ -776,6 +811,15 @@ void wl_init(WLower *l)
     l->win_low = 0;
     l->fns = 0;
     l->nfn = 0;
+    l->split_modules = 0;
+    l->split_index = 0;
+    l->res_slot32 = 0;
+    l->slot_chunk_base = 0;
+    l->nslot_chunk = 0;
+    l->load_chunk_base = 0;
+    l->nload_chunk = 0;
+    l->copy_chunk_base = 0;
+    l->ncopy_chunk = 0;
     l->plt = 0;
     l->nplt = 0;
     l->skips = 0;
@@ -1635,8 +1679,42 @@ void!error wl_emit_xlate(WModule *m, WLower *l)
  * what turns a 56 MB module into a 138 MB one. Only WL_IDX/WL_TMP2 are touched
  * by the callers, so the helper has no locals of its own beyond the slot it
  * accumulates, and it needs no prologue: it reads no guest state. */
+u32 wl_slot_chunk_size(void)
+{
+    return 40000u;
+}
+
 void!error wl_emit_slot_helper(WModule *m, WLower *l)
 {
+    if (l->nslot_chunk != 0) {
+        /* Chunked form (split builds above the V8 per-function limit): each
+         * chunk helper scans its own slice of l->fns and returns either its
+         * slot or l->nfn; this dispatcher merges the answers with select. */
+        WLocal locs[1] = {0};
+        locs[0].count = 2;
+        locs[0].type = WT_I32;
+        try w_begin_body(m, l->slot_helper, locs, 1);
+        try w_op_i32_const(m, (i32)l->nfn);
+        try w_op_local_set(m, 1);
+        u32 q = 0;
+        while (q < l->nslot_chunk) {
+            try w_op_local_get(m, 0);
+            try w_op_call(m, l->slot_chunk_base + q);
+            try w_op_local_set(m, 2);
+            /* select(cand, res, cand != nfn): stack val1=cand, val2=res,
+             * cond -> cand when the chunk found a slot, else res. */
+            try w_op_local_get(m, 2);
+            try w_op_local_get(m, 1);
+            try w_op_local_get(m, 2);
+            try w_op_i32_const(m, (i32)l->nfn);
+            try w_op(m, (u32)WOP_I32_NE);
+            try w_op_select(m);
+            try w_op_local_set(m, 1);
+            q++;
+        }
+        try w_op_local_get(m, 1);
+        return w_end_body(m);
+    }
     /* Param 0 is the address; local 1 is the slot being accumulated. */
     WLocal locs[1] = {0};
     locs[0].count = 1;
@@ -1646,7 +1724,37 @@ void!error wl_emit_slot_helper(WModule *m, WLower *l)
     try w_op_local_set(m, 1);
     u32 j = 0;
     while (j < l->nfn) {
-        try w_op_i32_const(m, (i32)j);
+        try w_op_i32_const(m, (i32)l->fns[j].slot);
+        try w_op_local_get(m, 1);
+        try w_op_local_get(m, 0);
+        try w_op_i64_const(m, (i64)l->fns[j].addr);
+        try w_op(m, WOP_I64_EQ);
+        try w_op_select(m);
+        try w_op_local_set(m, 1);
+        j++;
+    }
+    try w_op_local_get(m, 1);
+    return w_end_body(m);
+}
+
+/* One chunk of __w_slot: entries [q*chunk, min((q+1)*chunk, nfn)). Same body
+ * as the unrolled helper, scoped to the chunk's slice of l->fns. */
+void!error wl_emit_slot_chunk(WModule *m, WLower *l, u32 q)
+{
+    u32 chunk = wl_slot_chunk_size();
+    u32 lo = q * chunk;
+    u32 hi = lo + chunk;
+    if (hi > l->nfn)
+        hi = l->nfn;
+    WLocal locs[1] = {0};
+    locs[0].count = 1;
+    locs[0].type = WT_I32;
+    try w_begin_body(m, l->slot_chunk_base + q, locs, 1);
+    try w_op_i32_const(m, (i32)l->nfn);
+    try w_op_local_set(m, 1);
+    u32 j = lo;
+    while (j < hi) {
+        try w_op_i32_const(m, (i32)l->fns[j].slot);
         try w_op_local_get(m, 1);
         try w_op_local_get(m, 0);
         try w_op_i64_const(m, (i64)l->fns[j].addr);
@@ -1705,32 +1813,43 @@ void wl_resume_add(WLower *l, u64 addr, u32 slot)
  * address itself. Words are little-endian and 4- or 2-byte aligned by
  * construction, and a guest can never read them: in the soft shape the table
  * sits past the last window, in the 1:1 shape past every loadable byte. */
-static void!error wl_emit_resume_table(WModule *m, WLower *l)
+static void!error wl_emit_resume_table(WModule *m, WLower *l, bool write_data)
 {
     u64 n = (u64)l->nres;
     u64 host = l->res_table_host;
+    u64 ssz = l->res_slot32 ? 4ull : 2ull;
     u64 slots = host + n * 4ull;
-    u64 need = n * 6ull;
+    u64 need = n * (4ull + ssz);
     u8 *rows = calloc((usize)need, 1);
     if (rows == 0)
         return err(OOM, "out of memory for the interior re-entry table");
     defer free(rows);
     /* Two parallel arrays, not interleaved rows: the walk reads deltas as a
-     * contiguous u32 run and slots as a contiguous u16 run, which is cheaper in
-     * the body (one 4-byte stride and one 2-byte stride, no 6-byte indexing). */
+     * contiguous u32 run and slots as a contiguous run, which is cheaper in
+     * the body (one 4-byte stride and one slot stride, no 6-byte indexing).
+     * A split build's shared table can hold more than 65,536 slots (Chromium
+     * has 520,222 bodies), so its slot column is u32; the single-module build
+     * keeps the frozen u16 layout. */
     u64 prev = 0;
     u64 i = 0;
     while (i < n) {
         u64 d = l->res_addr[i] - prev;
         u32 dv = (u32)d;
-        u16 sv = (u16)l->res_slot[i];
         memcpy(rows + i * 4ull, &dv, 4);
-        memcpy(rows + n * 4ull + i * 2ull, &sv, 2);
+        if (l->res_slot32) {
+            u32 sv = l->res_slot[i];
+            memcpy(rows + n * 4ull + i * 4ull, &sv, 4);
+        } else {
+            u16 sv = (u16)l->res_slot[i];
+            memcpy(rows + n * 4ull + i * 2ull, &sv, 2);
+        }
         prev = l->res_addr[i];
         i++;
     }
-    u8[:] img = {rows, need};
-    try w_data(m, host, img);
+    if (write_data) {
+        u8[:] img = {rows, need};
+        try w_data(m, host, img);
+    }
     l->res_table_rows = (u32)n;
     l->res_table_bytes = need;
 
@@ -1775,10 +1894,13 @@ static void!error wl_emit_resume_table(WModule *m, WLower *l)
     try w_op_global_set(m, (u32)WG_PENDING);     /* pending = the address */
     try w_op_i32_const(m, (i32)slots);
     try w_op_local_get(m, 3);
-    try w_op_i32_const(m, 2);
+    try w_op_i32_const(m, (i32)ssz);
     try w_op(m, WOP_I32_MUL);
     try w_op(m, WOP_I32_ADD);
-    try w_op_load(m, (u32)WOP_I32_LOAD16_U, 0, 0);
+    if (l->res_slot32)
+        try w_op_load(m, (u32)WOP_I32_LOAD, 0, 0);
+    else
+        try w_op_load(m, (u32)WOP_I32_LOAD16_U, 0, 0);
     try w_op(m, WOP_I64_EXTEND_I32_U);
     try w_op_local_set(m, 1);                    /* slot = row's slot */
     try w_op_br(m, 2);                           /* if, loop, block: leave */
@@ -1837,7 +1959,24 @@ static void!error wl_emit_resume_table(WModule *m, WLower *l)
  * keeps for the backend's own state) and passed in as res_table_host; host 0
  * means "there is no table, emit the chain", which is also what a program with
  * no interior re-entry point gets (the helper is then an empty miss). */
+static void!error wl_emit_resume_helper_impl(WModule *m, WLower *l,
+                                             bool write_data);
+
 void!error wl_emit_resume_helper(WModule *m, WLower *l)
+{
+    return wl_emit_resume_helper_impl(m, l, 1);
+}
+
+/* The follower modules' resume helper: same body (and same shared row table in
+ * linear memory) without writing the data segment again -- module 0 already
+ * wrote it once into the shared memory. */
+void!error wl_emit_resume_helper_nodata(WModule *m, WLower *l)
+{
+    return wl_emit_resume_helper_impl(m, l, 0);
+}
+
+static void!error wl_emit_resume_helper_impl(WModule *m, WLower *l,
+                                             bool write_data)
 {
     /* The table form needs the addresses ascending, distinct, and one u32 delta
      * apart at most; wl_resume_add promises all three (the plan's block table is
@@ -1857,7 +1996,7 @@ void!error wl_emit_resume_helper(WModule *m, WLower *l)
         k++;
     }
     if (table)
-        return wl_emit_resume_table(m, l);
+        return wl_emit_resume_table(m, l, write_data);
     WLocal locs[2] = {0};
     locs[0].count = 3;
     locs[0].type = WT_I64;
@@ -6094,6 +6233,68 @@ u32 wl_find_fn(WLower *l, u64 addr)
     return 0;
 }
 
+/* Does `addr` name a lifted function at all -- of this module or, in a split
+ * build, of another slice? A split module's l->fns carries every program
+ * function (idx is 0 outside its slice so a direct call goes through the
+ * table); this distinguishes "another slice's body" from "no body anywhere",
+ * which is the difference between a table tail transfer and the hard error. */
+bool wl_has_fn(WLower *l, u64 addr)
+{
+    u32 lo = 0;
+    u32 hi = l->nfn;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u64 at = l->fns[mid].addr;
+        if (at == addr)
+            return 1;
+        if (at < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return 0;
+}
+
+/* The shared-table slot + 1 of the lifted function `addr` names, or 0 when
+ * there is none. A .plt alias of kind 0 (the stub is `jmp *slot`) resolves to
+ * its definition, the same rewrite wl_branch_slot performs, so a tail jump
+ * through a stub to another slice's body still finds that body's table row. */
+u32 wl_known_slot(WLower *l, u64 addr)
+{
+    u32 lo = 0;
+    u32 hi = l->nfn;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u64 at = l->fns[mid].addr;
+        if (at == addr)
+            return l->fns[mid].slot + 1u;
+        if (at < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    u32 i = 0;
+    while (i < l->nplt) {
+        WPlt *e = &l->plt[i];
+        i++;
+        if (e->stub != addr || e->kind != 0)
+            continue;
+        lo = 0;
+        hi = l->nfn;
+        while (lo < hi) {
+            u32 mid = lo + (hi - lo) / 2;
+            u64 at = l->fns[mid].addr;
+            if (at == e->target)
+                return l->fns[mid].slot + 1u;
+            if (at < e->target)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+    }
+    return 0;
+}
+
 /* Is `addr` inside a function the plan left out of the module (PlanFunc.skip)?
  *
  * The table is the skipped subset of the plan's functions, in address order, so
@@ -6161,6 +6362,11 @@ u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
     u32 callee = wl_find_fn(l, addr);
     if (callee != 0)
         return callee;
+    /* A lifted body in another slice of a split build: 0 sends the caller to
+     * the shared table dispatch, which resolves the global slot at run time
+     * (the constant target is a valid function entry, so the dispatch hits). */
+    if (wl_has_fn(l, addr))
+        return 0;
     u32 i = 0;
     while (i < l->nplt) {
         WPlt *e = &l->plt[i];
@@ -6171,6 +6377,8 @@ u32!error wl_branch_slot(WLower *l, u64 addr, char *msg, usize nmsg)
             callee = wl_find_fn(l, e->target);
             if (callee != 0)
                 return callee;
+            if (wl_has_fn(l, e->target))
+                return 0;
             /* A stub whose definition the plan deliberately left out (a
              * skipped CPU-feature body or a recorded entry hole) is the same
              * hole as the branch target it names: return "no lifted body" so
@@ -6301,6 +6509,19 @@ static void!error wl_call(WModule *m, WLower *l, WInsn *ins, u32 callee)
      * back and spilled that rsp, so the reloaded value is this frame's rsp as it
      * was before the call. Adding it here as well would drift the guest stack by
      * eight bytes per call and walk the frame over the initial stack image. */
+    return wl_reload(m, l);
+}
+
+/* call rel32 to a lifted function in another slice of a --split-module build:
+ * same guest call frame as wl_call, but the callee is reached through its
+ * known row of the shared funcref table. */
+static void!error wl_call_slot(WModule *m, WLower *l, WInsn *ins, u32 slot)
+{
+    try wl_push_ret(m, l, ins);
+    try wl_flags_materialise(m, l);
+    try wl_spill(m, l);
+    try w_op_i32_const(m, (i32)slot);
+    try w_op_call_indirect(m, l->void_ty, 0);
     return wl_reload(m, l);
 }
 
@@ -6485,6 +6706,20 @@ void!error wl_tailcall(WModule *m, WLower *l, u32 callee)
     try wl_flags_materialise(m, l);
     try wl_spill(m, l);
     try w_op_call(m, callee);
+    return w_op_return(m);
+}
+
+/* A tail jump to a lifted function whose body lives in another slice of a
+ * split build: the shared table makes the target a runtime index, exactly like
+ * wl_tailcall's direct `call`. The guest rip was already set to the branch by
+ * the caller and the spill/reload bookkeeping is wl_tailcall's. */
+void!error wl_tailcall_slot(WModule *m, WLower *l, u32 slot)
+{
+    try wl_sync_expect(m, l);
+    try wl_flags_materialise(m, l);
+    try wl_spill(m, l);
+    try w_op_i32_const(m, (i32)slot);
+    try w_op_call_indirect(m, l->void_ty, 0);
     return w_op_return(m);
 }
 
@@ -8282,8 +8517,12 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
             while (b < 4) { msk[j * 4 + b] = (u8)(lane * 4 + b); b++; }
             j++;
         }
-        try wl_xmm_get(m, ins->src.reg);
-        try wl_xmm_get(m, ins->src.reg);
+        /* The source can be an m128 operand; read it through the shared
+         * operand path (as pshufhw already does) so a memory operand is not
+         * mistaken for XMM register 255 (local index 287). Register forms
+         * still emit the same two local.gets. */
+        try wl_sse_val128(m, l, ins, &ins->src, 0);
+        try wl_sse_val128(m, l, ins, &ins->src, 0);
         try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
         return wl_xmm_put(m, dreg);
     }
@@ -8326,8 +8565,10 @@ static void!error wl_sse(WModule *m, WLower *l, WInsn *ins)
         }
         j = 8;
         while (j < 16) { msk[j] = (u8)j; j++; }
-        try wl_xmm_get(m, ins->src.reg);
-        try wl_xmm_get(m, ins->src.reg);
+        /* Same m128 source rule as pshufd above: wl_sse_val128 handles
+         * register and memory operands; register forms stay byte-identical. */
+        try wl_sse_val128(m, l, ins, &ins->src, 0);
+        try wl_sse_val128(m, l, ins, &ins->src, 0);
         try w_op_simd_imm128(m, (u32)WS_I8X16_SHUFFLE, msk);
         return wl_xmm_put(m, dreg);
     }
@@ -15183,6 +15424,17 @@ void!error wl_insn(WLower *l, WModule *m, WInsn *ins)
         char pmsg[WL_MSG] = {0};
         u32 callee = try wl_branch_slot(l, (u64)ins->dst.disp, pmsg, sizeof(pmsg));
         if (callee == 0) {
+            /* A body in another slice of a split build: the target's global
+             * table row is known at compile time, so the call is one constant
+             * call_indirect instead of the runtime address chain. Gated on the
+             * split flag so the single-module bytes never change. */
+            if (l->split_modules != 0) {
+                u32 gs = wl_known_slot(l, (u64)ins->dst.disp);
+                if (gs != 0) {
+                    try wl_call_slot(m, l, ins, gs - 1u);
+                    break;
+                }
+            }
             /* Not a lifted entry: dispatch the constant target through the
              * table, whose unknown arm is the reason-4 trap. */
             try wl_call_table(m, l, ins, 0);
