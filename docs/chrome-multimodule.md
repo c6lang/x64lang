@@ -95,17 +95,19 @@ segment 只填自己切片的行：`w_elem(m, slice_base, tbl, slice_count)`，�
 
 ### 2.3 interior re-entry 表（`--recover-entries` / longjmp）
 
-单模块的 resume 表是冻结的 6 字节行（`u64 addr + u16 slot`），因为单模块最多
-65,535 行左右；Chrome 有 >65,536 个 named block，而且 split 的 slot 是全局行号，
-所以 `--split-module` 使用 `l->res_slot32 = 1`：每行 8 字节
-（`u64 addr + u32 slot`，stride 4），与 `__w_resume` 的 u32 slot 返回一致。
+单模块的 resume 表是冻结的 6 字节行（`u32 addr delta + u16 slot` 两条并列数组），
+因为单模块最多 65,535 行左右；Chrome 有 >65,536 个 named block，而且 split 的
+slot 是全局行号，所以旧 split 使用 `l->res_slot32 = 1`：每行 8 字节
+（`u32 delta + u32 slot`）；现在 split 默认改走 §2.6 的 12 字节绝对地址索引表
+（`u64 addr + u32 slot`），`--resume-chain` 仍强制回退到内联比较链。
 
 各切片的 body 发射时通过 `wl_resume_add` 把 `(addr, global slot)` 写进各自的
 `capres` 预备区；所有切片发射完后，parent 把所有行的 `(addr, slot)` 合并、按
 `(addr, slot)` 排序、按 `addr` 去重，再把 merged 表挂到每个切片的 `l`。module 0
 用 `wl_emit_resume_helper` 写入 data segment（`res_table_host`），follower 用
 `wl_emit_resume_helper_nodata`：只发同样的 helper body，不重复写数据。Chrome
-split 实测 `resume_rows=24969 resume_table_bytes=199752`。
+split（改前）实测 `resume_rows=24969 resume_table_bytes=199752`；改后的 12 B/行
+索引表估算见 §5.8。
 
 入口：只有 module 0 声明/导出 `_start` wrapper（`wm_body_wrapper`，其中包含
 TCB、load-time rows、loader seed、IFUNC slots、constructors 等初始化）。wrapper 用
@@ -152,13 +154,16 @@ Chrome K=4/K=8 实测中先后撞到：
    - leader 的 `_start` wrapper：1,012,192 条 load-time relocation row 内联展开
      约 15.2 MB（另有 7 个 COPY，busybox 规模只有 1,540 行，不触发）。
 
-   split 模式为此提供按阈值的 helper 分块（单模块分支完全不变，所以默认产物
-   逐字节不动）：
-   - `nemit > 40,000` 时，`wm_slice_setup` 在每个模块的现有 helper 之后声明
-     `ceil(nemit/40000)` 个 `__w_slot` chunk 函数（同 `(i64)->i32` 类型），
-     `wl_emit_slot_helper` 只发一个小 dispatcher：依次 `call` 各 chunk，用
-     `select(cand, res, cand != nfn)` 合并；每个 `wl_emit_slot_chunk` 只包含
-     自己那 40k 项，body ~720 KB。总字节几乎不变（只是多 14 个小函数头和
+   split 模式此前为 `nemit > 40,000` 的输入提供按阈值的 helper 分块；现在
+   默认走 §2.6 的索引表，`slot_table_host != 0` 时不再声明 chunk helper（所以
+   Chrome 的 `__w_slot` 是常数大小二分查找，不再撞 7,654,321 B 单函数上限）。
+   旧分块路径（单模块分支与未启用索引的 fallback）完全不变，所以默认单模块
+   产物逐字节不动：
+   - `nemit > 40,000` 且 `slot_table_host == 0` 时，`wm_slice_setup` 在每个模块的
+     现有 helper 之后声明 `ceil(nemit/40000)` 个 `__w_slot` chunk 函数（同
+     `(i64)->i32` 类型），`wl_emit_slot_helper` 只发一个小 dispatcher：依次 `call`
+     各 chunk，用 `select(cand, res, cand != nfn)` 合并；每个 `wl_emit_slot_chunk`
+     只包含自己那 40k 项，body ~720 KB。总字节几乎不变（只是多 14 个小函数头和
      dispatcher）。
    - leader 的 `load->nrelocs > 40,000` 时，在模块 helper 之后声明
      `ceil(nrelocs/40000)` 个 load-time chunk（以及每 256 个 COPY 一个 chunk），
@@ -171,6 +176,48 @@ Chrome K=4/K=8 实测中先后撞到：
      `new WebAssembly.Module` 通过，`direct_host.mjs` 输出与单模块逐字节相同
      （含 slot 9 个 chunk、reloc 154 个 chunk、copy 2 个 chunk），再恢复阈值
      重建最终二进制。
+
+### 2.6 resume/slot 索引
+
+split 路径不再让每个模块携带全程序 O(n) 的 `__w_slot` compare/select 链，
+也不再用 O(n) 游标遍历 `__w_resume` 的行；两张索引表都只在共享线性内存里
+放一份，由 module 0 写好，所有切片用同一组常数地址：
+
+- **`__w_slot` 索引表**（`lower.c6:1701` `wl_emit_slot_table`）：`nemit` 行，
+  `12 B/row` = 并列的 `nemit` 个小端 `u64` 绝对函数入口地址 + `nemit` 个小端
+  `u32` 全局槽号（不是交错的；地址列在 `host`，槽号列在 `host + nemit*8`）。
+  `l->fns` 按 guest 地址升序，重复项保持原顺序；`wl_emit_slot_helper`
+  （`lower.c6:1733`）在 `slot_table_host != 0` 时只发射常数大小的
+  **upper_bound 二分查找**：`lo=0, hi=nfn, res=nfn`，循环 `mid=lo+((hi-lo)>>1)`，
+  `addr[mid] <= key` 则 `lo=mid+1` 否则 `hi=mid`；结束后若 `lo>0` 且
+  `addr[lo-1] == key` 则 `res=slots[lo-1]`。因此重复键仍是**最后一个**匹配项
+  获胜（与旧 select 链顺序的最后一次覆盖相同），未命中返回 `nfn` 哨兵——caller
+  仍用 `>= nfn` 触发 reason-4 `WT_BAD_TARGET`，语义不变。`l->slot_table_host`
+  字段在 `lower.c6:750` 声明、`lower.c6:807` 初始化，由 `module.c6` 的
+  `WSliceCtx.slot_table_host`（`module.c6:4733`）传给每个切片的 `l`
+  （`module.c6:4980`）。module 0 在 epilogue 调 `wl_emit_slot_table(..., 1)`
+  （`module.c6:5537-5538`），follower 不写 data segment。
+- **`__w_resume` 索引表**（`lower.c6:2053` `wl_emit_resume_index`）：仅在
+  split、非 `--resume-chain`、`nres != 0` 且 `res_addr` 严格递增（合并后本来
+  就按 `(addr,slot)` 排序去重）时启用，`nres` 行 × `12 B/row` = 并列的 `u64`
+  绝对中断地址列 + `u32` 全局槽号列。`wl_emit_resume_helper_impl`
+  （`lower.c6:2210`）在此条件下走这个函数，否则退回旧 chain/table 路径。
+  它做 **lower_bound 二分查找**（`addr[mid] < key` 则 `lo=mid+1` 否则
+  `hi=mid`）；命中时把 `WG_PENDING` 设为查询地址并返回该行 slot，未命中时
+  `WG_PENDING=0` 且返回 `nfn`——命中/未命中对 `WG_PENDING` 的副作用与旧表
+  完全一致。module 0 用 `wl_emit_resume_helper(..., 1)` 写表，follower 用
+  `_nodata` 版本发同样 body 不写数据（`module.c6:5542-5545`）。
+- **内存预留**（`module.c6:5118-5168` 附近）：`wm_split_into` 在 `win_end`
+  （soft-MMU 再加 `W_STACK_IMAGE_GUARD`）之后先预留 resume 表（若有）再预留
+  slot 表；`nemit*12` 做溢出检查、必须落在 wasm32 的 4 GiB 内；soft 形状把
+  `mem.bytes` page-up 增长（非 soft 形状抬高 `mem.low_limit`）。跟随者复用
+  leader 的内存故不需要自己的数据段。索引启用时 `wm_slice_setup`
+  （`module.c6:4877`）把 `nslot_chunk` 置 0，避免为常数大小的新 helper 再发
+  chunk。
+
+单模块路径不碰这两张索引表：单模块 `__w_slot` 仍是原展开链、`__w_resume`
+仍是冻结的 6 B/行 delta 表（`--resume-chain` 仍强制链），所以默认单模块产物
+逐字节不变。
 
 ## 3. CLI 与产物形状
 
@@ -332,9 +379,12 @@ JS 装载侧还需要多实例接线）。
 
 | K | slice bytes | total bytes | 相对单模块 | sha256 |
 |---:|---|---:|---:|---|
-| 2 | 4,635,377 / 5,650,677 | 10,286,054 | +48,489 (+0.47%) | `bf922fa0…` / `4f7630cc…` |
-| 4 | 1,800,229 / 2,861,427 / 2,798,985 / 2,880,099 | 10,340,740 | +103,175 (+1.01%) | `069d1bab…` / `619da887…` / `e896ed94…` / `f99c838c…` |
-| 8 | 830,443 / 1,008,977 / 1,411,554 / 1,475,428 / 1,196,807 / 1,627,570 / 1,568,302 / 1,338,403 | 10,457,484 | +219,919 (+2.15%) | `186524e6…` / `79c02605…` / `43fa93e3…` / `8f1b9e73…` / `fb2e3a2f…` / `90b57e76…` / `7b7efc85…` / `e53a868d…` |
+| 2 | 4,631,820 / 5,626,846 | 10,258,666 | +21,101 (+0.206%) | `4fd715bc…` / `c92a8307…` |
+| 4 | 1,796,672 / 2,837,596 / 2,775,154 / 2,856,268 | 10,265,690 | +28,125 (+0.275%) | `dc8c4699…` / `c7df3ad3…` / `f786cdf6…` / `e3f676bf…` |
+
+（以上为 `resume/slot 索引` 之后的最终值；改前 K=2 为 10,286,054 B / `bf922fa0…` /
+`4f7630cc…`，K=4 为 10,340,740 B / `069d1bab…` / `619da887…` / `e896ed94…` /
+`f99c838c…`，见 §5.8。）
 
 - `--lift-jobs 1/4/8`：K=2、K=4 和 K=8 的每片字节与 sha 全部相同（`cmp` 全部一致）；
 - 各片通过 `WebAssembly.validate` / `new WebAssembly.Module`，并通过
@@ -352,35 +402,42 @@ JS 装载侧还需要多实例接线）。
 
 | K | slice bytes | total bytes | 相对单模块 | sha256 |
 |---:|---|---:|---:|---|
-| 2 | 64,778,489 / 59,110,521 | 123,889,010 | +108,417 (+0.088%) | `9658603f…` / `7a6e1f16…` |
-| 4 | 34,771,686 / 30,092,496 / 31,470,324 / 27,720,952 | 124,055,458 | +274,865 (+0.222%) | `50f85151…` / `0d11bf20…` / `5a4a31f3…` / `8fea071c…` |
+| 2 | 64,763,389 / 59,040,103 | 123,803,492 | +22,899 (+0.0185%) | `e4bab6db…` / `b93168bd…` |
+| 4 | 34,756,586 / 30,022,078 / 31,399,906 / 27,650,534 | 123,829,104 | +48,511 (+0.0392%) | `1a00adb9…` / `f22d8b2e…` / `ec9f1109…` / `8f5c4183…` |
 
-- `resume_rows=1362 resume_table_bytes=10,896`（1362 × 8 B；单模块冻结布局为
-  1362 × 6 = 8172 B，split 用 u32 slot 故每行 8 B）；
-- K=2 `--lift-jobs 1` 71 s、`--lift-jobs 8` 11 s，两者每片字节逐字节相同；
+（以上为 `resume/slot 索引` 之后的最终值；改前 K=2 为 123,889,010 B /
+`9658603f…` / `7a6e1f16…`，K=4 为 124,055,458 B / `50f85151…` / `0d11bf20…` /
+`5a4a31f3…` / `8fea071c…`，见 §5.8。）
+
+- `resume_rows=1362 resume_table_bytes=16,344`（1362 × 12 B，绝对地址索引表；
+  改前 split 为 1362 × 8 = 10,896 B；单模块冻结布局为 1362 × 6 = 8,172 B）；
+- K=2 `--lift-jobs 8` wall 10.8 s；K=2 `--lift-jobs 1/4/8` 逐片 sha 相同（见 §5.8）；
 - K=2/K=4 都由 `direct_host.mjs --part` 真实执行 `busybox --list`，exit 0，
   stdout 2031 B 与单模块逐字节相同。
 
 ### 5.4 longjmp / interior re-entry 夹具
 
-`tests/fixtures/ljmp.c`（编译成 `/tmp/mm-t/ljmp`，`--backend=direct --soft-mmu`）：
-单模块 25,395 B（`resume_rows=3`, 18 B）与 split K=2 28,138 B（`resume_rows=3`,
-24 B，8 B/行）都在 `direct_host.mjs` 下执行成功，stdout 逐字节相同（exit 47，
-fixture 自身语义）；覆盖 direct/nested/sigsetjmp 和表跳转的 longjmp。
+`tests/fixtures/ljmp.c`（编译成 `/tmp/xl-idx-work/fix/ljmp`，`--backend=direct --soft-mmu --lift-all`）：
+单模块 25,395 B（`resume_rows=3`, 18 B）与 split K=2 27,704 B（`resume_rows=3`,
+36 B，12 B/行；改前 split 28,138 B / 24 B）都在 `direct_host.mjs` 下执行成功，
+stdout 逐字节相同（exit 47，fixture 自身语义）；覆盖 direct/nested/sigsetjmp 和
+表跳转的 longjmp。
 
 ### 5.5 五道门与 `tests/run.sh`（最终构建）
 
 | 门 | ok 行 | 结果 | wall |
 |---|---:|---|---:|
-| `tests/insns.sh` | 549 | `PASS: insns differential` | 111 s |
-| `tests/program_module.sh` | 56 | `PASS: program module` | 4 s |
+| `tests/insns.sh` | 549 | `PASS: insns differential` | 112 s |
+| `tests/program_module.sh` | 56 | `PASS: program module` | 5 s |
 | `tests/split_proto.sh` | 89 | `PASS: split prototype` | 27 s |
-| `tests/m4_table_dispatch.sh` | 31 | `PASS: m4 table dispatch` | 3 s |
+| `tests/m4_table_dispatch.sh` | 31 | `PASS: m4 table dispatch` | 6 s |
 | `tests/d5_slim.sh` | 33 | `PASS: d5 data slim` | 1 s |
 
-`tests/run.sh`（最终二进制，日志 `/media/winger/_dde_data/xl-out/mm/final5-run.log`）：
+`tests/run.sh`（本轮最终二进制 `build/x64lang` sha
+`6d7dff1c8f5ab13caa5e109e21259a1710cd80bf750248ab24a9c9b4beac2532`，日志
+`/tmp/xl-idx-work/gates/run.log`）：
 - `1108 ok, 1 skip`，`FAIL: x64lang M4`（预存在基线失败），
-  wall 375 s；
+  wall 483 s；
 - `grep '^FAIL: ' | sort` 与 `/media/winger/_dde_data/xl-out/base-fails.txt`
   **逐行相同**（17 行，`diff -u` 为空）。
 - 本轮宿主侧改动后复跑（`/tmp/xl-mm2/final-run.log`，私有 flock 隔离，避免与
@@ -514,7 +571,95 @@ K=8 的每片 ≤1 GiB 且单函数 ≤7,654,321 B 之后，Node 的
    （size 19,136,185 B）在 busybox 负控、busybox-lift-input split K=2 上的
    sha256 与改前完全相同（见 §5.1/§5.2）。
 
-### 5.8 宿主侧多模块实测（本轮，`/tmp/xl-mm2/`）
+### 5.8 resume/slot 索引：字节、正确性与性能
+
+本节记录 §2.6 的实现实测。所有数字都来自最终二进制
+`build/x64lang` sha256 `6d7dff1c8f5ab13caa5e109e21259a1710cd80bf750248ab24a9c9b4beac2532`
+（size 20,147,184 B）；单模块负控四个 sha 仍与 §5.1 逐字节相同。
+
+**helper body 与数据表字节（按 wasm name/code section 解析）：**
+
+| 输入 / split | 每个模块 `__w_slot` | 每个模块 `__w_resume` | slot 表 | resume 表（改前 → 改后） |
+|---|---:|---:|---:|---:|
+| busybox-lift-input K=2 | 23,993 → 128 B | 97 → 131 B | 1,503 × 12 = 18,036 B | 557 × 8 = 4,456 → 557 × 12 = 6,684 B |
+| 出货 busybox K=2 | 70,580 → 128 B | 97 → 131 B | 4,155 × 12 = 49,860 B | 1,362 × 8 = 10,896 → 1,362 × 12 = 16,344 B |
+
+- busybox-lift-input K=2：两片 body 共省 `2 × (23,865 - 34) = 47,662 B`；leader
+  新增/扩大的 data 为 `18,036 + 2,228 + 10`（新 data segment 头）`= 20,274 B`；
+  净变化 `-27,388 B`，分片字节 `4,635,377 / 5,650,677 → 4,631,820 / 5,626,846`，
+  总计 `10,286,054 → 10,258,666 B`（相对单模块 +0.47% → +0.206%），
+  `mem_pages 457 → 458`、`mem_bytes 29,949,952 → 30,015,488`。
+- 出货 busybox K=2：body 共省 `2 × (70,452 - 34) = 140,836 B`；data 增加
+  `49,860 + 5,448 + 10 = 55,318 B`；净变化 `-85,518 B`，分片字节
+  `64,778,489 / 59,110,521 → 64,763,389 / 59,040,103`，总计
+  `123,889,010 → 123,803,492 B`（相对单模块 +0.088% → +0.0185%），新 stats
+  `mem_pages=494 mem_bytes=32,374,784`。
+- K=4：busybox-lift-input `10,340,740 → 10,265,690 B`（-75,050 B），出货
+  busybox `124,055,458 → 123,829,104 B`（-226,354 B）；逐片字节与 hash 见
+  §5.2/§5.3。
+- **Chrome 估算（未重跑 18m 级 Chrome，按 §5.6 基线 + 已验证的每行/每 helper
+  字节外推）：** 520,222 个函数 × 12 B = 6,242,664 B 的 slot 表（只写 leader
+  一份），resume 表 24,969 行从 8 B/行涨到 12 B/行增加 99,876 B，data 共增加
+  约 6.34 MB；每个模块的 `__w_slot` 从 ~9.36 MB（520,222 × 18 B，旧 14 个
+  chunk + dispatcher）降到常数 ~128 B，且不再声明 chunk helper。K=4 预计
+  `7,221,400,573 − 4×9.36 MB + 6.34 MB ≈ 7.190 GB`（约 -31.1 MB，-0.43%），
+  K=8 预计 `7,260,300,850 − 8×9.36 MB + 6.34 MB ≈ 7.192 GB`（约 -68.5 MB，
+  -0.94%）；每片仍 <1 GiB（最大片从 969.8 MB 降到约 966.8 MB，data 表增长只
+  落在 leader，其他片只减 body），K≥8 的 V8 装载前提不变。soft-MMU 线性内存
+  预留增加约 6.34 MB（约 97 页）。
+
+**正确性：**
+
+- `new WebAssembly.Module` / `WebAssembly.validate`：busybox-lift-input K=2/K=4、
+  出货 busybox K=2/K=4、全部夹具分片均通过；出货 K=2 与 K=4 都经
+  `direct_host.mjs --part` 执行 `--list`，exit 0，stdout 2031 B 与改前/单模块
+  逐字节相同。
+- 夹具（`/tmp/xl-idx-work/fix`，`--backend=direct --soft-mmu --lift-all
+  --split-module 2`，单模块 vs split 逐字节比较 stdout/stderr/exit）：
+  `callind` exit 0（stdout 442 B）；`ljmp` exit 47（204 B，resume_rows=3）；
+  `ljtab` exit 46（102 B）；`jmpind` exit 46（204 B）；`ljmp_bad` 两片都
+  reason-4 trap（exit 132、stderr 相同，覆盖 slot 未命中 + 空 resume 表）；
+  自建 `stress`（320 个函数 + 函数指针表调用首/尾/全范围，stats
+  `direct_functions=322`）exit 0、stdout 102 B 相同；自建 `resume1`（1 行
+  resume 表，n=1 边界）exit 0；自建 `dup` 通过直接改 leader slot 表验证重复键
+  **last-wins**（把较早一行的地址改成后一行的地址并把 slot 指向错误函数：
+  未改/改后均 exit 0，而把后一行 slot 改错则 exit 55，证明查找确实取最后一
+  行；见 `dup.lastdup`/`dup.wrongslot`）。n=0 的 resume 由 `callind`/`ljmp_bad`
+  覆盖，n=1 的 resume 由 `resume1` 覆盖；slot 表在 split 下至少有 `K≥2` 行
+  （`K ≤ nemit` 且 `K ≥ 2`），查找循环对 n=0/n=1 的边界由 loop 条件与 `lo>0`
+  守卫静态保证，`dup` 的 4 行小表实测了首尾与重复键。
+- 确定性：busybox-lift-input K=2/K=4 的 `--lift-jobs 1/4/8` 每片 sha 全部相同；
+  出货 busybox K=2 的 `--lift-jobs 1/4/8` 每片 sha 全部相同（`e4bab6db…` /
+  `b93168bd…`，见 §5.3/§5.5）。`tests/run.sh` 的 FAIL 集合与基线 17 行相同
+  （见 §5.5）。
+
+**性能（Node v24.13.1，同一主机，`direct_host.mjs`）：**
+
+- **跨片间接调用微基准**：自建 `callbench` 有 320 个 dummy 函数保证 K=2 切分，
+  `_start`（高地址、slice 1）通过 volatile 函数指针调用低地址 slice 0 的 `f0`
+  1 次或 100,000 次，7 次中位数；把 1 次与 100k 次的 wall 差作为调用成本
+  （差值消去 Node 启动/模块编译）：
+
+  | 腿 | 1 次 | 100k 次 | 差值 | ns/次 |
+  |---|---:|---:|---:|---:|
+  | 改前（线性链） | 37.14 ms | 63.95 ms | 26.81 ms | 268 |
+  | 改后（二分索引） | 36.46 ms | 52.74 ms | 16.28 ms | 163 |
+
+  稳态调用成本从 268 ns 降到 163 ns（-105 ns，-39%；100k 次循环段 1.65×）。
+
+- **busybox `--list`**（K=2 split，7 次中位数）：busybox-lift-input 改前 70.05 ms
+  → 改后 70.17 ms；出货 busybox 改前 379.80 ms → 改后 378.29 ms（均在噪声内，
+  这些命令本身几乎不走 `__w_slot`）。
+- **busybox `sh` 嵌套循环 10k**（busybox-lift-input K=2；脚本
+  `for a in 1..100; do for b in 1..100; do :; done; done`，5 次中位数）：
+  改前 609.82 ms → 改后 612.94 ms（+0.5%，噪声内）。`sh` echo 1k/printf
+  循环在 `direct_host.mjs` 下因 guest 触发 `unsupported syscall 58`（vfork）
+  无法执行（改前/改后同样失败），故无实测；`docs/wasm.md` 表中的单模块
+  `--list` 5.04 ms、`sh` 嵌套 10k 498.97 ms、`sh` echo 1k 162.66 ms 是另一
+  宿主/IR 表分派测量的参考值，不能与本节的 `direct_host` wall（含 Node
+  启动/编译）直接对比。
+
+### 5.9 宿主侧多模块实测（本轮，`/tmp/xl-mm2/`）
 
 生成物放在 `/tmp/xl-mm2/`（不写入 c6os 仓库），运行时 Node v24.13.1。除特别说明
 外，每个用例跑 5 次，表中墙钟、compile/instantiate/run 都是 5 次中位数；`--timing`
@@ -580,7 +725,7 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
   被 `verify` 以“fills table rows”拒绝；
 - 反序实例化 K=4 followers（3/2/1）输出仍一致，确认 follower 之间顺序无关。
 
-### 5.9 负控复核（本轮二进制）
+### 5.10 负控复核（本轮二进制）
 
 用本轮 `build/x64lang`（sha256
 `b6ca2091651bae892d1394fca65de7d861ac9ff17e993739988fc24544ff4cda`）重跑 §5.1 的
@@ -589,11 +734,12 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
 
 ## 6. 体积与开销观察
 
-- split 的总字节只比单模块多 ~0.1–1%：多出来的主要是每个模块重复一份
-  `__w_slot` / `__w_resume` / names / 表元素段 / import 段，以及 split resume 表
-  从 6 B/行变 8 B/行；guest body 本身不重复。`wl_call_slot` 把跨切片直接调用从
-  运行时 `__w_slot` 链改成常量 `call_indirect`，同时把 split 产物从 K=2
-  +1.8% 降到 +0.47%（busybox-lift-input）。
+- split 的总字节：**索引改动后** busybox-lift-input K=2 只比单模块多 +0.206%
+  （改前 +0.47%），出货 busybox K=2 只多 +0.0185%（改前 +0.088%），K=4 分别
+  +0.275% / +0.0392%。多出来的主要是每片重复的 names/表元素段/import 段，
+  以及 shared memory 里只写一次的 12 B/行 slot/resume 索引表；guest body 不
+  重复，每个模块的 `__w_slot`/`__w_resume` 已是常数大小二分查找。`wl_call_slot`
+  把跨切片直接调用换成常量 `call_indirect`；Chrome 估算见 §5.8。
 - 并行发射对 shipped busybox split K=2 从 71 s 降到 11 s；Chrome split
   K=4/K=8 使用 `--lift-jobs 8`，16 个 worker 真正并行 join。
 
@@ -618,19 +764,21 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
      里执行完整 Chrome guest）；
    - 适配器需要处理 V8 模块数/实例化内存上限，以及对 `--recover-entries`
      的 split u32 resume 表与单模块 6 B 行格式共存。
-2. **内存增长**：已用 `synthetic-grow` 与 `ljmp --grow-pages 1` 验证共享
-   `WebAssembly.Memory` 对象上的 `memory.grow` 可见性（§4.3）；后端目前 guest
-   memory 仍固定为 `mem_pages`，尚未覆盖 guest 主动 `memory.grow` 或跨片增长后的
-   压力测试，需要单独的 growth/边界用例。
-3. **性能**：
-   - `__w_slot` / `__w_resume` 仍是线性扫描（Chrome split 的 `__w_slot` 因 V8
-     单函数 7,654,321 B 上限被拆成 14 个 40k 项 chunk + 小 dispatcher，语义仍是
-     O(n) 的 compare/select 链），且 split 每个模块都携带全程序函数表；真实
-     Chromium 运行时的间接调用/间接跳转解析会随 52 万函数变慢，后续可改成
-     二进制搜索/哈希或按切片路由表；
+2. **内存增长**：follower 通过 `env.memory` 导入 leader 的 memory 后，
+   `memory.grow` 的可见性/重分配行为沿用 wasm 共享 memory 对象语义；本轮测试用例
+   的 memory 固定为 `mem_pages`，尚未覆盖 guest 主动 `memory.grow` 或跨片增长后
+   的数据重定位。需要单独的 growth/边界压力测试。
+3. **性能与剩余测量**：
+   - split 的 `__w_slot`/`__w_resume` 已改为共享内存索引表 + 二分查找（§2.6/
+     §5.8），Chrome 的 52 万函数 `__w_slot` 不再分 14 个 chunk，单函数体上限
+     也不再命中；busybox 实测与环境见 §5.8。尚未在真实 Chromium 里运行
+     split 产物测浏览器内间接调用性能，也尚未重跑 Chrome K=4/K=8 生成新产物
+     （总字节只有按已测每行/每 helper 的外推，约 −68.5 MB）；
+   - busybox `sh` 的 echo/printf 循环在 direct_host 下因 guest 走 syscall 58
+     （vfork）无法测量；`--list`/嵌套 `sh` 循环已测且无明显回退；
    - split 的 fallback serial 路径仍慢（Chrome 单线程发射显著慢于 8 jobs）；
      fork 并行的失败回退目前会重跑整片 serial；
-   - Chrome 实测的 wall/CPU/RSS 见 §5.6；浏览器内执行性能还没有测量。
+   - Chrome 实测的 wall/CPU/RSS 见 §5.6。
 4. **产物布局优化**：当前 `wm_split_into` 同时在内存里保存 K 个模块的 code
    buffer（总和与单模块相同），最终逐个 `w_finish_module` 写出；Chrome 级输入
    需要 ~10 GB 级 RSS（与单模块发射时相当）。若需要进一步降低峰值，可改成分片
@@ -649,15 +797,22 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
 - `src/x64/wasm/lower.c6`：`WFnEntry.slot`、`WLower.split_modules/split_index/
   res_slot32`、`wl_has_fn`/`wl_known_slot`、跨切片 tailcall `wl_tailcall_slot`、
   跨切片直接调用 `wl_call_slot`、split resume 表 u32 slot、helper nodata；
-  以及 `wl_emit_slot_chunk`/`wl_slot_chunk_size`（split 下 `__w_slot` 的 40k
-  项分块，避开 V8 单函数体上限）；并修正 `WS_PSHUFD`/`WS_PSHUFLW` 的 m128
+  `wl_emit_slot_chunk`/`wl_slot_chunk_size`（split 下 `__w_slot` 的 40k 项分块
+  fallback，避开 V8 单函数体上限）；并修正 `WS_PSHUFD`/`WS_PSHUFLW` 的 m128
   内存源（改用 `wl_sse_val128`，不再把内存占位 reg=255 变成 `local.get 287`）。
+  **本轮索引改动**：新增 `WLower.slot_table_host`、`wl_emit_slot_table`、
+  `wl_emit_slot_helper` 的 upper_bound 二分查找分支、`wl_emit_resume_index`
+  与 `wl_emit_resume_helper_impl` 的 split lower_bound 分支（单模块链/6 B 表
+  保持不变）。
 - `src/x64/wasm/blocks.c6`：跨切片 tail jump 走 `wl_tailcall_slot`。
 - `src/x64/wasm/module.c6`：`wm_guest_call`、共享 memory/table/globals 装配、
   `wm_slice_setup`/`wm_split_into`/`wm_build_program_multi`、并行发射的
   `only_slice` 过滤、split parallel 回退；`wm_body_load_relocs`/
   `wm_body_load_copies` 与 leader wrapper 的 40k reloc-row chunk（避开 V8
   单函数体上限；`wm_body_load_time` 复用这两个函数，单模块字节不变）。
+  **本轮索引改动**：`WSliceCtx.slot_table_host`、`wm_split_into` 的 resume/
+  slot 表内存预留与 page-up、`wm_slice_setup` 在索引启用时关闭 `nslot_chunk`、
+  leader epilogue 调用 `wl_emit_slot_table(..., 1)`。
 - `src/main.c6`：`--split-module <K>` 解析/校验/输出循环与 stats。
 - `tests/direct_host.mjs`：多模块宿主 —— `--part` 多 follower 实例化、按真实
   imports/exports 描述装配共享 memory/table/globals、follower 导出身份校验、

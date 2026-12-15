@@ -741,6 +741,13 @@ struct WLower {
      * the helper falls back to the inlined compare chain, which is what
      * --resume-chain asks for and what a program with no named block gets. */
     u64 res_table_host;
+    /* Split builds only: the linear-memory home of the sorted function entry
+     * index __w_slot binary-searches (nfn little-endian u64 addresses followed
+     * by nfn little-endian u32 slots), reserved by module.c6 next to the
+     * re-entry table and written once by the leader. 0 on the single-module
+     * build, which keeps the frozen unrolled compare/select chain byte for
+     * byte. */
+    u64 slot_table_host;
     /* What wl_emit_resume_table actually wrote: rows and bytes. The stats line
      * reports them, and a test can tell the table form from the chain without
      * decoding the artifact. */
@@ -797,6 +804,7 @@ void wl_init(WLower *l)
     l->nres = 0;
     l->capres = 0;
     l->res_table_host = 0;
+    l->slot_table_host = 0;
     l->res_table_rows = 0;
     l->res_table_bytes = 0;
     l->reentry = 0;
@@ -1684,8 +1692,126 @@ u32 wl_slot_chunk_size(void)
     return 40000u;
 }
 
+/* Write the split build's sorted guest-address -> funcref-slot index into
+ * linear memory (docs/chrome-multimodule.md "resume/slot 索引"): two parallel
+ * arrays of nfn little-endian u64 addresses followed by nfn little-endian u32
+ * slots. module 0 writes it once into the shared memory; every slice's __w_slot
+ * binary-searches it at l->slot_table_host. Only split builds call this; the
+ * single-module __w_slot keeps its unrolled compare/select chain. */
+void!error wl_emit_slot_table(WModule *m, WLower *l, bool write_data)
+{
+    u64 n = (u64)l->nfn;
+    u64 host = l->slot_table_host;
+    if (host == 0 || n == 0)
+        return 0;
+    u64 need = n * 12ull;
+    if (need / 12ull != n)
+        return err(RANGE, "the function slot index table size overflows");
+    u8 *rows = calloc((usize)need, 1);
+    if (rows == 0)
+        return err(OOM, "out of memory for the function slot index table");
+    defer free(rows);
+    /* l->fns is the emitted function table in ascending guest-address order
+     * (module.c6 builds it from the sorted plan), with duplicates kept in
+     * order; __w_slot's upper_bound lookup makes the last duplicate win, the
+     * same answer the old select chain gave. */
+    u64 i = 0;
+    while (i < n) {
+        u64 av = l->fns[i].addr;
+        u32 sv = l->fns[i].slot;
+        memcpy(rows + i * 8ull, &av, 8);
+        memcpy(rows + n * 8ull + i * 4ull, &sv, 4);
+        i++;
+    }
+    if (write_data) {
+        u8[:] img = {rows, need};
+        try w_data(m, host, img);
+    }
+    return 0;
+}
+
 void!error wl_emit_slot_helper(WModule *m, WLower *l)
 {
+    if (l->slot_table_host != 0) {
+        /* Indexed split form: sorted u64 addresses + u32 slots in shared linear
+         * memory, upper_bound binary search so a duplicate address still
+         * resolves to the last matching entry (the select chain's last-wins
+         * semantics). A miss keeps nfn. Locals 1..4 are i32: lo, hi, mid, res. */
+        WLocal locs[1] = {0};
+        locs[0].count = 4;
+        locs[0].type = WT_I32;
+        try w_begin_body(m, l->slot_helper, locs, 1);
+        u64 tbl = l->slot_table_host;
+        u32 nfd = l->nfn;
+        try w_op_i32_const(m, (i32)nfd);
+        try w_op_local_set(m, 4);                /* res = nfn */
+        try w_op_i32_const(m, 0);
+        try w_op_local_set(m, 1);                /* lo = 0 */
+        try w_op_i32_const(m, (i32)nfd);
+        try w_op_local_set(m, 2);                /* hi = nfn */
+        try w_op_block(m, (u8)WT_VOID);
+        try w_op_loop(m, (u8)WT_VOID);
+        try w_op_local_get(m, 1);
+        try w_op_local_get(m, 2);
+        try w_op(m, WOP_I32_GE_U);
+        try w_op_br_if(m, 1);                    /* lo >= hi: done */
+        try w_op_local_get(m, 1);
+        try w_op_local_get(m, 2);
+        try w_op_local_get(m, 1);
+        try w_op(m, WOP_I32_SUB);
+        try w_op_i32_const(m, 1);
+        try w_op(m, WOP_I32_SHR_U);
+        try w_op(m, WOP_I32_ADD);
+        try w_op_local_set(m, 3);                /* mid = lo + (hi-lo)/2 */
+        try w_op_local_get(m, 3);
+        try w_op_i32_const(m, 8);
+        try w_op(m, WOP_I32_MUL);
+        try w_op_i32_const(m, (i32)(u32)tbl);
+        try w_op(m, WOP_I32_ADD);
+        try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
+        try w_op_local_get(m, 0);
+        try w_op(m, WOP_I64_LE_U);               /* addr[mid] <= key? */
+        try w_op_if(m, (u8)WT_VOID);
+        try w_op_local_get(m, 3);
+        try w_op_i32_const(m, 1);
+        try w_op(m, WOP_I32_ADD);
+        try w_op_local_set(m, 1);                /* lo = mid + 1 */
+        try w_op_else(m);
+        try w_op_local_get(m, 3);
+        try w_op_local_set(m, 2);                /* hi = mid */
+        try w_op_end(m);
+        try w_op_br(m, 0);
+        try w_op_end(m);
+        try w_op_end(m);
+        try w_op_local_get(m, 1);
+        try w_op_i32_const(m, 0);
+        try w_op(m, WOP_I32_GT_U);
+        try w_op_if(m, (u8)WT_VOID);
+        try w_op_local_get(m, 1);
+        try w_op_i32_const(m, 1);
+        try w_op(m, WOP_I32_SUB);
+        try w_op_i32_const(m, 8);
+        try w_op(m, WOP_I32_MUL);
+        try w_op_i32_const(m, (i32)(u32)tbl);
+        try w_op(m, WOP_I32_ADD);
+        try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
+        try w_op_local_get(m, 0);
+        try w_op(m, WOP_I64_EQ);
+        try w_op_if(m, (u8)WT_VOID);
+        try w_op_local_get(m, 1);
+        try w_op_i32_const(m, 1);
+        try w_op(m, WOP_I32_SUB);
+        try w_op_i32_const(m, 4);
+        try w_op(m, WOP_I32_MUL);
+        try w_op_i32_const(m, (i32)(u32)(tbl + (u64)nfd * 8ull));
+        try w_op(m, WOP_I32_ADD);
+        try w_op_load(m, (u32)WOP_I32_LOAD, 0, 0);
+        try w_op_local_set(m, 4);                /* res = slots[lo-1] */
+        try w_op_end(m);
+        try w_op_end(m);
+        try w_op_local_get(m, 4);
+        return w_end_body(m);
+    }
     if (l->nslot_chunk != 0) {
         /* Chunked form (split builds above the V8 per-function limit): each
          * chunk helper scans its own slice of l->fns and returns either its
@@ -1917,6 +2043,112 @@ static void!error wl_emit_resume_table(WModule *m, WLower *l, bool write_data)
     return w_end_body(m);
 }
 
+/* The split build's indexed re-entry table: parallel arrays of nres sorted
+ * absolute u64 addresses and u32 slots (12 bytes per row), followed by a
+ * lower_bound binary search. It uses absolute addresses instead of the single
+ * module's u32 deltas so a row is directly addressable, and the slot column is
+ * u32 because a split's shared table can exceed 65,536 rows (Chromium has
+ * 520,222 functions). The lookup returns the first equal row and publishes its
+ * address in WG_PENDING; a miss clears WG_PENDING and returns nfn. */
+static void!error wl_emit_resume_index(WModule *m, WLower *l, bool write_data)
+{
+    u64 n = (u64)l->nres;
+    u64 host = l->res_table_host;
+    u64 slots = host + n * 8ull;
+    u64 need = n * 12ull;
+    u8 *rows = calloc((usize)need, 1);
+    if (rows == 0)
+        return err(OOM, "out of memory for the indexed re-entry table");
+    defer free(rows);
+    u64 i = 0;
+    while (i < n) {
+        u64 av = l->res_addr[i];
+        u32 sv = l->res_slot[i];
+        memcpy(rows + i * 8ull, &av, 8);
+        memcpy(rows + n * 8ull + i * 4ull, &sv, 4);
+        i++;
+    }
+    if (write_data) {
+        u8[:] img = {rows, need};
+        try w_data(m, host, img);
+    }
+    l->res_table_rows = (u32)n;
+    l->res_table_bytes = need;
+    /* Locals 1..4 are i32: lo, hi, mid, slot (nfn = miss). Param 0 is i64. */
+    WLocal locs[1] = {0};
+    locs[0].count = 4;
+    locs[0].type = WT_I32;
+    try w_begin_body(m, l->resume_helper, locs, 1);
+    try w_op_i32_const(m, (i32)l->nfn);
+    try w_op_local_set(m, 4);                    /* slot = nfn (a miss) */
+    try w_op_i64_const(m, 0);
+    try w_op_global_set(m, (u32)WG_PENDING);     /* pending = 0 (a miss) */
+    try w_op_i32_const(m, 0);
+    try w_op_local_set(m, 1);                    /* lo = 0 */
+    try w_op_i32_const(m, (i32)n);
+    try w_op_local_set(m, 2);                    /* hi = n */
+    try w_op_block(m, (u8)WT_VOID);
+    try w_op_loop(m, (u8)WT_VOID);
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 2);
+    try w_op(m, WOP_I32_GE_U);
+    try w_op_br_if(m, 1);                        /* lo >= hi: done */
+    try w_op_local_get(m, 1);
+    try w_op_local_get(m, 2);
+    try w_op_local_get(m, 1);
+    try w_op(m, WOP_I32_SUB);
+    try w_op_i32_const(m, 1);
+    try w_op(m, WOP_I32_SHR_U);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_local_set(m, 3);                    /* mid = lo + (hi-lo)/2 */
+    try w_op_local_get(m, 3);
+    try w_op_i32_const(m, 8);
+    try w_op(m, WOP_I32_MUL);
+    try w_op_i32_const(m, (i32)(u32)host);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_LT_U);                   /* addr[mid] < key? */
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 3);
+    try w_op_i32_const(m, 1);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_local_set(m, 1);                    /* lo = mid + 1 */
+    try w_op_else(m);
+    try w_op_local_get(m, 3);
+    try w_op_local_set(m, 2);                    /* hi = mid */
+    try w_op_end(m);
+    try w_op_br(m, 0);
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_local_get(m, 1);
+    try w_op_i32_const(m, (i32)n);
+    try w_op(m, WOP_I32_LT_U);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 1);
+    try w_op_i32_const(m, 8);
+    try w_op(m, WOP_I32_MUL);
+    try w_op_i32_const(m, (i32)(u32)host);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_load(m, (u32)WOP_I64_LOAD, 0, 0);
+    try w_op_local_get(m, 0);
+    try w_op(m, WOP_I64_EQ);
+    try w_op_if(m, (u8)WT_VOID);
+    try w_op_local_get(m, 0);
+    try w_op_global_set(m, (u32)WG_PENDING);     /* pending = the address */
+    try w_op_local_get(m, 1);
+    try w_op_i32_const(m, 4);
+    try w_op(m, WOP_I32_MUL);
+    try w_op_i32_const(m, (i32)(u32)slots);
+    try w_op(m, WOP_I32_ADD);
+    try w_op_load(m, (u32)WOP_I32_LOAD, 0, 0);
+    try w_op_local_set(m, 4);                    /* slot = row's slot */
+    try w_op_end(m);
+    try w_op_end(m);
+    try w_op_local_get(m, 4);
+    return w_end_body(m);
+}
+
 /* __w_resume(addr: i64) -> i32: the interior-block half of the address ->
  * funcref-slot resolver, and the one place a re-entry address is published.
  *
@@ -1986,6 +2218,19 @@ static void!error wl_emit_resume_helper_impl(WModule *m, WLower *l,
      * not fit the u32 column would silently walk off the table. A program that
      * broke it keeps the chain, which needs none of the three properties. */
     bool table = l->res_table_host != 0 && l->nres != 0;
+    if (table && l->split_modules != 0) {
+        /* Split builds store absolute u64 addresses and binary-search them; the
+         * merged table is strictly ascending and unique, which is the only
+         * property the lower_bound search needs. */
+        u32 sk = 1;
+        while (table && sk < l->nres) {
+            if (l->res_addr[sk] <= l->res_addr[sk - 1])
+                table = 0;
+            sk++;
+        }
+        if (table)
+            return wl_emit_resume_index(m, l, write_data);
+    }
     if (table && l->res_addr[0] > 0xffffffffull)
         table = 0;
     u32 k = 1;
