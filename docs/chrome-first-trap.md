@@ -284,10 +284,13 @@ trap-dump: rip=0x000000001892ff39 reason=3 (undefined instruction)
   `0x892fef0`（致命错误处理函数）里，由 `0x8934cc0` 的 `0x8935256: call 0x892fef0`
   进入。`0x8934cc0` 是分配器初始化路径；它在 `0x8934d58` 调用
   `0x892f970`，请求 `0x800000000`（32 GiB）的映射（`rsi=0x800000000`、
-  `rdx=0x800000000`，`0x892fc40` 最终调用 `mmap64@plt`）。direct_host 的
-  soft-MMU `mmap` 窗口是 256 MiB（`src/x64/machine.c6`：`MMAP_SIZE_NATIVE=268435456`），
-  且请求带非零 hint（由 `0x892feb0` 产生的对齐地址）落在窗口外，shim 返回
-  `-EINVAL`（errno=22，写入全局 `0x10d82030`；trap 时 `rdx=0x16` 即 22）。映射失败后
+  `rdx=0x800000000`，`0x892fc40` 最终调用 `mmap64@plt`）。direct wasm 模块的
+  soft-MMU `mmap` 窗口行实际是 **16 MiB**（`src/x64/wasm/module.c6:6996`：
+  `soft.rows[2].size = 0x1000000ull`；旧记录里的 256 MiB
+  `MMAP_SIZE_NATIVE=268435456` 属于 native C99 后端），且请求带非零 hint
+  （由 `0x892feb0` 产生、对齐到 32 GiB 的 `0xed000000000`）落在窗口外，
+  shim 返回 `-EINVAL`（errno=22，写入全局 `0x10d82030`；trap 时 `rdx=0x16`
+  即 22）。映射失败后
   致命处理函数用 `0x5979020` 构造 `"error"` 消息（trap 时
   `rsi=0x16cd609` 指向该字符串，`rdi=rbx=0x7fffff810c70` 栈上为
   `0x202000726f727265` = `"error \0 "`），最后执行 `int3`，x64lang 将其作为
@@ -331,3 +334,10 @@ reason 3，exit 132，stdout 0 B；新墙仍与 argv/c6os kernel 无关，属于
 - 门禁日志：`/tmp/r6-gate-{insns,program_module,split_proto,m4_table_dispatch,d5_slim,direct_host_split}.log`；
   负控日志与产物：`/tmp/r6-neg/`。
 - fixture 基线/修复对照 lift 与运行记录：`/tmp/r6-fix/`（旧/新 `init.wasm`、`ifunc.wasm`）。
+
+## 八、第二堵墙（32 GiB PartitionAlloc GigaCage）
+
+`0x1892ff39` 这一新墙的完整分析、窗口数字更正（direct wasm 的 mmap 行是
+16 MiB，不是 256 MiB）、Chrome flag 实测、cage hack 越过 mmap 后在
+`0x1892f845` 撞 reason 4 的过程，以及分类结论（structural wasm32 4 GiB
+VA 限制），见独立文档 `docs/chrome-second-wall.md`。
