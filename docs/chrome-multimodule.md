@@ -233,29 +233,128 @@ x64lang <input> --backend=direct --split-module K [--lift-jobs N] --stats -o out
   `stats split modules=<K> total_bytes=<sum>`。
 - 不带 `--split-module`（或 `--split-module 1`）时走原单模块路径，产物字节不变。
 
-## 4. 宿主装载契约与 `tests/direct_host.mjs`
+## 4. 宿主侧实例化契约
 
-`tests/direct_host.mjs` 增加了可重复的 `--part <path>`：位置参数是 module 0，
-每个 `--part` 是 follower。宿主顺序：
+`--split-module K` 产物不是单文件 artifact，而是 K 个共享同一 wasm memory、
+funcref table 和 WG_* globals 的模块：`<out>.0` 是 leader（定义 memory/table/
+globals、写入全部 data segment、导出 `_start`），`<out>.1..K-1` 是 follower
+（import 共享对象，只用自己的 active element segment 填表）。wasm 产物本身不带
+slice 总数/哈希/成员列表元数据，宿主必须把同一次 split 的全部文件作为一个集合
+装载；当前只有文件命名 `<out>.0..` 和 stderr stats 可对照。
 
-1. `new WebAssembly.Module(bytes0)`、`new WebAssembly.Module(bytesK)`；
-2. 用原有 host imports（`linux.syscall`、`env.__x64_bad_addr/trap`、可选信号
-   imports）实例化 module 0；
-3. 把 module 0 的导出对象装配成 follower 的 `env` imports：
-   `env.memory = instance.exports.memory`、
-   `env.__indirect_function_table = instance.exports.__indirect_function_table`、
-   每个 `__w_g*` global 直接传同一个 `WebAssembly.Global` 对象；
-4. 依次实例化所有 follower（它们的 active element segment 此时填满共享表自己的
-   行）；
-5. 最后调用 module 0 导出的 `_start`。
+### 4.1 import / export 表
 
-单模块路径不变（不传 `--part` 时行为与原来完全一致）。
+以下按产物实际段（`WebAssembly.Module.imports/exports` 以及二进制 section
+2/4/5/6/7/9/11）列出：
 
-**尚未完成的宿主适配（见 §7）**：c6os 的 `web/x64-alpine` 适配器目前仍按单模块
-artifact 读取；把它的加载链改成上面的多实例装配、并把 artifact 文件布局/元数据
-（slice 列表、每片 hash/bytes）写进产品产物格式，是下一阶段工作。当前 Chrome
-实测只做到“生成 K 片 + 每片 `new WebAssembly.Module` 验证”，未在浏览器里运行
-split 产物（Chromium 的 JS 装载侧还需要多实例接线）。
+| 项 | module 0（leader） | module k（k≥1，follower） |
+|---|---|---|
+| 函数 import（顺序固定） | `linux.syscall (i64×7)->i64`、`env.__x64_bad_addr (i64,i64)->()`、`env.__x64_trap (i64,i64)->()`；`--host-signals` 时再按序 `env.__x64_host_signal_take ()->i64`、`env.__x64_host_signal_info (i64,i64)->i64`、`env.__x64_host_signal_pending ()->i64`、`env.__x64_host_signal_blocked ()->i64` | 与 leader 完全相同、同顺序 |
+| 共享对象 import（顺序：table、memory、globals） | 无（自己定义） | `env.__indirect_function_table`（funcref table，min=`nemit`，无 max）、`env.memory`（min=`mem.pages`，无 max）、`env.__w_g0..__w_{G-1}`（i64 global，mutability 与 leader 一致；soft 模式 `__w_g9` immutable） |
+| 定义 | memory（`mem.pages`，无 max）；funcref table（`nemit` 行，无 max）；`__w_g0..__w_{G-1}`：i64，`WG_MXCSR`(g4)=`0x1f80`，soft 的 `WG_WIN_TABLE`(g9)=`table_host` 且 immutable，其余初始 0、mutable；全部 active data segment（image/stack/window table/x87/合并后的 resume 表） | 无 memory/table/global 定义，无 data segment |
+| globals 数 G | 默认 6；`--soft-mmu` +4（g6..g9: CUR_BASE/SIZE/HOST/WIN_TABLE）=10；`--host-signals` +3（g_sig_depth/g_sig_restart/g_sig_restored）=13 | 同 leader |
+| exports | `__w_g0..__w_{G-1}`、`memory`、`__indirect_function_table`、soft 的 `__w_win_table`（g9 别名，宿主读窗口表用）、`_start`（wrapper） | `memory`、`__indirect_function_table`（与 leader 导出同一对象）；无 `_start` |
+| active element segment | 最多 1 个，填表行 `[0, c0)`（空切分时可 0 行/无段） | 最多 1 个，填自己的连续行 `[off, off+ck)`；0 行切片无 element 段 |
+
+- `nemit` 是本程序实际发射的 guest 函数数；表行按 emitted 函数地址顺序全局编号，
+  各模块 element 段按 module 顺序无间隙、无重叠地覆盖 `[0, nemit)`。
+- follower 的 global/memory/table 索引空间与 leader 一致（导入的排在前面，之后没有
+  新定义全局），所以 guest body 里的 `global.get/set`、table/memory 索引字节不变。
+- 跨切片直接调用/尾跳转是 `i32.const slot; call_indirect (type ()->())`，只要求
+  调用发生时共享表对应行已被某片的 element 段填好。
+
+### 4.2 实例化顺序与填表
+
+1. 对 module 0 和所有 follower 各做一次 `new WebAssembly.Module(bytes)`；编译顺序
+   任意（装载/编译耗时见 §5.8）。
+2. **先实例化 module 0**。它定义 memory/table/globals 并把所有 data segment 写入
+   线性内存；宿主从 `WebAssembly.Module.exports(module0)` 的真实 export 描述取得
+   `memory`、`__indirect_function_table` 和各 global 的**同一个**
+   `WebAssembly.Memory` / `WebAssembly.Table` / `WebAssembly.Global` 对象。
+3. 按每个 follower 自己的 `WebAssembly.Module.imports(follower)` 描述绑定 import：
+   host 函数绑定 `linux.syscall` / `env.__x64_bad_addr` / `env.__x64_trap` /
+   可选四个信号服务；`env.memory`、`env.__indirect_function_table`、`env.__w_gN`
+   绑定到上一步 leader 导出的原对象（`WebAssembly.Global` 直接传对象，不能传数值
+   拷贝）。宿主不应假设某个 follower 一定 import 了全部共享对象，应以实际 import
+   段为准。
+4. **实例化所有 follower**（典型按 `<out>.1..<out>.K-1` 或 `--part` 顺序）。每个
+   follower 的 active element segment 在这一步把自己的本地函数索引写进共享表对应
+   行。follower 之间的行区间互不重叠，因此 follower 彼此顺序不影响结果（实测
+   K=4 反序实例化输出一致），但必须在 leader 之后、`_start` 之前；follower 实例
+   对象要保留引用。
+5. 全部实例化完成后，**只调用一次 leader 导出的 `_start`**。follower 没有
+   `_start`；不要在 follower 全部实例化前调用 `_start`（第一次跨片
+   `call_indirect` 会落到空表行而 trap）。
+6. 退出码/stdout/stderr 语义与单模块相同：`_start` 不返回；guest 的
+   `exit`/`exit_group` 经 `linux.syscall` 抛出退出码（宿主按 8 bit 掩码）；syscall
+   shim 捕获的字节与单模块逐字节一致。
+
+**未实例化的切片**：本方案没有 IR 路径那种 lazy loader stub，跨片调用直接
+`call_indirect` 到共享表行。未实例化的非空切片，其表行仍是 `null`，第一次调用到
+该行就 trap `RuntimeError: null function or function signature mismatch`，不能在
+运行时补装载。因此契约要求：**所有非空切片必须在 `_start` 之前实例化**。唯一例外
+是切分边界产生的 0 行空切片（例如 `ljmp` K=8 的 slice 2：没有 guest 函数、没有
+element 段、只有 helper），它不贡献任何表行，省略它可以正常运行（已实测）；非空
+切片即使本次执行没调用到，也不能从产物证明安全，不能作为通用省略依据。
+
+### 4.3 memory.grow 与共享对象语义
+
+- follower 通过 `env.memory` 导入的是 leader 定义的同一个 `WebAssembly.Memory`
+  对象。模块声明 `min=mem.pages`、无 maximum，因此 `memory.grow(N)` 合法。
+- 从宿主（`instance.exports.memory.grow(N)`）或任一 guest 实例调用 grow 都扩展
+  同一块线性内存：所有实例看到新增页（初始为 0），已有 image/stack/window table
+  数据保持不变；data segment 只在 leader 实例化时写一次，grow 后不需要重新实例化、
+  没有数据重定位，table/global 也不受影响。
+- JS 侧注意：grow 后 `memory.buffer` 会 detach，宿主必须重新读取
+  `memory.buffer`（`tests/direct_host.mjs` 的 read/buffer/DataView 每次新建），不能
+  缓存旧 ArrayBuffer/DataView。
+- 实测：`tests/direct_host_split.mjs synthetic-grow` 用一对最小 wasm 模块证明
+  follower 在 `memory.grow(1)` 后向新页（offset 65536）写入 42、更新 leader 导出的
+  共享 global，leader/host 都能读回；`tests/direct_host_split.sh` 用 `ljmp` K=2 加
+  `--grow-pages 1` 跑通且输出与单模块一致。
+
+### 4.4 失败模式
+
+| 情形 | 观察 / 结果 | 契约要求 |
+|---|---|---|
+| 漏传非空 follower | leader 能实例化；`_start` 第一次跨片调用 trap `RuntimeError: null function or function signature mismatch`；`direct_host.mjs` exit 1 | 必须在 `_start` 前实例化全部非空切片；无 lazy 补载 |
+| 漏传 0 行空切片 | 可正常运行（`ljmp` K=8 省略 slice 2 仍 exit 47、204 B 输出一致） | 只有无 element 行的切片可以省略，不要依赖 |
+| follower 当位置参数 leader / 顺序反了 | 实例化前失败：`imports env.__indirect_function_table before module 0 exported it`（或 env.memory）；wasm 链接也缺共享对象 | 位置参数必须是 `<out>.0` leader，follower 走 `--part` |
+| 重复传同一 follower | 能运行且输出相同（第二实例的 element 段把同一批行重填成它的函数，幂等；实测 k2 重复 `--part` 仍 exit 47） | 属误用；宿主应保证每个 follower 恰好传一次 |
+| 把 leader 当 `--part` 重复实例化 | 失败：`exported memory memory is not the shared memory`（leader 再实例化会新建 memory/table 而非共享） | 同上 |
+| 混用不同 K 的切片（K=2 leader + K=4 follower） | 表长度/global 布局可能相同，wasm 链接不报错，个别组合甚至跑出相同输出；element 行区间不连续/被覆盖，可能错调同签名函数 | 产物集合必须来自同一次 split；`direct_host_split.mjs verify` 拒绝不连续行区间；产品 artifact 需记录 slice 列表/hash |
+| follower import 缺失或类型/mutability/table min/memory min 不匹配 | `new WebAssembly.Instance` 抛 `LinkError`（如 imported global type/mutability mismatch），宿主报告 exit 1 | 绑定必须传 leader 真实导出对象，不手工构造 Memory/Table/Global |
+| 未知 host import / 缺少 leader 导出 | 参考宿主报错：`<path>: unsupported import ...` 或 `imports env.__w_gN, which module 0 did not export` | 宿主按每模块真实 import 段装配并明确报错 |
+| guest exit/trap | 与单模块同一套 X64Exit/X64Diag 处理；退出码 8 bit 掩码；stdout/stderr 逐字节一致 | split 不改变 guest 可见 ABI |
+
+### 4.5 参考宿主 `tests/direct_host.mjs` 与契约测试
+
+- `tests/direct_host.mjs`：位置参数是 module 0，可重复 `--part <follower>`。它从
+  每个模块真实的 `WebAssembly.Module.imports/exports` 装配 import 对象：host 服务
+  按需绑定，`env.memory`/`env.__indirect_function_table`/`env.__w_g*` 绑定到
+  leader 导出的同一对象；先实例化 leader，再按 `--part` 顺序实例化全部 follower，
+  校验 follower 导出的 memory/table 与共享对象 `===`，保留所有实例，最后调用
+  `_start`。新增选项：`--timing`（逐模块打印 read/compile/instantiate 与总
+  compile/instantiate/run/timing 行）、`--grow-pages N`（全部切片实例化后、
+  `_start` 前调用共享 `memory.grow(N)`）。单模块（无 `--part`）路径行为不变。
+  另外把 `open(2)` 归入与 `openat`/`stat` 相同的“无文件系统、返回 -ENOENT”模型，
+  使 `busybox df -h` 走到自身的缺失文件回退而不是宿主 unsupported 错误。
+- `tests/direct_host_split.mjs verify <leader> --part <follower>...`：解析二进制
+  section 2/4/5/6/7/9/11，校验上表的 import/export 表、global 类型/可变性、
+  follower 无 data segment、table/memory 限制，以及所有 element 段连续无重叠地
+  划分 `[0, nemit)`；`synthetic-grow` 子命令跑 §4.3 的最小两模块
+  memory.grow/shared-global/table-fill 测试。
+- `tests/direct_host_split.sh`：用 `ljmp` fixture 跑 K=2/4/8 的
+  `--lift-jobs 1/4/8` 确定性、结构校验、`direct_host.mjs` 输出/exit 一致性、
+  `--timing`、`--grow-pages`、失败模式（漏 follower、follower 当位置参数、重复
+  follower、混合 K）和 synthetic-grow。最后一行
+  `PASS: direct split host contract`。
+
+**尚未完成（见 §7）**：c6os 的 `web/x64-alpine` 适配器仍按单模块 artifact 读取；
+把加载链改成上面的多实例装配、并把 artifact 布局/元数据（slice 列表、每片
+hash/bytes）写进产品产物格式，是下一阶段工作。当前 Chrome 实测只做到“生成 K 片 +
+每片 `new WebAssembly.Module` 验证”，未在浏览器里运行 split 产物（Chromium 的
+JS 装载侧还需要多实例接线）。
 
 ## 5. 实测结果
 
@@ -287,10 +386,11 @@ split 产物（Chromium 的 JS 装载侧还需要多实例接线）。
 `4f7630cc…`，K=4 为 10,340,740 B / `069d1bab…` / `619da887…` / `e896ed94…` /
 `f99c838c…`，见 §5.8。）
 
-- `--lift-jobs 1/4/8`：K=2 和 K=4 的每片字节与 sha 全部相同（`cmp` 全部一致）；
-- 各片通过 `WebAssembly.validate` / `new WebAssembly.Module`；
+- `--lift-jobs 1/4/8`：K=2、K=4 和 K=8 的每片字节与 sha 全部相同（`cmp` 全部一致）；
+- 各片通过 `WebAssembly.validate` / `new WebAssembly.Module`，并通过
+  `direct_host_split.mjs verify`（K=2/4/8 分别 36/72/144 项契约检查）；
 - `node tests/direct_host.mjs <out>.0 --part <out>.1… --expect-exit 0` 运行 busybox
-  `--list`：exit 0，stdout 与单模块逐字节相同（262 B）。
+  `--list`：K=2/4/8 都 exit 0，stdout 与单模块逐字节相同（262 B）。
 
 ### 5.3 出货 busybox（多模块程序 + `--host-signals` + `--recover-entries`）
 
@@ -340,6 +440,12 @@ stdout 逐字节相同（exit 47，fixture 自身语义）；覆盖 direct/neste
   wall 483 s；
 - `grep '^FAIL: ' | sort` 与 `/media/winger/_dde_data/xl-out/base-fails.txt`
   **逐行相同**（17 行，`diff -u` 为空）。
+- 本轮宿主侧改动后复跑（`/tmp/xl-mm2/final-run.log`，私有 flock 隔离，避免与
+  其他 worktree 争用 `/tmp/x64lang-verify.lock`）：`1108 ok, 1 skip`、wall 374 s，
+  17 行 FAIL 与 `base-fails.txt` 的 `diff -u` 仍为空（`M1/M2: 1018 ok, 1 skip`,
+  `M3: 84 ok, 0 skip`, `M4: 6 ok, 0 skip`）；五道门复跑
+  `insns.sh` 549、`program_module.sh` 56、`split_proto.sh` 89、
+  `m4_table_dispatch.sh` 31、`d5_slim.sh` 33 全部 PASS。
 
 ### 5.6 Chrome split 实测（K=4 与 K=8）
 
@@ -553,6 +659,79 @@ K=8 的每片 ≤1 GiB 且单函数 ≤7,654,321 B 之后，Node 的
   宿主/IR 表分派测量的参考值，不能与本节的 `direct_host` wall（含 Node
   启动/编译）直接对比。
 
+### 5.9 宿主侧多模块实测（本轮，`/tmp/xl-mm2/`）
+
+生成物放在 `/tmp/xl-mm2/`（不写入 c6os 仓库），运行时 Node v24.13.1。除特别说明
+外，每个用例跑 5 次，表中墙钟、compile/instantiate/run 都是 5 次中位数；`--timing`
+数据来自 `tests/direct_host.mjs`，墙钟用 `date +%s.%N` 包住整个 node 进程。V8 对
+函数体按需编译，所以 compile 列是模块基线编译，首次执行开销计入 run；文件 read
+单列在 `--timing` 里（K=2 时 leader/follower 各约 39.5/36.5 ms）。
+
+#### 出货 busybox（`--host-signals`/`--direct-stack-guard`/`--recover-entries`）
+
+单模块 123,780,593 B（sha256 `c14a674f…`），K=2 两片
+64,778,489 / 59,110,521 B，合计 123,889,010 B（sha256 `9658603f…` / `7a6e1f16…`）；
+`--lift-jobs 8` 生成墙钟：单模块 9.78 s，K=2 10.95 s（K=2 jobs 1 为 71 s），jobs 1/8
+每片字节一致。`--list` 单模块 5 次宿主实跑：
+
+| 用例（argv） | 输出 single = K2 | exit | single wall | K2 wall | single compile/inst/run (ms) | K2 compile/inst/run (ms) |
+|---|---|---:|---:|---:|---|---|
+| `--argv busybox,--list` | 2031 B stdout，一致（`7a85e4b7…`） | 0/0 | 0.382 s | 0.384 s | 202.98 / 3.90 / 28.66 | 203.12 / 4.03 / 30.57 |
+| `sh -c 'echo hi; for i in 1 2 3; do echo $i; done'` | 9 B stdout `hi\n1\n2\n3\n`，一致 | 0/0 | 1.097 s | 1.056 s | 202.08 / 3.71 / 239.79 | 202.63 / 4.18 / 234.26 |
+| `sh -c 'i=0; while [ $i -lt 100 ]; do echo line$i; i=$((i+1)); done'` | 690 B stdout（100 行），一致 | 0/0 | 1.441 s | 1.352 s | 208.46 / 3.90 / 379.80 | 203.36 / 4.06 / 380.04 |
+| `--argv busybox,df,-h` | stdout 67 B 表头一致；stderr 44 B `df: /proc/mounts: No such file or directory` | 1/1 | 0.440 s | 0.443 s | 203.23 / 6.00 / 42.61 | 202.12 / 4.10 / 40.14 |
+
+- `--list` K=2 的分片实例化耗时（5 次中位数）：leader read ≈39.5 ms、compile
+  ≈104.5 ms、**instantiate ≈0.98 ms**（范围 0.89–1.05 ms）；follower read ≈36.5 ms、
+  compile ≈98.0 ms、**instantiate ≈3.14 ms**（范围 3.03–6.43 ms，偶发一次 6.43 ms
+  属 V8/GC 抖动）；总 instantiate 中位数 4.03 ms。`sh` 两个用例的分片趋势相同
+  （leader instantiate ≈0.9 ms，follower ≈3.1 ms）。
+- `--list` K=2 的 `table_rows=4155 shared_globals=13`（13 个 `__w_g*`；soft 的
+  `__w_win_table` 是 g9 的导出别名，另计）。
+- `df -h` 在参考宿主里是“无文件系统”的抽检：`open(2)` 与 `stat/openat/access` 一样
+  返回 `-ENOENT`，所以 guest 自己走缺失 `/proc/mounts` 的回退并打印相同 stderr/exit；
+  不是完整文件系统测试。`ping -c 1 127.0.0.1` 在 direct_host 里没有 socket 模型
+  （syscall 41 未支持），单模块和 K=2 都同样报 unsupported syscall 41，故抽检选
+  `df -h`。
+
+#### 中等输入 busybox-lift-input（K=2/4/8 全部由宿主执行）
+
+`--argv busybox,--list`，单模块 10,237,565 B（stride 负控无 argv 为 10,237,574 B）；
+各 K 的 `--lift-jobs 1/4/8` 字节/哈希见 §5.2，三组 jobs 全部逐字节一致。
+
+| K | 产物总 bytes | 宿主 compile total | 宿主 instantiate total | 宿主 run | table_rows | shared_globals(`__w_g*`) | 输出 |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 单模块 | 10,237,565 | 17.73 ms | 1.06 ms | 9.07 ms | — | — | exit 0，262 B |
+| 2 | 10,286,054 | 17.33 ms | 1.28 ms | 10.02 ms | 1503 | 10 | exit 0，262 B 一致 |
+| 4 | 10,340,740 | 18.63 ms | 1.79 ms | 12.50 ms | 1503 | 10 | exit 0，262 B 一致 |
+| 8 | 10,457,484 | 19.21 ms | 3.76 ms | 11.99 ms | 1503 | 10 | exit 0，262 B 一致 |
+
+（单模块计时为 1 次参考值，K=2/4/8 各 1 次；三组 K 的产物均通过
+`direct_host_split.mjs verify`，分别 36/72/144 项检查。）
+
+#### `ljmp` 契约/边界测试（`tests/direct_host_split.sh`）
+
+`tests/direct_host_split.sh` 在本轮全部通过（`PASS: direct split host contract`）：
+K=2/4/8 × jobs 1/4/8 字节确定性、结构校验（38/74/146 项）、`direct_host.mjs`
+exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败模式与
+`synthetic-grow` 9 项检查。关键边界实测：
+
+- 省略非空 follower（K=2 只给 leader）：leader 能实例化，首个跨片调用 trap
+  `null function or function signature mismatch`；
+- 省略 K=8 的 0 行切片 `ljmp-k8.wasm.2`（无 element 段，只有 helper）：exit 47、
+  204 B 输出仍一致；
+- follower 当位置参数：`imports env.__indirect_function_table before module 0
+  exported it`；重复 follower 幂等（exit 47 一致）；混合 K=2 leader + K=4 followers
+  被 `verify` 以“fills table rows”拒绝；
+- 反序实例化 K=4 followers（3/2/1）输出仍一致，确认 follower 之间顺序无关。
+
+### 5.10 负控复核（本轮二进制）
+
+用本轮 `build/x64lang`（sha256
+`b6ca2091651bae892d1394fca65de7d861ac9ff17e993739988fc24544ff4cda`）重跑 §5.1 的
+四个负控，bytes 与 sha256 逐项相同：`67237c36…`（11,255,904）、`0a87d44e…`
+（10,237,574）、`0b0b0c6f…`（11,255,904）、`f215085a…`（10,237,574）。
+
 ## 6. 体积与开销观察
 
 - split 的总字节：**索引改动后** busybox-lift-input K=2 只比单模块多 +0.206%
@@ -566,20 +745,23 @@ K=8 的每片 ≤1 GiB 且单函数 ≤7,654,321 B 之后，Node 的
 
 ## 7. 剩余工作
 
-1. **宿主多模块实例化与适配器接线**：`tests/direct_host.mjs` 已支持
-   `--part`，但 c6os 的 `web/x64-alpine` 适配器/加载器还没有支持 `<out>.k`
-   多片产物；需要：
+1. **产品适配器接线**：Node 参考宿主已完整实现并测试 §4 契约
+   （`tests/direct_host.mjs` 的 `--part`/`--timing`/`--grow-pages`、
+   `tests/direct_host_split.mjs verify` / `synthetic-grow`、
+   `tests/direct_host_split.sh`），但 c6os 的 `web/x64-alpine` 适配器/加载器还
+   没有支持 `<out>.k` 多片产物；需要：
    - 产品 artifact 格式记录 slice 列表、每片 bytes/sha（当前 split 只写
-     `<out>.k` 文件与 stderr stats）；
-   - 适配器按 §4 的顺序先实例化 leader，把 leader 的 memory/table/globals 导出
-     装配给 follower，再全部实例化后调用 `_start`；
+     `<out>.k` 文件与 stderr stats，wasm 内没有集合标识，混合 K 可能链接通过）；
+   - 适配器按 §4.2 的顺序先实例化 leader，按每个 follower 的真实 import 段把
+     leader 的 memory/table/globals 原对象装配给 follower，全部实例化后再调用
+     `_start`（不能省略非空切片，§4.4）；
    - 浏览器/wasm runtimes 里验证真实执行（Node `direct_host.mjs` 已能运行中等
-     输入和出货 busybox；Chrome K=8 每片已通过 Node 的
-     `new WebAssembly.Module`，但 K=4 每片超过 V8 1 GiB source 上限，因此浏览器
-     侧还必须按 `K >= ceil(total_bytes / 1GiB)` 选片数（Chrome 需 K≥8，且
-     V8 单函数体上限 7,654,321 B 已由 §2.5 的分块处理），并在真实 Chromium
-     页面里运行一次多实例装载；本轮只做了逐片模块编译校验，未在浏览器里执行
-     完整 Chrome guest）；
+     输入、出货 busybox 的 `--list`/`sh`/`df` 和 `ljmp` 边界；Chrome K=8 每片已
+     通过 Node 的 `new WebAssembly.Module`，但 K=4 每片超过 V8 1 GiB source
+     上限，因此浏览器侧还必须按 `K >= ceil(total_bytes / 1GiB)` 选片数（Chrome
+     需 K≥8，且 V8 单函数体上限 7,654,321 B 已由 §2.5 的分块处理），并在真实
+     Chromium 页面里运行一次多实例装载；本轮只做了逐片模块编译校验，未在浏览器
+     里执行完整 Chrome guest）；
    - 适配器需要处理 V8 模块数/实例化内存上限，以及对 `--recover-entries`
      的 split u32 resume 表与单模块 6 B 行格式共存。
 2. **内存增长**：follower 通过 `env.memory` 导入 leader 的 memory 后，
@@ -632,6 +814,14 @@ K=8 的每片 ≤1 GiB 且单函数 ≤7,654,321 B 之后，Node 的
   slot 表内存预留与 page-up、`wm_slice_setup` 在索引启用时关闭 `nslot_chunk`、
   leader epilogue 调用 `wl_emit_slot_table(..., 1)`。
 - `src/main.c6`：`--split-module <K>` 解析/校验/输出循环与 stats。
-- `tests/direct_host.mjs`：`--part` 多 follower 实例化与 exports 装配。
+- `tests/direct_host.mjs`：多模块宿主 —— `--part` 多 follower 实例化、按真实
+  imports/exports 描述装配共享 memory/table/globals、follower 导出身份校验、
+  `--timing`、`--grow-pages`；`open(2)` 返回 `-ENOENT` 的无文件系统模型；单模块
+  路径行为不变。
+- `tests/direct_host_split.mjs`：split 二进制 section 解析与 import/export/填表
+  区间契约校验（`verify`），以及 `memory.grow`/共享 global/table 填行最小 wasm
+  测试（`synthetic-grow`）。
+- `tests/direct_host_split.sh`：`ljmp` fixture 的 K=2/4/8 × jobs 1/4/8 确定性、
+  契约校验、宿主输出/exit 一致性、`--grow-pages` 和失败模式回归。
 - `docs/parallel-emit.md`：更新 fork code area 比例说明（8× → 64×）。
 - `docs/chrome-multimodule.md`：本文。
