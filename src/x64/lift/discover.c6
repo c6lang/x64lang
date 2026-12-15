@@ -913,10 +913,12 @@ static bool lf_gap_unbounded(SkipGap *gap, u64 where, const char *what, u64 *siz
 static void!error lf_record_skip(Prog *p, LiftMod *m, Func *f, u64 where,
                                  const char *feature, u8 *bytes, u8 nbytes);
 
-/* Defined beside lf_add_extra_block, far below. A body bound walk needs the
- * data-table case labels of its own module while it runs, which is long before
- * the prescan that turns a leader into a dispatcher case. */
-static void lf_note_table_target(LiftMod *m, u64 vaddr);
+/* Defined beside lf_seed_rel32_tables, far below. A body bound walk extends
+ * its own body only for a relative jump table whose base LEA it decodes while
+ * walking that body; this helper reads that table's entries and returns the
+ * furthest in-bounds target as an offset from the body start. */
+static void lf_note_body_table(LiftMod *m, u64 base, u64 start, u64 end,
+                               u64 *tneed);
 
 /* Errors the classification may look at: an unknown opcode (the CPU-feature and
  * x87 classes), or the mandatory-prefix gate the SSE FP arithmetic opcodes
@@ -1040,28 +1042,22 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
     /* Whether every branch that named `need` is a conditional one; only a jcc
      * may land on a prefix-skipped boundary (lf_prefix_skip_target). */
     bool need_cond = 1;
-    /* How far this module's jump tables ask the body to reach, as an offset from
-     * `start`. A switch whose cases are only reachable through `jmp *rax` names
-     * them from .rodata, not with a branch, so the `need` the decode walk builds
-     * from direct branches knows nothing about them: the body stops at its first
-     * dominating terminator and the case labels above it are decoded by nobody.
-     * lf_seed_rel32_entries still records them as extra blocks, lf_mark_leaders
-     * finds no instruction to promote, and the run-time dispatch -- which only
-     * carries addresses the lifter named -- traps with reason 4 on the target.
-     * Feeding the same addresses into the pending set keeps the body open until
-     * they are decoded, which is what the compiler's own layout says they are:
-     * cold blocks of this function. */
+    /* How far a relative jump table decoded *by this body* asks it to reach,
+     * as an offset from `start`. A switch whose cases are only reachable through
+     * `jmp *rax` names them from .rodata, not with a branch, so the `need` the
+     * decode walk builds from direct branches knows nothing about them: the
+     * body stops at its first dominating terminator and the case labels above
+     * it are decoded by nobody. lf_seed_rel32_entries still records them as
+     * extra blocks, lf_mark_leaders finds no instruction to promote, and the
+     * run-time dispatch -- which only carries addresses the lifter named --
+     * traps with reason 4 on the target. When the walk decodes a RIP-relative
+     * LEA naming a relative jump table, lf_note_body_table reads that table and
+     * feeds its in-range case labels into `tneed`, keeping the body open until
+     * they are decoded. Scoping this to the table bases the body itself names
+     * avoids the old module-wide target list: that list extended every
+     * synthesised body near any table target, including targets in neighbouring
+     * functions, and on Chromium it nearly doubled the emitted module. */
     u64 tneed = 0;
-    if (mode == (u32)LF_BOUND_SYNTH) {
-        u32 ti = 0;
-        while (ti < m->ntablock) {
-            u64 tv = m->tablocks[ti];
-            if (tv > start && tv < end && tv - start <= (u64)LF_SYNTH_NEAR_MAX
-                && tv - start > tneed)
-                tneed = tv - start;
-            ti++;
-        }
-    }
     u32 ninsn = 0;
     while (pos < limit) {
         if (insn_max != 0 && ninsn >= insn_max) {
@@ -1123,6 +1119,16 @@ static void!error lf_bound_linear(LiftMod *m, u64 start, Section *sec, u64 end,
                      "%s: %s in %s decoded a zero-length instruction",
                      m->mod->name, desc, sec->name);
             return err(x64.machine.FUNC_RANGE, lf_msg);
+        }
+        if (mode == (u32)LF_BOUND_SYNTH && ins.mnem == M_LEA
+            && ins.dst.kind == (u8)K_REG && ins.dst.file == 0
+            && ins.dst.size == 8 && ins.addr32 == 0
+            && ins.src.kind == (u8)K_MEM && ins.src.rip != 0) {
+            /* The compiled switch spelling: `lea table(%rip),%r10` immediately
+             * before the load/add/jmp sequence. Read the table named right
+             * here, so only this body's own cold cases open its bound. */
+            u64 base = ins.addr + (u64)ins.len + (u64)ins.src.disp;
+            lf_note_body_table(m, base, start, end, &tneed);
         }
         u64 nextpos = pos + (u64)ins.len;
         if (nextpos > limit) {
@@ -2511,37 +2517,6 @@ static bool lf_has_extra_block(Prog *p, u64 addr)
     return 0;
 }
 
-/* Keep the case label's module vaddr for lf_bound_linear, which sizes bodies
- * before any of them exists as a leader and reasons in vaddrs (the extra-block
- * list holds guest-absolute addresses, and a synthesised body's `start`/`end`
- * are the section-relative numbers lf_decode_function later re-bases). Nothing
- * else consumes this list: the dispatcher's rows still come from the extra-block
- * promotion in lf_mark_leaders, so a target this list fills past
- * LF_TABLOCK_MAX only loses the body extension -- the lift behaves as it did
- * before the list existed. */
-static void lf_note_table_target(LiftMod *m, u64 vaddr)
-{
-    u32 i = 0;
-    while (i < m->ntablock) {
-        if (m->tablocks[i] == vaddr)
-            return;
-        i++;
-    }
-    if (m->ntablock >= (u32)LF_TABLOCK_MAX)
-        return;
-    if (m->ntablock % 64 == 0) {
-        u32 cap = m->ntablock + 64;
-        if (cap > (u32)LF_TABLOCK_MAX)
-            cap = (u32)LF_TABLOCK_MAX;
-        u64 *grown = realloc(m->tablocks, (usize)cap * sizeof(u64));
-        if (grown == 0)
-            return;
-        m->tablocks = grown;
-    }
-    m->tablocks[m->ntablock] = vaddr;
-    m->ntablock++;
-}
-
 /* The per-module function tables are owned by x64.lift and grow during
  * discovery, so lift_program frees them at the end through this helper: a
  * `defer free(m->funcs)` would capture the pointer before the first growth and
@@ -2552,8 +2527,6 @@ static void lf_free_func_tables(Prog *p)
     while (i < p->nmod) {
         free(p->mods[i].funcs);
         p->mods[i].funcs = 0;
-        free(p->mods[i].tablocks);
-        p->mods[i].tablocks = 0;
         /* The address index keys funcs[], so it goes with it. */
         lf_fidx_free(&p->mods[i]);
         lf_hold_free(&p->mods[i]);
@@ -2832,10 +2805,12 @@ static void!error lf_seed_code_ref(Prog *p, u64 abs)
  * Only ET_EXEC is scanned: a dynamic image's pointer slots are relocation
  * addends, not runtime values, and reading the raw file would guess. A word
  * that is not exactly a function entry (a data symbol, an unmapped value) is
- * ignored -- never rounded, never typed as code. The section size is bounded
- * by LF_MAX_DATA_SCAN; the seed count is bounded by LF_MAX_FUNCS_TOTAL inside
- * lf_add_func_sized, and address de-duplication makes repeated words and
- * repeated scans harmless. */
+ * ignored -- never rounded, never typed as code. There is no whole-section
+ * size ceiling (the old LF_MAX_DATA_SCAN skipped any section over 16 MiB and
+ * lost Chromium's 17.4 MB .rodata); the caller walks the section in bounded
+ * LF_DATA_SCAN_WINDOW chunks, has_bytes() bounds it by the file, the seed
+ * count is bounded by LF_MAX_FUNCS_TOTAL inside lf_add_func_sized, and address
+ * de-duplication makes repeated words and repeated scans harmless. */
 static bool lf_data_pointer_section(Section *s)
 {
     if (s == 0 || s->name == 0)
@@ -2903,7 +2878,11 @@ static bool lf_data_pointer_section(Section *s)
  * byte for byte. */
 
 /* The allocated non-executable section that holds `vaddr` and that the
- * absolute pointer scan already treats as a table home, or NULL. */
+ * absolute pointer scan already treats as a table home, or NULL. There is no
+ * section-size ceiling here: a table base may live anywhere in a section of
+ * any size (Chromium's 17.4 MB .rodata holds 0x20949e8); has_bytes() is the
+ * only size bound and the table read itself is capped by LF_MAX_REL32_TABLE
+ * and the next-base look-ahead, so no section-wide pass happens here. */
 static Section *lf_table_section_at(LiftMod *m, u64 vaddr)
 {
     u32 i = 0;
@@ -2912,7 +2891,7 @@ static Section *lf_table_section_at(LiftMod *m, u64 vaddr)
         i++;
         if ((s->flags & (u64)SHF_ALLOC) == 0 || (s->flags & (u64)SHF_EXEC) != 0)
             continue;
-        if (!lf_data_pointer_section(s) || s->size > (u64)LF_MAX_DATA_SCAN)
+        if (!lf_data_pointer_section(s))
             continue;
         if (!x64.elf.has_bytes(m->elf, s) || vaddr < s->addr
             || vaddr - s->addr >= s->size)
@@ -3098,6 +3077,8 @@ static void!error lf_seed_rel32_entries(Prog *p, LiftMod *m, struct LfBases *b,
     u32 miss = 0;
     u32 n = 0;
     while (n < (u32)LF_MAX_REL32_TABLE && vaddr + 4 <= end) {
+        if (*added >= (u32)LF_MAX_REL32_ENTRIES)
+            break;
         i64 off = 0;
         if (!lf_rel32_at(code, sec, vaddr, &off))
             break;
@@ -3114,8 +3095,6 @@ static void!error lf_seed_rel32_entries(Prog *p, LiftMod *m, struct LfBases *b,
             continue;
         }
         miss = 0;
-        if (*added >= (u32)LF_MAX_REL32_ENTRIES)
-            break;
         u64 abs = lf_abs(m, target);
         Symbol *s = lf_symbol_holding(m, target);
         if (s == 0) {
@@ -3129,11 +3108,11 @@ static void!error lf_seed_rel32_entries(Prog *p, LiftMod *m, struct LfBases *b,
             }
             /* The only destination left is a case label with nothing but the
              * executable-section test to vouch for it, in a module whose
-             * synthesised bodies have no size to stop them: tell the body walk
-             * so the function that owns the switch decodes its own cases. A
+             * synthesised bodies have no size to stop them. Record the extra
+             * block label; the body walk opens the bound of the function that
+             * actually decodes the table-base LEA (lf_note_body_table). A
              * target that a symbol does vouch for needs nothing here -- its
              * sized body already covers it. */
-            lf_note_table_target(m, target);
             try lf_add_extra_block(p, abs);
         } else if (s->value == target) {
             try lf_add_func_sized(p, m, s, abs, s->size);
@@ -3144,6 +3123,48 @@ static void!error lf_seed_rel32_entries(Prog *p, LiftMod *m, struct LfBases *b,
         vaddr += 4;
     }
     return 0;
+}
+
+/* Read the relative jump table starting at `base` and remember its furthest
+ * target that falls in (start, end) and within LF_SYNTH_NEAR_MAX of `start`,
+ * as an offset from start in *tneed. The caller only invokes this for a
+ * RIP-relative LEA its own linear body decode executed. The walk stops at the
+ * same two-consecutive-non-text evidence the seeder uses, and both the table
+ * length and the multi-module entry count are bounded by the same caps, so a
+ * false-positive LEA-shaped run inside an instruction or a string cannot make
+ * the walk read or allocate without bound. Targets outside the local window
+ * are tail/neighbour entries, not this body's cold cases. */
+static void lf_note_body_table(LiftMod *m, u64 base, u64 start, u64 end,
+                               u64 *tneed)
+{
+    Section *sec = lf_table_section_at(m, base);
+    if (sec == 0 || (base - sec->addr) % 4 != 0)
+        return;
+    u8[:] code = x64.elf.bytes_of(m->elf, sec);
+    u64 vaddr = base;
+    u64 sec_end = sec->addr + sec->size;
+    u32 miss = 0;
+    u32 n = 0;
+    while (n < (u32)LF_MAX_REL32_TABLE && vaddr + 4 <= sec_end) {
+        i64 off = 0;
+        if (!lf_rel32_at(code, sec, vaddr, &off))
+            break;
+        u64 target = base + (u64)off;
+        n++;
+        if (!lf_rel32_in_text(m, target)) {
+            miss++;
+            vaddr += 4;
+            if (miss >= 2)
+                break;
+            continue;
+        }
+        miss = 0;
+        if (target > start && target < end
+            && target - start <= (u64)LF_SYNTH_NEAR_MAX
+            && target - start > *tneed)
+            *tneed = target - start;
+        vaddr += 4;
+    }
 }
 
 static void!error lf_seed_rel32_tables(Prog *p, LiftMod *m)
@@ -3226,6 +3247,20 @@ static void!error lf_seed_rel32_tables(Prog *p, LiftMod *m)
     return 0;
 }
 
+/* One little-endian 64-bit word of a data section at word index `wi` (byte
+ * offset wi * 8). The caller keeps `wi` within code.len / 8, and the view is
+ * a slice of the already-loaded image, so this reads in place with no copy. */
+static u64 lf_data_word(u8[:] code, u64 wi)
+{
+    u64 val = 0;
+    u32 b = 0;
+    while (b < 8) {
+        val |= ((u64)code[wi * 8 + (u64)b]) << (u32)(8 * b);
+        b++;
+    }
+    return val;
+}
+
 static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
 {
     Elf *e = m->elf;
@@ -3247,34 +3282,35 @@ static void!error lf_seed_data_refs(Prog *p, LiftMod *m)
             continue;
         if (!lf_data_pointer_section(sec))
             continue;
-        if (sec->size > (u64)LF_MAX_DATA_SCAN)
-            continue;
         u8[:] code = x64.elf.bytes_of(e, sec);
         if (code.len == 0)
             continue;
         u64 words = (u64)code.len / 8;
-        u64 wi = 0;
-        while (wi < words) {
-            u64 val = 0;
-            u32 b = 0;
-            while (b < 8) {
-                val |= ((u64)code[wi * 8 + (u64)b]) << (u32)(8 * b);
-                b++;
-            }
-            if (val >= e->image_base && val - e->image_base < e->image_size) {
-                u64 abs = lf_abs(m, val);
-                Symbol *s = lf_code_func_at(m, abs);
-                if (s != 0)
-                    try lf_add_func_sized(p, m, s, abs, s->size);
-                else {
-                    /* A switch-table entry names a case label inside a
-                     * lifted function. Record it so the leader pass can
-                     * promote the instruction to a dispatcher-visible block. */
-                    if (lf_func_holding(p, m, abs) != 0)
-                        try lf_add_extra_block(p, abs);
+        u64 step = (u64)LF_DATA_SCAN_WINDOW / 8;
+        u64 base = 0;
+        while (base < words) {
+            u64 stop = base + step;
+            if (stop > words)
+                stop = words;
+            u64 wi = base;
+            while (wi < stop) {
+                u64 val = lf_data_word(code, wi);
+                if (val >= e->image_base && val - e->image_base < e->image_size) {
+                    u64 abs = lf_abs(m, val);
+                    Symbol *s = lf_code_func_at(m, abs);
+                    if (s != 0)
+                        try lf_add_func_sized(p, m, s, abs, s->size);
+                    else {
+                        /* A switch-table entry names a case label inside a
+                         * lifted function. Record it so the leader pass can
+                         * promote the instruction to a dispatcher-visible block. */
+                        if (lf_func_holding(p, m, abs) != 0)
+                            try lf_add_extra_block(p, abs);
+                    }
                 }
+                wi++;
             }
-            wi++;
+            base = stop;
         }
     }
     return 0;
@@ -3444,22 +3480,23 @@ static bool!error lf_seed_stripped_pointers(Prog *p, LiftMod *m)
             continue;
         if (!lf_data_pointer_section(sec))
             continue;
-        if (sec->size > (u64)LF_MAX_DATA_SCAN)
-            continue;
         u8[:] code = x64.elf.bytes_of(e, sec);
         if (code.len == 0)
             continue;
         u64 words = (u64)code.len / 8;
-        u64 wi = 0;
-        while (wi < words) {
-            u64 val = 0;
-            u32 b = 0;
-            while (b < 8) {
-                val |= ((u64)code[wi * 8 + (u64)b]) << (u32)(8 * b);
-                b++;
+        u64 step = (u64)LF_DATA_SCAN_WINDOW / 8;
+        u64 base = 0;
+        while (base < words) {
+            u64 stop = base + step;
+            if (stop > words)
+                stop = words;
+            u64 wi = base;
+            while (wi < stop) {
+                u64 val = lf_data_word(code, wi);
+                wi++;
+                try lf_seed_pointer_value(p, m, val, &changed);
             }
-            wi++;
-            try lf_seed_pointer_value(p, m, val, &changed);
+            base = stop;
         }
     }
     return changed;

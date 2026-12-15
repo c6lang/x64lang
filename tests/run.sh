@@ -477,6 +477,17 @@ build_fixture jumptable_bad.c jumptable_bad
 # addresses (strip does not move code), the stripped one as the lift input. See
 # section 8r2.
 build_fixture jumptable_cold.c jumptable_cold
+# jumptable_big: the same relative-32 table in a .rodata section at and above
+# the old 16 MiB whole-section scan ceiling (LF_MAX_DATA_SCAN; Chromium's
+# .rodata is 0x1094908 = 17,385,736 B). The three pad sizes give exact .rodata
+# sizes 0xffffff (16 MiB - 1), 0x1000000 (16 MiB) and 0x1100000 (17 MiB).
+# dataptr_big: an absolute 8-byte function pointer past the 16 MiB mark of a
+# .data section, exercising the windowed absolute-word scan in both the
+# sized-symbol and the stripped pass. See section 8r3.
+build_fixture jumptable_big.c jumptable_big_16m1 -DJT_PAD_BYTES=16777199
+build_fixture jumptable_big.c jumptable_big_16m -DJT_PAD_BYTES=16777200
+build_fixture jumptable_big.c jumptable_big_17m -DJT_PAD_BYTES=17825776
+build_fixture dataptr_big.c dataptr_big
 if command -v objcopy >/dev/null; then
     lock cp "$FIXTURES/jumptable_cold" "$FIXTURES/jumptable_cold_stripped"
     if lock objcopy --strip-all "$FIXTURES/jumptable_cold_stripped"; then
@@ -484,8 +495,14 @@ if command -v objcopy >/dev/null; then
     else
         bad "cannot strip the jumptable_cold fixture"
     fi
+    lock cp "$FIXTURES/dataptr_big" "$FIXTURES/dataptr_big_stripped"
+    if lock objcopy --strip-all "$FIXTURES/dataptr_big_stripped"; then
+        ok "built $FIXTURES/dataptr_big_stripped (no .symtab, the stripped shape)"
+    else
+        bad "cannot strip the dataptr_big fixture"
+    fi
 else
-    bad "objcopy is missing: cannot build the stripped jumptable_cold fixture"
+    bad "objcopy is missing: cannot build the stripped jumptable_cold/dataptr_big fixtures"
 fi
 if command -v objcopy >/dev/null; then
     lock cp "$FIXTURES/callseed" "$FIXTURES/callseed_stripped"
@@ -4555,6 +4572,67 @@ else
     cat "$BUILD/jumptable_cold.d2.err"
     bad "the direct backend refused the stripped relative-32 table"
 fi
+
+# --- 8r3. oversized data sections: no whole-section scan ceiling ----------
+# The old LF_MAX_DATA_SCAN = 16 MiB skipped every .rodata/.data section larger
+# than that whole, which is why Chromium's 17.4 MB .rodata lost the rel32
+# table at 0x20949e8 and trapped reason 4 at 0x892f845. The scanners now walk
+# any section has_bytes() accepts in LF_DATA_SCAN_WINDOW windows. Pin the
+# boundary (16 MiB - 1, 16 MiB, 17 MiB) and a pointer placed past 16 MiB.
+say "big data sections: 16 MiB-1, 16 MiB and 17 MiB .rodata tables all seed"
+for jt_big_spec in 16m1:ffffff 16m:1000000 17m:1100000; do
+    jt_big_name=${jt_big_spec%%:*}
+    jt_big_want=${jt_big_spec##*:}
+    jt_big_elf="$FIXTURES/jumptable_big_$jt_big_name"
+    jt_big_got=$(readelf -SW "$jt_big_elf" | awk '/ \.rodata / {
+        for (i = 1; i <= NF; i++) if ($i == ".rodata") print $(i + 4) }')
+    if [ "$jt_big_got" = "$jt_big_want" ]; then
+        ok "jumptable_big_$jt_big_name .rodata is 0x$jt_big_got (boundary $jt_big_spec)"
+    else
+        bad "jumptable_big_$jt_big_name .rodata is 0x${jt_big_got:-?}, want 0x$jt_big_want"
+    fi
+    if lock ./"$BUILD/x64lang" "$jt_big_elf" \
+            -o "$BUILD/jumptable_big_$jt_big_name.wasm" \
+            --backend=direct --stats >"$BUILD/jumptable_big_$jt_big_name.out" \
+            2>"$BUILD/jumptable_big_$jt_big_name.err"; then
+        if lock "$NODE" tests/direct_host.mjs \
+                "$BUILD/jumptable_big_$jt_big_name.wasm" --expect-exit 84 \
+                >"$BUILD/jumptable_big_$jt_big_name.host.log" 2>&1; then
+            ok "jumptable_big_$jt_big_name ran the table targets and exited 84"
+        else
+            cat "$BUILD/jumptable_big_$jt_big_name.host.log"
+            bad "jumptable_big_$jt_big_name did not run the table (want exit 84)"
+        fi
+    else
+        cat "$BUILD/jumptable_big_$jt_big_name.err"
+        bad "the direct backend refused jumptable_big_$jt_big_name"
+    fi
+done
+say "dataptr_big: an absolute pointer past 16 MiB of .data is still seeded"
+for dp_big_name in dataptr_big dataptr_big_stripped; do
+    dp_big_elf="$FIXTURES/$dp_big_name"
+    dp_big_got=$(readelf -SW "$dp_big_elf" | awk '/ \.data / {
+        for (i = 1; i <= NF; i++) if ($i == ".data") print $(i + 4) }')
+    if [ -n "$dp_big_got" ] && [ "$((16#$dp_big_got))" -gt 16777216 ]; then
+        ok "$dp_big_name .data is 0x$dp_big_got (> 16 MiB)"
+    else
+        bad "$dp_big_name .data is 0x${dp_big_got:-?}, want > 0x1000000"
+    fi
+    if lock ./"$BUILD/x64lang" "$dp_big_elf" \
+            -o "$BUILD/$dp_big_name.wasm" --backend=direct --stats \
+            >"$BUILD/$dp_big_name.out" 2>"$BUILD/$dp_big_name.err"; then
+        if lock "$NODE" tests/direct_host.mjs "$BUILD/$dp_big_name.wasm" \
+                --expect-exit 37 >"$BUILD/$dp_big_name.host.log" 2>&1; then
+            ok "$dp_big_name seeded the pointer past 16 MiB and exited 37"
+        else
+            cat "$BUILD/$dp_big_name.host.log"
+            bad "$dp_big_name did not seed the pointer past 16 MiB (want exit 37)"
+        fi
+    else
+        cat "$BUILD/$dp_big_name.err"
+        bad "the direct backend refused $dp_big_name"
+    fi
+done
 
 # --- 9. unsupported input is refused, with an address ---------------------
 say "badop: an opcode outside the subset must be a hard error"

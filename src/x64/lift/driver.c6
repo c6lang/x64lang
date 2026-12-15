@@ -33,10 +33,24 @@ enum LiftConst {
      * another 24 B/row. --max-blocks overwrites this default per run (see
      * set_max_blocks); the bound stays a hard error, never a truncation. */
     LF_MAX_BLOCK_ENTRIES = 33554432,
-    /* Bound on one data-section pointer scan, in bytes. Every parsed image is
-     * at most IMAGE_MAX (16 MiB), so a valid section fits; the explicit check
-     * keeps a hostile section header from making one pass unbounded. */
-    LF_MAX_DATA_SCAN = 16 * 1024 * 1024,
+    /* Window size for the data-section pointer scans (lf_seed_data_refs and
+     * lf_seed_stripped_pointers). The old LF_MAX_DATA_SCAN = 16 MiB was an
+     * all-or-nothing per-section ceiling left over from when IMAGE_MAX was
+     * 16 MiB; when IMAGE_MAX moved to 1 GiB the check stayed, so any section
+     * above 16 MiB was skipped whole. Chromium's .rodata is 0x1094908
+     * (17,385,736 B), which dropped its absolute pointer tables and every
+     * rel32 jump-table base in it -- the reason-4 trap at 0x1892f845.
+     *
+     * The scans now cover every section has_bytes() accepts -- its size is
+     * already bounded by the bytes actually present in the file (FILE_MAX) and
+     * by the loadable image span (IMAGE_MAX) -- and walk it in windows of this
+     * many bytes. bytes_of() is a zero-copy view into the image the parser has
+     * already read, so a scan allocates nothing sized by the section; the
+     * window only bounds the inner loop and is a multiple of 8 so a 64-bit
+     * absolute pointer word (and a 4-byte rel32 table entry) never straddles a
+     * window boundary. Time stays linear in the real file bytes, and the rel32
+     * side remains bounded per table/entry by LF_MAX_REL32_* below. */
+    LF_DATA_SCAN_WINDOW = 4 * 1024 * 1024,
     /* Relative-32 jump tables (lf_seed_rel32_tables). A PIE/DSO switch table
      * stores one signed 32-bit offset per case instead of an absolute address,
      * so nothing relocates it and no 8-byte word names a case label: the base
@@ -47,10 +61,24 @@ enum LiftConst {
      * the next base found in the same section, because compilers emit the
      * tables back to back (glibc's __strncmp_sse2/__strncmp_sse42 share one
      * delta block); reading past that would reinterpret the next table's
-     * offsets against this base and invent targets. */
+     * offsets against this base and invent targets.
+     *
+     * Chromium's main image, measured after the .rodata scan ceiling was fixed,
+     * has 152,488 unique bases (under the 262,144 cap), 17,321 accepted tables,
+     * 352,034 accepted entries and 136,707 distinct target addresses. The
+     * table 0x20949e8 that names 0x1892f845 starts after ~177,964 earlier
+     * entries, and the longest table has 5,597 entries. The old 65,536-entry
+     * and 4,096-entry caps truncated both even after .rodata was scanned, so
+     * the reason-4 trap at 0x1892f845 survived: a cap meant to bound one
+     * module's seeds must not silently starve later tables. 1,048,576 entries
+     * is 3x the measured whole-image set and 16,384 entries covers the largest
+     * table with 3x headroom; the loop still stops at two consecutive non-text
+     * entries. A seeded entry is only an extra block label; lf_bound_linear
+     * extends a synthesised body only for tables whose base LEA it actually
+     * decodes (lf_note_body_table), not for every target in the module. */
     LF_MAX_REL32_BASES = 262144,
-    LF_MAX_REL32_TABLE = 4096,
-    LF_MAX_REL32_ENTRIES = 65536,
+    LF_MAX_REL32_TABLE = 16384,
+    LF_MAX_REL32_ENTRIES = 1048576,
     /* Hard bound on one synthesised function. Such a function has no st_size,
      * so lf_synth_bounds walks its bytes from the seed to the first
      * architectural terminator (the same walk the zero-sized symbol rule uses,
@@ -110,14 +138,6 @@ enum LiftConst {
      * page (the largest section alignment) is a safe bound that cannot invent
      * an edge. */
     LF_PAD_MAX = 4096,
-    /* How many case-label addresses one module's data tables may hand to
-     * lf_bound_linear (see lf_note_table_target). The rel32 seeder can name
-     * LF_MAX_REL32_ENTRIES of them, but a synthesised body only ever needs the
-     * ones within LF_SYNTH_NEAR_MAX of its own entry, and a table this list has
-     * filled simply keeps the behaviour the lift had before: the case label
-     * stays an extra block no decoded instruction matches, and an indirect jump
-     * to it is the reason-4 trap. 4096 rows is 32 KiB per module. */
-    LF_TABLOCK_MAX = 4096,
     LF_RT_TRAMP_OFF = 4096,         /* 0x1000, appendix B */
     LF_RT_TRAMP_STRIDE = 16,
     LF_INITFN_MAX = 128,
@@ -311,16 +331,6 @@ struct LiftMod {
     LfDataTail *tails;
     u32 ntail;
     u32 captail;
-    /* Case-label addresses this module's jump tables name, as module vaddrs
-     * (lf_abs's other numbering), recorded by lf_note_table_target. A body
-     * bound walk reasons in vaddrs -- `start`, `end` and `sec->addr` are all
-     * vaddrs -- while the extra-block list stores guest-absolute addresses, so
-     * the seeder keeps this second copy for lf_bound_linear alone. Grown on
-     * demand like `tails`: a fixed 32 KiB per module would be 8 MiB in a Prog
-     * (MODULE_MAX of them), which every --lift-jobs worker clone would copy.
-     * Zero means no jump-table case label was seen. */
-    u64 *tablocks;
-    u32 ntablock;
     /* P6k: code relocations sorted by absolute place, shared read-only by the
      * --lift-jobs pre-scan workers (the parent builds it in lf_prescan before
      * spawning). `crel_off` marks an allocation failure, which leaves the

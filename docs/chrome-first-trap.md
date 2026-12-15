@@ -340,4 +340,6 @@ reason 3，exit 132，stdout 0 B；新墙仍与 argv/c6os kernel 无关，属于
 `0x1892ff39` 这一新墙的完整分析、窗口数字更正（direct wasm 的 mmap 行是
 16 MiB，不是 256 MiB）、Chrome flag 实测、cage hack 越过 mmap 后在
 `0x1892f845` 撞 reason 4 的过程，以及分类结论（structural wasm32 4 GiB
-VA 限制），见独立文档 `docs/chrome-second-wall.md`。
+VA 限制），见独立文档 `docs/chrome-second-wall.md`。其中 `.rodata` 的
+16 MiB 整节扫描上限（以及重 lift 后暴露的 rel32 表种子与 synthesised body 冷块扩展问题）
+已根因修复、加入回归并重 lift 复测，见该文档新增的 §七。

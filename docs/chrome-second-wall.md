@@ -226,7 +226,7 @@ trap-dump: rip=0x000000001892f845 reason=4 (unknown control-flow target)
 这与 32 GiB 墙正交：即使把 `.rodata` 扫描上限提高/改成按 LEA 基点流式扫描
 并重新 lift 以修掉 reason 4，hack 仍然依赖模 4 GiB 别名（不健全），且接下来
 还有 §三的大 VA 预留。把 `.rodata` 上限修掉的价值是让实验能继续暴露下一个真实
-墙，不是解决第二堵墙本身。
+墙，不是解决第二堵墙本身。该修复及重 lift 复测见 §七。
 
 ## 三、Chrome 139 在启动早期还有多笔大 VA 保留
 
@@ -259,7 +259,7 @@ wasm32 的单块 4 GiB 线性内存里，它们既无法同时容纳，也无法
 **综合判定**：对这份 stock Chrome 产物，第二堵墙是 **(a)**，不是可通过 x64lang
 软 MMU 参数或运行参数绕过的策略问题。实验里的 cage hack 只是用于验证"越过
 mmap 之后会发生什么"的探针，不是可交付的修复；它本身依赖不健全的 4 GiB 别名，
-并立即暴露出另一个独立问题（`.rodata` > 16 MiB 导致 rel32 表未种子化，reason 4）。
+并立即暴露出另一个独立问题（`.rodata` > 16 MiB 导致 rel32 表未种子化，reason 4；已在 §七 根因修复并重测）。
 
 ## 五、复现与证据
 
@@ -278,10 +278,10 @@ mmap 之后会发生什么"的探针，不是可交付的修复；它本身依�
 - 二进制反汇编（只读）：`objdump -d --start-address=0x8934cc0
   --stop-address=0x8935600 /usr/lib/chromium/chromium`；`0x892f970..0x892fd80`；
   `0x892f7f0..0x892f8c0`；跳表 `0x20949e8`；字符串/节表用 `readelf -S`。
-- 若要从 x64lang 侧继续追 reason 4：把 `.rodata` 纳入 rel32 表发现（或仅对
-  LEA 候选基址流式扫描而不受 `LF_MAX_DATA_SCAN` 限制），对 `0x892f845` 加回归；
-  重新 lift r6（16 分钟级）后再跑同一 cage hack，确认下一处未满足的大 VA
-  预留/页表行为。此工作不改变 §四 的结构结论。
+- 已按这条路径从 x64lang 侧修掉 reason 4 根因：`.rodata` 不再受
+  `LF_MAX_DATA_SCAN` 整节跳过（改为窗口化扫描），并一并修掉重 lift 暴露的
+  rel32 表种子与 synthesised body 冷块扩展问题，对 `0x892f845` 加了回归；完整修复、重 lift
+  与 cage hack 复测结果见 §七。此工作不改变 §四 的结构结论。
 
 ## 六、对 c6os 可行性的含义
 
@@ -297,3 +297,199 @@ mmap 之后会发生什么"的探针，不是可交付的修复；它本身依�
   3. 另做完整的 64 位 VA 模拟/分页层并重新评估性能与隔离语义。
 - 任何"再多加一个 syscall case / 调大窗口 / 加一个 `--disable-*` flag 就能过"
   的说法，都不符合本次实测。
+
+## 七、`.rodata` 扫描上限的根因修复（2026-12-15）
+
+§二 记录的 `0x1892f845` reason 4 有一个直接的 lifter 根因，但修复并不止
+16 MiB 那个整节上限：只去掉扫描上限后重新 lift，八片仍全部通过
+`new WebAssembly.Module`，可 cage hack 仍在同一个 `0x1892f845` 停下，直到
+rel32 跳转表种子上限与 synthesised body 冷块扩展一起修掉才跨过去。
+下面是完整修复、回归测试、重 lift 与 cage hack 复测。本节不改变 §四 关于
+stock Chrome 在 wasm32 4 GiB VA 下不可行的结构结论。
+
+### 7.1 扫描上限根因与窗口化修复
+
+- 旧代码在 `src/x64/lift/driver.c6:39` 定义 `LF_MAX_DATA_SCAN = 16 * 1024 *
+  1024`，并在 `lf_table_section_at`（`discover.c6`）、`lf_seed_data_refs`、
+  `lf_seed_stripped_pointers` 三处把 `section->size > LF_MAX_DATA_SCAN` 的节
+  整节跳过。Chromium `.rodata`（vaddr `0x1548100`）大小 `0x1094908` =
+  **17,385,736 B**，只比 16 MiB 多 608,520 B，却让 `0x20949e8` 的 rel32 表
+  完全不可见；它的 case `0x892f845` 没被提升为 dispatcher 块，于是 guest
+  `0x1892f845` 报 reason 4。
+- 根因修复不是把常数调大后不管内存/时间：删除 `LF_MAX_DATA_SCAN`，在
+  `driver.c6` 用 `LF_DATA_SCAN_WINDOW = 4 * 1024 * 1024` 只界定内层循环的
+  窗口。节的字节数本来已由 ELF 解析器的 `FILE_MAX`（1 GiB）与 `IMAGE_MAX`
+  （1 GiB）及 `has_bytes()` 约束；`bytes_of()` 返回已加载 image 的零拷贝
+  slice，扫描不按节大小分配内存，时间与真实文件字节数保持线性。窗口是 8
+  的倍数，8 字节绝对指针或 4 字节 rel32 表项不会跨窗口。
+- `discover.c6` 中三处对节大小全有或全无的判断都被去掉；绝对指针扫描新增
+  `lf_data_word` 并在 `LF_DATA_SCAN_WINDOW` 窗口里遍历 `code.len / 8` 个字，
+  rel32 节点的表扫描仍只遍历 `has_bytes()` 认可的 `.rodata*` / `.data*` /
+  `.got*` 节。
+
+### 7.2 次级上限：rel32 表种子与按函数自身的表扩展冷块
+
+只修 §7.1 后，`/tmp/wall2/dh_hack.mjs`（`CAGE_HACK=1 CAGE_BIG256=1`）在
+`0x1892f845` 仍然 reason 4。为定位它，对 Chromium 主模块按
+`lf_seed_rel32_tables` 的 pass 1/pass 2 规则做了一次只读模拟，实测：
+
+- LEA 候选基点去重后 **152,488** 个，低于 `LF_MAX_REL32_BASES = 262,144`
+  （没有撞上限）；
+- 通过 8-entry 验证的表 **17,321** 个，合法表项 **352,034** 个，去重目标
+  **136,707** 个；
+- `0x20949e8` 那张表之前已有约 **177,964** 个表项；旧的
+  `LF_MAX_REL32_ENTRIES = 65,536` 在表之前就耗尽预算，`lf_seed_rel32_entries`
+  遇到 `*added >= 65,536` 直接 `break`，目标表的 entry 一个都没种下；
+- 旧 `LF_TABLOCK_MAX = 4,096` 也会把 `0x892f845` 从 `lf_note_table_target`
+  的冷块列表里丢掉（且旧实现是逐项线性查重，加上 `lf_bound_linear` 每个
+  synthesised body 线性扫全列表，放开上限会退化成二次复杂度）；
+- 旧 `LF_MAX_REL32_TABLE = 4,096` 截断了一张真实的 5,597 项表。
+
+对应修复（`src/x64/lift/driver.c6`、`src/x64/lift/discover.c6`）：
+
+- `LF_MAX_REL32_ENTRIES = 1,048,576`（实测全量的约 3 倍），
+  `LF_MAX_REL32_TABLE = 16,384`（最长表的约 3 倍），并把预算检查移到读表循环
+  开头，预算耗尽后不再继续扫描；
+- 删除模块级 `tablock` 目标列表，不再在 `lf_bound_linear` 里按
+  `(start, start+LF_SYNTH_NEAR_MAX]` 拉取整个模块的所有表目标。改为：只有当
+  synthesised body 的线性解码**自己解码到** `lea table(%rip)` 时，才调用
+  `lf_note_body_table` 读该表的 signed 32-bit 项（同一套连续两个非 text 即停
+  的证据规则与表项上限），把落在 `(start, min(end, start+NEAR_MAX)]` 的最远
+  目标并进 `tneed`。这样只有真正拥有该 switch 表的函数为其冷块延长身体；
+  若只是把旧模块级列表的上限放开，它会把邻近函数的表目标也算到每个 body
+  上，Chromium 实测会把输出从约 7.4 GB 推到 13.8 GB、块数翻近一倍并使单片
+  超过 V8 的 1 GiB 上限；按 body 自身 LEA 限定后恢复到 `r6` 同量级；
+- `LF_MAX_REL32_BASES` 保持 262,144（Chrome 实测 152,488，未撞，仍有约 1.7 倍
+  余量）；`FILE_MAX`/`IMAGE_MAX` 1 GiB 不变。
+
+### 7.3 回归测试（不提交 17 MB 级二进制）
+
+- `tests/fixtures/jumptable_big.c`：相对-32 跳转表位于 `.rodata` 开头，后面
+  用 `JT_PAD_BYTES` 填零；三个构建给出精确 `.rodata` 大小 `0xffffff`
+  （16 MiB - 1）、`0x1000000`（16 MiB）、`0x1100000`（17 MiB，超过旧上限）。
+  `jt_switch` 是 sized 函数，`_start` 四次切换求和后 `exit(84)`。旧二进制
+  在 16 MiB-1/16 MiB 能过、17 MiB 在 `jt_low` reason 4；新二进制全部 exit 84。
+- `tests/fixtures/dataptr_big.c`：`.data` 先填 16 MiB + 0x2000，再放绝对
+  8 字节函数指针 `dp_fp`；另有 `objcopy --strip-all` 的
+  `dataptr_big_stripped` 变体，覆盖有符号表/无符号表两条扫描路径。旧二进制
+  两者都 reason 4，新二进制两者 exit 37。
+- 以上都接在 `tests/run.sh` 的 8r3 段（含 `readelf` 精确节大小断言、
+  direct lift 与 `direct_host.mjs` 运行）。
+
+### 7.4 重 lift 结果
+
+按文档既定命令重新 lift 到 `/media/winger/_dde_data/xl-out/rodata/`（未改
+`r6`/`mm2`），`rc=0`，wall **1057.783 s**（约 17.6 min），峰值 RSS
+**16,936,768 KB**（约 16.15 GiB）；八片均通过 `new WebAssembly.Module`
+（`ALL_OK 8`，单片最大 1,026,390,779 B，低于 V8 的 1,073,741,824 B 上限）。
+
+| 统计项 | r6 基线 | 本次（§七 修复后） | 变化 |
+|---|---:|---:|---:|
+| split 总字节 | 7,191,794,962 | 7,661,377,393 | +469,582,431（+6.5%） |
+| funcs | 520,489 | 531,586 | +11,097 |
+| blocks | 15,852,879 | 16,548,166 | +695,287 |
+| instructions | 66,213,957 | 69,440,789 | +3,226,832 |
+| syscalls | 621 | 621 | 0 |
+| structured | 344,620 | 352,273 | +7,653 |
+| dispatcher | 175,602 | 179,046 | +3,444 |
+| reachable | 511,546 | 522,782 | +11,236 |
+| plan | 529,552 | 540,846 | +11,294 |
+| direct_functions | 520,222 | 531,319 | +11,097 |
+| `synth_refused` | 321,658 | 330,682 | +9,024 |
+| `synth_seeds` | 812,409 | 832,730 | +20,321 |
+| `synth_midboundary` | 24 | 24 | 0 |
+| `synth_oob` / `synth_oob_funcs` | 1 / 1 | 1 / 1 | 0 |
+| `body_oob` / `body_oob_funcs` | 0 / 0 | 0 / 0 | 0 |
+| skipped 函数行数 | 9,389 | 9,586 | +197 |
+| `data_bytes` | 105,257,460 | 105,257,460 | 0 |
+| `dropped_ptload_bytes` | 260,202,557 | 260,202,557 | 0 |
+| `resume_rows` | 24,969 | 134,277 | +109,308 |
+| `resume_table_bytes` | 299,628 | 1,611,324 | +1,311,696 |
+| `mem_pages` / `mem_bytes` | 6,214 / 407,240,704 | 6,243 / 409,141,248 | +29 / +1,900,544 |
+
+关键 timing（`X64LANG_TIMING=1`，ms）：`discover.init_seeds=33913.2`、
+`discover.stripped_pointers=18977.2`、`entry_inside.synth=64012.5`、
+`entry_inside.scan=306535.0`、`lift.discover=360559.6`、
+`lift.finish_funcs=11851.8`、`lift.plan_total=506972.2`、
+`emit.setup=536960.9`、`emit.body=1161151.3`（bodies=531319）、
+`direct.emit=546403.9`。`lift.discover` 比 r6（316801.3）多约 44 s，来自
+全量 rel32 表扫描与更多种子/块；总 wall 仍被 8 个 worker 并行 emit 支配。
+
+切片大小与 sha256（`/media/winger/_dde_data/xl-out/rodata/chrome.sha256`）：
+
+| slice | bytes | sha256 |
+|---|---:|---|
+| 0 | 1,026,390,779 | `6a3e9eefc44266a6ac3c46886805acfd6be639b9347f78db17386937f2ce987f` |
+| 1 | 943,350,517 | `ccf144cda3a0f31b1ac39fab48c6238ba35dd646109dd5dded8f8c952a9f859c` |
+| 2 | 1,021,603,983 | `0e3ccde70e85d9faa48d81d4fdb6fed5f908571a4a6a0b96f8e1242805ae8987` |
+| 3 | 955,668,195 | `17131bd06dd67df88c3b948ff279d468a3d0dc275a3dd07a7cc74836ad10e728` |
+| 4 | 927,563,957 | `27e311f165a7d17a9d658b5f65d1cb153b80dc5588693c4db8f28974545f2cda` |
+| 5 | 920,856,836 | `99d82285a9ed5b3bf3b6c2fde24664af8955ae4aa82db1d8e4590ef5df749236` |
+| 6 | 966,263,950 | `d1f0d6333745f1bed519798e52a9646a8a204318e31d198d392db5544569ae2b` |
+| 7 | 899,679,176 | `a314f576089264c26b2a035a639c8bdcbe3639c219284a9f8b574421ae7ef3c8` |
+
+### 7.5 cage hack 复测与下一个 lifter 缺口
+
+对本次八片重新运行 `/tmp/wall2/dh_hack.mjs`（`CAGE_HACK=1 CAGE_BIG256=1`，
+`--timing --trap-dump --expect-exit 0`，并加 `PROBE_TRACE=1` 记录 syscall；
+日志 `/tmp/wall2/rodata2.{out,err}`；完整 syscall 序列用同一 harness 的诊断
+副本 `/tmp/wall2/dh_diag.mjs` 记录在 `/tmp/wall2/rodata2all.{out,err}`）：
+
+- 结果：**不再在 `0x1892f845`（guest `0x892f845`）撞 reason 4**；八片全部
+  compile/instantiate 通过（`table_rows=531319 shared_globals=10`），本次
+  run **394.746 ms**（诊断副本 376–406 ms）。
+- 新的终点：**没有 trap PC/reason**（`--trap-dump` 无输出）；guest 以
+  **exit 134** 结束，stderr 只有 `x64lang: bad guest address
+  0x00000000000000a8 width 8`（54 B），stdout 0 B。也就是说 reason-4 跳表缺口
+  已跨过，但软 MMU 在访问 guest 地址 `0xa8`（width 8）时失败。
+- 失败前完整 syscall 序列（11 次，按序）：4×`getrandom(318)`（8 B，确定性
+  填充） → `mmap(9,hint=0xed000000000,len=0x800000000,prot=0,flags=0x22)`
+  返回 `0x800000000`（cage hack 将 row[114] 1 MiB 窗口扩到 32 GiB：
+  `HACK grow pages 6243 -> 65536`） → `prctl(157,a1=0x53564d41,...)` →
+  5×`mprotect(10)`（`0x800001000/0x1000`、`0x800004000/0x4000`、
+  `0x800008000/0x4000`、`0x80000c000/0x4000`、`0x800010000/0x4000`，
+  prot=3） → 坏地址 `0xa8`。没有 `write`/`open`/`exit`，guest 输出为空。
+- 下一个 lifter/运行时间缺口（与本节的 reason-4 修复分开）：坏地址
+  `0xa8` 的 shape 与 TCB/TLS 访问一致；direct 后端的 TCB 字段初始化
+  （`module.c6` 的 `wm_musl_tcb_sites`）目前只识别 musl 的 `__init_tp`
+  字节形，Chromium 的 glibc 模块不会被播种 `TCB+0xa8`。这需要单独的根因
+  分析和修复；它不是缺失的 dispatcher 目标，也不影响本次 `.rodata`/rel32
+  修复的验收。
+
+### 7.6 验收
+
+本节所有数字都由 monitor 在合并前独立复跑核对（构建二进制 sha256
+`0f6c28691ecc10ef…`，worktree `build/x64lang`）：
+
+- 五道门全过：`tests/insns.sh` **549 ok**、`tests/program_module.sh` **56 ok**、
+  `tests/split_proto.sh` **89 ok**、`tests/m4_table_dispatch.sh` **31 ok**、
+  `tests/d5_slim.sh` **33 ok**；`tests/direct_host_split.sh` **23 ok**。
+- 全量 `tests/run.sh`：**1131 ok、1 skip**，FAIL 行与基线
+  `/media/winger/_dde_data/xl-out/base-fails.txt` 排序去重后
+  **逐行相同**（`diff` 为空；17 条既存失败，含 5 条 `unit tests: … c6c -test`）。
+- busybox 四个负控**逐字节不变**：`--no-peephole` → `67237c36…`（11,255,904 B）、
+  默认 → `0a87d44e…`（10,237,574 B）、`--direct-stack-guard --no-peephole` →
+  `0b0b0c6f…`（11,255,904 B）、`--direct-stack-guard` → `f215085a…`
+  （10,237,574 B）。也就是说本节改动只影响 Chromium 这类超大节的发现路径。
+- 回归夹具的**前后对照**（同一批 ELF，旧二进制 = x64lang main `4a084aa` 的
+  `build/x64lang`，新二进制 = 本修复；宿主 `tests/direct_host.mjs`）：
+
+  | 夹具 | 旧二进制 | 新二进制 |
+  |---|---|---|
+  | `jumptable_big_16m1`（.rodata = 16 MiB − 1） | exit 84 | exit 84 |
+  | `jumptable_big_16m`（.rodata = 16 MiB） | exit 84 | exit 84 |
+  | `jumptable_big_17m`（.rodata = 17 MiB） | **reason 4** | **exit 84** |
+  | `dataptr_big`（绝对函数指针在 .data 16 MiB 之后） | **exit 132（reason 4）** | **exit 37** |
+  | `dataptr_big_stripped`（同上，`objcopy --strip-all`） | **exit 132（reason 4）** | **exit 37** |
+
+- 重 lift 的八片全部通过 `new WebAssembly.Module`（Node v24.13.1，
+  1.5–1.6 s/片；总计 7,661,377,393 B；最大片 1,026,390,779 B < V8 的
+  1,073,741,824 B source 上限），sha256 与 §7.4 的表一致。
+- cage hack 复跑（`CAGE_HACK=1 CAGE_BIG256=1 … --timing --trap-dump`）确认
+  `0x1892f845` 的 reason 4 已消失：`compile=12,910 ms / instantiate=199 ms /
+  run=393 ms`、`table_rows=531,319 shared_globals=10`，终点是
+  `x64lang: bad guest address 0x00000000000000a8 width 8`（exit 134，
+  stdout 0 B），与 §7.5 记录的下一缺口（glibc 的 `TCB+0xa8` 未被播种）一致。
+- 结构结论不变：§四的 (a) 类 wasm32 4 GiB VA 上限仍是否决 stock Chrome 的那条，
+  本节的修复只是让实验可以继续往下暴露真实缺口。
+
