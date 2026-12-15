@@ -52,7 +52,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const USAGE = `usage: node tests/direct_host.mjs <file.wasm> --expect-exit N
        [--expect-out PATH] [--save-out PATH] [--save-err PATH] [--expect-err PATH]
-       [--stdin PATH] [--stdin-text TEXT]`;
+       [--stdin PATH] [--stdin-text TEXT] [--save-mem PATH] [--dump-mem BASE:LEN]
+       [--part <follower.wasm>]... [--grow-pages N] [--timing]`;
 
 function usage(message) {
     console.error(`direct_host.mjs: ${message}`);
@@ -154,9 +155,15 @@ const options = {
     saveMem: null,
     dumpMem: null,
     parts: [],
+    growPages: 0,
+    timing: false,
 };
 for (let i = 3; i < process.argv.length; i++) {
     const flag = process.argv[i];
+    if (flag === '--timing') {
+        options.timing = true;
+        continue;
+    }
     if (i + 1 >= process.argv.length)
         usage(`${flag} needs a value`);
     const value = process.argv[++i];
@@ -171,6 +178,11 @@ for (let i = 3; i < process.argv.length; i++) {
     case '--save-mem': options.saveMem = value; break;
     case '--dump-mem': options.dumpMem = value; break;
     case '--part': options.parts.push(value); break;
+    case '--grow-pages':
+        options.growPages = Number(value);
+        if (!Number.isInteger(options.growPages) || options.growPages < 0)
+            usage('--grow-pages N must be a non-negative integer');
+        break;
     default: usage(`unknown option ${flag}`);
     }
 }
@@ -186,15 +198,34 @@ if (options.stdin !== null)
 else if (options.stdinText !== null)
     stdinBytes = Buffer.from(options.stdinText);
 
+const nowMs = () => Number(process.hrtime.bigint()) / 1000000;
+function compileModule(path, alreadyRead) {
+    const t0 = nowMs();
+    const data = alreadyRead === undefined ? readFileSync(path) : alreadyRead;
+    const t1 = nowMs();
+    const mod = new WebAssembly.Module(data);
+    const t2 = nowMs();
+    return {
+        path,
+        bytes: data,
+        module: mod,
+        readMs: t1 - t0,
+        compileMs: t2 - t1,
+        instantiateMs: null,
+    };
+}
+const read0 = nowMs();
 const bytes = readFileSync(wasmPath);
-const module = new WebAssembly.Module(bytes);
+const leaderReadMs = nowMs() - read0;
+const leader = compileModule(wasmPath, bytes);
+leader.readMs = leaderReadMs;
 /* --part <file> (repeatable): the follower modules of a --split-module build.
  * Module 0 (the positional path) defines memory/table/globals and exports
  * _start; each follower imports them and fills its rows of the shared table. */
-const partModules = options.parts.map((path) => new WebAssembly.Module(readFileSync(path)));
+const parts = options.parts.map((path) => compileModule(path));
 
 let memoryPages = 0;
-if (!WebAssembly.Module.exports(module).some((entry) => entry.kind === 'memory'))
+if (!WebAssembly.Module.exports(leader.module).some((entry) => entry.kind === 'memory'))
     usage(`${wasmPath}: no memory export`);
 for (const section of sections(bytes)) {
     if (section.id !== 5)
@@ -475,6 +506,10 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         if (Number(a2) === 1 || Number(a2) === 3)    /* F_GETFD / F_GETFL */
             return 0n;
         return 0n;
+    case 2:   /* open: the host serves no filesystem, so every path is absent;
+                 busybox applets that probe /proc/mounts (df) or /proc/self/*
+                 take their missing-file fallback instead of hitting an
+                 unsupported-syscall host error. */
     case 4:   /* stat: the host serves no filesystem, so every path is absent */
     case 21:  /* access: the same answer the path's absence gets */
     case 89:  /* readlink: no symlink can exist without a filesystem */
@@ -783,37 +818,122 @@ function trap(where, reason) {
         + `(${trapReasonText(Number(reason))})\n`);
 }
 
-const imports = {
-    linux: { syscall },
-    env: { __x64_bad_addr: badAddr, __x64_trap: trap },
+/* Host services the direct backend imports. Each module's real import section
+ * decides which of these it receives; nothing is handed to a module that did
+ * not ask for it. */
+const hostFns = {
+    'linux.syscall': syscall,
+    'env.__x64_bad_addr': badAddr,
+    'env.__x64_trap': trap,
 };
-/* A module that imports the signal services turns the row on: it was built with
- * --host-signals, so the host has to serve the contract or the instance cannot
- * even be built. */
-if (WebAssembly.Module.imports(module).some(
-        (i) => i.module === 'env' && i.name === '__x64_host_signal_take')) {
+const allModules = [leader, ...parts];
+/* A build with --host-signals imports the four signal services in every slice;
+ * any one of them turns the model's signal row on (same contract as before). */
+const usesHostSignals = allModules.some((entry) =>
+    WebAssembly.Module.imports(entry.module).some(
+        (imp) => imp.module === 'env' && imp.name.startsWith('__x64_host_signal_')));
+if (usesHostSignals) {
     sigs.used = true;
-    imports.env.__x64_host_signal_take = sigTake;
-    imports.env.__x64_host_signal_info = sigInfo;
-    imports.env.__x64_host_signal_pending = sigPending;
-    imports.env.__x64_host_signal_blocked = sigBlocked;
+    hostFns['env.__x64_host_signal_take'] = sigTake;
+    hostFns['env.__x64_host_signal_info'] = sigInfo;
+    hostFns['env.__x64_host_signal_pending'] = sigPending;
+    hostFns['env.__x64_host_signal_blocked'] = sigBlocked;
 }
+
+/* Shared wasm objects, defined/exported by module 0 and imported by followers.
+ * Filled from module 0's actual export descriptors, never guessed. */
+const shared = { memory: null, table: null, globals: new Map() };
+const partInstances = [];
+
+/* Build the import object for one module from its actual import section:
+ * function imports bind to the host shims, env.memory / env.__indirect_function_table
+ * / env.__w_gN bind to the exact objects module 0 exported (the same Memory,
+ * Table and Global instances, not copies). Anything else is a link error we
+ * name before instantiation. */
+function moduleImports(entry) {
+    const imports = { linux: {}, env: {} };
+    for (const imp of WebAssembly.Module.imports(entry.module)) {
+        const key = `${imp.module}.${imp.name}`;
+        if (Object.prototype.hasOwnProperty.call(hostFns, key)) {
+            if (imp.kind !== 'function')
+                throw new Error(`${entry.path}: host import ${key} is a ${imp.kind}, not a function`);
+            imports[imp.module][imp.name] = hostFns[key];
+            continue;
+        }
+        if (imp.module !== 'env')
+            throw new Error(`${entry.path}: cannot bind import ${key} (${imp.kind})`);
+        if (imp.kind === 'memory' && imp.name === 'memory') {
+            if (shared.memory === null)
+                throw new Error(`${entry.path}: imports env.memory before module 0 ` +
+                    'exported it (module 0 must be the split leader; followers are --part)');
+            imports.env.memory = shared.memory;
+            continue;
+        }
+        if (imp.kind === 'table' && imp.name === '__indirect_function_table') {
+            if (shared.table === null)
+                throw new Error(`${entry.path}: imports env.__indirect_function_table ` +
+                    'before module 0 exported it');
+            imports.env.__indirect_function_table = shared.table;
+            continue;
+        }
+        if (imp.kind === 'global' && /^__w_g[0-9]+$/.test(imp.name)) {
+            const global = shared.globals.get(imp.name);
+            if (global === undefined)
+                throw new Error(`${entry.path}: imports env.${imp.name}, which module 0 ` +
+                    'did not export');
+            imports.env[imp.name] = global;
+            continue;
+        }
+        throw new Error(`${entry.path}: unsupported import ${key} (${imp.kind})`);
+    }
+    return imports;
+}
+
 let exitCode = 0;
 let failure = null;
 let instance = null;
+const tRun0 = nowMs();
 try {
-    instance = new WebAssembly.Instance(module, imports);
+    /* Instantiation order: module 0 first (it defines memory/table/globals and
+     * writes every data segment), then each follower in --part order (its
+     * active element segment fills its own rows of the shared table). `_start`
+     * runs only after every slice is up. */
+    let t = nowMs();
+    instance = new WebAssembly.Instance(leader.module, moduleImports(leader));
+    leader.instantiateMs = nowMs() - t;
     memory = instance.exports.memory;
+    if (!(memory instanceof WebAssembly.Memory))
+        throw new Error(`${leader.path}: module 0 exports no memory`);
+    for (const exp of WebAssembly.Module.exports(leader.module)) {
+        const value = instance.exports[exp.name];
+        if (exp.kind === 'memory' && value instanceof WebAssembly.Memory)
+            shared.memory = value;
+        else if (exp.kind === 'table' && value instanceof WebAssembly.Table)
+            shared.table = value;
+        else if (exp.kind === 'global' && value instanceof WebAssembly.Global)
+            shared.globals.set(exp.name, value);
+    }
+    if (shared.memory === null)
+        throw new Error(`${leader.path}: module 0 exports no memory`);
     wins = loadWindows(instance);
-    if (partModules.length !== 0) {
-        imports.env.memory = memory;
-        imports.env.__indirect_function_table = instance.exports.__indirect_function_table;
-        for (const [name, val] of Object.entries(instance.exports)) {
-            if (name.startsWith('__w_g') && val instanceof WebAssembly.Global)
-                imports.env[name] = val;
+    for (const part of parts) {
+        t = nowMs();
+        const partInstance = new WebAssembly.Instance(part.module, moduleImports(part));
+        part.instantiateMs = nowMs() - t;
+        partInstances.push(partInstance);
+        for (const exp of WebAssembly.Module.exports(part.module)) {
+            if (exp.kind === 'memory' && partInstance.exports[exp.name] !== shared.memory)
+                throw new Error(`${part.path}: exported memory ${exp.name} is not the shared memory`);
+            if (exp.kind === 'table'
+                    && partInstance.exports[exp.name] !== shared.table)
+                throw new Error(`${part.path}: exported table ${exp.name} is not the shared table`);
         }
-        for (const part of partModules)
-            new WebAssembly.Instance(part, imports);
+    }
+    if (options.growPages > 0) {
+        const oldPages = memory.grow(options.growPages);
+        if (options.timing)
+            console.log(`info: memory.grow(${options.growPages}) returned ${oldPages}; ` +
+                `${memory.buffer.byteLength / 65536} page(s) shared by all instances`);
     }
     if (!hasStart) {
         const entry = instance.exports._start;
@@ -836,6 +956,25 @@ try {
     } else {
         failure = error;
     }
+}
+const runMs = nowMs() - tRun0;
+if (options.timing) {
+    const entries = [leader, ...parts];
+    for (const entry of entries) {
+        const inst = entry.instantiateMs === null
+            ? 'failed' : `${entry.instantiateMs.toFixed(3)}ms`;
+        console.log(`info: timing ${entry.path}: read=${entry.readMs.toFixed(3)}ms ` +
+            `compile=${entry.compileMs.toFixed(3)}ms instantiate=${inst}`);
+    }
+    const compileMs = entries.reduce((sum, e) => sum + e.compileMs, 0);
+    const instantiateMs = entries.reduce((sum, e) => sum + (e.instantiateMs ?? 0), 0);
+    console.log(`info: timing total: modules=${entries.length} ` +
+        `compile=${compileMs.toFixed(3)}ms instantiate=${instantiateMs.toFixed(3)}ms ` +
+        `run=${runMs.toFixed(3)}ms` +
+        (partInstances.length !== 0
+            ? ` table_rows=${shared.table === null ? 0 : shared.table.length} ` +
+              `shared_globals=${[...shared.globals.keys()].filter(
+                  (name) => /^__w_g[0-9]+$/.test(name)).length}` : ''));
 }
 
 if (failure !== null) {
