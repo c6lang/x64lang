@@ -107,7 +107,8 @@ slot 是全局行号，所以旧 split 使用 `l->res_slot32 = 1`：每行 8 字
 用 `wl_emit_resume_helper` 写入 data segment（`res_table_host`），follower 用
 `wl_emit_resume_helper_nodata`：只发同样的 helper body，不重复写数据。Chrome
 split（改前）实测 `resume_rows=24969 resume_table_bytes=199752`；改后的 12 B/行
-索引表估算见 §5.8。
+索引表实测 `resume_rows=24969 resume_table_bytes=299628`（24,969×12），slot 表
+520,222×12 = 6,242,664 B（只在 leader），见 §5.6/§5.8。
 
 入口：只有 module 0 声明/导出 `_start` wrapper（`wm_body_wrapper`，其中包含
 TCB、load-time rows、loader seed、IFUNC slots、constructors 等初始化）。wrapper 用
@@ -144,8 +145,9 @@ Chrome K=4/K=8 实测中先后撞到：
 1. **模块 buffer 上限 1 GiB**：`new WebAssembly.Module(bytes)` 对 >1 GiB 的
    source 直接抛
    `CompileError: WebAssembly.Module(): buffer source exceeds maximum size of 1073741824`。
-   Chrome 总产物 ~7.26 GB，所以浏览器可装载的片数至少为
-   `ceil(total_bytes / 1 GiB)` = 8；K=4 的每片 1.75–1.84 GB 无法装载。
+   Chrome 总产物（索引后最终 7,191,794,962 B，见 §5.6）仍超过 7×1 GiB，所以
+   浏览器可装载的片数至少为 `ceil(total_bytes / 1 GiB)` = 8；K=4 的每片
+   1.75–1.84 GB 无法装载。
 2. **单函数体上限 7,654,321 B**：V8 拒绝
    `size 15237839 > maximum function size 7654321 @+…`。Chrome 只有两个
    helper 超过它（它们在单模块里也会超限，与 split 本身无关）：
@@ -214,6 +216,10 @@ split 路径不再让每个模块携带全程序 O(n) 的 `__w_slot` compare/sel
   leader 的内存故不需要自己的数据段。索引启用时 `wm_slice_setup`
   （`module.c6:4877`）把 `nslot_chunk` 置 0，避免为常数大小的新 helper 再发
   chunk。
+
+Chrome K=8 实测（§5.6）：slot 表 520,222×12 = 6,242,664 B（leader data 偏移
+`0x17e634ac`），resume 表 24,969×12 = 299,628 B；每片 `__w_slot` body 实测
+133 B、`__w_resume` body 137 B，follower 无 data segment。
 
 单模块路径不碰这两张索引表：单模块 `__w_slot` 仍是原展开链、`__w_resume`
 仍是冻结的 6 B/行 delta 表（`--resume-chain` 仍强制链），所以默认单模块产物
@@ -446,6 +452,10 @@ stdout 逐字节相同（exit 47，fixture 自身语义）；覆盖 direct/neste
   `M3: 84 ok, 0 skip`, `M4: 6 ok, 0 skip`）；五道门复跑
   `insns.sh` 549、`program_module.sh` 56、`split_proto.sh` 89、
   `m4_table_dispatch.sh` 31、`d5_slim.sh` 33 全部 PASS。
+- 本轮（`cada42c`）在独立 worktree `/tmp/xl-final` 用 `C6C=... ./build.sh` 重建，
+  `build/x64lang` sha256 同为 `6d7dff1c8f5ab13caa5e109e21259a1710cd80bf750248ab24a9c9b4beac2532`
+  （size 20,147,184 B）；五道门重跑仍为 549/56/89/31/33 全 PASS（wall
+  109/5/26/2/1 s，日志 `/tmp/xl-final-gates/`）。
 
 ### 5.6 Chrome split 实测（K=4 与 K=8）
 
@@ -539,6 +549,133 @@ K=8 的相对单模块（7,079,774,481 code payload；单模块产物因 4 GiB �
 表；与修完 §5.7 两个编码缺陷前的 K=8 相比，每片增加 306–13,901 B
 （`pshufd`/`pshuflw` m128 源现在真正装载内存而不是误读 XMM 局部变量）。
 
+#### K=8 最终实测（`cada42c` + resume/slot 索引 + peephole）
+
+二进制：main `cada42c` 在独立 worktree `/tmp/xl-final` 用
+`C6C=/media/winger/_dde_data/superc/c6c/build/c6c ./build.sh` 重建，
+`build/x64lang` sha256 `6d7dff1c8f5ab13caa5e109e21259a1710cd80bf750248ab24a9c9b4beac2532`
+（20,147,184 B；与共享签出的 `build/x64lang` 相同）。命令与上面 K=8 相同，
+只把 `-o` 改到 `/media/winger/_dde_data/xl-out/mm2/chrome.wasm`：
+
+```
+X64LANG_TIMING=1 timeout 2400 /tmp/xl-final/build/x64lang \
+  /usr/lib/chromium/chromium --backend=direct --soft-mmu --lift-all \
+  --skip-undecodable --recover-entries --direct-stack-guard \
+  --lib-path /usr/lib/x86_64-linux-gnu \
+  --lib-path /usr/lib/x86_64-linux-gnu/pulseaudio \
+  --argv chrome --split-module 8 --lift-jobs 8 --stats \
+  -o /media/winger/_dde_data/xl-out/mm2/chrome.wasm
+```
+
+同一命令跑两次（不同输出目录）验证确定性：两轮 8 片 sha256 **逐字节相同**；最终
+计时/RSS 取完整采样的一轮：
+- wall **972.25 s（16m12.3s）**（另一轮 969.89 s / 16m09.9s；上轮
+  `b6ca2091` 基线 16m43.6s，-31.4 s）；
+- user CPU **5335.4 s（88m55.4s）**、sys **55.9 s**（另一轮 5327.5 / 54.6 s）；
+- parent `ru_maxrss` **15,987,408 KiB**（~15.25 GiB；采样 VmHWM 峰值
+  15,996,244 KiB，fork 子进程峰值 VmHWM 7,935,044 KiB）；
+- `X64LANG_TIMING=1`：`direct.emit=520580.1 ms`（另一轮 522021.4 ms）。
+
+| 片 | bytes | 相对上轮 B | sha256 | `new WebAssembly.Module`（Node 24.13.1） |
+|---|---:|---:|---|---|
+| 0 | 966,832,330 | -3,013,503 | `842f60b209cf67f85211df9ac6fd3af960b087709a9e42112d1e87b9d23f42e4` | VALID（1,507 ms） |
+| 1 | 861,509,154 | -9,356,055 | `40cd8293a5a8415dbb1da4a326167ce3fcc88a380261e7e61d6991e1b07df39f` | VALID（1,482 ms） |
+| 2 | 946,836,183 | -9,356,055 | `16d3bb927319e954f0459630a62cf9fb07cdddb6db5a80d55314fed74d1b54d9` | VALID（1,616 ms） |
+| 3 | 883,212,894 | -9,356,055 | `3154d09a4be6bc4ecf8cbe9f1ce37281ae027395c3bcd48f6bd6eadc4be81873` | VALID（1,542 ms） |
+| 4 | 885,341,764 | -9,356,055 | `22b408cbe8b79d54b11ddcf87a632a7081a2749724fdab12b0c75bc262dbbacc` | VALID（1,521 ms） |
+| 5 | 857,276,209 | -9,356,055 | `e9780134a8db3a9d1ab7ac44f37aeae16dbe6913fd560aea13346baa0b89aa3a` | VALID（1,486 ms） |
+| 6 | 901,698,003 | -9,356,055 | `aac391db4f4f3e437bea4abe48f72587d715d01cee5c71f0176ea7f92997cf23` | VALID（1,529 ms） |
+| 7 | 889,088,425 | -9,356,055 | `22c834eae8b825088fb00bcb851ae63f6177eb6d484789d45d1a76de3df9a85c` | VALID（1,486 ms） |
+
+总产物 bytes：**7,191,794,962**（8 片；日志
+`/media/winger/_dde_data/xl-out/mm2/chrome-mm8.log`，sha 列表
+`chrome.sha256`，逐片验证记录 `module-verify.jsonl`）。8 片 `new WebAssembly.Module`
+全部通过，module 编译合计 12,169 ms（加读文件 4,377 ms 共 16,546 ms）；上轮合计
+17.5 s 是含读文件的 8 片总和。完整 stats：
+
+```
+x64lang: stats split slice=0 bytes=966832330 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.0
+x64lang: stats split slice=1 bytes=861509154 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.1
+x64lang: stats split slice=2 bytes=946836183 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.2
+x64lang: stats split slice=3 bytes=883212894 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.3
+x64lang: stats split slice=4 bytes=885341764 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.4
+x64lang: stats split slice=5 bytes=857276209 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.5
+x64lang: stats split slice=6 bytes=901698003 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.6
+x64lang: stats split slice=7 bytes=889088425 path=/media/winger/_dde_data/xl-out/mm2/chrome.wasm.7
+x64lang: stats split modules=8 total_bytes=7191794962
+x64lang: timing direct.emit=522021.4
+x64lang: stats backend=direct modules=110 relocs=1012192 copies=0 plts=21847
+x64lang: stats backend=direct funcs=520489 blocks=15852879 instructions=66213957 syscalls=621 bytes=7191794962 structured=344620 dispatcher=175602 reachable=511546 plan=529552 direct_functions=520222 direct_insns=66213957 unsupported_insns=0
+x64lang: stats synth_refused=321658 synth_seeds=812409 synth_midboundary=24
+x64lang: stats synth_oob=1 synth_oob_funcs=1 body_oob=0 body_oob_funcs=0
+x64lang: stats coverage=100 opcodes
+x64lang: stats data_bytes=105257460 dropped_code_bytes=0 dropped_ptload_bytes=260202557 data_segments=330 resume_rows=24969 resume_table_bytes=299628
+x64lang: stats soft_mmu=1 windows=116 mem_pages=6214 mem_bytes=407240704
+```
+
+计划/计数口径：`plan=529,552`（planned funcs）、`blocks=15,852,879`、
+`skipped` 日志行 **9,389**（与上轮相同）、`direct_functions=520,222`（guest
+bodies，加上 helper 后 `funcs=520,489`）、`instructions=66,213,957`。日志
+`/media/winger/_dde_data/xl-out/mm2/chrome-mm8.log`（两轮非 timing 的 stats
+行逐行相同，第二轮的 `timing direct.emit=520580.1`）。
+
+**与上轮对比（wasm section 解析，见 `inspect.txt`）：**
+
+- 总字节 `7,260,300,850 → 7,191,794,962 B`，实测 **-68,505,888 B**
+  （**-0.9436%**，-65.33 MiB），与上轮按每行/每 helper 外推的 -68.5 MB 吻合；
+  最大片 `969,845,833 → 966,832,330 B`，8 片仍全部 <1 GiB。
+- 每片差值：leader **-3,013,503 B**，7 个 follower 各 **-9,356,055 B**。
+- `__w_slot` 从 290 B dispatcher + 14 个 chunk（711,754 + 12×720,010 + 4,006 =
+  9,355,880 B，合计 **9,356,170 B**）降到常数二分查找 `__w_slot` body
+  **133 B**（无 chunk；旧文“~128 B”为正文估算，含 body 头的实测值是 133 B）；
+  `__w_resume` body **101 → 137 B**。
+- leader 二进制 data 段 `336 个 / 105,460,507 B → 337 个 / 111,803,047 B`
+  （+6,342,540 B；stats 的 `data_segments=330` 口径两轮相同，这里按 section 11
+  实解析：slot 表新增 1 段，resume 表段原地扩大）：slot 表段
+  **6,242,664 B @ 0x17e634ac**（520,222×12），
+  resume 表段 **299,628 B**（24,969×12，比旧 8 B/行多 99,876 B）；follower 仍
+  0 data segment。leader 分项：`-9,356,037`（slot helper+14 chunks 减少）
+  `+36`（resume helper 变大）`-14`（function section 少 14 个函数条目）
+  `-40`（code section body-size LEB 缩短）`+6,342,552`（data section 总增量，
+  含段头）`= -3,013,503 B`。stats 同步变为 `funcs=520489`（上轮 520601，少
+  8×14 个 chunk helper 函数）、`resume_table_bytes=299628`、
+  `mem_pages=6214 mem_bytes=407,240,704`（上轮 6113 / 400,621,568，soft-MMU
+  预留 +101 页）。
+- 确定性：两次完整 Chrome K=8 输出逐片 sha 相同；与 §5.8 的 busybox K=2/K=4
+  确定性结论一致。
+
+**压缩实测（`cada42c` 新产物，`/media/winger/_dde_data/xl-out/mm2/cmp-work/`）：**
+8 片并行压缩（gzip 与 xz 同时启动，44 核主机；`gzip -9 -n`、`xz -9e -T2`），
+压缩后 sha256 记录在 `cmp-work/sha/compressed.sha256`，大文件测完已删除：
+
+| 档 | 总字节 | MiB | 对比 raw 7,191,794,962 B | user CPU 合计 | 并发耗时 |
+|---|---:|---:|---:|---:|---|
+| raw | 7,191,794,962 | 6,858.59 | 1.00× | — | — |
+| gzip -9 -n | 554,978,789 | 529.27 | **12.96×** | 224.7 s | 最慢片 52.4 s（8 片并行） |
+| xz -9e -T2 | 238,213,528 | 227.18 | **30.19×** | 3438.3 s | 最慢片 269.8 s（8 片并行；与 gzip 同跑全脚本 wall 269.9 s） |
+
+（上轮 raw 7,260,300,850 B 的实测是 gzip 569,823,964 B / 12.74×、xz
+246,062,668 B / 29.51×；本轮 raw 更小且比率略高。）
+
+| 片 | raw | gzip -9 -n（比率） | xz -9e -T2（比率） |
+|---:|---:|---:|---:|
+| 0 | 966,832,330 | 97,180,586（9.95×） | 46,817,092（20.65×） |
+| 1 | 861,509,154 | 66,339,868（12.99×） | 29,740,384（28.97×） |
+| 2 | 946,836,183 | 67,919,683（13.94×） | 34,386,968（27.53×） |
+| 3 | 883,212,894 | 61,926,920（14.26×） | 28,873,864（30.59×） |
+| 4 | 885,341,764 | 65,070,265（13.61×） | 25,463,244（34.77×） |
+| 5 | 857,276,209 | 58,329,949（14.70×） | 22,534,704（38.04×） |
+| 6 | 901,698,003 | 66,113,798（13.64×） | 29,473,232（30.59×） |
+| 7 | 889,088,425 | 72,097,720（12.33×） | 20,924,040（42.49×） |
+
+**最小片解压验证：** 最小片 slice 5（857,276,209 B，sha256 `e9780134…`）经
+`gzip -dc` / `xz -dc` 解压后 sha256 均为
+`e9780134a8db3a9d1ab7ac44f37aeae16dbe6913fd560aea13346baa0b89aa3a`，
+`new WebAssembly.Module` 通过（gzip 1,442 ms、xz 1,499 ms）；纯解压到 `/dev/null`
+gzip 3.381 s（约 253.6 MB/s）、xz 2.313 s（约 370.6 MB/s）。日志
+`cmp-work/logs/verify.log`；验证后临时压缩/解压文件已删除，`cmp-work/` 只剩
+`logs/` 与 `sha/`（16 KB）。
+
 ### 5.7 Node 编译时暴露的两个既有编码缺陷（与本 split 改动独立）
 
 K=8 的每片 ≤1 GiB 且单函数 ≤7,654,321 B 之后，Node 的
@@ -597,16 +734,21 @@ K=8 的每片 ≤1 GiB 且单函数 ≤7,654,321 B 之后，Node 的
 - K=4：busybox-lift-input `10,340,740 → 10,265,690 B`（-75,050 B），出货
   busybox `124,055,458 → 123,829,104 B`（-226,354 B）；逐片字节与 hash 见
   §5.2/§5.3。
-- **Chrome 估算（未重跑 18m 级 Chrome，按 §5.6 基线 + 已验证的每行/每 helper
-  字节外推）：** 520,222 个函数 × 12 B = 6,242,664 B 的 slot 表（只写 leader
-  一份），resume 表 24,969 行从 8 B/行涨到 12 B/行增加 99,876 B，data 共增加
-  约 6.34 MB；每个模块的 `__w_slot` 从 ~9.36 MB（520,222 × 18 B，旧 14 个
-  chunk + dispatcher）降到常数 ~128 B，且不再声明 chunk helper。K=4 预计
-  `7,221,400,573 − 4×9.36 MB + 6.34 MB ≈ 7.190 GB`（约 -31.1 MB，-0.43%），
-  K=8 预计 `7,260,300,850 − 8×9.36 MB + 6.34 MB ≈ 7.192 GB`（约 -68.5 MB，
-  -0.94%）；每片仍 <1 GiB（最大片从 969.8 MB 降到约 966.8 MB，data 表增长只
-  落在 leader，其他片只减 body），K≥8 的 V8 装载前提不变。soft-MMU 线性内存
-  预留增加约 6.34 MB（约 97 页）。
+- **Chrome K=8 实测（`cada42c` 重跑，见 §5.6）：** 8 片总字节
+  `7,260,300,850 → 7,191,794,962 B`（**-68,505,888 B，-0.9436%**，与上轮
+  按每行/每 helper 字节外推的 -68.5 MB 吻合）。leader 的 slot 表实测
+  `520,222 × 12 = 6,242,664 B`（data 段偏移 `0x17e634ac`），resume 表
+  `24,969 × 12 = 299,628 B`（+99,876 B），leader 二进制 data 总量
+  `105,460,507 → 111,803,047 B`（+6,342,540 B），follower 仍为 0 data segment；
+  soft-MMU `mem_pages 6113 → 6214`、`mem_bytes 400,621,568 → 407,240,704`
+  （+6,619,136 B，+101 页）。
+  每个模块的 `__w_slot` 实测 `9,356,170 B`（290 B dispatcher + 14 个 chunk
+  共 9,355,880 B）→ `133 B`（常数二分查找，无 chunk；含 body 头的实测值，
+  旧称 ~128 B），`__w_resume` 实测 `101 → 137 B`；因此每个 follower 净减
+  `9,356,055 B`，leader 因新增 6,342,540 B data 只减 `3,013,503 B`
+  （逐片字节/统计见 §5.6）。每片仍 <1 GiB（最大片 966,832,330 B），K≥8 的
+  V8 装载前提不变。K=4 未用最终二进制重跑（每片仍 >1 GiB 不可被 V8 装载），
+  §5.6 的 K=4 保留为索引前基线。
 
 **正确性：**
 
@@ -725,12 +867,14 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
   被 `verify` 以“fills table rows”拒绝；
 - 反序实例化 K=4 followers（3/2/1）输出仍一致，确认 follower 之间顺序无关。
 
-### 5.10 负控复核（本轮二进制）
+### 5.10 负控复核（最终二进制 `cada42c`）
 
-用本轮 `build/x64lang`（sha256
-`b6ca2091651bae892d1394fca65de7d861ac9ff17e993739988fc24544ff4cda`）重跑 §5.1 的
-四个负控，bytes 与 sha256 逐项相同：`67237c36…`（11,255,904）、`0a87d44e…`
-（10,237,574）、`0b0b0c6f…`（11,255,904）、`f215085a…`（10,237,574）。
+用最终 `build/x64lang`（main `cada42c`，sha256
+`6d7dff1c8f5ab13caa5e109e21259a1710cd80bf750248ab24a9c9b4beac2532`）重跑 §5.1 的
+四个负控（输入 `/tmp/guest-build/busybox-lift-input` sha256 `d8fafc46…`），
+bytes 与 sha256 逐项相同：`67237c36…`（11,255,904）、`0a87d44e…`（10,237,574）、
+`0b0b0c6f…`（11,255,904）、`f215085a…`（10,237,574）；与上一轮二进制
+`b6ca2091…` 的结果也逐字节相同。
 
 ## 6. 体积与开销观察
 
@@ -739,7 +883,9 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
   +0.275% / +0.0392%。多出来的主要是每片重复的 names/表元素段/import 段，
   以及 shared memory 里只写一次的 12 B/行 slot/resume 索引表；guest body 不
   重复，每个模块的 `__w_slot`/`__w_resume` 已是常数大小二分查找。`wl_call_slot`
-  把跨切片直接调用换成常量 `call_indirect`；Chrome 估算见 §5.8。
+  把跨切片直接调用换成常量 `call_indirect`；Chrome K=8 最终实测总字节
+  **7,191,794,962 B**（比索引前 7,260,300,850 B 少 68,505,888 B，-0.9436%），
+  见 §5.6/§5.8。
 - 并行发射对 shipped busybox split K=2 从 71 s 降到 11 s；Chrome split
   K=4/K=8 使用 `--lift-jobs 8`，16 个 worker 真正并行 join。
 
@@ -756,14 +902,18 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
      leader 的 memory/table/globals 原对象装配给 follower，全部实例化后再调用
      `_start`（不能省略非空切片，§4.4）；
    - 浏览器/wasm runtimes 里验证真实执行（Node `direct_host.mjs` 已能运行中等
-     输入、出货 busybox 的 `--list`/`sh`/`df` 和 `ljmp` 边界；Chrome K=8 每片已
-     通过 Node 的 `new WebAssembly.Module`，但 K=4 每片超过 V8 1 GiB source
-     上限，因此浏览器侧还必须按 `K >= ceil(total_bytes / 1GiB)` 选片数（Chrome
-     需 K≥8，且 V8 单函数体上限 7,654,321 B 已由 §2.5 的分块处理），并在真实
-     Chromium 页面里运行一次多实例装载；本轮只做了逐片模块编译校验，未在浏览器
-     里执行完整 Chrome guest）；
+     输入、出货 busybox 的 `--list`/`sh`/`df` 和 `ljmp` 边界；Chrome K=8 最终
+     8 片已全部通过 Node v24.13.1 的 `new WebAssembly.Module`，§5.6，但 K=4 每片
+     超过 V8 1 GiB source 上限，因此浏览器侧还必须按
+     `K >= ceil(total_bytes / 1GiB)` 选片数（Chrome 需 K≥8，且 V8 单函数体上限
+     7,654,321 B 已由 §2.5 的分块处理），并在真实 Chromium 页面里完成一次多实例
+     装载并运行 Chrome guest；本轮只做了逐片模块编译校验，未在浏览器里执行完整
+     Chrome guest）；
    - 适配器需要处理 V8 模块数/实例化内存上限，以及对 `--recover-entries`
-     的 split u32 resume 表与单模块 6 B 行格式共存。
+     的 split 12 B/行绝对地址 resume 表与单模块 6 B 行格式共存；
+   - **lazy follower**：当前契约要求 `_start` 前实例化全部非空切片（§4.2/§4.4），
+     直接 `call_indirect` 方案没有 IR 路径那种 lazy loader stub；若要按需实例化/
+     跳过未使用切片，需要新增 stub/补载机制与产物元数据，不是现有实现的自然延伸。
 2. **内存增长**：follower 通过 `env.memory` 导入 leader 的 memory 后，
    `memory.grow` 的可见性/重分配行为沿用 wasm 共享 memory 对象语义；本轮测试用例
    的 memory 固定为 `mem_pages`，尚未覆盖 guest 主动 `memory.grow` 或跨片增长后
@@ -771,9 +921,10 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
 3. **性能与剩余测量**：
    - split 的 `__w_slot`/`__w_resume` 已改为共享内存索引表 + 二分查找（§2.6/
      §5.8），Chrome 的 52 万函数 `__w_slot` 不再分 14 个 chunk，单函数体上限
-     也不再命中；busybox 实测与环境见 §5.8。尚未在真实 Chromium 里运行
-     split 产物测浏览器内间接调用性能，也尚未重跑 Chrome K=4/K=8 生成新产物
-     （总字节只有按已测每行/每 helper 的外推，约 −68.5 MB）；
+     也不再命中；busybox 实测与环境见 §5.8。Chrome K=8 最终已重跑（§5.6：
+     wall 16m12.3s、总字节 7,191,794,962 B），但仍未在真实 Chromium 里运行
+     split 产物测浏览器内间接调用/启动性能；K=4 未用最终二进制重跑（每片仍
+     >1 GiB 不可被 V8 装载）；
    - busybox `sh` 的 echo/printf 循环在 direct_host 下因 guest 走 syscall 58
      （vfork）无法测量；`--list`/嵌套 `sh` 循环已测且无明显回退；
    - split 的 fallback serial 路径仍慢（Chrome 单线程发射显著慢于 8 jobs）；
@@ -781,8 +932,8 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
    - Chrome 实测的 wall/CPU/RSS 见 §5.6。
 4. **产物布局优化**：当前 `wm_split_into` 同时在内存里保存 K 个模块的 code
    buffer（总和与单模块相同），最终逐个 `w_finish_module` 写出；Chrome 级输入
-   需要 ~10 GB 级 RSS（与单模块发射时相当）。若需要进一步降低峰值，可改成分片
-   流式/临时文件拼接。
+   实测 parent `ru_maxrss` 15,987,408 KiB（~15.25 GiB；§5.6）。若需要进一步
+   降低峰值，可改成分片流式/临时文件拼接。
 5. **切分权重**：目前按 x86 字节数连续加权；wasm 字节数/block 数更均匀的权重
    可以继续改善多片体积均衡和并行 worker 的尾延迟。
 
@@ -825,3 +976,9 @@ exit 47/204 B 输出与单模块一致、`--timing`、`--grow-pages 1`、失败�
   契约校验、宿主输出/exit 一致性、`--grow-pages` 和失败模式回归。
 - `docs/parallel-emit.md`：更新 fork code area 比例说明（8× → 64×）。
 - `docs/chrome-multimodule.md`：本文。
+- **本轮 `cada42c` 实测（仅文档/测量，无源码改动）**：在独立 worktree
+  `/tmp/xl-final` 重建 `build/x64lang`（sha256 `6d7dff1c…`），重跑五道门与四个
+  负控；Chrome K=8 最终产物/日志在 `/media/winger/_dde_data/xl-out/mm2/`
+  （`chrome-mm8.log`、`chrome.sha256`、`module-verify.jsonl`、`inspect.txt`、
+  `cmp-work/`），复跑确定性/计时/RSS 证据在
+  `/media/winger/_dde_data/xl-out/mm2-rerun/`（切片已删，仅留日志与 JSON）。
