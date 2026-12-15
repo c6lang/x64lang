@@ -53,7 +53,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 const USAGE = `usage: node tests/direct_host.mjs <file.wasm> --expect-exit N
        [--expect-out PATH] [--save-out PATH] [--save-err PATH] [--expect-err PATH]
        [--stdin PATH] [--stdin-text TEXT] [--save-mem PATH] [--dump-mem BASE:LEN]
-       [--part <follower.wasm>]... [--grow-pages N] [--timing]`;
+       [--part <follower.wasm>]... [--grow-pages N] [--timing] [--trap-dump]`;
 
 function usage(message) {
     console.error(`direct_host.mjs: ${message}`);
@@ -157,11 +157,16 @@ const options = {
     parts: [],
     growPages: 0,
     timing: false,
+    trapDump: false,
 };
 for (let i = 3; i < process.argv.length; i++) {
     const flag = process.argv[i];
     if (flag === '--timing') {
         options.timing = true;
+        continue;
+    }
+    if (flag === '--trap-dump') {
+        options.trapDump = true;
         continue;
     }
     if (i + 1 >= process.argv.length)
@@ -778,6 +783,15 @@ function syscall(nr, a1, a2, a3, a4, a5, a6) {
         cwd.copy(Buffer.from(memory.buffer), Number(a1));
         return BigInt(cwd.length);
     }
+    case 318: { /* getrandom(buf, len, flags): buf arrives as a translated
+                   * linear offset; deterministic bytes, the len on success.
+                   * This is the first real syscall glibc/Chrome makes. */
+        const len = Number(a2);
+        const out = read(Number(a1), len);
+        for (let i = 0; i < len; i++)
+            out[i] = (i * 37 + 11) & 0xff;
+        return BigInt(len);
+    }
     case 302: /* prlimit64: the rlimit table is not modelled, so report the
                  unlimited defaults without writing them. */
         return 0n;
@@ -813,9 +827,83 @@ function badAddr(addr, width) {
 }
 
 function trap(where, reason) {
+    if (options.trapDump)
+        dumpTrapState(Number(where), Number(reason));
     throw new X64Diag(132,
         `x64lang: guest trap at ${hex64(Number(where))} reason ${Number(reason)} `
         + `(${trapReasonText(Number(reason))})\n`);
+}
+
+/* --trap-dump (opt-in diagnostic): the direct backend's shared GPR spill block
+ * lives at guest-linear offset 0x100 (state_base: rax,rcx,rdx,rbx,rsp,rbp,rsi,
+ * rdi,r8..r15, then the packed flag word at +128). wl_trap does not re-spill
+ * the current wasm locals, so the block holds the state at the last call
+ * boundary -- which for an SSE fault after a call is the same frame's rsp/rbp.
+ * Reading it out and walking [rbp] plus the stack around rsp is what names a
+ * frame whose ABI alignment is off by 8. */
+function dumpTrapState(where, reason) {
+    const names = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi',
+        'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'];
+    const line = (s) => process.stderr.write(`trap-dump: ${s}\n`);
+    const h = (v) => `0x${v.toString(16).padStart(16, '0')}`;
+    line(`rip=${h(BigInt(where))} reason=${reason} (${trapReasonText(reason)})`);
+    if (memory === null) {
+        line('no live memory');
+        return;
+    }
+    const view = new DataView(memory.buffer);
+    const gpr = [];
+    for (let i = 0; i < 16; i++)
+        gpr.push(view.getBigUint64(0x100 + i * 8, true));
+    for (let i = 0; i < 16; i++)
+        line(`${names[i]}=${h(gpr[i])}`);
+    line(`flags=${h(view.getBigUint64(0x180, true))}`);
+    const rsp = gpr[4];
+    const rbp = gpr[5];
+    line(`rsp%16=${Number(rsp & 15n)} rbp%16=${Number(rbp & 15n)}`);
+    /* guest VA -> host offset through the published window rows */
+    const qword = (va) => {
+        try {
+            return buffer(va, 8).readBigUInt64LE(0);
+        } catch (e) {
+            return null;
+        }
+    };
+    if (rsp !== 0n) {
+        let top = rsp + 0x400n;
+        if (wins !== null) {
+            for (const row of wins.rows)
+                if (row.kind === 2 && rsp >= row.base && rsp < row.base + row.size)
+                    top = row.base + row.size;
+        }
+        line('stack words from rsp upward (code-looking values in [0x1263a000,0x20300000]):');
+        for (let va = rsp; va < top; va += 8n) {
+            const v = qword(va);
+            if (v === null)
+                break;
+            const code = v >= 0x1263a000n && v < 0x20300000n;
+            const nonzero = v !== 0n || (va - rsp) < 0x40n;
+            if (code || nonzero)
+                line(`  [${h(va)}] (rsp+0x${(va - rsp).toString(16)}) = ${h(v)}${code ? '  <code>' : ''}`);
+        }
+    }
+    if (rbp !== 0n) {
+        line('stack at rbp:');
+        for (let off = -0x40; off <= 0x80; off += 8) {
+            const v = qword(rbp + BigInt(off));
+            line(`  [rbp${off < 0 ? '-' : '+'}0x${Math.abs(off).toString(16)}] = ${v === null ? '?' : h(v)}`);
+        }
+        line('rbp chain:');
+        let bp = rbp;
+        for (let depth = 0; depth < 16 && bp !== 0n; depth++) {
+            const next = qword(bp);
+            const ret = qword(bp + 8n);
+            line(`  #${depth} rbp=${h(bp)} [rbp]=${next === null ? '?' : h(next)} [rbp+8]=${ret === null ? '?' : h(ret)} ret%16=${ret === null ? '?' : Number(ret & 15n)}`);
+            if (next === null || next === bp || next === 0n)
+                break;
+            bp = next;
+        }
+    }
 }
 
 /* Host services the direct backend imports. Each module's real import section

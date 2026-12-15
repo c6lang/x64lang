@@ -310,6 +310,34 @@ build_fixture fini_bad.c fini_bad
 # deterministically (size not a multiple of 8, over LF_INITFN_MAX, and a slot
 # outside every module image).
 build_fixture init_array.c init_array
+# init_parity: a DSO whose .init_array constructor spills a 16-byte vector with
+# movaps and records rbp & 15; init_parity_main links it as DT_NEEDED and exits
+# 0 only if the constructor ran and its parity was SysV call parity (8 on
+# entry, so rbp % 16 == 0 in the body). ifunc_parity is the static IRELATIVE
+# analogue for the direct wrapper's resolver call. Both catch a host frame that
+# enters with rsp 16-byte aligned (Chromium's first trap: reason 6 at
+# movaps -0x10/-0x30(%rbp)).
+build_fixture ifunc_parity.c ifunc_parity -fno-omit-frame-pointer
+if lock "$GCC" -shared -fPIC -O1 -nostdlib -fno-omit-frame-pointer \
+        -fcf-protection=none -fno-stack-protector \
+        -Wl,-z,nopack-relative-relocs -Wl,-soname,libinitparity.so \
+        tests/fixtures/init_parity.c \
+        -o "$FIXTURES/libinitparity.so" >"$BUILD/initparity-dso.log" 2>&1; then
+    ok "built $FIXTURES/libinitparity.so"
+else
+    cat "$BUILD/initparity-dso.log"
+    bad "cannot build the libinitparity.so fixture"
+fi
+if lock "$GCC" -pie -O1 -nostdlib -fno-omit-frame-pointer \
+        -fcf-protection=none -fno-stack-protector -Wl,-e,_start \
+        -Wl,-z,nopack-relative-relocs -Wl,-rpath,'$ORIGIN' -L"$FIXTURES" \
+        tests/fixtures/init_parity_main.c -linitparity \
+        -o "$FIXTURES/init_parity_main" >"$BUILD/initparity-main.log" 2>&1; then
+    ok "built $FIXTURES/init_parity_main"
+else
+    cat "$BUILD/initparity-main.log"
+    bad "cannot build the init_parity_main fixture"
+fi
 build_fixture init_bad.c init_bad
 build_fixture init_many.c init_many
 build_fixture init_oob.c init_oob
@@ -5878,6 +5906,62 @@ else
         cat "$D3OUT/onemod.err"
         bad "d3: the two-module refusal does not name --soft-mmu"
     fi
+fi
+
+say "D3: wrapper host frames keep SysV call parity for IFUNC resolvers and constructors"
+# Both wrappers run ordinary SysV guest functions from a host frame (WG_EXPECT
+# 0): an IFUNC resolver through wm_body_ifuncs and a constructor through
+# wm_body_inits. Neither has a guest `call` to push the 8-byte return word, so
+# their entry rsp must still satisfy rsp % 16 == 8. The fixtures' vector spills
+# make a misaligned rbp trap reason 6 and their parity witnesses make a silent
+# wrong alignment fail the 0 exit / PARITY 0 output.
+initparity_native_rc=0
+lock "$FIXTURES/init_parity_main" >"$D3OUT/init_parity.native.out" \
+    2>"$D3OUT/init_parity.native.err" || initparity_native_rc=$?
+if [ "$initparity_native_rc" -eq 0 ] \
+        && grep -qx 'PARITY 0' "$D3OUT/init_parity.native.out"; then
+    ok "init_parity: native constructor saw PARITY 0 and exited 0"
+else
+    bad "init_parity: native fixture failed (rc=$initparity_native_rc, $(cat "$D3OUT/init_parity.native.out" 2>/dev/null))"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/init_parity_main" \
+        --lib "$FIXTURES/libinitparity.so" --backend=direct --soft-mmu \
+        -o "$D3OUT/init_parity.wasm" --stats \
+        >"$D3OUT/init_parity.emit.out" 2>"$D3OUT/init_parity.emit.err"; then
+    ok "init_parity: the direct backend emitted the --lib constructor program"
+else
+    cat "$D3OUT/init_parity.emit.err"
+    bad "init_parity: the direct backend refused the constructor program"
+fi
+if lock "$NODE" tests/direct_host.mjs "$D3OUT/init_parity.wasm" \
+        --expect-exit 0 --save-out "$D3OUT/init_parity.direct.out" \
+        --save-err "$D3OUT/init_parity.direct.err" \
+        >"$D3OUT/init_parity.host.log" 2>&1 \
+        && cmp -s "$D3OUT/init_parity.direct.out" "$D3OUT/init_parity.native.out" \
+        && grep -qx 'PARITY 0' "$D3OUT/init_parity.direct.out"; then
+    ok "init_parity: the direct DSO constructor ran with SysV parity and matched native"
+else
+    cat "$D3OUT/init_parity.host.log"
+    cat "$D3OUT/init_parity.direct.err" 2>/dev/null
+    bad "init_parity: the direct DSO constructor did not see PARITY 0 / exit 0"
+fi
+if lock ./"$BUILD/x64lang" "$FIXTURES/ifunc_parity" --backend=direct \
+        --soft-mmu --lift-all -o "$D3OUT/ifunc_parity.wasm" --stats \
+        >"$D3OUT/ifunc_parity.emit.out" 2>"$D3OUT/ifunc_parity.emit.err"; then
+    ok "ifunc_parity: the direct backend emitted the IFUNC resolver program"
+else
+    cat "$D3OUT/ifunc_parity.emit.err"
+    bad "ifunc_parity: the direct backend refused the IFUNC resolver program"
+fi
+if lock "$NODE" tests/direct_host.mjs "$D3OUT/ifunc_parity.wasm" \
+        --expect-exit 0 --save-out "$D3OUT/ifunc_parity.direct.out" \
+        --save-err "$D3OUT/ifunc_parity.direct.err" \
+        >"$D3OUT/ifunc_parity.host.log" 2>&1; then
+    ok "ifunc_parity: the direct IFUNC resolver ran with SysV parity and exited 0"
+else
+    cat "$D3OUT/ifunc_parity.host.log"
+    cat "$D3OUT/ifunc_parity.direct.err" 2>/dev/null
+    bad "ifunc_parity: the direct IFUNC resolver did not run with SysV parity"
 fi
 
 say "D2: hero fixture content and the guest's initial stack image"

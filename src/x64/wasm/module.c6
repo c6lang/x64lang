@@ -2552,8 +2552,9 @@ static void!error wm_body_tcb_fields(WModule *m, WImage *img, WMem *mem)
  * Nothing is guessed at lift time. The resolver is called as ordinary guest code
  * -- the same wasm body -- with the state the process entry would get on a host
  * frame (`WG_EXPECT` 0, so its prologue skips the caller-frame check and it
- * returns with a plain `ret`), and with rsp at the initial stack top so its own
- * pushes and its frame have somewhere to live. Its register state is a scoped
+ * returns with a plain `ret`), and with rsp at the SysV callee entry value one
+ * word below the initial stack top so its own pushes and its frame have
+ * somewhere to live. Its register state is a scoped
  * scratch state of its own: the block is zeroed once, rsp is re-established
  * before every call (its `ret` pops one word, which is what a return does), and
  * the DF/pending globals are cleared first, so one resolver's leftovers cannot
@@ -2568,9 +2569,24 @@ static void!error wm_body_tcb_fields(WModule *m, WImage *img, WMem *mem)
  * every static artifact without IFUNCs keeps its exact bytes (the pinned D5
  * static busybox does). */
 
+/* rsp for a wrapper's ordinary guest call: an IFUNC resolver or a constructor
+ * is a SysV callee, so at its entry `rsp % 16 == 8`, exactly as if a guest
+ * `call` had pushed an 8-byte return address from a 16-byte-aligned rsp. The
+ * wrapper invokes the guest body through a wasm call with WG_EXPECT 0 (the host
+ * frame sentinel), so nothing pushed that word. `stack_top` is 16-byte aligned
+ * for the Linux process entry, where argc sits at [rsp]; a callee must start
+ * one word below it. Its `ret` pops the placeholder at stack_top-8 and returns
+ * rsp to stack_top. Without the bias every callee's `push %rbp` makes
+ * rbp % 16 == 8, and the first aligned SSE frame slot (`movaps -0x30(%rbp)`)
+ * traps reason 6 instead of running. */
+static u64 wm_guest_call_rsp(WLower *l)
+{
+    return l->stack_top - 8ull;
+}
+
 /* The state the resolver runs on: the GPR spill block the lowering already owns
  * (WL_GPR_BASE is GPR k at state_base + k*8, WK_RSP is 4), zeroed, with rsp at
- * the initial stack top. */
+ * the SysV callee entry value for the initial stack. */
 static void!error wm_ifunc_push_state(WModule *m, WLower *l)
 {
     u32 k = 0;
@@ -2588,7 +2604,7 @@ static void!error wm_ifunc_push_state(WModule *m, WLower *l)
     /* rsp: the resolver may push and may build a frame, and its `ret` adds the
      * eight bytes back, so every call starts from this same value. */
     try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
-    try w_op_i64_const(m, (i64)l->stack_top);
+    try w_op_i64_const(m, (i64)wm_guest_call_rsp(l));
     return w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
 }
 
@@ -2611,10 +2627,10 @@ static void!error wm_body_ifuncs(WModule *m, WImage *img, WMem *mem, WLoad *load
                      (unsigned long long)r->slot);
             return err(SHAPE, wm_msg);
         }
-        /* A host frame: the resolver's prologue then skips the [rsp] ==
-         * WG_EXPECT check, exactly like the process entry frame, and its `ret`
-         * returns from its wasm body. The pending address and the direction flag
-         * are cleared for the reason above. */
+        /* A host frame: WG_EXPECT 0 makes the resolver's prologue skip the
+         * [rsp] == WG_EXPECT check, and its `ret` returns from its wasm body.
+         * rsp below carries wm_guest_call_rsp's SysV callee parity. The pending
+         * address and the direction flag are cleared for the reason above. */
         try w_op_i64_const(m, 0);
         try w_op_global_set(m, (u32)WG_EXPECT);
         try w_op_i64_const(m, 0);
@@ -2623,7 +2639,7 @@ static void!error wm_body_ifuncs(WModule *m, WImage *img, WMem *mem, WLoad *load
         try w_op_global_set(m, (u32)WG_DF);
         /* rsp again: the previous resolver's `ret` consumed one word. */
         try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
-        try w_op_i64_const(m, (i64)l->stack_top);
+        try w_op_i64_const(m, (i64)wm_guest_call_rsp(l));
         try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
         try wm_guest_call(m, l, &stt[slot]);
         /* The slot's store: the resolver's SysV return value is %rax, which is
@@ -2664,9 +2680,10 @@ static void!error wm_body_ifuncs(WModule *m, WImage *img, WMem *mem, WLoad *load
  *
  * A constructor is ordinary guest code with no arguments and no interesting
  * return value, so each call gets the scoped scratch state a resolver gets: GPRs
- * and the packed flag word clear, rsp at the initial stack top, WG_EXPECT 0 so
- * its prologue skips the caller-frame check and its `ret` returns from its wasm
- * body, and WG_PENDING/WG_DF cleared so one constructor cannot start the next at
+ * and the packed flag word clear, rsp at wm_guest_call_rsp (SysV callee entry
+ * parity), WG_EXPECT 0 so its prologue skips the caller-frame check and its `ret`
+ * returns from its wasm body, and WG_PENDING/WG_DF cleared so one constructor
+ * cannot start the next at
  * an interior block or with a direction flag set.
  *
  * A row whose body this build did not emit is a named refusal, never a guessed
@@ -2687,11 +2704,12 @@ static void!error wm_init_push_state(WModule *m, WLower *l)
 }
 
 /* One constructor call on that scratch state. rsp is re-established every time
- * because the callee's `ret` pops one word. */
+ * because the callee's `ret` pops the placeholder return word that
+ * wm_guest_call_rsp leaves below stack_top. */
 static void!error wm_init_call(WModule *m, WLower *l, WFnState *f)
 {
     try w_op_i32_const(m, (i32)(u32)(l->state_base + 4ull * 8ull));
-    try w_op_i64_const(m, (i64)l->stack_top);
+    try w_op_i64_const(m, (i64)wm_guest_call_rsp(l));
     try w_op_store(m, (u32)WOP_I64_STORE, 3, 0);
     try w_op_i64_const(m, 0);
     try w_op_global_set(m, (u32)WG_EXPECT);
